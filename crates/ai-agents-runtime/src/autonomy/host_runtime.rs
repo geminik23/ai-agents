@@ -163,6 +163,7 @@ impl AutonomyRunner {
     }
 
     /// Retires old-objective cursors under the same claim and original accounting before publishing a new pending revision.
+    /// Host-fixed objectives reject before claiming the pause so its approved input, counters and pending request remain intact.
     async fn modify_objective_paused_inner(
         &self,
         run_id: &str,
@@ -204,6 +205,16 @@ impl AutonomyRunner {
             })
         {
             return Err(TaskRunStorageError::NotResumable.into());
+        }
+        if payload.profile.as_ref().is_some_and(|profile| {
+            self.agent
+                .autonomy_extensions()
+                .fixed_objective_profiles
+                .contains(profile)
+        }) {
+            return Err(AgentError::Config(
+                "this profile's objective is fixed for the run; stop or cancel before starting a new objective".into(),
+            ));
         }
         let controller = payload
             .adapters

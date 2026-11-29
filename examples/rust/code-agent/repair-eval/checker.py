@@ -5,7 +5,7 @@ import subprocess
 import sys
 
 
-def check(args, selected=("src/lib.rs",)):
+def check(args, selected=("src/lib.rs",), additional_tests=()):
     # In baseline mode, only positive evidence of a failing suite may admit a paid trial.
     expect_failure = args[:1] == ["--expect-failure"]
     root, *sources = map(Path, args[1:] if expect_failure else args)
@@ -28,6 +28,7 @@ def check(args, selected=("src/lib.rs",)):
     print(result.stdout, end="")
     expected = {"empty_and_single", "contained_then_overlapping", "adjacent_and_separate",
                 "permutation_preserves_union"}
+    expected.update(additional_tests)
     lines = result.stdout.splitlines()
     passed = {name for name in expected if f"test {name} ... ok" in lines}
     failed = {name for name in expected if f"test {name} ... FAILED" in lines}

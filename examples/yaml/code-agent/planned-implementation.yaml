@@ -1,0 +1,39 @@
+# Load with code-agent-setup session. The host binds selected paths and the independent checker.
+# Use --plan-file PLAN.md. Discuss, draft, review the saved document, then authorize its version.
+name: PlanDrivenCodingAgent
+llm: {provider: openai, model: gpt-5.4-mini}
+system_prompt: |
+  Investigate using file_read. Explain findings from the code and respect earlier user constraints.
+  Available sources: {{ context.source_files }}. Writable sources: {{ context.writable_files }}.
+  Read the current implementation before proposing an exact file_edit.
+  During implementation follow the approved plan document in the objective, including operator revisions.
+  Use actual edits and let the host run its independent checker.
+# Discovery tools also need the operator's --allow-discovery. Paths and checker are bound at startup.
+tools: [file_read, file_edit, file_list, glob, grep]
+tool_security: {enabled: true, fail_closed: true}
+autonomy:
+  enabled: true
+  default_profile: inspect
+  hitl: {on_approval_required: pause_run, on_user_question: pause_run}
+  profiles:
+    inspect:
+      completion: {response_not_empty: true}
+    draft:
+      objective_template: |
+        Write the entire proposed PLAN.md as plain Markdown. Incorporate the discussion and existing plan below.
+        Cover goals, decisions, implementation steps, acceptance criteria and open questions.
+        {{ input }}
+      completion: {response_not_empty: true}
+    edit:
+      validation:
+        checks:
+          - id: acceptance
+            adapter: builtin.command
+            schedule: completion
+            config: {host_binding: workspace-checker}
+      completion: {validator_passed: acceptance}
+      premature_finish:
+        action: ask_user
+        on_unavailable: stop
+        # Enable only when the selected provider may receive bounded failed-check output.
+        validation_feedback: {enabled: false, check_id: acceptance, max_output_chars: 2048, max_retries: 3}

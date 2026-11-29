@@ -415,6 +415,7 @@ impl BoundAutonomyProfile {
 /// Mutable registration is consumed at freeze; previous frozen handles cannot silently hot-swap.
 #[derive(Default)]
 pub struct AutonomyExtensions {
+    fixed_objective_profiles: BTreeSet<String>,
     todo_bindings: BTreeMap<String, ai_agents_tools::TodoStore>,
     validators: BTreeMap<(String, u32), Arc<dyn AutonomyValidator>>,
     progress: BTreeMap<(String, u32), Arc<dyn ProgressAdapter>>,
@@ -487,6 +488,17 @@ impl AutonomyExtensions {
         self.host_validation.insert(binding.id.clone(), binding);
         Ok(())
     }
+    /// Prevents objective replacement on retained runs of this named profile when the host authorizes the initial objective as a whole.
+    pub fn fix_objective_for_profile(&mut self, profile: &str) -> Result<()> {
+        if profile.trim().is_empty() {
+            return Err(AgentError::Config(
+                "a fixed objective needs a named profile".into(),
+            ));
+        }
+        self.fixed_objective_profiles.insert(profile.to_owned());
+        Ok(())
+    }
+
     /// Registers external signal delivery without adding a polling service.
     pub fn register_condition(&mut self, binding: HostConditionBinding) -> Result<()> {
         if binding.id.is_empty()
@@ -519,6 +531,7 @@ impl AutonomyExtensions {
     /// Consumes registration before any runtime consumer captures implementations.
     pub fn freeze(self) -> Arc<FrozenAutonomyExtensions> {
         Arc::new(FrozenAutonomyExtensions {
+            fixed_objective_profiles: self.fixed_objective_profiles,
             todo_bindings: self.todo_bindings,
             validators: self.validators,
             progress: self.progress,
@@ -531,6 +544,7 @@ impl AutonomyExtensions {
 }
 
 pub struct FrozenAutonomyExtensions {
+    pub(crate) fixed_objective_profiles: BTreeSet<String>,
     todo_bindings: BTreeMap<String, ai_agents_tools::TodoStore>,
     validators: BTreeMap<(String, u32), Arc<dyn AutonomyValidator>>,
     progress: BTreeMap<(String, u32), Arc<dyn ProgressAdapter>>,

@@ -191,6 +191,17 @@ impl WorkspaceGuard {
     /// Installation fails when the registry already has these tools or an unguarded file mutation tool.
     /// Tools registered after installation are not covered, so the host must not add other mutation tools for the same root.
     pub fn install(self: &Arc<Self>, registry: &mut ToolRegistry) -> Result<(), ToolError> {
+        self.install_with_mutation_check(registry, || Ok(()))
+    }
+
+    /// Installs guarded tools with an additional host precondition checked at mutation dispatch after tool approval.
+    /// The host owns synchronization with other writers throughout the operation.
+    pub fn install_with_mutation_check(
+        self: &Arc<Self>,
+        registry: &mut ToolRegistry,
+        check: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Result<(), ToolError> {
+        let check = Arc::new(check);
         if let Some(id) = GUARDED_TOOLS
             .iter()
             .chain(UNGUARDED_MUTATION_TOOLS.iter())
@@ -221,6 +232,7 @@ impl WorkspaceGuard {
             ),
         ] {
             registry.register(Arc::new(GuardedTool {
+                mutation_check: check.clone(),
                 inner: tool,
                 guard: self.clone(),
                 access,
@@ -479,6 +491,7 @@ impl Drop for MutationLease {
 
 // Delegates identity, schema, policy bindings and classification so the shared executor applies the unchanged policy before the guard runs.
 struct GuardedTool {
+    mutation_check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     inner: Arc<dyn Tool>,
     guard: Arc<WorkspaceGuard>,
     access: Access,
@@ -546,6 +559,9 @@ impl Tool for GuardedTool {
             && old == new
         {
             return self.inner.execute(args, ctx).await;
+        }
+        if let Err(reason) = (self.mutation_check)() {
+            return ToolResult::error(reason);
         }
         let lease = match self.guard.begin() {
             Ok(lease) => lease,

@@ -23,6 +23,15 @@ struct Options {
     /// Trusted executable outside the workspace. Receives ROOT followed by read then write paths.
     #[arg(long, requires = "write")]
     checker: Option<PathBuf>,
+    /// Workspace-relative Markdown document explicitly authorized for the planning recipe.
+    #[arg(long)]
+    plan_file: Option<PathBuf>,
+    /// Exact Markdown checklist item independently certified by a passing trusted checker (repeatable).
+    #[arg(long, requires = "plan_file")]
+    checker_covers: Vec<String>,
+    /// Protect an additional checker input from plan or source writes.
+    #[arg(long, requires = "plan_file")]
+    protect: Vec<PathBuf>,
     /// Load the session declaration once. Relative source paths still use WORKSPACE.
     #[arg(long)]
     agent: Option<PathBuf>,
@@ -45,6 +54,7 @@ struct Options {
 
 #[derive(Clone)]
 pub(super) struct SessionConfig {
+    pub(super) plan: Option<Arc<PlanDocument>>,
     pub(super) yaml_dir: Option<PathBuf>,
     writable: Vec<String>,
     inspect_tools: Vec<String>,
@@ -53,6 +63,12 @@ pub(super) struct SessionConfig {
 
 impl SessionConfig {
     pub(super) fn route(&self, repl: CliRepl) -> CliRepl {
+        if let Some(plan) = &self.plan {
+            let plan = plan.clone();
+            let reads = self.inspect_tools.clone();
+            return repl.hint("Discuss freely; /draft REQUEST, /save ID, /review, /implement ID, /reject, /quit.")
+                .with_task_input(reads.clone(),move |line| plan.select(line,&reads));
+        }
         let mut next_edit = false;
         let config = self.clone();
         repl.hint(
@@ -201,7 +217,17 @@ fn inspect_declaration(raw: &Value) -> Result<()> {
         );
     }
     let profiles = &a["profiles"];
-    fields(profiles, "autonomy.profiles", &["inspect", "edit"])?;
+    fields(profiles, "autonomy.profiles", &["inspect", "draft", "edit"])?;
+    if let Some(draft) = profiles.get("draft") {
+        fields(
+            draft,
+            "profiles.draft",
+            &["objective_template", "completion"],
+        )?;
+        if draft["completion"] != json!({"response_not_empty": true}) {
+            return Err("draft profile requires a document response".into());
+        }
+    }
     if profiles["inspect"] != json!({"completion":{"response_not_empty":true}}) {
         return Err("inspect requires a nonempty response without validation".into());
     }
@@ -410,7 +436,46 @@ fn configure(options: &Options) -> Result<WorkspaceSetup> {
     if options.assume_exclusive_workspace {
         setup.assume_exclusive_workspace()?;
     }
+    let planned = spec.autonomy.profiles.contains_key("draft");
+    if planned != options.plan_file.is_some() || (planned && writes.is_empty()) {
+        return Err("planned implementation needs a draft profile, --plan-file, writable sources and a checker together".into());
+    }
+    let plan = if let Some(path) = &options.plan_file {
+        let protected = options
+            .protect
+            .iter()
+            .map(|p| protected_path(&setup.root, p))
+            .collect::<Result<Vec<_>>>()?;
+        if writes
+            .iter()
+            .any(|w| protected.iter().any(|p| Path::new(w).starts_with(p)))
+        {
+            return Err("implementation write overlaps a protected checker input".into());
+        }
+        let mut plan = PlanDocument::bind(
+            &setup.root,
+            path,
+            &setup.sources,
+            &protected,
+            options.agent.as_deref(),
+        )?;
+        if setup.guard.is_none() {
+            setup.guard = Some(WorkspaceGuard::new(
+                setup.root.clone(),
+                WorkspaceScope::Selected(setup.sources.clone()),
+                vec![],
+            )?);
+        }
+        if setup.cooperative_revision {
+            plan.workspace = setup.guard.clone();
+        }
+        plan.coverage = options.checker_covers.clone();
+        Some(Arc::new(plan))
+    } else {
+        None
+    };
     setup.session = Some(SessionConfig {
+        plan,
         yaml_dir: options
             .agent
             .as_deref()
@@ -483,6 +548,12 @@ pub fn start(args: &[String]) -> Result<()> {
         "Inspection tools: {:?}. Workspace-wide discovery: {}.",
         session.inspect_tools, options.allow_discovery
     );
+    if let Some(plan) = &session.plan {
+        println!(
+            "Authorized plan document (draft and approved contents shared with the provider): {:?}.",
+            plan.path()
+        );
+    }
     if options.check {
         let _builder = setup
             .builder()?
@@ -515,6 +586,7 @@ mod tests {
     #[test]
     fn read_only_rejects_both_edit_entries() {
         let config = SessionConfig {
+            plan: None,
             writable: vec![],
             inspect_tools: vec!["file_read".into()],
             feedback: false,

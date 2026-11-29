@@ -23,6 +23,9 @@ use std::sync::Arc;
 
 #[path = "interactive.rs"]
 pub mod interactive;
+#[path = "plan_document.rs"]
+mod plan_document;
+use plan_document::PlanDocument;
 #[path = "repair_eval.rs"]
 pub mod repair_eval;
 
@@ -612,9 +615,16 @@ pub fn prepare_root(
 }
 
 // A guarded runtime receives only the guarded file tools, read-only discovery and the host-bound command tool.
-fn guarded_registry(guard: &Arc<WorkspaceGuard>) -> Result<ToolRegistry> {
+fn guarded_registry(
+    guard: &Arc<WorkspaceGuard>,
+    plan: Option<Arc<PlanDocument>>,
+) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::new();
-    guard.install(&mut registry)?;
+    if let Some(plan) = plan {
+        guard.install_with_mutation_check(&mut registry, move || plan.authorize_effect())?;
+    } else {
+        guard.install(&mut registry)?;
+    }
     registry.register(Arc::new(FileListTool::new()))?;
     registry.register(Arc::new(GlobTool::new()))?;
     registry.register(Arc::new(GrepTool::new()))?;
@@ -624,6 +634,10 @@ fn guarded_registry(guard: &Arc<WorkspaceGuard>) -> Result<ToolRegistry> {
 }
 
 impl WorkspaceSetup {
+    fn plan(&self) -> Option<&Arc<PlanDocument>> {
+        self.session.as_ref().and_then(|s| s.plan.as_ref())
+    }
+
     fn root_mode(&self) -> bool {
         !self.protected.is_empty()
     }
@@ -802,14 +816,16 @@ impl WorkspaceSetup {
             builder = builder.context_manager(manager);
         }
         Ok(match &self.guard {
-            Some(guard) => builder.tools(guarded_registry(guard)?),
+            Some(guard) => builder.tools(guarded_registry(guard, self.plan().cloned())?),
             None => builder,
         })
     }
 
     // A fixed host-only validation binding cannot become an ordinary model-callable command grant.
     pub fn extensions(&self) -> ai_agents::Result<AutonomyExtensions> {
-        let target = if self.cooperative_revision {
+        let target = if let Some(plan) = self.plan() {
+            Some(("approved-plan", plan.clone() as Arc<dyn HostRevisionSource>))
+        } else if self.cooperative_revision {
             self.guard
                 .as_ref()
                 .map(|guard| ("workspace", guard.clone() as Arc<dyn HostRevisionSource>))
@@ -825,6 +841,9 @@ impl WorkspaceSetup {
         target: Option<(&str, Arc<dyn HostRevisionSource>)>,
     ) -> ai_agents::Result<AutonomyExtensions> {
         let mut extensions = AutonomyExtensions::builtins();
+        if self.plan().is_some() {
+            extensions.fix_objective_for_profile("edit")?;
+        }
         if let Some(checker) = &self.checker {
             extensions.register_host_validation(HostValidationBinding {
                 id: "workspace-checker".into(),
@@ -854,6 +873,7 @@ impl WorkspaceSetup {
                 expected: checker.bytes.clone(),
                 argv: checker.argv.clone(),
                 cwd: self.root.to_string_lossy().into_owned(),
+                plan: self.plan().cloned(),
                 inner: ProcessCommandRunner,
             }) as Arc<dyn CommandRunner>
         })
@@ -885,6 +905,7 @@ impl WorkspaceSetup {
 }
 
 struct CheckerRunner {
+    plan: Option<Arc<PlanDocument>>,
     checker: PathBuf,
     expected: Vec<u8>,
     argv: Vec<String>,
@@ -904,7 +925,11 @@ impl CommandRunner for CheckerRunner {
         request: CommandRequest,
         ctx: ToolExecutionContext,
     ) -> CommandResponse {
-        if !self.is_available()
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.authorize_effect().is_err())
+            || !self.is_available()
             || request.argv != self.argv
             || request.cwd.as_deref() != Some(&self.cwd)
             || !request.env.is_empty()
@@ -1035,6 +1060,10 @@ fn workspace_repl(setup: &WorkspaceSetup, agent: ai_agents::RuntimeAgent) -> Cli
         "Code Agent: workspace root with protected checker inputs"
     } else {
         "Code Agent: explicitly selected workspace files"
+    };
+    let observer: Arc<dyn ai_agents_cli::CliTaskObserver> = match setup.plan() {
+        Some(plan) => Arc::new(plan_document::PlanObserver::new(observer, plan.clone())),
+        None => observer,
     };
     let repl = CliRepl::new(agent).task_observer(observer).welcome(welcome);
     if let Some(session) = &setup.session {
