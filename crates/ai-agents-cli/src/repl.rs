@@ -28,6 +28,19 @@ pub enum CommandResult {
     NotHandled,
 }
 
+/// A foreground host may route a terminal input to a task on the current agent.
+pub enum TaskInput {
+    Builtin,
+    Notice(String),
+    Run {
+        profile: String,
+        objective: String,
+        tool_scope: Vec<String>,
+    },
+}
+
+type TaskInputHandler = Box<dyn FnMut(&str) -> TaskInput + Send + Sync>;
+
 type CommandHandler = Box<dyn Fn(&str, &RuntimeAgent) -> CommandResult + Send + Sync>;
 
 /// An optional host observer for explicit foreground tasks; it does not authorize or finalize work.
@@ -125,6 +138,7 @@ pub struct CliRepl {
     agent: std::sync::Arc<RuntimeAgent>,
     config: CliReplConfig,
     command_handler: Option<CommandHandler>,
+    task_input: Option<(Vec<String>, TaskInputHandler)>,
     task_observer: Option<std::sync::Arc<dyn CliTaskObserver>>,
     startup_task: Option<crate::session::RestoredTask>,
 }
@@ -153,6 +167,7 @@ impl CliRepl {
             agent: std::sync::Arc::new(agent),
             config: CliReplConfig::default(),
             command_handler: None,
+            task_input: None,
             task_observer: None,
             startup_task: None,
         }
@@ -164,6 +179,7 @@ impl CliRepl {
             agent: restored.0.runtime().clone(),
             config: CliReplConfig::default(),
             command_handler: None,
+            task_input: None,
             task_observer: None,
             startup_task: Some(restored),
         }
@@ -221,6 +237,21 @@ impl CliRepl {
         F: Fn(&str, &RuntimeAgent) -> CommandResult + Send + Sync + 'static,
     {
         self.command_handler = Some(Box::new(handler));
+        self
+    }
+
+    /// Route idle terminal input through the retained task driver. The host must exclusively own the
+    /// runtime's scope override for this session. A terminal acknowledgement restores the idle grant.
+    /// An unconfirmed outcome ends input processing while the original task retains its protection.
+    pub fn with_task_input(
+        mut self,
+        idle_scope: Vec<String>,
+        handler: impl FnMut(&str) -> TaskInput + Send + Sync + 'static,
+    ) -> Self {
+        self.agent
+            .runtime_control()
+            .set_tool_scope(idle_scope.clone());
+        self.task_input = Some((idle_scope, Box::new(handler)));
         self
     }
 
@@ -325,15 +356,36 @@ impl CliRepl {
             }
 
             // Task commands retain the same runtime; they are not routed back into model input.
-            if let Some(rest) = input.strip_prefix("/task run ") {
+            let routed = match self.task_input.as_mut().map(|(_, route)| route(input)) {
+                Some(TaskInput::Run {
+                    profile,
+                    objective,
+                    tool_scope,
+                }) => Some((Some(profile), objective, Some(tool_scope))),
+                Some(TaskInput::Notice(message)) => {
+                    io.write(format!("{message}\n")).await?;
+                    continue;
+                }
+                _ => None,
+            };
+            let task = if let Some(task) = routed {
+                Some(task)
+            } else if self.task_input.is_none()
+                && let Some(rest) = input.strip_prefix("/task run ")
+            {
                 let (profile, objective) = if let Some(rest) = rest.strip_prefix("--profile ") {
                     let (profile, objective) = rest.split_once(' ').ok_or_else(|| {
                         anyhow::anyhow!("expected /task run --profile ID OBJECTIVE")
                     })?;
-                    (Some(profile.to_string()), objective)
+                    (Some(profile.to_string()), objective.to_string())
                 } else {
-                    (None, rest)
+                    (None, rest.to_string())
                 };
+                Some((profile, objective, None))
+            } else {
+                None
+            };
+            if let Some((profile, objective, scope)) = task {
                 if let Some(observer) = &self.task_observer {
                     match io.observe(observer.before_task()).await {
                         Some(Ok(())) => {}
@@ -344,15 +396,15 @@ impl CliRepl {
                         None => break,
                     }
                 }
+                if let Some(scope) = scope {
+                    self.agent.runtime_control().set_tool_scope(scope);
+                }
                 let (tx, rx) = tokio::sync::mpsc::channel(32);
                 let result = io
                     .drive(
                         crate::session::task_work(
                             self.agent.clone(),
-                            ai_agents::TaskStreamOperation::Run {
-                                objective: objective.into(),
-                                profile,
-                            },
+                            ai_agents::TaskStreamOperation::Run { objective, profile },
                             tx,
                             false,
                         ),
@@ -368,7 +420,10 @@ impl CliRepl {
                         {
                             let _ = io.write(report).await;
                         }
-                        if !error.is::<crate::session::ProtectedSession>() && !io.output_closed() {
+                        if self.task_input.is_none()
+                            && !error.is::<crate::session::ProtectedSession>()
+                            && !io.output_closed()
+                        {
                             eprintln!("[Error] {error}");
                             continue;
                         }
@@ -400,6 +455,12 @@ impl CliRepl {
                     {
                         io.write(report).await?;
                     }
+                    if self.task_input.is_some() && !done.run.status.is_terminal() {
+                        break;
+                    }
+                    if let Some((idle, _)) = &self.task_input {
+                        self.agent.runtime_control().set_tool_scope(idle.clone());
+                    }
                 } else if let Some(observer) = &self.task_observer
                     && let Some(Some(report)) = io.observe(observer.after_task(None)).await
                 {
@@ -418,6 +479,11 @@ impl CliRepl {
                 }
                 Some(CommandAction::Continue) => continue,
                 None => {}
+            }
+
+            if self.task_input.is_some() {
+                io.write("Unknown task session command.\n").await?;
+                continue;
             }
 
             // 3. Normal chat / streaming

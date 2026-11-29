@@ -54,6 +54,8 @@ No profile universally requires tools, todos, filesystem access or SQLite. A req
 
 ### Code Agent workspace modes
 
+The interactive coding example loads an external YAML once and routes natural-language objectives to inspection by default. Enter `/edit` to select a single repair objective in the same conversation. Each actual edit and the fixed independent checker have separate approvals. Compare asking for guidance with sending bounded failed-check output back to the model using the [example setup and sample project](@/examples/_index.md#interactive-coding-session).
+
 The development `yaml/code-agent/agent.yaml` and `rust/code-agent` host provide a scripted offline task against a reviewed sample project. For your own workspace, choose the smallest scope:
 
 | Declaration under `examples/yaml/code-agent/` | File access | Validation |

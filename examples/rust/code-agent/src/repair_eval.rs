@@ -239,19 +239,7 @@ pub(super) fn repair_evidence(run: &TaskRun, source: &Path) -> Result<bool> {
             _ => {}
         }
     }
-    let valid = run
-        .evidence
-        .records
-        .iter()
-        .rev()
-        .find(|r| r.origin == "controller")
-        .and_then(|r| r.data["validations"].as_array())
-        .is_some_and(|checks| {
-            checks
-                .iter()
-                .any(|c| c["check_id"] == "acceptance" && c["outcome"] == "pass")
-        });
-    Ok(checked && valid)
+    Ok(checked && crate::workspace_report::acceptance_passed(run))
 }
 
 // Each trial owns a fresh manager. Numeric observations are available with raw export disabled.

@@ -12,6 +12,8 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = "0.9"
+clap = { version = "4.5", features = ["derive"] }
 
 [[bin]]
 name = "code-agent-setup"

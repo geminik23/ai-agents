@@ -21,6 +21,8 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[path = "interactive.rs"]
+pub mod interactive;
 #[path = "repair_eval.rs"]
 pub mod repair_eval;
 
@@ -37,6 +39,7 @@ mod tests;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct WorkspaceSetup {
+    session: Option<interactive::SessionConfig>,
     spec: AgentSpec,
     task_iteration_policy: TaskIterationPolicy,
     root: PathBuf,
@@ -60,6 +63,23 @@ struct CheckerBinding {
     argv: Vec<String>,
     command: String,
     timeout_ms: Option<u64>,
+}
+
+impl CheckerBinding {
+    // Validation and approval compare the same operands, including an explicitly selected timeout.
+    fn arguments(&self, root: &Path) -> serde_json::Value {
+        let mut args = json!({"command": self.command, "cwd": root});
+        if let Some(timeout) = self.timeout_ms {
+            args["timeout_ms"] = json!(timeout);
+        }
+        args
+    }
+
+    fn validation_config(&self, root: &Path) -> serde_json::Value {
+        let mut config = self.arguments(root);
+        config["host_binding"] = json!("workspace-checker");
+        config
+    }
 }
 
 // Resolve each workspace component without following a symlink or allowing parent traversal.
@@ -413,9 +433,7 @@ fn prepare_workspace(
         if checks.len() != 1 || checks[0].id != "acceptance" {
             return Err("unexpected validation configuration".into());
         }
-        checks[0].config = Some(
-            json!({"command":checker.command,"cwd":root_string,"host_binding":"workspace-checker"}),
-        );
+        checks[0].config = Some(checker.validation_config(&root));
     }
     for (key, value) in [
         ("workspace_root", root_string),
@@ -442,6 +460,7 @@ fn prepare_workspace(
         )?)
     };
     Ok(WorkspaceSetup {
+        session: None,
         spec,
         task_iteration_policy,
         root,
@@ -556,9 +575,7 @@ pub fn prepare_root(
     if checks.len() != 1 || checks[0].id != "acceptance" {
         return Err("unexpected validation configuration".into());
     }
-    checks[0].config = Some(
-        json!({"command":checker.command,"cwd":root_string,"host_binding":"workspace-checker"}),
-    );
+    checks[0].config = Some(checker.validation_config(&root));
     for (key, value) in [
         ("workspace_root", root_string),
         (
@@ -577,6 +594,7 @@ pub fn prepare_root(
     spec.validate()?;
     let guard = WorkspaceGuard::new(root.clone(), WorkspaceScope::Root, Vec::new())?;
     Ok(WorkspaceSetup {
+        session: None,
         spec,
         task_iteration_policy,
         root,
@@ -760,20 +778,20 @@ impl WorkspaceSetup {
         })
     }
 
-    pub fn max_output_tokens(&self) -> u32 {
+    pub fn max_output_tokens(&self) -> Option<u32> {
         match &self.spec.llm {
-            LLMConfigOrSelector::Config(config) => config
-                .effective_max_tokens()
-                .expect("workspace setup uses the Chat protocol"),
+            LLMConfigOrSelector::Config(config) => config.effective_max_tokens(),
             _ => unreachable!("workspace setup requires a direct provider configuration"),
         }
     }
 
     pub fn builder(&self) -> Result<AgentBuilder> {
-        let mut builder = AgentBuilder::from_prepared_spec(PreparedAgentSpec::new(
-            self.spec.clone(),
-            self.task_iteration_policy.clone(),
-        ));
+        let prepared =
+            PreparedAgentSpec::new(self.spec.clone(), self.task_iteration_policy.clone());
+        let mut builder = match self.session.as_ref().and_then(|s| s.yaml_dir.as_ref()) {
+            Some(dir) => AgentBuilder::from_prepared_spec_with_base_dir(prepared, dir),
+            None => AgentBuilder::from_prepared_spec(prepared),
+        };
         if let Some(provider) = &self.automatic_instructions {
             let manager = Arc::new(ContextManager::new(
                 self.spec.context.clone(),
@@ -808,18 +826,14 @@ impl WorkspaceSetup {
     ) -> ai_agents::Result<AutonomyExtensions> {
         let mut extensions = AutonomyExtensions::builtins();
         if let Some(checker) = &self.checker {
-            let mut arguments = json!({"command":checker.command,"cwd":self.root});
-            if let Some(timeout) = checker.timeout_ms {
-                arguments["timeout_ms"] = json!(timeout);
-            }
             extensions.register_host_validation(HostValidationBinding {
                 id: "workspace-checker".into(),
                 validator: "builtin.command".into(),
                 version: 1,
-                profile: None,
+                profile: self.session.as_ref().map(|_| "edit".to_owned()),
                 scope: "task".into(),
                 tool: "command".into(),
-                arguments,
+                arguments: checker.arguments(&self.root),
                 require_approval: true,
             })?;
             if let Some((name, source)) = target {
@@ -927,7 +941,12 @@ pub async fn run(setup: WorkspaceSetup) -> Result<()> {
         "Automatic scoped instructions enabled: {}",
         setup.automatic_instructions_enabled()
     );
-    println!("Maximum model output tokens: {}", setup.max_output_tokens());
+    println!(
+        "Maximum model output tokens: {}",
+        setup
+            .max_output_tokens()
+            .map_or_else(|| "provider default".to_owned(), |n| n.to_string())
+    );
     if let Some(timeout) = setup.checker_timeout_ms() {
         println!("Checker timeout: {timeout} ms");
     } else {
@@ -953,14 +972,12 @@ pub async fn run(setup: WorkspaceSetup) -> Result<()> {
             "Per-task workspace observations do not certify external revisions or attribute every change."
         );
         println!("Eligible failed-check output may also be sent to the chosen provider.");
-        println!("Only /task commands are enabled; command execution and edits require approval.");
+        println!("Command execution and edits require approval.");
         println!(
             "An eligible failed checker can send bounded untrusted output to the provider; rejected or unavailable checks require guidance."
         );
     } else {
-        println!(
-            "Only /task commands are enabled; this read-only task cannot edit files or run a checker."
-        );
+        println!("This read-only task cannot edit files or run a checker.");
     }
     if setup.discovery_enabled() && !setup.root_mode() {
         println!(
@@ -989,7 +1006,19 @@ pub async fn run(setup: WorkspaceSetup) -> Result<()> {
         .task_interaction_delivery(true)
         .build_task_host()
         .await?;
+    let telemetry = setup.session.as_ref().and_then(|_| agent.observability());
     workspace_repl(&setup, agent).run().await?;
+    if let Some(manager) = telemetry {
+        let report = manager.generate_report();
+        println!(
+            "Session model calls: {}; input/output tokens: {}/{}; estimated events: {}; dropped events: {}.",
+            report.summary.total_llm_calls,
+            report.token_breakdown.total_input,
+            report.token_breakdown.total_output,
+            report.token_breakdown.estimated_events,
+            report.dropped_events
+        );
+    }
     Ok(())
 }
 
@@ -1007,9 +1036,11 @@ fn workspace_repl(setup: &WorkspaceSetup, agent: ai_agents::RuntimeAgent) -> Cli
     } else {
         "Code Agent: explicitly selected workspace files"
     };
-    CliRepl::new(agent)
-        .task_observer(observer)
-        .welcome(welcome)
+    let repl = CliRepl::new(agent).task_observer(observer).welcome(welcome);
+    if let Some(session) = &setup.session {
+        return session.route(repl);
+    }
+    repl
         .hint("Start with /task run <objective>; approvals and cancellation stay in this session.")
         .on_command(|input, _| {
             let allowed = input.starts_with("/task run ")

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Coding Agent: investigate selected files and request a verified repair in the same terminal session with an editable YAML policy
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents
 - OpenAI Chat: migrate legacy compatibility settings to the native SDK with bounded same-endpoint retries and preserve raw Rust access
 - Anthropic: use native Messages for the default YAML and Rust paths with existing request defaults and signed tool continuation

@@ -335,3 +335,73 @@ exec "$REAL_HOST" "$@"
     assert_eq!(stages[1]["stage"], "not_run");
     assert_eq!(stages[2]["stage"], "not_run");
 }
+
+// The standalone entry must preflight the same external declaration without a provider or a checker process.
+#[test]
+fn session_loads_an_explicit_recipe_once_against_the_selected_workspace() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = std::env::temp_dir().join(format!(
+        "coding-session-config-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = parent.join("operator-project");
+    std::fs::create_dir_all(&root).unwrap();
+    let editable = root.join("parser.rs");
+    let original = b"// operator-owned fixture\n";
+    std::fs::write(&editable, original).unwrap();
+    std::fs::write(root.join("api.rs"), "mod parser;").unwrap();
+    let marker = parent.join("invoked");
+    let checker = parent.join("checker");
+    std::fs::write(
+        &checker,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let source = include_str!("../../../yaml/code-agent/interactive.yaml");
+    let recipe = parent.join("session.yaml");
+    let check = |external: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_code-agent-setup"));
+        cmd.env_clear()
+            .current_dir(&parent)
+            .arg("session")
+            .arg(&root)
+            .args(["--read", "api.rs", "--write", "parser.rs", "--checker"])
+            .arg(&checker)
+            .arg("--check");
+        if external {
+            cmd.args(["--agent", "session.yaml"]);
+        }
+        cmd.output().unwrap()
+    };
+    let bundled = check(false);
+    assert!(bundled.status.success());
+    assert!(!check(true).status.success());
+    std::fs::write(&recipe, source).unwrap();
+    assert_eq!(check(true).stdout, bundled.stdout);
+    let replacement = "tool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n    file_edit: {write_paths: [parser.rs]}\n    command: {timeout_ms: 45000}";
+    let custom = source.replace(
+        "tool_security: {enabled: true, fail_closed: true}",
+        replacement,
+    );
+    std::fs::write(&recipe, &custom).unwrap();
+    let configured = check(true);
+    assert!(
+        configured.status.success(),
+        "{}",
+        String::from_utf8_lossy(&configured.stderr)
+    );
+    assert!(String::from_utf8_lossy(&configured.stdout).contains("45000"));
+    std::fs::write(
+        &recipe,
+        custom.replace("write_paths: [parser.rs]", "write_paths: [api.rs]"),
+    )
+    .unwrap();
+    assert!(!check(true).status.success());
+    assert!(!marker.exists());
+    assert_eq!(std::fs::read(&editable).unwrap(), original);
+    std::fs::remove_dir_all(parent).unwrap();
+}

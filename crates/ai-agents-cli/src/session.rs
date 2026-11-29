@@ -952,8 +952,20 @@ fn render_task_prompt(prompt: &TaskPrompt) -> String {
                 Ok(text) => text.chars().count() > 16_384,
                 Err(_) => true,
             };
+            let mut preview = String::new();
+            if !unavailable && trigger["name"] == "file_edit" {
+                let args = &trigger["args"];
+                if let (Some(path), Some(old), Some(new)) = (
+                    args["path"].as_str(),
+                    args["old_text"].as_str(),
+                    args["new_text"].as_str(),
+                ) {
+                    // Debug formatting escapes control characters in model-supplied terminal text.
+                    preview = format!("Proposed edit in {path:?}\n- {old:?}\n+ {new:?}\n");
+                }
+            }
             format!(
-                "Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
+                "{preview}Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
                 approval_context(&review),
                 if unavailable {
                     "\n[approval is unavailable: reject, stop or cancel]"

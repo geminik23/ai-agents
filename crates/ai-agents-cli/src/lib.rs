@@ -18,7 +18,9 @@ pub use cli::{
 };
 pub use metadata::{CliOverrides, ResolvedCliMetadata};
 pub use question::{CliQuestionHandler, TuiQuestionHandler};
-pub use repl::{CliRepl, CliReplConfig, CliTaskObserver, CommandResult, PromptStyle, ReplMode};
+pub use repl::{
+    CliRepl, CliReplConfig, CliTaskObserver, CommandResult, PromptStyle, ReplMode, TaskInput,
+};
 pub use run::{
     RunOptions, build_agent, load_spec, resolve_cli_config, run, run_agent, validate_agent,
 };

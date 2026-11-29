@@ -188,6 +188,21 @@ impl WorkspaceReport {
     }
 }
 
+// Read the last controller decision on this run; an earlier passing check can be stale.
+pub(crate) fn acceptance_passed(run: &ai_agents::autonomy::TaskRun) -> bool {
+    run.evidence
+        .records
+        .iter()
+        .rev()
+        .find(|record| record.origin == "controller" && record.run_id == run.key.run_id)
+        .and_then(|record| record.data["validations"].as_array())
+        .is_some_and(|checks| {
+            checks
+                .iter()
+                .any(|check| check["check_id"] == "acceptance" && check["outcome"] == "pass")
+        })
+}
+
 #[async_trait]
 impl CliTaskObserver for WorkspaceReport {
     async fn before_task(&self) -> Result<(), String> {
@@ -211,6 +226,9 @@ impl CliTaskObserver for WorkspaceReport {
             "Workspace report for task {} revision {} ({:?}):\n",
             result.run.key.run_id, result.run.revision, result.run.status
         );
+        if result.run.status == TaskRunStatus::Completed && acceptance_passed(&result.run) {
+            report.push_str("  Final controller verdict: acceptance passed.\n");
+        }
         if let Some(git) = &baseline.git {
             let (staged, unstaged, untracked) = status_counts(git);
             report.push_str(&format!("  Before task: {staged} staged, {unstaged} unstaged, {untracked} untracked path entries (submodules excluded).\n"));

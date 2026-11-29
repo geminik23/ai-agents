@@ -168,6 +168,8 @@ Use `eval` to run YAML or JSONL scenario suites with strict fail-closed assertio
 
 In the development checkout, `cargo run -p ai-agents-cli -- task run agent.yaml "objective"` starts an explicit task; `run agent.yaml` also services automatic state/skill tasks in the interactive TUI, or in the plain REPL with `--plain`. These commands are unreleased. Configured restart preserves prepared pauses and still requires current bindings, clock evidence and separate restoration review. See the [CLI Guide](https://ai-agents.rs/docs/cli/) for task commands and limitations, REPL controls, evaluation options, metadata configuration, and full reference.
 
+The [interactive Coding Agent example](examples/README.md#interactive-coding-session) walks through a small multi-file Rust repair. Inspect the project, select one edit objective in the same conversation, review the change, and approve an independent checker. Its YAML selects how the agent responds to failed validation.
+
 ## Roadmap
 
 See the [full roadmap](https://ai-agents.rs/roadmap/) for what's shipped, what's next, and the complete feature catalog.

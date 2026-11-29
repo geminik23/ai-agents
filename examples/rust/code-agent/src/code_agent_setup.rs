@@ -261,6 +261,7 @@ fn workspace_setup(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [action, args @ ..] if action == "session" => workspace_agent::interactive::start(args)?,
         [action, args @ ..] if action == "repair-eval" => {
             let (root, checker, live) = match args {
                 [mode, root, checker] if mode == "--dry-config-check" => (root, checker, false),
@@ -295,7 +296,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Cooperative revision assumed: {}",
                 setup.cooperative_revision_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            println!(
+                "Maximum model output tokens: {}",
+                setup
+                    .max_output_tokens()
+                    .map_or_else(|| "provider default".to_owned(), |n| n.to_string())
+            );
             if let Some(timeout) = setup.checker_timeout_ms() {
                 println!("Checker timeout: {timeout} ms");
             }
@@ -331,7 +337,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Cooperative revision assumed: {}",
                 setup.cooperative_revision_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            println!(
+                "Maximum model output tokens: {}",
+                setup
+                    .max_output_tokens()
+                    .map_or_else(|| "provider default".to_owned(), |n| n.to_string())
+            );
             if let Some(timeout) = setup.checker_timeout_ms() {
                 println!("Checker timeout: {timeout} ms");
             }
@@ -365,7 +376,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Automatic scoped instructions enabled: {}",
                 setup.automatic_instructions_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            println!(
+                "Maximum model output tokens: {}",
+                setup
+                    .max_output_tokens()
+                    .map_or_else(|| "provider default".to_owned(), |n| n.to_string())
+            );
         }
         [action, share, rest @ ..] if action == "run-read-only" && share == "--share-source" => {
             let setup = workspace_setup(rest, true)?;
@@ -426,7 +442,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         _ => {
-            return Err("usage: code-agent-setup repair-eval (--dry-config-check | --real-llm --trust-checker --share-source) SYNTHETIC_WORKSPACE TRUSTED_CHECKER | prepare NEW_ABSOLUTE_PATH | check-config WORKSPACE CARGO RUSTC | verify WORKSPACE CARGO RUSTC | run-offline WORKSPACE CARGO RUSTC [--rust-analyzer EXECUTABLE] | check-workspace WORKSPACE SOURCE CHECKER PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--new-file PATH] [--assume-exclusive-workspace] [--allow-discovery] [--max-output-tokens N] [--checker-timeout-ms N] | run-workspace --trust-checker --share-source WORKSPACE SOURCE CHECKER PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--new-file PATH] [--assume-exclusive-workspace] [--allow-discovery] [--max-output-tokens N] [--checker-timeout-ms N] | check-root WORKSPACE CHECKER PROVIDER MODEL --protect PATH [--protect PATH] [INSTRUCTIONS] [--assume-exclusive-workspace] [--max-output-tokens N] [--checker-timeout-ms N] | run-root --trust-checker --share-workspace WORKSPACE CHECKER PROVIDER MODEL --protect PATH [--protect PATH] [INSTRUCTIONS] [--assume-exclusive-workspace] [--max-output-tokens N] [--checker-timeout-ms N] | check-read-only WORKSPACE SOURCE PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--allow-discovery] [--max-output-tokens N] | run-read-only --share-source WORKSPACE SOURCE PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--allow-discovery] [--max-output-tokens N]".into());
+            return Err("usage: code-agent-setup session WORKSPACE [OPTIONS] (see session --help) | repair-eval (--dry-config-check | --real-llm --trust-checker --share-source) SYNTHETIC_WORKSPACE TRUSTED_CHECKER | prepare NEW_ABSOLUTE_PATH | check-config WORKSPACE CARGO RUSTC | verify WORKSPACE CARGO RUSTC | run-offline WORKSPACE CARGO RUSTC [--rust-analyzer EXECUTABLE] | check-workspace WORKSPACE SOURCE CHECKER PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--new-file PATH] [--assume-exclusive-workspace] [--allow-discovery] [--max-output-tokens N] [--checker-timeout-ms N] | run-workspace --trust-checker --share-source WORKSPACE SOURCE CHECKER PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--new-file PATH] [--assume-exclusive-workspace] [--allow-discovery] [--max-output-tokens N] [--checker-timeout-ms N] | check-root WORKSPACE CHECKER PROVIDER MODEL --protect PATH [--protect PATH] [INSTRUCTIONS] [--assume-exclusive-workspace] [--max-output-tokens N] [--checker-timeout-ms N] | run-root --trust-checker --share-workspace WORKSPACE CHECKER PROVIDER MODEL --protect PATH [--protect PATH] [INSTRUCTIONS] [--assume-exclusive-workspace] [--max-output-tokens N] [--checker-timeout-ms N] | check-read-only WORKSPACE SOURCE PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--allow-discovery] [--max-output-tokens N] | run-read-only --share-source WORKSPACE SOURCE PROVIDER MODEL [INSTRUCTIONS | --auto-instructions] [--file PATH] [--allow-discovery] [--max-output-tokens N]".into());
         }
     }
     Ok(())

@@ -641,18 +641,48 @@ The helper's fixed host marker selects that Rust application only where adapters
 
 | File | Description |
 |------|-------------|
+| `interactive.yaml` | Ask about selected source files, select one repair, and verify through the session host |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
 | `workspace-root.yaml` | Host-bound task over a whole workspace root with protected checker inputs and a trusted external checker |
 
-All four definitions are consumed by the companion Rust host below. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
+These definitions are consumed by the companion Rust host below. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
 
 ## Rust Examples
 
 Rust examples are for embedding and extension scenarios.
 
 ### `rust/code-agent/`
+
+#### Interactive coding session
+
+From the repository root, prepare a fresh Rust project with a public entry point, a separate implementation and protected behavioral tests. The sample checker requires Linux, bubblewrap and an installed rustup toolchain. The host can also use your own selected files and trusted checker.
+
+```sh
+WORK=$(mktemp -d)
+python3 examples/rust/code-agent/session/prepare.py "$WORK/sample"
+cp examples/yaml/code-agent/interactive.yaml "$WORK/agent.yaml"
+code_session() {
+  cargo run --offline --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup -- \
+    session "$WORK/sample/project" --agent "$WORK/agent.yaml" --read src/lib.rs --write src/merge.rs \
+    --checker "$WORK/sample/checker.py" "$@"
+}
+code_session --check
+code_session --share-source --trust-checker
+```
+
+Ask why the shuffled intervals `[(8,12), (2,4), (1,10)]` split. Enter `/edit` once, then ask “Fix the bug we found and preserve the public signature.” Review the proposed change in the terminal. The checker requires a separate approval. Each new objective defaults to inspection after the preceding task settles. To start read-only, select files with `--read` and omit the writable paths and checker. Optional `--allow-discovery` shares filenames and search matches throughout the root with the provider.
+
+Edit the copied YAML to choose a supported direct provider and model. The binary reads it once per session. The default failure policy asks for guidance. To let the model rework a failed check, change `autonomy.profiles.edit.premature_finish.validation_feedback.enabled` to `true`, start a fresh sample, and add `--share-checker-output`. The host binds the checker outside the project and supplies the canonical workspace, all read paths and then all writable paths as arguments. Your own checker is responsible for its isolation and independent verification. To narrow the host-selected files in YAML, set `tool_security.tools.file_read.read_paths` or `tool_security.tools.file_edit.write_paths` to a list of workspace-relative files. The session rejects unsupported configuration. Paid usage requires the selected provider's credentials.
+
+A model may repair the sample on its first attempt. To see both policies against the same failing checker, run the deterministic terminal regression on Linux. It starts a fresh workspace for each policy and uses a scripted model with real file tools and checker processes.
+
+```sh
+cargo test --offline --manifest-path examples/Cargo.toml -p example-code-agent interactive_session_policy_comparison -- --ignored
+```
+
+#### Other Code Agent workspace modes
 
 The `example-code-agent` package contains the Rust host and a small test target under `rust/code-agent/sample-project/`. `run-offline` loads `agent.yaml` and uses scripted model responses, but performs the actual `file_read`, `file_edit` and command validation through the shared runtime. It first checks that the sample fails, then checks the actual edit and a fresh acceptance. This verifies the execution path, not a live model's ability to solve code tasks.
 

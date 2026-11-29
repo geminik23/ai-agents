@@ -5,11 +5,11 @@ import subprocess
 import sys
 
 
-def check(args):
+def check(args, selected=("src/lib.rs",)):
     # In baseline mode, only positive evidence of a failing suite may admit a paid trial.
     expect_failure = args[:1] == ["--expect-failure"]
-    root, source = map(Path, args[1:] if expect_failure else args)
-    if root / "src/lib.rs" != source:
+    root, *sources = map(Path, args[1:] if expect_failure else args)
+    if sources != [root / name for name in selected]:
         raise ValueError("unexpected checker arguments")
     # The campaign pins a real installed toolchain outside the writable project.
     toolchain = Path(__file__).with_name("toolchain").resolve(strict=True)

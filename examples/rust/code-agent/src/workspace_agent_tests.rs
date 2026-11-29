@@ -349,10 +349,10 @@ async fn cancel_if_paused(runner: &AutonomyRunner, result: &TaskRunResult) {
 async fn workspace_configuration_is_narrow_and_provider_free() {
     let sandbox = Sandbox::new();
     let mut setup = sandbox.setup();
-    assert_eq!(setup.max_output_tokens(), 2000);
+    assert_eq!(setup.max_output_tokens(), Some(2000));
     assert!(setup.set_max_output_tokens(0).is_err());
     setup.set_max_output_tokens(4096).unwrap();
-    assert_eq!(setup.max_output_tokens(), 4096);
+    assert_eq!(setup.max_output_tokens(), Some(4096));
     assert_eq!(setup.checker_timeout_ms(), Some(30000));
     assert!(setup.set_checker_timeout_ms(0).is_err());
     setup.set_checker_timeout_ms(45000).unwrap();
@@ -4202,4 +4202,232 @@ async fn repair_eval_rejects_an_unaffordable_call_before_transport() {
         _ = listener.accept() => panic!("unaffordable request opened a connection"),
     }
     sandbox.cleanup();
+}
+
+// Exercise the same terminal input router and checker bindings as a live user with a deterministic provider.
+#[tokio::test]
+#[ignore = "requires Linux user namespaces, bubblewrap, Python and an installed Rust toolchain"]
+async fn interactive_session_policy_comparison() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const NAME: &str = "workspace_agent::tests::interactive_session_policy_comparison";
+    let public = PathBuf::from("src/lib.rs");
+    let module = PathBuf::from("src/merge.rs");
+    if let Some(directory) = std::env::var_os("INTERACTIVE_SESSION_TEST_DIR") {
+        let base = PathBuf::from(directory);
+        let root = base.join("project");
+        let args = [
+            "session",
+            root.to_str().unwrap(),
+            "--read",
+            "src/lib.rs",
+            "--write",
+            "src/merge.rs",
+            "--checker",
+            base.join("checker.py").to_str().unwrap(),
+            "--agent",
+            base.join("agent.yaml").to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let setup = interactive::test_setup(&args);
+        let mut script = VecDeque::from([
+            json!({"tool":"file_read","arguments":{"path":root.join(&public)}}).to_string(),
+            json!({"tool":"file_read","arguments":{"path":root.join(&module)}}).to_string(),
+            "The contained interval shrinks the active endpoint.".into(),
+            "Ready to run the checker.".into(),
+        ]);
+        let feedback = std::env::var_os("INTERACTIVE_SESSION_TEST_B").is_some();
+        if feedback {
+            script.extend([
+                json!({"tool":"file_read","arguments":{"path":root.join(&module)}}).to_string(),
+                json!({"tool":"file_edit","arguments":{"path":root.join(&module),"old_text":"last.1 = end;","new_text":"last.1 = last.1.max(end);"}}).to_string(),
+                "Ready for independent verification.".into(),
+                "Back in inspection.".into(),
+            ]);
+        }
+        let provider = Arc::new(Provider::new(script));
+        let agent = setup
+            .builder()
+            .unwrap()
+            .llm(provider.clone())
+            .auto_configure_features()
+            .unwrap()
+            .autonomy_extensions(setup.extensions().unwrap())
+            .approval_handler(CliApprovalHandler::from_metadata(None))
+            .task_interaction_delivery(true)
+            .build_task_host()
+            .await
+            .unwrap();
+        workspace_repl(&setup, agent).run().await.unwrap();
+        let requests = provider.requests.lock().unwrap();
+        let context = &requests[3];
+        for marker in [
+            "public-signature-constraint",
+            "last.1 = end;",
+            "The contained interval shrinks",
+        ] {
+            assert!(
+                context.iter().any(|m| m.content.contains(marker)),
+                "missing earlier context {marker}"
+            );
+        }
+        assert_eq!(requests.len(), if feedback { 8 } else { 4 });
+        assert_eq!(
+            requests
+                .iter()
+                .flatten()
+                .any(|m| m.content.contains("test result: FAILED")),
+            feedback
+        );
+        return;
+    }
+    let parent = std::env::temp_dir().join(format!(
+        "session-ab-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&parent).unwrap();
+    for feedback in [false, true] {
+        let base = parent.join(if feedback { "b" } else { "a" });
+        assert!(
+            std::process::Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/session/prepare.py"))
+                .arg(&base)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let yaml = include_str!("../../../yaml/code-agent/interactive.yaml");
+        fs::write(
+            base.join("agent.yaml"),
+            if feedback {
+                yaml.replace("enabled: false", "enabled: true")
+            } else {
+                yaml.into()
+            },
+        )
+        .unwrap();
+        let root = base.join("project");
+        let protected = [
+            "src/lib.rs",
+            "tests/acceptance.rs",
+            "Cargo.lock",
+            "Cargo.toml",
+        ]
+        .map(|p| (p, fs::read(root.join(p)).unwrap()));
+        let initial = fs::read(root.join(&module)).unwrap();
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("INTERACTIVE_SESSION_TEST_B")
+            .env("INTERACTIVE_SESSION_TEST_DIR", &base);
+        if feedback {
+            command.env("INTERACTIVE_SESSION_TEST_B", "1");
+        }
+        let mut child = command
+            .args(["--exact", NAME, "--ignored", "--nocapture"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut input = child.stdin.take().unwrap();
+        let observe = async {
+            let mut dialogue = Vec::from([
+                (
+                    "You > ",
+                    "Inspect both files; preserve public-signature-constraint.",
+                ),
+                ("You > ", "/edit"),
+                ("You > ", "Fix the issue we found."),
+                // An invalid control leaves the original prompt pending for the following reply.
+                (
+                    "Reply > ",
+                    "/task run --profile edit another objective\nyes",
+                ),
+            ]);
+            if feedback {
+                dialogue.extend([
+                    ("Reply > ", "yes"),
+                    ("Reply > ", "yes"),
+                    ("You > ", "Explain the outcome."),
+                    ("You > ", "/quit"),
+                ]);
+            } else {
+                dialogue.extend([("Reply > ", "stop"), ("You > ", "/quit")]);
+            }
+            let mut transcript = String::new();
+            for (prompt, reply) in dialogue {
+                let mut chunk = Vec::new();
+                while !chunk.ends_with(prompt.as_bytes()) {
+                    let byte = output.read_u8().await.unwrap_or_else(|e| {
+                        panic!(
+                            "waiting for {prompt}: {e}: {}",
+                            String::from_utf8_lossy(&chunk)
+                        )
+                    });
+                    chunk.push(byte);
+                }
+                if chunk
+                    .windows(b"Proposed edit in".len())
+                    .any(|v| v == b"Proposed edit in")
+                {
+                    assert_eq!(fs::read(root.join(&module)).unwrap(), initial);
+                }
+                transcript.push_str(&String::from_utf8_lossy(&chunk));
+                input
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            drop(input);
+            output.read_to_string(&mut transcript).await.unwrap();
+            assert!(child.wait().await.unwrap().success(), "{transcript}");
+            transcript
+        };
+        let transcript = tokio::time::timeout(std::time::Duration::from_secs(90), observe)
+            .await
+            .unwrap();
+        assert!(
+            transcript.contains("Recorded actual mutation receipts: 0; executed commands: 0"),
+            "{transcript}"
+        );
+        let ids: std::collections::HashSet<_> = transcript
+            .split("Workspace report for task ")
+            .skip(1)
+            .filter_map(|report| report.split_whitespace().next())
+            .collect();
+        assert_eq!(ids.len(), if feedback { 3 } else { 2 }, "{transcript}");
+        assert_eq!(
+            transcript.matches(": TaskStarted]").count(),
+            ids.len(),
+            "{transcript}"
+        );
+        if feedback {
+            assert!(
+                transcript.contains("Final controller verdict: acceptance passed."),
+                "{transcript}"
+            );
+            assert!(transcript.contains("Proposed edit in"), "{transcript}");
+            assert!(
+                transcript.contains("Recorded actual mutation receipts: 1; executed commands: 2"),
+                "{transcript}"
+            );
+            assert!(
+                transcript.contains("Command exits: 1 zero, 1 nonzero"),
+                "{transcript}"
+            );
+            assert_ne!(fs::read(root.join(&module)).unwrap(), initial);
+        } else {
+            assert!(transcript.contains("Question:"), "{transcript}");
+            assert_eq!(fs::read(root.join(&module)).unwrap(), initial);
+        }
+        for (p, bytes) in protected {
+            assert_eq!(fs::read(root.join(p)).unwrap(), bytes);
+        }
+    }
+    fs::remove_dir_all(parent).unwrap();
 }
