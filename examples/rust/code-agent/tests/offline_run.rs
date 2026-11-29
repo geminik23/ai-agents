@@ -405,3 +405,51 @@ fn session_loads_an_explicit_recipe_once_against_the_selected_workspace() {
     assert_eq!(std::fs::read(&editable).unwrap(), original);
     std::fs::remove_dir_all(parent).unwrap();
 }
+
+// Configuration of the planning recipe may inspect an existing document but cannot create one or run its checker.
+#[test]
+fn planned_configuration_checks_document_and_protected_bindings_without_effects() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("entry.md"), "selected source").unwrap();
+    std::fs::write(root.join("protected.md"), "checker data").unwrap();
+    let checker = temp.path().join("verify");
+    let marker = temp.path().join("called");
+    std::fs::write(
+        &checker,
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let check = |plan: &str| {
+        Command::new(env!("CARGO_BIN_EXE_code-agent-setup"))
+            .env_clear()
+            .arg("session")
+            .arg(&root)
+            .args([
+                "--agent",
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../yaml/code-agent/planned-implementation.yaml"
+                ),
+                "--write",
+                "entry.md",
+                "--checker",
+            ])
+            .arg(&checker)
+            .args(["--protect", "protected.md", "--plan-file", plan, "--check"])
+            .output()
+            .unwrap()
+    };
+    assert!(check("PLAN.md").status.success());
+    for denied in ["entry.md", "protected.md", "../outside.md"] {
+        assert!(!check(denied).status.success(), "{denied}");
+    }
+    assert!(!root.join("PLAN.md").exists() && !marker.exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("entry.md")).unwrap(),
+        "selected source"
+    );
+}

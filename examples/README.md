@@ -641,6 +641,7 @@ The helper's fixed host marker selects that Rust application only where adapters
 
 | File | Description |
 |------|-------------|
+| `planned-implementation.yaml` | Discuss a design, save a plan, review an externally edited version and implement it |
 | `interactive.yaml` | Ask about selected source files, select one repair, and verify through the session host |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
@@ -681,6 +682,33 @@ A model may repair the sample on its first attempt. To see both policies against
 ```sh
 cargo test --offline --manifest-path examples/Cargo.toml -p example-code-agent interactive_session_policy_comparison -- --ignored
 ```
+
+#### Implement a plan you edited
+
+Use the same terminal host with the planning recipe on a local Linux filesystem. From the repository root, prepare a new disposable project. Its protected checker compiles an existing one-argument caller and exercises a new API for touching and overlapping intervals.
+
+```sh
+WORK=$(mktemp -d)
+python3 examples/rust/code-agent/session/prepare.py --planned "$WORK/sample"
+cp examples/yaml/code-agent/planned-implementation.yaml "$WORK/agent.yaml"
+plan_session() {
+  cargo run --offline --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup -- \
+    session "$WORK/sample/project" --agent "$WORK/agent.yaml" --plan-file PLAN.md \
+    --write src/lib.rs --write src/merge.rs --checker "$WORK/sample/checker.py" \
+    --protect tests --protect Cargo.toml --protect Cargo.lock \
+    --checker-covers 'Existing callers compile and touching intervals merge by default.' "$@"
+}
+plan_session --check
+plan_session --share-source --trust-checker
+```
+
+1. Ask what would happen if the existing public function took a new boolean parameter. Continue discussing until ready.
+2. Enter `/draft Propose adding the parameter to the existing API; include acceptance criteria.` Read the proposed Markdown and use the displayed `/save ID` command, or `/reject`. Saving writes just the named document.
+3. Leave the session open. The host prints the absolute plan path. In another editor, change the decision in that file: **keep the existing public function and add `merge_ranges_with_adjacency(ranges: Vec<(i32, i32)>, merge_touching: bool) -> Vec<(i32, i32)>`.** Both modes must merge overlapping ranges and preserve contained ranges. Only the true mode merges touching ranges. Include `- [ ] Existing callers compile and touching intervals merge by default.` and a separate unchecked item for human design review.
+4. Enter `/review`, read the entire on-disk version, then enter its displayed `/implement ID`. Review each proposed source edit and the independent checker separately. The final report can mark an exact checklist item verified when the operator declared it with `--checker-covers` and the controller accepted the check. Other checklist items remain unverified.
+5. To try revocation, change the plan after `/review` and use the previous ID. Review again to proceed. A change during implementation revokes further source edits, checker dispatch and acceptance under the previous approval. If the existing task is paused, enter `stop` at its reply prompt. Inspect its actual effects before reviewing the new plan. A new run keeps the conversation and requires fresh tool approvals.
+
+The plan is a regular UTF-8 Markdown file directly under the selected root (up to 64 KiB). Plan review shares its approved contents with the configured provider. The host supports ordinary writes and atomic editor saves on local Linux with procfs and inotify. Keep the workspace ancestry, protected inputs and checker dependencies under your control. Finish editor saves before confirming the corresponding file operation. Notifications invalidate subsequent admissions; an external change does not roll back work already dispatched. Concurrent hostile writers, shared writable memory mappings and remote filesystem changes are outside this example's contract. The plan text cannot grant tools or select executable commands.
 
 #### Other Code Agent workspace modes
 

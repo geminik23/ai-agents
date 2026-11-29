@@ -4431,3 +4431,331 @@ async fn interactive_session_policy_comparison() {
     }
     fs::remove_dir_all(parent).unwrap();
 }
+
+fn planned_setup(root: &Path, checker: &Path, sources: &[&str]) -> WorkspaceSetup {
+    let mut args = vec![
+        "session".into(),
+        root.display().to_string(),
+        "--plan-file".into(),
+        "PLAN.md".into(),
+        "--checker".into(),
+        checker.display().to_string(),
+        "--agent".into(),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../yaml/code-agent/planned-implementation.yaml"
+        )
+        .into(),
+    ];
+    for s in sources {
+        args.extend(["--write".into(), s.to_string()]);
+    }
+    args.extend([
+        "--checker-covers".into(),
+        "Existing callers compile.".into(),
+    ]);
+    interactive::test_setup(&args)
+}
+
+fn approve_plan(plan: &PlanDocument) -> String {
+    let ai_agents_cli::TaskInput::Notice(review) = plan.select("/review", &[]) else {
+        panic!()
+    };
+    let id = review.split_whitespace().nth(2).unwrap();
+    let ai_agents_cli::TaskInput::Run { objective, .. } =
+        plan.select(&format!("/implement {id}"), &[])
+    else {
+        panic!("{review}")
+    };
+    objective
+}
+
+struct ChangePlanAfterCheck(PathBuf);
+#[async_trait]
+impl ai_agents::AgentHooks for ChangePlanAfterCheck {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_tool_execution_record(&self, r: &ai_agents::tools::ToolExecutionRecord) {
+        if r.canonical_id == "command"
+            && r.executed
+            && serde_json::from_str::<serde_json::Value>(&r.output).unwrap()["exit_code"] == 0
+        {
+            fs::write(&self.0, "updated after passing checker").unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn planned_stale_edit_checker_and_completion_require_new_review() {
+    for boundary in ["edit", "checker", "completed checker"] {
+        let sandbox = Sandbox::new();
+        let setup = planned_setup(&sandbox.root, &sandbox.checker, &["source.rs"]);
+        let plan = setup.plan().unwrap();
+        fs::write(plan.path(), "change value to two").unwrap();
+        let objective = approve_plan(plan);
+        let provider=Arc::new(Provider::new(VecDeque::from([
+            json!({"tool":"file_read","arguments":{"path":sandbox.source}}).to_string(),
+            json!({"tool":"file_edit","arguments":{"path":sandbox.source,"old_text":"{ 1 }","new_text":"{ 2 }"}}).to_string(),
+            "Ready to check".into(),
+            "Check the existing implementation".into(),
+        ])));
+        let hook = (boundary == "completed checker").then(|| {
+            Arc::new(ChangePlanAfterCheck(plan.path().into())) as Arc<dyn ai_agents::AgentHooks>
+        });
+        let runner = runner_with_extensions(&setup, provider, setup.extensions().unwrap(), hook);
+        let mut pending = runner.run(&objective, Some("edit")).await.unwrap();
+        if boundary != "edit" {
+            pending = respond(&runner, pending, ApprovalResult::Approved).await;
+        }
+        if boundary != "completed checker" {
+            fs::write(plan.path(), "updated by operator").unwrap();
+        }
+        let id = pending.run.key.run_id.clone();
+        let prompt = runner
+            .task_interaction(&id, pending.run.revision)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prompt.prompt, TaskHostPrompt::Approval { .. }));
+        let resumed = runner
+            .resume(
+                &id,
+                pending.run.revision,
+                TaskResumeInput::Approval {
+                    request_id: prompt.request_id,
+                    result: ApprovalResult::Approved,
+                },
+            )
+            .await;
+        let view = runner.task_display(&id).await.unwrap();
+        assert_ne!(view.summary.status, TaskRunStatus::Completed, "{boundary}");
+        if boundary == "completed checker" {
+            assert_eq!(
+                fs::read_to_string(plan.path()).unwrap(),
+                "updated after passing checker"
+            );
+        }
+        if view.summary.status == TaskRunStatus::Paused {
+            runner
+                .cancel_paused(&id, view.summary.revision)
+                .await
+                .unwrap();
+        }
+        let applied = fs::read_to_string(&sandbox.source).unwrap();
+        assert_eq!(applied.contains("{ 2 }"), boundary != "edit", "{boundary}");
+        assert_eq!(
+            sandbox.parent.join("checker/acceptance-test").exists(),
+            boundary == "completed checker",
+            "{boundary}: {resumed:?}"
+        );
+        if boundary == "checker" {
+            let next = approve_plan(plan);
+            let pending = runner.run(&next, Some("edit")).await.unwrap();
+            let done = respond(&runner, pending, ApprovalResult::Approved).await;
+            assert_eq!(done.run.status, TaskRunStatus::Completed);
+            assert!(
+                !done
+                    .run
+                    .evidence
+                    .tool_calls
+                    .iter()
+                    .any(|t| t.record.canonical_id == "file_edit")
+            );
+        }
+        drop(runner);
+        sandbox.cleanup();
+    }
+}
+
+// The parent test acts as the operator, including an editor's atomic replacement between /save and /review.
+#[tokio::test]
+#[ignore = "requires Linux, Python, bubblewrap and a Rust toolchain"]
+async fn planned_foreground_uses_operator_document() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const NAME: &str = "workspace_agent::tests::planned_foreground_uses_operator_document";
+    const APPROVED: &str = "# Operator decision\nKeep merge_ranges(Vec<(i32,i32)>) unchanged. Add merge_ranges_with_adjacency(ranges, merge_touching: bool). Both modes merge overlap; only true merges touching ranges. Pass existing and new behavior tests.\n- [ ] Existing callers compile.\n- [ ] Naming review.";
+    const DRAFT: &str = "# Proposed change\nAdd a required merge_touching argument to the existing public merge_ranges function.";
+    if let Some(base) = std::env::var_os("PLANNED_FOREGROUND_TEST") {
+        let base = PathBuf::from(base);
+        let root = base.join("project");
+        let setup = planned_setup(
+            &root,
+            &base.join("checker.py"),
+            &["src/lib.rs", "src/merge.rs"],
+        );
+        let lib = root.join("src/lib.rs");
+        let module = root.join("src/merge.rs");
+        let original = fs::read_to_string(&module).unwrap();
+        let revised = original
+            .replace(
+                "mut ranges: Vec<(i32, i32)>",
+                "mut ranges: Vec<(i32, i32)>, touching: bool",
+            )
+            .replace(
+                "start <= last.1",
+                "(start < last.1 || (touching && start == last.1))",
+            )
+            .replace("last.1 = end;", "last.1 = last.1.max(end);");
+        let api = fs::read_to_string(&lib).unwrap();
+        let public = api.replace(
+            "merge::merge_ranges(ranges)",
+            "merge::merge_ranges(ranges, true)",
+        ) + "\npub fn merge_ranges_with_adjacency(ranges: Vec<(i32,i32)>, merge_touching: bool) -> Vec<(i32,i32)> { merge::merge_ranges(ranges, merge_touching) }\n";
+        let provider=Arc::new(Provider::new(VecDeque::from([
+            "Consider exposing a policy parameter.".into(),"We can discuss compatibility.".into(),DRAFT.into(),
+            json!({"tool":"file_read","arguments":{"path":lib}}).to_string(),
+            json!({"tool":"file_read","arguments":{"path":module}}).to_string(),
+            json!({"tool":"file_edit","arguments":{"path":lib,"old_text":api,"new_text":public}}).to_string(),
+            json!({"tool":"file_edit","arguments":{"path":module,"old_text":original,"new_text":revised}}).to_string(),
+            "Check the protected suite.".into(),
+            "The edits are already applied; run a fresh checker for the new review.".into(),
+        ])));
+        let agent = setup
+            .builder()
+            .unwrap()
+            .llm(provider.clone())
+            .auto_configure_features()
+            .unwrap()
+            .autonomy_extensions(setup.extensions().unwrap())
+            .approval_handler(CliApprovalHandler::from_metadata(None))
+            .task_interaction_delivery(true)
+            .build_task_host()
+            .await
+            .unwrap();
+        workspace_repl(&setup, agent).run().await.unwrap();
+        let msgs = provider.requests.lock().unwrap();
+        assert_eq!(msgs.len(), 9);
+        assert!(
+            msgs[8]
+                .iter()
+                .any(|m| m.content.contains("Additional operator review."))
+        );
+        assert!(
+            !msgs[..3]
+                .iter()
+                .flatten()
+                .any(|m| m.content.contains("merge_ranges_with_adjacency"))
+        );
+        assert!(msgs[3].iter().any(|m| m.content.contains(APPROVED)));
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let base = temp.path().join("case");
+    assert!(
+        std::process::Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/session/prepare.py"))
+            .arg("--planned")
+            .arg(&base)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let root = base.join("project");
+    let protected = ["Cargo.toml", "Cargo.lock", "tests/acceptance.rs"]
+        .map(|p| (p, fs::read(root.join(p)).unwrap()));
+    let checker = std::process::Command::new(base.join("checker.py"))
+        .args([
+            root.clone(),
+            root.join("src/lib.rs"),
+            root.join("src/merge.rs"),
+        ])
+        .output()
+        .unwrap();
+    assert!(!checker.status.success());
+    assert!(String::from_utf8_lossy(&checker.stdout).contains("unresolved import"));
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--ignored", "--nocapture"])
+        .env_remove("OPENAI_API_KEY")
+        .env("PLANNED_FOREGROUND_TEST", &base)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
+    let io = async {
+        let mut transcript = String::new();
+        for (idx, (prompt, reply)) in [
+            ("You > ", "How can we configure touching ranges?"),
+            ("You > ", "What about existing callers?"),
+            ("You > ", "/draft Propose changing the existing signature"),
+            ("You > ", "save"),
+            ("You > ", "/review"),
+            ("You > ", "implement"),
+            ("Reply > ", "yes"),
+            ("Reply > ", "yes"),
+            ("Reply > ", "revoke"),
+            ("You > ", "/review"),
+            ("You > ", "implement"),
+            ("Reply > ", "yes"),
+            ("You > ", "/quit"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bytes = vec![];
+            while !bytes.ends_with(prompt.as_bytes()) {
+                bytes.push(output.read_u8().await.unwrap_or_else(|e| {
+                    panic!("step {idx}: {e}: {}", String::from_utf8_lossy(&bytes))
+                }));
+            }
+            let chunk = String::from_utf8(bytes).unwrap();
+            let mut line = reply.to_owned();
+            if reply == "save" || reply == "implement" {
+                let (_, id) = chunk.rsplit_once(&format!("Type /{reply} ")).unwrap();
+                line = format!("/{reply} {}", id.split_whitespace().next().unwrap());
+            }
+            if reply == "revoke" {
+                assert!(chunk.contains("command"), "{chunk}");
+                fs::write(
+                    root.join("PLAN.md"),
+                    format!("{APPROVED}\n- [ ] Additional operator review."),
+                )
+                .unwrap();
+                line = "yes\ncancel".to_owned();
+            }
+            if reply == "/review" && !transcript.contains("Implementation review") {
+                assert_eq!(fs::read_to_string(root.join("PLAN.md")).unwrap(), DRAFT);
+                fs::write(root.join("editor.tmp"), APPROVED).unwrap();
+                fs::rename(root.join("editor.tmp"), root.join("PLAN.md")).unwrap();
+            }
+            if reply == "implement" {
+                assert!(chunk.contains(APPROVED));
+            }
+            transcript += &chunk;
+            input
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        drop(input);
+        output.read_to_string(&mut transcript).await.unwrap();
+        assert!(child.wait().await.unwrap().success(), "{transcript}");
+        assert!(
+            transcript.contains("Final controller verdict: acceptance passed."),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[verified by checker] Existing callers compile."),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("[unverified] Naming review."),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("Recorded actual mutation receipts: 2; executed commands: 0")
+                && transcript
+                    .contains("Recorded actual mutation receipts: 0; executed commands: 1"),
+            "{transcript}"
+        );
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(90), io)
+        .await
+        .unwrap();
+    for (p, content) in protected {
+        assert_eq!(fs::read(root.join(p)).unwrap(), content);
+    }
+}
