@@ -4470,6 +4470,72 @@ fn approve_plan(plan: &PlanDocument) -> String {
     objective
 }
 
+const UNREVIEWED_OBJECTIVE: &str =
+    "Use the alternative design that was not in the reviewed document.";
+
+#[tokio::test]
+async fn planned_objective_rejection_preserves_the_exact_pause_and_has_no_effects() {
+    for pending_tool in ["file_edit", "command"] {
+        let sandbox = Sandbox::new();
+        let setup = planned_setup(&sandbox.root, &sandbox.checker, &["source.rs"]);
+        let plan = setup.plan().unwrap();
+        fs::write(plan.path(), "Update the implementation and verify it.").unwrap();
+        let approved = approve_plan(plan);
+        let replies = match pending_tool {
+            "file_edit" => VecDeque::from([
+                json!({"tool":"file_read","arguments":{"path":sandbox.source}}).to_string(),
+                json!({"tool":"file_edit","arguments":{"path":sandbox.source,"old_text":"{ 1 }","new_text":"{ 2 }"}}).to_string(),
+            ]),
+            _ => VecDeque::from(["Ready for verification.".into()]),
+        };
+        let provider = Arc::new(Provider::new(replies));
+        let runner = runner_with_provider(&setup, provider.clone());
+        let paused = runner.run(&approved, Some("edit")).await.unwrap().run;
+        let id = &paused.key.run_id;
+        let interaction = runner
+            .task_interaction(id, paused.revision)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&interaction.prompt, TaskHostPrompt::Approval { trigger, .. } if trigger["name"] == pending_tool)
+        );
+        let source = fs::read(&sandbox.source).unwrap();
+        let requests = provider.requests.lock().unwrap().len();
+        let change = runner
+            .modify_objective_paused(id, paused.revision, UNREVIEWED_OBJECTIVE, "operator test")
+            .await;
+        assert!(
+            matches!(change, Err(ai_agents::AgentError::Config(ref reason)) if reason.contains("objective is fixed")),
+            "objective revision was not rejected by the host policy"
+        );
+        let retained = runner.task_display(id).await.unwrap();
+        assert_eq!(retained.summary.status, TaskRunStatus::Paused);
+        assert_eq!(retained.summary.revision, paused.revision);
+        assert_eq!(
+            runner
+                .task_interaction(id, paused.revision)
+                .await
+                .unwrap()
+                .unwrap()
+                .request_id,
+            interaction.request_id
+        );
+        assert_eq!(provider.requests.lock().unwrap().len(), requests);
+        assert_eq!(fs::read(&sandbox.source).unwrap(), source);
+        assert!(!sandbox.parent.join("checker/acceptance-test").exists());
+        let cancelled = runner.cancel_paused(id, paused.revision).await.unwrap().run;
+        assert_eq!(cancelled.objective, approved);
+        assert_eq!(
+            cancelled.counters.tool_attempts,
+            paused.counters.tool_attempts
+        );
+        assert_eq!(cancelled.counters.command_attempts, 0);
+        drop(runner);
+        sandbox.cleanup();
+    }
+}
+
 struct ChangePlanAfterCheck(PathBuf);
 #[async_trait]
 impl ai_agents::AgentHooks for ChangePlanAfterCheck {
@@ -4627,6 +4693,11 @@ async fn planned_foreground_uses_operator_document() {
         let msgs = provider.requests.lock().unwrap();
         assert_eq!(msgs.len(), 9);
         assert!(
+            msgs.iter()
+                .flatten()
+                .all(|m| !m.content.contains(UNREVIEWED_OBJECTIVE))
+        );
+        assert!(
             msgs[8]
                 .iter()
                 .any(|m| m.content.contains("Additional operator review."))
@@ -4677,6 +4748,7 @@ async fn planned_foreground_uses_operator_document() {
     let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
     let io = async {
         let mut transcript = String::new();
+        let mut original_prompt: Option<String> = None;
         for (idx, (prompt, reply)) in [
             ("You > ", "How can we configure touching ranges?"),
             ("You > ", "What about existing callers?"),
@@ -4684,6 +4756,7 @@ async fn planned_foreground_uses_operator_document() {
             ("You > ", "save"),
             ("You > ", "/review"),
             ("You > ", "implement"),
+            ("Reply > ", "replace objective"),
             ("Reply > ", "yes"),
             ("Reply > ", "yes"),
             ("Reply > ", "revoke"),
@@ -4703,6 +4776,25 @@ async fn planned_foreground_uses_operator_document() {
             }
             let chunk = String::from_utf8(bytes).unwrap();
             let mut line = reply.to_owned();
+            if let Some(header) = original_prompt.take() {
+                assert!(
+                    chunk.contains("objective is fixed") && chunk.contains(&header),
+                    "{chunk}"
+                );
+            }
+            if reply == "replace objective" {
+                let header = chunk
+                    .lines()
+                    .find(|s| s.starts_with("[task ") && s.contains(" request "))
+                    .expect("exact approval prompt");
+                let words = header.split_whitespace().collect::<Vec<_>>();
+                line = format!(
+                    "/task objective {} {} {UNREVIEWED_OBJECTIVE}",
+                    words[1], words[3]
+                );
+                original_prompt = Some(header.to_owned());
+            }
+
             if reply == "save" || reply == "implement" {
                 let (_, id) = chunk.rsplit_once(&format!("Type /{reply} ")).unwrap();
                 line = format!("/{reply} {}", id.split_whitespace().next().unwrap());

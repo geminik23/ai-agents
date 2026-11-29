@@ -841,6 +841,9 @@ impl WorkspaceSetup {
         target: Option<(&str, Arc<dyn HostRevisionSource>)>,
     ) -> ai_agents::Result<AutonomyExtensions> {
         let mut extensions = AutonomyExtensions::builtins();
+        if self.plan().is_some() {
+            extensions.fix_objective_for_profile("edit")?;
+        }
         if let Some(checker) = &self.checker {
             extensions.register_host_validation(HostValidationBinding {
                 id: "workspace-checker".into(),

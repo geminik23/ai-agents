@@ -222,6 +222,11 @@ impl RuntimeAgent {
             "disambiguation":self.disambiguation_manager.as_ref().map(|manager| manager.config()),
             "actor_memory":self.actor_memory_config,"facts":self.facts_config,
         });
+        // A reconstructed host must preserve its objective restrictions; hosts without them keep their existing digest.
+        let fixed_profiles = &self.autonomy_extensions().fixed_objective_profiles;
+        if !fixed_profiles.is_empty() {
+            value["fixed_objective_profiles"] = serde_json::to_value(fixed_profiles)?;
+        }
         // Instruction declarations participate only when opted in; the restore host still binds the actual live source.
         let instruction_sources = self.context_manager.instruction_source_bindings();
         if !instruction_sources.is_empty() {
@@ -557,6 +562,27 @@ mod instruction_reconstruction_tests {
         fn task_instruction_safe(&self) -> bool {
             true
         }
+    }
+
+    // A replacement host with mutable objectives cannot resume an image bound to fixed objectives.
+    #[test]
+    fn reconstruction_digest_binds_fixed_objective_profiles() {
+        let digest = |profiles: &[&str]| {
+            let mut extensions = crate::autonomy::AutonomyExtensions::builtins();
+            for profile in profiles {
+                extensions.fix_objective_for_profile(profile).unwrap();
+            }
+            crate::AgentBuilder::new()
+                .system_prompt("same")
+                .llm(Arc::new(MockLLMProvider::new("same-provider")))
+                .autonomy_extensions(extensions)
+                .build()
+                .unwrap()
+                .task_restore_configuration()
+                .unwrap()
+        };
+        assert_ne!(digest(&[]), digest(&["edit"]));
+        assert_eq!(digest(&["edit", "review"]), digest(&["review", "edit"]));
     }
 
     #[test]
