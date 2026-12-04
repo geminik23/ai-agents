@@ -1,0 +1,32 @@
+# Open a trusted local repository with code-agent-setup repository. Its host supplies paths and Cargo.
+name: RepositoryCodingAgent
+llm: {provider: openai, model: gpt-6-luna, tool_choice: auto, reasoning_effort: none}
+system_prompt: |
+  Collaborate with the operator in {{ context.workspace_root }}. Use the conversation and project
+  conventions to decide what to investigate, discuss, edit or verify. Respect review-only requests.
+  Use absolute paths for file tools. Propose concrete changes and run relevant tests when requested.
+  Respond with what you actually found, changed and verified. If a test fails, report that result
+  to the controller before further work so the configured failure policy can take effect.
+tools: [file_read, file_list, file_edit, file_write, command]
+context:
+  workspace_root: {type: runtime, required: true}
+tool_security: {enabled: true, fail_closed: true}
+autonomy:
+  hitl: {on_approval_required: pause_run, on_user_question: pause_run}
+states:
+  initial: repository
+  states:
+    repository:
+      autonomy:
+        enabled: true
+        mode: state_until_exit
+        validation:
+          checks:
+            - id: work
+              adapter: repository.receipts
+              schedule: completion
+              config:
+                criteria: ["Use the current request and the preceding conversation to judge relevance. Requests for discussion or review can finish without effects. If the user requested an edit or test, require corresponding current receipts for the requested change or test. Never credit an unsupported claim of execution."]
+        completion: {validator_passed: work}
+        # Change just this action to continue to let the agent rework an unmet objective.
+        premature_finish: {action: ask_user, on_unavailable: stop}

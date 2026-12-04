@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Repository coding agent: discuss work, approve edits and run relevant Cargo tests in one configurable session
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents
 - OpenAI Chat: migrate legacy compatibility settings to the native SDK with bounded same-endpoint retries and preserve raw Rust access
 - Anthropic: use native Messages for the default YAML and Rust paths with existing request defaults and signed tool continuation

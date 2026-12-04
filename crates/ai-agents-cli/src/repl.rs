@@ -30,13 +30,29 @@ pub enum CommandResult {
 
 type CommandHandler = Box<dyn Fn(&str, &RuntimeAgent) -> CommandResult + Send + Sync>;
 
-/// An optional host observer for explicit foreground tasks; it does not authorize or finalize work.
+/// An optional observer for foreground REPL inputs, task interactions and outcomes.
 /// The preparation runs before each new task, while the result is the latest acknowledged root result when available.
 /// A missing result means the foreground operation failed or lost its acknowledgement, not that cleanup succeeded.
 #[async_trait]
 pub trait CliTaskObserver: Send + Sync {
     /// Prepare per-task host observations before a new explicit task begins.
     async fn before_task(&self) -> Result<(), String>;
+
+    /// Observe an ordinary user turn before chat, including turns automatically promoted to tasks.
+    fn starting_input(&self, _input: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Observe a retained task interaction when presented; a presentation grants no authority.
+    fn presenting(&self, _interaction: &ai_agents::TaskHostInteraction) {}
+
+    /// Observe the primary chat response and any later root task outcome acknowledged by the foreground driver.
+    fn answered_input(
+        &self,
+        _response: &ai_agents::AgentResponse,
+        _resumed: Option<&TaskRunResult>,
+    ) {
+    }
 
     /// Report the foreground outcome without changing its status or consuming retained decisions.
     async fn after_task(&self, result: Option<&TaskRunResult>) -> Option<String>;
@@ -224,7 +240,7 @@ impl CliRepl {
         self
     }
 
-    /// Install a host observer for explicit task commands without affecting ordinary chat or other frontends.
+    /// Install an observer for this REPL. Ordinary-input and presentation callbacks are opt-in trait methods.
     pub fn task_observer(mut self, observer: std::sync::Arc<dyn CliTaskObserver>) -> Self {
         self.task_observer = Some(observer);
         self
@@ -249,6 +265,7 @@ impl CliRepl {
 
     // Polls operations in the original task so the terminal session and foreground work share one lifetime.
     async fn run_loop(mut self, mut io: crate::session::FrontendSession) -> anyhow::Result<()> {
+        io.task_observer.clone_from(&self.task_observer);
         if let Some(ref welcome) = self.config.welcome {
             println!("{}", welcome);
             println!();
@@ -421,6 +438,12 @@ impl CliRepl {
             }
 
             // 3. Normal chat / streaming
+            if let Some(observer) = &self.task_observer
+                && let Err(error) = observer.starting_input(input)
+            {
+                eprintln!("Input preparation failed: {error}");
+                continue;
+            }
             let start = std::time::Instant::now();
             let facts_before = self.agent.actor_facts().len();
 
@@ -459,7 +482,11 @@ impl CliRepl {
                     .and_then(|m| m.get("task_run"))
                     .and_then(|m| m.get("run_id"))
                     .and_then(|v| v.as_str());
-                if let Some(task) = task_id.and_then(|id| result.results.get(id)) {
+                let task = task_id.and_then(|id| result.results.get(id));
+                if let Some(observer) = &self.task_observer {
+                    observer.answered_input(&response, task);
+                }
+                if let Some(task) = task {
                     io.write(format!(
                         "\nTask {} revision {}: {:?}\n",
                         task.run.key.run_id, task.run.revision, task.run.status

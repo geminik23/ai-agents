@@ -641,18 +641,50 @@ The helper's fixed host marker selects that Rust application only where adapters
 
 | File | Description |
 |------|-------------|
+| `repository.yaml` | Discuss and implement work in one repository session, with reviewed edits and Cargo tests |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
 | `workspace-root.yaml` | Host-bound task over a whole workspace root with protected checker inputs and a trusted external checker |
 
-All four definitions are consumed by the companion Rust host below. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
+These definitions are consumed by the companion Rust host below. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
 
 ## Rust Examples
 
 Rust examples are for embedding and extension scenarios.
 
 ### `rust/code-agent/`
+
+#### Work in a repository
+
+Open a trusted repository once. Ask the agent to compare two approaches, say “implement the second one”, then ask for the relevant tests or an update to the README. Each request uses the same conversation. The host shows the proposed edit or Cargo operands before execution. A request to save a design uses an ordinary file of your choosing.
+
+From the development checkout on Linux with rustup, Python 3 and bubblewrap installed:
+
+```bash
+export CARGO_TARGET_DIR="$PWD/target/repository-build"
+cargo build --manifest-path examples/Cargo.toml -p example-code-agent
+export CODE_AGENT_BIN="$CARGO_TARGET_DIR/debug/code-agent-setup"
+trial=$(mktemp -d)
+cp -R examples/rust/code-agent/repair-eval/fixture "$trial/project"
+printf '# Range repair\n\nMerge half-open integer ranges.\n' > "$trial/project/README.md"
+agent=examples/yaml/code-agent/repository.yaml
+"$CODE_AGENT_BIN" repository "$trial/project" --agent "$agent" --check
+python3 examples/rust/code-agent/repository/test_session.py -v
+```
+
+With `OPENAI_API_KEY` in the environment, start the interactive session below. You can substitute your trusted project directory for `"$trial/project"`. The sample has a nested-interval bug. Try “Investigate the shrinking union and compare two fixes. Just discuss them first.” After the agent answers, select an approach in your own words. Use the common REPL exit command when finished.
+
+```bash
+"$CODE_AGENT_BIN" repository "$trial/project" --agent "$agent" --share-workspace --results "$trial/results"
+python3 examples/rust/code-agent/repository/report.py "$trial/results" > "$trial/session.md"
+```
+
+Open `$trial/session.md` for requests, answers, approvals, applied diffs and test output. `events.jsonl` contains the underlying observations. Keep these files private. Source, conversation, reviewed changes and test output may reach the configured provider. The completion judge also uses that provider.
+
+The host supports UTF-8 text edits and a read-only source projection for offline Cargo tests. Use a project whose dependencies are available in the projection, such as this dependency-free sample. Tests run in bubblewrap with the installed toolchain and a disposable target directory. Hidden entries, links and target directories are excluded from the test inputs. The example assumes a trusted local workspace and trustworthy tests. A named passing case and a complete command receipt attest to execution; their relevance to the request is judged separately. In a copy of the YAML, change `premature_finish.action` from `ask_user` to `continue` to request rework after a failed completion check. Further edits and test execution still require approval.
+
+#### Fixed-checker integrations
 
 The `example-code-agent` package contains the Rust host and a small test target under `rust/code-agent/sample-project/`. `run-offline` loads `agent.yaml` and uses scripted model responses, but performs the actual `file_read`, `file_edit` and command validation through the shared runtime. It first checks that the sample fails, then checks the actual edit and a fresh acceptance. This verifies the execution path, not a live model's ability to solve code tasks.
 

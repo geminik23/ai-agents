@@ -173,6 +173,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
     ui_generation: u64,
@@ -266,6 +267,7 @@ impl FrontendSession {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
             callbacks,
@@ -295,6 +297,7 @@ impl FrontendSession {
                 ui: true,
                 ui_generation: 0,
                 endpoint: None,
+                task_observer: None,
                 prompt_sequence: 0,
                 queued: VecDeque::new(),
                 callbacks,
@@ -316,6 +319,9 @@ impl FrontendSession {
     }
 
     fn prompt_output(&mut self, prompt: &Prompt) -> Output {
+        if let (Some(observer), Prompt::Task(task)) = (&self.task_observer, prompt) {
+            observer.presenting(&task.interaction);
+        }
         if !self.ui {
             return diagnostic(
                 match prompt {
@@ -952,8 +958,20 @@ fn render_task_prompt(prompt: &TaskPrompt) -> String {
                 Ok(text) => text.chars().count() > 16_384,
                 Err(_) => true,
             };
+            let mut preview = String::new();
+            if !unavailable && trigger["name"] == "file_edit" {
+                let args = &trigger["args"];
+                if let (Some(path), Some(old), Some(new)) = (
+                    args["path"].as_str(),
+                    args["old_text"].as_str(),
+                    args["new_text"].as_str(),
+                ) {
+                    // Debug formatting escapes control characters in model-supplied terminal text.
+                    preview = format!("Proposed edit in {path:?}\n- {old:?}\n+ {new:?}\n");
+                }
+            }
             format!(
-                "Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
+                "{preview}Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
                 approval_context(&review),
                 if unavailable {
                     "\n[approval is unavailable: reject, stop or cancel]"
@@ -1800,6 +1818,7 @@ mod tests {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
             callbacks,

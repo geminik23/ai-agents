@@ -261,6 +261,10 @@ fn workspace_setup(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        #[cfg(target_os = "linux")]
+        [action, rest @ ..] if action == "repository" => {
+            return workspace_agent::repository::start(rest);
+        }
         [action, args @ ..] if action == "repair-eval" => {
             let (root, checker, live) = match args {
                 [mode, root, checker] if mode == "--dry-config-check" => (root, checker, false),

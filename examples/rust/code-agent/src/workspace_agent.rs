@@ -21,6 +21,10 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+#[path = "repository.rs"]
+pub mod repository;
+
 #[path = "repair_eval.rs"]
 pub mod repair_eval;
 
