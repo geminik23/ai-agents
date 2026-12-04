@@ -3056,6 +3056,10 @@ impl AutonomyRunner {
             }
             let snapshot = execution.load_owned().await?;
             let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload)?;
+            // Objective text and revision must describe the same validation owner, including after a retained revision change.
+            if snapshot.key != scope.key || payload.objective_revision != scope.objective_revision {
+                return Err(TaskRunStorageError::Conflict.into());
+            }
             let monotonic_anchor = std::time::Instant::now();
             let remaining = execution.remaining_duration();
             let deadline = remaining
@@ -3103,7 +3107,7 @@ impl AutonomyRunner {
             };
             match ai_agents_llm::scope_invocation_bounds(
                 bounds,
-                driver.drive(
+                driver.drive_with_task(
                     check,
                     &ValidationDriveContext {
                         scope,
@@ -3115,6 +3119,12 @@ impl AutonomyRunner {
                         cancellation: &cancellation,
                         deadline,
                     },
+                    // Only the owned checkpoint supplies the objective after revision, reset or resume.
+                    Some(&TaskValidationContext {
+                        objective: &payload.objective,
+                        run_id: &snapshot.key.run_id,
+                        messages: &payload.runtime.snapshot.memory.messages,
+                    }),
                 ),
             )
             .await?

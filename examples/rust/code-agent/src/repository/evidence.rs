@@ -1,6 +1,8 @@
 // Confirm actual receipts before asking the configured judge whether they address this request.
 use super::*;
-use ai_agents::autonomy::{JudgeGate, ObservationResult, ValidationObservationRequest};
+use ai_agents::autonomy::{
+    JudgeGate, ObservationResult, TaskValidationContext, ValidationObservationRequest,
+};
 use std::collections::BTreeSet;
 
 struct Evidence {
@@ -29,7 +31,18 @@ impl AutonomyValidator for Evidence {
         Ok(())
     }
 
-    fn evaluate(&self, i: &ValidationInput<'_>) -> ai_agents::Result<ValidationDecision> {
+    fn evaluate(&self, _: &ValidationInput<'_>) -> ai_agents::Result<ValidationDecision> {
+        Ok(decision(
+            GateOutcome::Unknown,
+            "The repository check requires a task-owned objective",
+        ))
+    }
+
+    fn evaluate_task(
+        &self,
+        i: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+    ) -> ai_agents::Result<ValidationDecision> {
         let Some(answer) = i
             .evidence
             .current
@@ -82,13 +95,71 @@ impl AutonomyValidator for Evidence {
             }
             facts.push(fact);
         }
+        let needs_receipt = || ValidationDecision::Complete {
+            outcome: GateOutcome::Fail,
+            reason: "The objective requires a matching passing test on the current source".into(),
+            metrics: json!({"test_required":true}),
+            evidence_refs: vec![],
+        };
         if !required.is_subset(&passed) {
-            return Ok(decision(
-                GateOutcome::Fail,
-                "A reviewed test has no matching pass on the current source",
-            ));
+            return Ok(needs_receipt());
         }
         let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+        if passed.is_empty() {
+            // An acknowledged obligation survives guidance and rework, but never a different objective.
+            if i.evidence.validations.iter().any(|v| {
+                v.identity.key == i.scope.key
+                    && v.identity.objective_revision == i.scope.objective_revision
+                    && v.identity.config_identity == i.identity.config_identity
+                    && v.metrics["test_required"] == true
+            }) {
+                return Ok(needs_receipt());
+            }
+            // First interpret the active objective in isolation. Previous work may resolve an ambiguous
+            // reference, but a previous request to run tests cannot impose that requirement on a new task.
+            let requirement = i.observations.get("test_requirement");
+            let contextual = i.observations.get("referenced_test_requirement");
+            match contextual.or(requirement).map(|o| &o.result) {
+                Some(ObservationResult::Judge { score: 0.0 }) => (),
+                Some(ObservationResult::Judge { score: 1.0 }) => return Ok(needs_receipt()),
+                _ if requirement.is_none()
+                    || (contextual.is_none() && task.previous_exchange().is_some()) =>
+                {
+                    let resolve_reference = requirement.is_some();
+                    let mut predicate = config.clone();
+                    predicate.criteria = vec![concat!(
+                        "Classify only the action requested by the CURRENT objective. Set the JSON overall_score ",
+                        "field to 1 for a request to execute tests now, or 0 for a request for other work. ",
+                        "Discussing tests, deferring them, or documenting a previously verified change does not ",
+                        "request a new test. If the objective cannot be understood without missing context, ",
+                        "set overall_score to 0.5. Use preceding dialogue only to identify a referenced action."
+                    ).into()];
+                    let id = if resolve_reference {
+                        "referenced_test_requirement"
+                    } else {
+                        "test_requirement"
+                    };
+                    return Ok(observe(
+                        id,
+                        predicate,
+                        task,
+                        i.identity,
+                        json!({}),
+                        if resolve_reference {
+                            PriorDialogue::Required
+                        } else {
+                            PriorDialogue::Omit
+                        },
+                    ));
+                }
+                _ => {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Test requirement could not be resolved",
+                    ));
+                }
+            }
+        }
         if let Some(item) = i.observations.get("relevance") {
             let outcome = match item.result {
                 ObservationResult::Judge { score }
@@ -101,18 +172,77 @@ impl AutonomyValidator for Evidence {
             };
             return Ok(decision(outcome, "Request and current repository evidence"));
         }
-        let conversation = self.state.conversation.lock().unwrap();
-        let objective = conversation.last().cloned().unwrap_or_default();
-        let response = json!({"preceding_conversation":conversation.split_last().map(|(_,history)|history),"reply":answer.value.response,"current_task_receipts":facts});
-        Ok(ValidationDecision::NeedObservations {
-            requests: vec![ValidationObservationRequest::Judge {
-                id: "relevance".into(),
-                config,
-                objective,
-                response: response.to_string(),
-            }],
-            checkpoint: Value::Null,
-        })
+        Ok(observe(
+            "relevance",
+            config,
+            task,
+            i.identity,
+            json!({"reply":answer.value.response,"current_task_receipts":facts}),
+            PriorDialogue::Optional,
+        ))
+    }
+}
+
+#[derive(PartialEq)]
+enum PriorDialogue {
+    Omit,
+    Optional,
+    Required,
+}
+
+// Preserve the current objective, revision and receipts. Prior dialogue is optional and is the first
+// thing omitted when a managed observation would exceed the framework's serialized request bound.
+fn observe(
+    id: &str,
+    config: JudgeGate,
+    task: &TaskValidationContext<'_>,
+    identity: &ai_agents::autonomy::EvidenceIdentity,
+    mut body: Value,
+    dialogue: PriorDialogue,
+) -> ValidationDecision {
+    body["observation"] = json!(id);
+    body["objective_revision"] = json!(identity.objective_revision);
+    let request = |data: &Value| ValidationObservationRequest::Judge {
+        id: id.to_owned(),
+        config: config.clone(),
+        objective: task.objective.to_owned(),
+        response: data.to_string(),
+    };
+    if dialogue != PriorDialogue::Omit
+        && let Some((user, assistant)) = task.previous_exchange()
+    {
+        body["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
+    }
+    let mut observation = request(&body);
+    if dialogue == PriorDialogue::Required
+        && (body.get("preceding_exchange").is_none()
+            || observation.validate_size(identity).is_err())
+    {
+        return decision(
+            GateOutcome::Unknown,
+            "Cannot resolve the reference within the managed observation bound",
+        );
+    }
+    if observation.validate_size(identity).is_err() {
+        if body
+            .as_object_mut()
+            .unwrap()
+            .remove("preceding_exchange")
+            .is_some()
+        {
+            body["preceding_exchange_omitted"] = json!(true);
+            observation = request(&body);
+        }
+        if observation.validate_size(identity).is_err() {
+            return decision(
+                GateOutcome::Unknown,
+                "Current objective and evidence exceed the managed observation bound",
+            );
+        }
+    }
+    ValidationDecision::NeedObservations {
+        requests: vec![observation],
+        checkpoint: Value::Null,
     }
 }
 

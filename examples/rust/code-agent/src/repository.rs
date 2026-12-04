@@ -51,7 +51,6 @@ struct State {
     watch: Mutex<Option<Watch>>,
     review: Mutex<Option<Review>>,
     results: Option<PathBuf>,
-    conversation: Mutex<Vec<String>>,
     // Approved test receipts at the last visible tree revision, keyed by actual tool call.
     tested: Mutex<BTreeMap<String, String>>,
     // After a failed test the controller must see that failure before any further effects.
@@ -138,10 +137,6 @@ impl CliTaskObserver for State {
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
         self.refresh().map_err(|e| e.to_string())?;
         self.record(json!({"event":"request","input":input}));
-        self.conversation
-            .lock()
-            .unwrap()
-            .push(format!("Operator: {input}"));
         self.tested.lock().unwrap().clear();
         *self.awaiting_validation.lock().unwrap() = false;
         self.review.lock().unwrap().take();
@@ -153,15 +148,9 @@ impl CliTaskObserver for State {
             Some(task) => task.final_response.as_ref().map(|r| r.content.as_str()),
             None => Some(primary.content.as_str()),
         };
-        let task = resumed.map(|r| json!({"run_id":r.run.key.run_id,"status":r.run.status,"revision":r.run.revision}))
+        let task = resumed.map(|r| json!({"run_id":r.run.key.run_id,"status":r.run.status,"revision":r.run.revision,"objective":r.run.objective}))
             .or_else(|| primary.metadata.as_ref()?.get("task_run").cloned());
         self.record(json!({"event":"answer","text":answer,"task":task}));
-        if let Some(answer) = answer {
-            self.conversation
-                .lock()
-                .unwrap()
-                .push(format!("Agent: {answer}"));
-        }
     }
 
     async fn after_task(&self, _: Option<&TaskRunResult>) -> Option<String> {
@@ -462,7 +451,6 @@ pub fn start(args: &[String]) -> Result<()> {
         watch: Mutex::default(),
         review: Mutex::default(),
         results: options.results,
-        conversation: Mutex::default(),
         tested: Mutex::default(),
         awaiting_validation: Mutex::default(),
     });

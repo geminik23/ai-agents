@@ -33,6 +33,11 @@ pub enum ValidationObservationRequest {
     },
 }
 impl ValidationObservationRequest {
+    /// Check the serialized request together with the identity that must fit in its completion receipt.
+    pub fn validate_size(&self, identity: &EvidenceIdentity) -> Result<()> {
+        request_identity(self, identity).map(drop)
+    }
+
     /// IDs are stable within exactly one run/check/attempt.
     pub fn id(&self) -> &str {
         match self {
@@ -58,6 +63,38 @@ pub struct CompletedObservation {
     pub request_identity: String,
     pub effective_identity: String,
     pub result: ObservationResult,
+}
+
+/// Read-only task data from the same owned checkpoint as the validation attempt.
+pub struct TaskValidationContext<'a> {
+    pub objective: &'a str,
+    pub(crate) run_id: &'a str,
+    pub(crate) messages: &'a [ai_agents_core::ChatMessage],
+}
+
+impl TaskValidationContext<'_> {
+    /// Return the nearest previous task's conversational reply and its user input, excluding the active run and native tool protocol.
+    pub fn previous_exchange(&self) -> Option<(&str, &str)> {
+        use ai_agents_core::Role;
+        let end = self.messages.iter().rposition(|message| {
+            message.role == Role::Assistant
+                && message
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.run_id != self.run_id)
+                && matches!(
+                    ai_agents_core::native_history::decode_native_tool_call_markers(
+                        &message.content
+                    ),
+                    Ok(None)
+                )
+        })?;
+        let user = self.messages[..end]
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User && m.provenance.is_none())?;
+        Some((&user.content, &self.messages[end].content))
+    }
 }
 
 pub struct ValidationInput<'a> {
@@ -626,7 +663,7 @@ impl ValidationDriverState {
         }
         bounded_value(&serde_json::to_value(self)?, 262_144)?;
         for (id, request) in &self.requests {
-            validate_request(request, binding)?;
+            validate_request(request, binding, &self.identity)?;
             if let ValidationObservationRequest::Tool {
                 host_binding: Some(authority),
                 tool,
@@ -1111,14 +1148,24 @@ impl ValidationDriverState {
         Ok(())
     }
 
-    /// Finite callbacks request managed observations; every effect has an acknowledged pre-dispatch journal record.
-    /// Callback and publication admission recheck original clocks and host targets after each awaited acknowledgement.
-    /// Result events use the exact acknowledged result rather than normalized collection order, and delivery does not refresh its original lifetime.
-    /// A drive freezes its optional UTC projection before any wait and intersects inherited live bounds, so journal delays cannot renew observation time.
+    /// Drives a standalone observation using the existing adapter callback without inventing task context.
     pub async fn drive(
         &mut self,
         binding: &BoundValidationCheck,
         context: &ValidationDriveContext<'_>,
+    ) -> Result<ValidationDriverOutcome> {
+        self.drive_with_task(binding, context, None).await
+    }
+
+    /// Finite callbacks request managed observations; every effect has an acknowledged pre-dispatch journal record.
+    /// Callback and publication admission recheck original clocks and host targets after each awaited acknowledgement.
+    /// Result events use the exact acknowledged result rather than normalized collection order, and delivery does not refresh its original lifetime.
+    /// A drive freezes its optional UTC projection before any wait and intersects inherited live bounds, so journal delays cannot renew observation time.
+    pub(crate) async fn drive_with_task(
+        &mut self,
+        binding: &BoundValidationCheck,
+        context: &ValidationDriveContext<'_>,
+        task: Option<&TaskValidationContext<'_>>,
     ) -> Result<ValidationDriverOutcome> {
         self.publication_identity = None;
         self.check_retained()?;
@@ -1257,14 +1304,18 @@ impl ValidationDriverState {
                     evidence_refs: vec![],
                 }
             } else {
-                binding.adapter.evaluate(&ValidationInput {
+                let input = ValidationInput {
                     scope: &publication,
                     identity: &self.identity,
                     config: &config,
                     evidence,
                     previous: &self.checkpoint,
                     observations: &self.completed,
-                })?
+                };
+                match task {
+                    Some(task) => binding.adapter.evaluate_task(&input, task)?,
+                    None => binding.adapter.evaluate(&input)?,
+                }
             };
             self.check_live(context, bounds)?;
             match decision {
@@ -1357,7 +1408,7 @@ impl ValidationDriverState {
                     bounded_value(&checkpoint, 16_384)?;
                     let mut new = vec![];
                     for request in requests {
-                        validate_request(&request, binding)?;
+                        validate_request(&request, binding, &self.identity)?;
                         let id = request.id().to_owned();
                         if let ValidationObservationRequest::Tool {
                             host_binding: Some(authority),
@@ -1425,11 +1476,12 @@ fn effective_identity(result: &ObservationResult) -> Result<String> {
 fn validate_request(
     request: &ValidationObservationRequest,
     binding: &BoundValidationCheck,
+    identity: &EvidenceIdentity,
 ) -> Result<()> {
     if request.id().is_empty() || request.id().len() > 128 {
         return Err(AgentError::Config("invalid observation ID".into()));
     }
-    bounded_value(&serde_json::to_value(request)?, 65_536)?;
+    request.validate_size(identity)?;
     match request {
         ValidationObservationRequest::Tool {
             tool,

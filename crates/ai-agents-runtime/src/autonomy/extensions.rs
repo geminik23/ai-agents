@@ -1,8 +1,8 @@
 //! Immutable, versioned host extensions; registration never exposes a model-callable tool.
 
 use super::{
-    EvaluationEvidence, EvaluationScope, ProgressInput, ProgressObservation, ValidationDecision,
-    ValidationInput,
+    EvaluationEvidence, EvaluationScope, ProgressInput, ProgressObservation, TaskValidationContext,
+    ValidationDecision, ValidationInput,
 };
 use ai_agents_core::autonomy::{AutonomyProfile, ValidationCheck, ValidationSchedule};
 use ai_agents_core::{AgentError, Result};
@@ -38,6 +38,15 @@ pub trait AutonomyValidator: Send + Sync {
     }
     /// Returns completion, typed observations or a typed host wait, not direct effects.
     fn evaluate(&self, input: &ValidationInput<'_>) -> Result<ValidationDecision>;
+    /// Task-owned drives provide the acknowledged objective, its revision in input.scope, and optional preceding dialogue.
+    /// Existing adapters and standalone drives keep their original evaluation contract.
+    fn evaluate_task(
+        &self,
+        input: &ValidationInput<'_>,
+        _task: &TaskValidationContext<'_>,
+    ) -> Result<ValidationDecision> {
+        self.evaluate(input)
+    }
     /// Projects explicit host artifact observations from an acknowledged result without I/O or model-written authority.
     /// The driver binds the result to this installed adapter; freshness and exact proof dependencies remain framework-owned.
     fn artifacts(
