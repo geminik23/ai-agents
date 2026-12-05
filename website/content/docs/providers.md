@@ -42,7 +42,7 @@ Use the YAML preset for framework chat, tool approval and task execution. Rust a
 | `openai-compatible` | Chat at the configured API base. Native functions require `function_calling: true`. | `ChatClient` | Yes for existing Chat settings. SDK-only options are rejected. |
 | `anthropic` | Messages by default. With protocol omitted, `resilient: true` uses the legacy transport, which rejects signed Messages replay. | `MessagesClient` | Yes with protocol omitted and compatible settings. Explicit Messages is rejected. |
 | `anthropic-compatible` | Messages at the configured endpoint with its selected authentication and API version. Native functions require opt-in. | `MessagesClient::compatible` | Rejected |
-| `google` | First-party GenerateContent adapter with signed tool history. | No dedicated client | Yes, upstream Google backend |
+| `google` | First-party GenerateContent adapter with signed tool history. | No dedicated client | Yes, official v1beta endpoint only |
 | `ollama` | Local native chat and text streaming without authentication. `resilient: true` selects upstream. | `OllamaLocalClient` | Yes for legacy settings. Native `provider_options` are rejected. |
 | `ollama-cloud` | Authenticated native chat, NDJSON text streams and single-tool turns. | `OllamaCloudClient` | Rejected |
 | `openrouter` | Gateway Chat. The framework handles tool approval, execution and task recovery after a process restart. `resilient: true` or an explicit boolean `normalize_response` selects upstream. | `OpenRouterClient` supports reasoning replay on a pinned route via `Request::push_assistant`. | Yes with default settings. Returns the upstream OpenRouter client. |
@@ -74,7 +74,7 @@ llm:
 
 `protocol` is optional. The first-party codec sends an ordinary request's nonempty effort string verbatim and omits it when absent. Choose a value and extensions supported by your server. The adapter combines explicit `provider_options` and legacy `extra_body` on distinct JSON paths. Conflicting values and overrides of messages, tools, model, stream controls, output ceilings, credentials or other owned fields fail before sending a request. Hard-priced calls require the audited option set. An existing `extra_body.response_format` with `text`, `json_object`, or `json_schema` maps to the owned Chat response format. An omitted format leaves the key absent. An explicit `extra_body.response_format: null` sends JSON null. Direct SDK callers can select `Some(ResponseFormat::Null)` for the same request.
 
-For ordinary YAML Chat, `openai` omits an unspecified temperature from the HTTP request and `openai-compatible` sends its historical `0.7`. Both shorthand and named YAML configurations preserve omission on save. The YAML output token default for these Chat presets is `2000`.
+For ordinary YAML Chat, `openai` omits an unspecified temperature from the HTTP request and `openai-compatible` sends its historical `0.7`. Both shorthand and named YAML configurations preserve omission on save. Omitting `max_tokens` sends no framework ceiling. The service chooses the available output capacity for the requested model and context, including reasoning tokens. An explicit number is forwarded.
 
 The direct client on the official OpenAI origin and the framework OpenAI preset apply the same documented Chat restrictions to explicit sampling options and native tools. For example, GPT-6.2 Astra/Sol and GPT-6 Astra/6.1 Sol require Responses for native tools and reject explicit sampling. GPT-6 Sol/Luna allow Chat native tools and sampling with effort `none`. GPT-5.2/5.4 allow sampling with effort `none`, their default. Unknown model IDs pass through to the endpoint. A compatible server owns its own model rules. [GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra) · [GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra) · [GPT-5.4 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4)
 
@@ -207,6 +207,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 llm:
   provider: anthropic
   model: claude-sonnet-4-6
+  max_tokens: 16384
 ```
 
 Other models:
@@ -216,12 +217,13 @@ Other models:
 llm:
   provider: anthropic
   model: claude-haiku-4-5-20251001
+  max_tokens: 8192
 ```
 
 
 ### First-party Messages (development)
 
-The default Anthropic preset uses the native Messages SDK and the official API with `x-api-key` and `anthropic-version: 2023-06-01`. Existing YAML sends a default temperature of 0.7 and a maximum of 2000 output tokens. An omitted `top_p` stays absent. An alternate `base_url` requires the `anthropic-compatible` preset. With `resilient: true`, the framework validates the effective thinking budget and tool choice before dispatch. Its retry policy applies to attempts at the official endpoint. The SDK, resilient transport and raw Rust client all refuse to follow HTTP redirects.
+The default Anthropic preset uses the native Messages SDK and the official API with `x-api-key` and `anthropic-version: 2023-06-01`. The default temperature is 0.7. Messages requires a positive `max_tokens` for the selected model, including when `protocol` is omitted. An omitted `top_p` stays absent. An alternate `base_url` requires the `anthropic-compatible` preset. With `resilient: true`, the framework validates the effective thinking budget and tool choice before dispatch. Its retry policy applies to attempts at the official endpoint. The SDK, resilient transport and raw Rust client all refuse to follow HTTP redirects.
 
 With the default preset, `reasoning: true` sends manual thinking on ordinary and buffered tool requests. Set a compatible model, a thinking budget of at least 1024, and a larger `max_tokens`. The historical omitted budget is 16000. Ordinary text streams omit the thinking field. Blocking replies in the default preset join text blocks with a newline. Explicit Messages and native text streaming concatenate the text as received. The SDK stream requires `message_stop` before yielding a final response.
 
@@ -269,6 +271,8 @@ llm:
   model: gemini-2.5-pro
 ```
 
+The implicit `GOOGLE_API_KEY` and explicitly named Google key sources (`GOOGLE_API_KEY`, `GEMINI_API_KEY`) are bound to the HTTPS origin `https://generativelanguage.googleapis.com`. Use the Google preset for these named official key sources. A custom origin needs a dedicated `api_key_env` or an explicit Rust credential for that destination. A missing selected credential fails construction. The client does not follow redirects. Google can choose the model's output budget when `max_tokens` is omitted.
+
 The normal `provider: google` path uses the framework's first-party Google Developer API adapter. It preserves the original model `Content.parts`, function-call IDs, and Gemini `thoughtSignature` values across native tool continuations. Native selection remains opt-in with `tool_choice: auto`; omitted choice uses the framework's prompt-JSON protocol, and `required` or `specific` uses the existing bounded prompt fallback.
 
 Google native history is replay data rather than tool authority. Calls reconstructed from that history still pass through the effective grant, policy, HITL, resource locks, final admission, and execution evidence. If required current-turn history is malformed or cannot fit configured memory/context limits, the runtime fails locally instead of retrying the user request or executing a tool again. An incomplete exchange from an earlier user turn is sent as a non-executing description rather than native replay, including when that earlier turn contains trailing assistant text. Missing recorded results do not prove that the tool did not execute or that retry is safe.
@@ -277,7 +281,7 @@ If ordinary recovery switches from Google to a different provider after an API o
 
 The first-party path reports thinking tokens as completion usage and rejects an SSE response that ends without a terminal `finishReason`. Provisional text already emitted before a stream error cannot be withdrawn, but an incomplete response is not promoted to an authoritative final response. Google `functionResponse.response` values are sent as objects using the compatibility wrapper `{name, content}`, including when a tool returned a scalar, array, or plain string.
 
-`UnifiedLLMProvider::build_llm()` remains a low-level compatibility escape hatch returning the upstream `llm` crate's provider type. Calling that method directly does not use the first-party adapter or its signed-history contract. Google's OpenAI-compatible endpoint also remains outside this fix because its `extra_content.google.thought_signature` representation requires a separate compatibility path.
+`UnifiedLLMProvider::build_llm()` remains a low-level compatibility escape hatch returning the upstream `llm` crate's provider type. It accepts only the official v1beta route because the upstream backend hardcodes that endpoint. It refuses redirects and cannot replay signed history. Google's OpenAI-compatible endpoint also remains outside this fix because its `extra_content.google.thought_signature` representation requires a separate compatibility path.
 
 ---
 
@@ -464,7 +468,7 @@ llm:
 
 ## OpenRouter
 
-The development checkout uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, output ceiling of `2000` sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
+The development checkout uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
 
 OpenRouter acts as a gateway to many providers through a single API key. Use the full `provider/model` string as the model name:
 
@@ -763,7 +767,7 @@ llm:
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `temperature` | `f32` | omitted for OpenAI, explicit Messages, Messages-compatible and Ollama Cloud, `0.7` for default Anthropic and existing compatible/legacy paths | Sampling temperature |
-| `max_tokens` | `u32` | required for explicit Messages and Messages-compatible, omitted for Responses and Ollama Cloud, `2000` on existing paths | Maximum response tokens |
+| `max_tokens` | `u32` | required for Anthropic and Messages-compatible, otherwise omitted unless configured | Maximum response tokens |
 | `top_p` | `f32` | - | Nucleus sampling threshold |
 | `timeout_seconds` | `u64` | - | Request timeout in seconds |
 

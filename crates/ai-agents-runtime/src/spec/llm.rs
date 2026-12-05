@@ -84,7 +84,7 @@ pub struct LLMConfig {
     )]
     pub temperature: Option<f32>,
 
-    /// Explicit output ceiling. Existing YAML transports apply their historical default at construction.
+    /// Optional caller ceiling; providers that require a number validate it at construction.
     #[serde(
         default,
         deserialize_with = "deserialize_explicit",
@@ -153,9 +153,8 @@ fn deserialize_explicit<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
-fn default_max_tokens() -> u32 {
-    2000
-}
+// Only the inactive inline declaration in old named-registry identities used this sentinel.
+const INACTIVE_INLINE_MAX_TOKENS: u32 = 2000;
 
 impl Default for LLMConfig {
     // Keep declaration defaults independent of the model selected by a Rust struct update.
@@ -182,18 +181,9 @@ impl Default for LLMConfig {
 }
 
 impl LLMConfig {
-    /// Resolves the historical output ceiling only on declarations using a legacy or Chat path.
-    /// Native non-Chat presets preserve absence unless the caller declares a ceiling.
+    /// Preserve omission so the selected server can use its own model-specific limit.
     pub fn effective_max_tokens(&self) -> Option<u32> {
-        if self.uses_messages() || self.provider.parse() == Ok(ProviderType::OllamaCloud) {
-            return self.max_tokens;
-        }
         self.max_tokens
-            .or_else(|| match self.extra.get("protocol") {
-                None => Some(default_max_tokens()),
-                Some(protocol) if protocol == "chat-completions" => Some(default_max_tokens()),
-                _ => None,
-            })
     }
 
     // Keep Messages declaration defaults independent of legacy provider defaults.
@@ -224,17 +214,14 @@ impl LLMConfig {
     /// Resolves declaration defaults for runtime and eval while preserving Local Ollama option presence for conflict checks.
     pub fn to_provider_config(&self, provider: ProviderType) -> ai_agents_core::LLMConfig {
         // Legacy Local Ollama omitted these fields on the wire. Native options only conflict with explicitly set values.
-        let (temperature, max_tokens) = if self.uses_local_native_options(provider) {
-            (self.temperature, self.max_tokens)
+        let temperature = if self.uses_local_native_options(provider) {
+            self.temperature
         } else {
-            (
-                self.effective_temperature(provider),
-                self.effective_max_tokens(),
-            )
+            self.effective_temperature(provider)
         };
         ai_agents_core::LLMConfig {
             temperature,
-            max_tokens,
+            max_tokens: self.max_tokens,
             top_p: self.top_p,
             top_k: None,
             frequency_penalty: None,
@@ -262,9 +249,6 @@ impl super::AgentSpec {
             {
                 return;
             }
-            if let Some(limit) = config.effective_max_tokens() {
-                target["max_tokens"] = serde_json::json!(limit);
-            }
             if config.temperature.is_none()
                 && let Ok(provider) = config.provider.parse()
                 && let Some(temperature) = config.effective_temperature(provider)
@@ -281,7 +265,7 @@ impl super::AgentSpec {
                 inline["temperature"] =
                     serde_json::json!(config.temperature.unwrap_or_else(default_temperature));
                 inline["max_tokens"] =
-                    serde_json::json!(config.max_tokens.unwrap_or_else(default_max_tokens));
+                    serde_json::json!(config.max_tokens.unwrap_or(INACTIVE_INLINE_MAX_TOKENS));
             }
         }
         for (alias, config) in &self.llms {
@@ -367,7 +351,7 @@ mod tests {
             legacy.to_provider_config(ProviderType::Ollama).temperature,
             Some(0.7)
         );
-        assert_eq!(legacy.effective_max_tokens(), Some(2000));
+        assert_eq!(legacy.effective_max_tokens(), None);
     }
 
     #[test]
@@ -379,7 +363,7 @@ mod tests {
             .unwrap()
         };
         let legacy_identity = parse("").identity_value().unwrap();
-        assert_eq!(
+        assert_ne!(
             legacy_identity,
             parse(", temperature: 0.7, max_tokens: 2000")
                 .identity_value()
@@ -439,7 +423,7 @@ disable_builtin_commands: false
         assert_eq!(config.provider, "openai");
         assert_eq!(config.model, "gpt-4");
         assert_eq!(config.temperature, None);
-        assert_eq!(config.effective_max_tokens(), Some(2000));
+        assert_eq!(config.effective_max_tokens(), None);
         assert_eq!(config.base_url, None);
         assert_eq!(config.api_key_env, None);
     }
@@ -526,7 +510,7 @@ model: gpt-4
             config.to_provider_config(ProviderType::OpenAI).temperature,
             None
         );
-        assert_eq!(config.effective_max_tokens(), Some(2000)); // default
+        assert_eq!(config.effective_max_tokens(), None); // default
     }
 
     #[test]
@@ -597,22 +581,21 @@ model: gpt-4
                     serde_json::to_value(&spec).unwrap(),
                     serde_json::to_value(&loaded).unwrap()
                 );
-                let explicit = declaration(LLMConfig {
-                    max_tokens: Some(default_max_tokens()),
-                    temperature: Some(0.7),
+                let capped = declaration(LLMConfig {
+                    max_tokens: Some(2000),
                     ..config.clone()
                 });
-                if provider == ProviderType::OpenAICompatible {
-                    // Legacy declarations serialized the numeric default directly into the namespace hash.
-                    assert_eq!(
-                        loaded.identity_value().unwrap(),
-                        serde_json::to_value(&explicit).unwrap()
-                    );
-                }
-                assert_eq!(
-                    scope(&explicit) == scope(&loaded),
-                    provider == ProviderType::OpenAICompatible
-                );
+                // An old terminal snapshot normalized this active declaration to its numeric cap.
+                // Pinning that cap preserves the old projection; an uncapped run starts in another scope.
+                let mut historical = loaded.identity_value().unwrap();
+                let active = if named {
+                    &mut historical["llms"]["default"]
+                } else {
+                    &mut historical["llm"]
+                };
+                active["max_tokens"] = serde_json::json!(2000);
+                assert_eq!(historical, capped.identity_value().unwrap());
+                assert_ne!(scope(&capped), scope(&loaded));
             }
         }
     }
@@ -663,7 +646,7 @@ model: gpt-4
             "model: active, protocol: responses",
             "model: active, max_tokens: 2000",
         );
-        assert_eq!(scope(&chat), scope(&saved_chat));
+        assert_ne!(scope(&chat), scope(&saved_chat));
         assert_ne!(original, scope(&legacy_inline.replace("2000", "1000")));
         assert_ne!(
             original,
@@ -672,12 +655,12 @@ model: gpt-4
     }
 
     #[test]
-    fn messages_omits_sampling_and_requires_a_limit_without_changing_legacy_identity() {
+    fn messages_preserves_explicit_limits_and_native_sampling_presence() {
         let source = "name: Test\nsystem_prompt: hello\nllm: {provider: anthropic, model: claude-sonnet-4-6}";
         let parse = |yaml: &str| crate::spec::AgentSpec::from_yaml_strict(yaml).unwrap();
         let legacy = parse(source);
         let saved = parse(&source.replace('}', ", temperature: 0.7, max_tokens: 2000}"));
-        assert_eq!(
+        assert_ne!(
             legacy.identity_value().unwrap(),
             saved.identity_value().unwrap()
         );

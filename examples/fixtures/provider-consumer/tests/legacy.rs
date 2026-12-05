@@ -28,9 +28,10 @@ fn existing_presets_expose_their_documented_low_level_builder() {
             id.parse().unwrap(),
             "fixture",
             Some("fixture-key".into()),
-            (id != "anthropic").then(|| base.clone()),
+            (!matches!(id, "anthropic" | "google")).then(|| base.clone()),
             LLMConfig {
                 temperature: None,
+                max_tokens: Some(64),
                 top_p: None,
                 ..Default::default()
             },
@@ -46,11 +47,24 @@ fn existing_presets_expose_their_documented_low_level_builder() {
             );
         }
     }
-    let anthropic = UnifiedLLMProvider::new(
-        ProviderType::Anthropic,
+    // The upstream Google client cannot honor a custom endpoint.
+    let custom_google = UnifiedLLMProvider::new(
+        ProviderType::Google,
         "fixture".into(),
+        Some("dedicated".into()),
+        Some(base.clone()),
+    )
+    .unwrap();
+    assert!(matches!(
+        custom_google.build_llm(None),
+        Err(ai_agents_llm::LLMError::Config(_))
+    ));
+    let anthropic = UnifiedLLMProvider::from_spec_config(
+        ProviderType::Anthropic,
+        "fixture",
         Some("fixture-key".into()),
         None,
+        LLMConfig::default().with_max_tokens(64),
     )
     .unwrap();
     let default: Box<dyn llm::LLMProvider> = anthropic.build_llm(None).unwrap();

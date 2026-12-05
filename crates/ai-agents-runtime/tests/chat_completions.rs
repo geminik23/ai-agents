@@ -181,7 +181,7 @@ async fn yaml_framework_emits_first_delta_before_eof_and_never_finalizes_truncat
             let (mut s, body, _) = receive(&listener).await;
             assert_eq!(body["reasoning_effort"], "NewValue");
             assert_eq!(body["logprobs"], true);
-            assert_eq!(body["max_completion_tokens"], 2000);
+            assert!(body.get("max_completion_tokens").is_none());
             assert_eq!(body["temperature"], 0.7);
             open_stream(&mut s).await;
             frame(&mut s, json!({"content":"안녕"}), None).await;
@@ -1044,7 +1044,7 @@ async fn legacy_deployment_and_search_settings_keep_the_ordinary_chat_request() 
         let server = tokio::spawn(async move {
             let (mut socket, body, headers) = receive(&listener).await;
             assert!(!headers.contains("authorization:"));
-            assert_eq!(body["max_completion_tokens"], 2000);
+            assert!(body.get("max_completion_tokens").is_none());
             assert_eq!(body["temperature"], 0.7);
             if option.contains("reasoning_effort") {
                 assert_eq!(body["reasoning_effort"], "high");

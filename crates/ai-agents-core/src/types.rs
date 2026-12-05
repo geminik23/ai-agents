@@ -1122,6 +1122,7 @@ impl LLMChunk {
 pub struct LLMConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// A per-request ceiling. Absence delegates output capacity to the provider where supported.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1150,7 +1151,7 @@ impl Default for LLMConfig {
     fn default() -> Self {
         Self {
             temperature: Some(0.7),
-            max_tokens: Some(2048),
+            max_tokens: None,
             top_p: Some(0.9),
             top_k: None,
             frequency_penalty: None,

@@ -1028,6 +1028,88 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(events[-1]["task"]["objective"], "Explain instead.")
         self.assertFalse(any(e["event"] in ("test", "mutation") for e in events))
 
+    def test_google_origin_and_output_limit_through_repository_cli(self):
+        cli = os.environ.get("AI_AGENTS_CLI_BIN")
+        if not cli:
+            self.skipTest("requires the standard CLI")
+        requests = []
+        dedicated = "synthetic-proxy-key"
+
+        class Google(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                # Record provenance, never record the credential itself.
+                requests.append((self.path, self.headers.get("x-goog-api-key") == dedicated, body))
+                content = "A local answer."
+                if "Evaluate the supplied data" in json.dumps(body.get("systemInstruction", {})):
+                    subject = json.loads(body["contents"][-1]["parts"][0]["text"])
+                    content = json.dumps({"overall_score": int(json.loads(subject["response"])["observation"] == "relevance")})
+                data = json.dumps({"candidates": [{"content": {"role": "model", "parts": [{"text": content}]},
+                                                   "finishReason": "STOP"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(data)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Google) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                endpoint = f"http://127.0.0.1:{server.server_port}/v1beta"
+                yaml = self.work / "google.yaml"
+                def configure(options=""):
+                    wire = f"llm: {{provider: google, model: fixture, base_url: {endpoint}{options}}}"
+                    yaml.write_text(re.sub(r"^llm: .*", wire, YAML.read_text(), flags=re.MULTILINE))
+                from unittest.mock import patch
+                env = {k: v for k, v in os.environ.items() if not k.endswith("API_KEY")}
+                env.pop("MISSING_REPO_TEST_KEY", None)
+                env.update(GOOGLE_API_KEY="synthetic-official", GEMINI_API_KEY="synthetic-official-alternate",
+                           REPO_TEST_PROXY_KEY=dedicated)
+                with patch.dict(os.environ, env, clear=True):
+                    cmd = [cli, "run", str(yaml), "--plain", "--share-workspace"]
+                    refusals = {}
+                    for case, options in [
+                        ("implicit_default", ""),
+                        ("official_source", ", api_key_env: GOOGLE_API_KEY"),
+                        ("alternate_official_source", ", api_key_env: GEMINI_API_KEY"),
+                        ("missing_dedicated_source", ", api_key_env: MISSING_REPO_TEST_KEY"),
+                    ]:
+                        configure(options)
+                        refused = subprocess.run(cmd, input="Discuss.\n/quit\n", cwd=self.root,
+                                                 capture_output=True, text=True, timeout=30)
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertNotIn("synthetic-official", refused.stderr)
+                        refusals[case] = len(requests)
+                        self.assertEqual(requests, [])
+                    for limit in (None, 65536):
+                        configure(", api_key_env: REPO_TEST_PROXY_KEY" +
+                                  (f", max_tokens: {limit}" if limit else ""))
+                        start = len(requests)
+                        drive(cmd, self.work, [("You > ", "Discuss."), ("You > ", "/quit")], cwd=self.root)
+                        self.assertGreater(len(requests), start)
+                        for path, dedicated_used, body in requests[start:]:
+                            self.assertEqual(path, "/v1beta/models/fixture:generateContent")
+                            self.assertTrue(dedicated_used)
+                            generation = body.get("generationConfig", {})
+                            if limit is None:
+                                self.assertNotIn("maxOutputTokens", generation)
+                            else:
+                                self.assertEqual(generation["maxOutputTokens"], limit)
+                    if os.environ.get("REPOSITORY_TEST_RESULTS"):
+                        (self.work / "google-requests.json").write_text(json.dumps({
+                            "posts_after_each_refusal": refusals,
+                            "allowed": [{"path": path, "dedicated_key_matched": matched,
+                                         "generation": body.get("generationConfig", {})}
+                                        for path, matched, body in requests],
+                        }, indent=2))
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_native_ollama_endpoint_through_repository_cli(self):
         cli = os.environ.get("AI_AGENTS_CLI_BIN")
         if not cli:

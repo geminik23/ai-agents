@@ -22,6 +22,7 @@ async fn rs_paid_settlement_receipt_failure_retains_exact_bound_and_owner() {
                 complete_usage: true,
             };
             let provider = ProviderBuilder::new()
+                .max_tokens(2048)
                 .provider(ProviderType::OpenAI)
                 .model(PAID_FIXTURE_MODEL)
                 .api_key("isolated-receipt-fixture")

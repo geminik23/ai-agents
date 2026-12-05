@@ -643,6 +643,7 @@ fn chat_sampling_respects_the_yaml_provider_model_and_option_presence() {
     for (model, streaming) in [
         ("gpt-6-astra", false),
         ("gpt-6.1-sol", true),
+        ("gpt-6.1-terra", false),
         ("gpt-6.2-astra", false),
         ("gpt-6.2-sol", true),
         ("unregistered-model", false),
@@ -653,11 +654,23 @@ fn chat_sampling_respects_the_yaml_provider_model_and_option_presence() {
         assert_eq!(body["model"], model);
         assert_eq!(body["stream"], streaming);
         assert_eq!(body["reasoning_effort"], "high");
-        assert_eq!(body["max_completion_tokens"], 2000);
+        assert!(body.get("max_completion_tokens").is_none());
         for field in ["temperature", "top_p", "logprobs", "top_logprobs"] {
             assert!(body.get(field).is_none(), "unexpected {field} in {body}");
         }
     }
+
+    let output = run(
+        "openai",
+        "gpt-6.1-terra",
+        "  reasoning_effort: high\n  max_tokens: 65536\n",
+        false,
+    );
+    assert_exit(&output, 0);
+    assert_eq!(
+        requests.lock().unwrap().pop().unwrap()["max_completion_tokens"],
+        65536
+    );
 
     for (options, field) in [
         ("  temperature: 0.7\n", "temperature"),
@@ -1891,7 +1904,7 @@ fn signed_tool_task_survives_restarts(protocol: ReplayProtocol) {
                 assert_eq!(body["provider"]["only"], json!(["fixture-provider"]));
                 assert_eq!(body["provider"]["allow_fallbacks"], false);
                 assert_eq!(body["reasoning"], json!({"effort":"fixture-effort"}));
-                assert_eq!(body["max_tokens"], 2000);
+                assert!(body.get("max_tokens").is_none());
                 let first = json!({
                     "role":"assistant","content":null,
                     "reasoning_details":[
@@ -3499,10 +3512,10 @@ llms:
         assert_eq!(body["temperature"], 0.7);
         if provider == "openai_compatible" {
             assert_eq!(body["reasoning_effort"], "high");
-            assert_eq!(body["max_completion_tokens"], 2000);
+            assert!(body.get("max_completion_tokens").is_none());
         } else {
             assert!(body.get("reasoning_effort").is_none(), "{provider}: {body}");
-            assert_eq!(body["max_tokens"], 2000, "{provider}");
+            assert!(body.get("max_tokens").is_none());
         }
     }
     assert_eq!(fixture.get_calls.load(Ordering::SeqCst), 0);

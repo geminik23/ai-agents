@@ -164,6 +164,31 @@ async fn fixture_http(
 }
 
 #[tokio::test]
+async fn omitted_output_budget_never_admits_a_hard_priced_request() {
+    let (endpoint, mut received) = fixture(false, 1, false).await;
+    let provider = ProviderBuilder::new()
+        .provider(ProviderType::OpenAICompatible)
+        .model("fixture-model")
+        .base_url(&endpoint)
+        .build()
+        .unwrap()
+        .with_declared_pricing(schedule(&endpoint))
+        .unwrap();
+    let ledger = Arc::new(Ledger::default());
+    let provider = crate::managed_provider(Arc::new(provider));
+    let error = crate::scope_invocation_admission(ledger.clone(), async {
+        provider
+            .complete(&[ChatMessage::user("hi")], None)
+            .await
+            .unwrap_err()
+    })
+    .await;
+    assert!(matches!(error, LLMError::Config(_)));
+    assert!(ledger.bounds.lock().is_empty());
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn rs_paid_actual_dispatch_matrix_keeps_completion_native_and_stream_accounting() {
     for kind in [
         ProviderType::OpenAI,
@@ -184,6 +209,7 @@ async fn rs_paid_actual_dispatch_matrix_keeps_completion_native_and_stream_accou
         let count = if native { 3 } else { 2 };
         let (endpoint, mut received) = fixture(kind == ProviderType::Google, count, false).await;
         let provider = ProviderBuilder::new()
+            .max_tokens(2048)
             .provider(kind)
             .model("fixture-model")
             .api_key("isolated-fixture-key")
@@ -275,7 +301,7 @@ async fn rs_paid_internal_retry_retains_every_attempts_bound() {
         let (endpoint, mut received) = fixture_stream(false, 2, true, Some(payload.into())).await;
         let mut pricing = schedule(&endpoint);
         pricing.max_internal_attempts = 2;
-        let mut config = LLMConfig::default();
+        let mut config = LLMConfig::default().with_max_tokens(2048);
         config
             .extra
             .insert("resilient".into(), serde_json::json!(true));
@@ -336,6 +362,7 @@ fn rs_paid_inventory_rejects_unaudited_upstream_and_unknown_request_options() {
             _ => "http://127.0.0.1:9/",
         };
         let provider = ProviderBuilder::new()
+            .max_tokens(2048)
             .provider(kind)
             .model("fixture-model")
             .api_key("fixture")
@@ -348,6 +375,7 @@ fn rs_paid_inventory_rejects_unaudited_upstream_and_unknown_request_options() {
         );
     }
     let provider = ProviderBuilder::new()
+        .max_tokens(2048)
         .provider(ProviderType::OpenAI)
         .model("fixture-model")
         .api_key("fixture")
@@ -369,7 +397,7 @@ fn rs_paid_inventory_rejects_unaudited_upstream_and_unknown_request_options() {
         ("resilient", serde_json::json!(true)),
         ("reasoning_budget_tokens", serde_json::json!(u64::MAX)),
     ] {
-        let mut config = LLMConfig::default();
+        let mut config = LLMConfig::default().with_max_tokens(2048);
         config.extra.insert(key.into(), value);
         let messages = [ChatMessage::user("deny")];
         assert!(
@@ -426,6 +454,7 @@ async fn rs_paid_google_final_stream_receipts_reject_early_partial_mismatched_an
         let (endpoint, _received) = fixture_stream(true, 1, false, Some(payload)).await;
         let provider = crate::managed_provider(Arc::new(
             ProviderBuilder::new()
+                .max_tokens(2048)
                 .provider(ProviderType::Google)
                 .model("fixture-model")
                 .api_key("isolated-fixture")
@@ -481,6 +510,7 @@ fn rs_paid_endpoint_binding_matches_actual_routes_and_canonical_accounting_alias
     let double = "https://example.test/v1//";
     let make = |kind, endpoint: &str| {
         ProviderBuilder::new()
+            .max_tokens(2048)
             .provider(kind)
             .model("fixture-model")
             .api_key("isolated-fixture")
@@ -541,7 +571,7 @@ fn rs_paid_checked_rounding_identity_and_partial_usage() {
     pricing.input_micro_usd_per_million = 1;
     pricing.output_micro_usd_per_million = 1;
     pricing.request_fee_micro_usd = 0;
-    let config = LLMConfig::default();
+    let config = LLMConfig::default().with_max_tokens(2048);
     let messages = [ChatMessage::user("cost")];
     let bound = pricing
         .quote(
@@ -632,6 +662,7 @@ async fn chat_sdk_stream_billing_uses_only_a_complete_final_receipt() {
         let (endpoint, _requests) = fixture_stream(false, 1, false, Some(payload)).await;
         let provider = crate::managed_provider(Arc::new(
             ProviderBuilder::new()
+                .max_tokens(2048)
                 .provider(ProviderType::OpenAICompatible)
                 .model("fixture-model")
                 .base_url(&endpoint)
@@ -680,6 +711,7 @@ async fn responses_pricing_requires_its_own_endpoint_and_final_matching_usage() 
         }
         let (base, _received) = fixture_stream(false, 1, false, Some(payload)).await;
         let config = LLMConfig {
+            max_tokens: Some(2048),
             temperature: None,
             top_p: None,
             ..Default::default()
@@ -762,6 +794,7 @@ async fn openrouter_priced_stream_settles_only_complete_single_attempt_receipts(
         let mut declared = schedule(&endpoint);
         declared.max_internal_attempts = attempts;
         let provider = ProviderBuilder::new()
+            .max_tokens(2048)
             .provider(ProviderType::OpenRouter)
             .model("fixture-model")
             .api_key("fixture-key")
@@ -780,7 +813,9 @@ async fn openrouter_priced_stream_settles_only_complete_single_attempt_receipts(
                 serde_json::json!({"plugins":[{"id":"web"}]}),
                 serde_json::json!({"parallel_tool_calls":false}),
             ] {
-                let config = LLMConfig::default().with_extra("provider_options", options);
+                let config = LLMConfig::default()
+                    .with_max_tokens(2048)
+                    .with_extra("provider_options", options);
                 assert!(provider.complete(&messages, Some(&config)).await.is_err());
             }
             assert!(ledger.bounds.lock().is_empty());
@@ -839,6 +874,7 @@ async fn chat_providers_settle_only_receipts_for_the_declared_model() {
             )
             .await;
             let provider = ProviderBuilder::new()
+                .max_tokens(2048)
                 .provider(kind)
                 .model("fixture-model")
                 .api_key("fixture")
@@ -852,9 +888,11 @@ async fn chat_providers_settle_only_receipts_for_the_declared_model() {
             crate::scope_invocation_admission(ledger.clone(), async {
                 let messages = [ChatMessage::user("hello")];
                 let cfg = if kind == ProviderType::OpenRouter {
-                    LLMConfig::default()
+                    LLMConfig::default().with_max_tokens(2048)
                 } else {
-                    LLMConfig::default().with_reasoning(true)
+                    LLMConfig::default()
+                        .with_max_tokens(2048)
+                        .with_reasoning(true)
                 };
                 let response = provider.complete(&messages, Some(&cfg)).await.unwrap();
                 assert_eq!(response.content, "done");

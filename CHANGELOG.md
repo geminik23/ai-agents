@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+- Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
+- Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
+
 ### Added
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
 - Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests

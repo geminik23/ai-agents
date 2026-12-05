@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::chat_adapter;
-use super::google::GoogleProvider;
+use super::google::{self, GoogleProvider};
 use super::pricing::DeclaredPricing;
 use super::{messages_adapter, ollama_adapter, ollama_local, openrouter, responses_adapter};
 use crate::sdk::{
@@ -246,8 +246,10 @@ impl ProviderType {
         match std::env::var(name) {
             Ok(key) => Ok(Some(key)),
             Err(_)
-                if matches!(*self, Self::OpenAI | Self::OllamaCloud | Self::OpenRouter)
-                    || self.uses_messages(protocol) =>
+                if matches!(
+                    *self,
+                    Self::Google | Self::OpenAI | Self::OllamaCloud | Self::OpenRouter
+                ) || self.uses_messages(protocol) =>
             {
                 Err(LLMError::Config(format!(
                     "API key not found in configured environment variable {name}"
@@ -262,6 +264,22 @@ impl ProviderType {
         variable: Option<&str>,
         base_url: Option<&str>,
     ) -> Result<(), LLMError> {
+        // Check the source before reading a secret, even when a compatible preset selects it.
+        if variable.is_some_and(|name| {
+            ["GOOGLE_API_KEY", "GEMINI_API_KEY"].iter().any(|official| {
+                if cfg!(windows) {
+                    name.eq_ignore_ascii_case(official)
+                } else {
+                    name == *official
+                }
+            })
+        }) && (*self != Self::Google
+            || base_url.is_some_and(|base| !google::official_origin(base)))
+        {
+            return Err(LLMError::Config(
+                "Google API credentials are bound to the official Google origin".into(),
+            ));
+        }
         if matches!(self, Self::OpenAI | Self::OpenAICompatible)
             && variable == Self::OpenAI.api_key_env_var()
             && base_url.is_some_and(|base| {
@@ -824,12 +842,16 @@ impl UnifiedLLMProvider {
         api_key: Option<String>,
         base_url: Option<String>,
     ) -> Result<Self, LLMError> {
-        // This convenience constructor has no caller-supplied output limit.
-        if provider_type.uses_messages(None) {
-            return Err(LLMError::Config(
-                "Messages requires explicit max_tokens in from_spec_config".into(),
-            ));
-        }
+        Self::from_spec_config(
+            provider_type,
+            &model,
+            api_key,
+            base_url,
+            Self::preset_defaults(provider_type),
+        )
+    }
+
+    fn preset_defaults(provider_type: ProviderType) -> LLMConfig {
         let mut config = LLMConfig::default();
         if matches!(
             provider_type,
@@ -838,10 +860,7 @@ impl UnifiedLLMProvider {
             config.temperature = None;
             config.top_p = None;
         }
-        if provider_type == ProviderType::OllamaCloud {
-            config.max_tokens = None;
-        }
-        Self::from_spec_config(provider_type, &model, api_key, base_url, config)
+        config
     }
 
     /// Create a new UnifiedLLMProvider with explicit config defaults.
@@ -960,10 +979,18 @@ impl UnifiedLLMProvider {
                 "custom Anthropic origin requires explicitly selected credentials".into(),
             ));
         }
-        if is_messages && !default_config.max_tokens.is_some_and(|limit| limit > 0) {
+        if (is_messages || is_default_anthropic)
+            && !default_config.max_tokens.is_some_and(|limit| limit > 0)
+        {
             return Err(LLMError::Config(
                 "Messages requires explicit positive max_tokens".into(),
             ));
+        }
+        if provider_type == ProviderType::Google && api_key.is_none() {
+            provider_type.check_credential_destination(
+                provider_type.api_key_env_var(),
+                base_url.as_deref(),
+            )?;
         }
         let actual_api_key = if is_ollama_local {
             String::new()
@@ -1445,6 +1472,15 @@ impl UnifiedLLMProvider {
                     .filter(|items| !items.is_empty())
                     .map(|items| items.iter().map(map_tool_definition).collect()),
                 tool_choice.map(map_tool_choice).transpose()?,
+            );
+        }
+        if let Some(google) = &self.google {
+            return google.raw_client(
+                config,
+                system_prompt,
+                tools
+                    .filter(|items| !items.is_empty())
+                    .map(|items| items.iter().map(map_tool_definition).collect()),
             );
         }
         let mut builder =
@@ -2477,6 +2513,7 @@ impl LLMProvider for UnifiedLLMProvider {
 }
 
 pub struct ProviderBuilder {
+    max_tokens: Option<u32>,
     provider_type: Option<ProviderType>,
     model: Option<String>,
     api_key: Option<String>,
@@ -2487,6 +2524,7 @@ pub struct ProviderBuilder {
 impl ProviderBuilder {
     pub fn new() -> Self {
         Self {
+            max_tokens: None,
             provider_type: None,
             model: None,
             api_key: None,
@@ -2502,6 +2540,12 @@ impl ProviderBuilder {
 
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
+        self
+    }
+
+    /// Set a model-supported ceiling, required for Messages and optional for Chat.
+    pub fn max_tokens(mut self, limit: u32) -> Self {
+        self.max_tokens = Some(limit);
         self
     }
 
@@ -2529,7 +2573,9 @@ impl ProviderBuilder {
             .model
             .ok_or_else(|| LLMError::Config("Model not set".to_string()))?;
 
-        let api_key = if let Some(key) = self.api_key {
+        let api_key = if provider_type == ProviderType::Ollama {
+            None
+        } else if let Some(key) = self.api_key {
             Some(key)
         } else if let Some(env_var) = self.api_key_env {
             provider_type.check_credential_destination(Some(&env_var), self.base_url.as_deref())?;
@@ -2540,7 +2586,9 @@ impl ProviderBuilder {
             None
         };
 
-        UnifiedLLMProvider::new(provider_type, model, api_key, self.base_url)
+        let mut config = UnifiedLLMProvider::preset_defaults(provider_type);
+        config.max_tokens = self.max_tokens;
+        UnifiedLLMProvider::from_spec_config(provider_type, &model, api_key, self.base_url, config)
     }
 }
 
@@ -2555,6 +2603,51 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn google_key_source_and_destination_are_bound_before_loading_credentials() {
+        for base in [
+            "http://generativelanguage.googleapis.com/v1beta",
+            "https://generativelanguage.googleapis.com:444/v1beta",
+            "https://generativelanguage.googleapis.com.example.invalid/",
+        ] {
+            assert!(!google::official_origin(base));
+            for name in ["GOOGLE_API_KEY", "GEMINI_API_KEY"] {
+                assert!(
+                    ProviderType::Google
+                        .check_credential_destination(Some(name), Some(base))
+                        .is_err()
+                );
+                assert!(
+                    ProviderType::OpenAICompatible
+                        .check_credential_destination(Some(name), Some(base))
+                        .is_err()
+                );
+            }
+            assert!(
+                UnifiedLLMProvider::new(
+                    ProviderType::Google,
+                    "model".into(),
+                    None,
+                    Some(base.into())
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("official Google origin")
+            );
+        }
+        for base in [
+            "https://generativelanguage.googleapis.com/v1beta",
+            "https://GENERATIVELANGUAGE.googleapis.com:443/v1",
+        ] {
+            assert!(google::official_origin(base));
+            assert!(
+                ProviderType::Google
+                    .check_credential_destination(Some("GOOGLE_API_KEY"), Some(base))
+                    .is_ok()
+            );
+        }
+    }
 
     #[test]
     fn ollama_cloud_default_credential_never_resolves_at_a_custom_origin() {
@@ -2620,14 +2713,16 @@ mod tests {
 
     #[test]
     fn anthropic_resilience_checks_the_effective_tool_and_thinking_request_before_fallback() {
-        let provider = UnifiedLLMProvider::new(
+        let provider = UnifiedLLMProvider::from_spec_config(
             ProviderType::Anthropic,
-            "fixture".into(),
+            "fixture",
             Some("fixture-key".into()),
             None,
+            LLMConfig::default().with_max_tokens(2048),
         )
         .unwrap();
         let cfg = LLMConfig::default()
+            .with_max_tokens(2048)
             .with_extra("resilient", true.into())
             .with_reasoning(true);
         assert!(
@@ -3409,7 +3504,7 @@ mod tests {
             "test-model",
             Some("test-key".to_string()),
             base_url,
-            LLMConfig::default(),
+            LLMConfig::default().with_max_tokens(2048),
         )
         .unwrap()
     }

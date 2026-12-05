@@ -15,7 +15,7 @@
 // Optionally repeat --file RELATIVE_PATH or --new-file RELATIVE_PATH and configure discovery or limits.
 // --auto-instructions separately authorizes sharing root and selected-path ancestor AGENTS.md contents with the model.
 // --assume-exclusive-workspace is valid only when the caller controls all relevant writers and immutable checker inputs.
-// Output tokens default to 2000 and checker timeout to 30000 ms; other applicable limits still apply.
+// Output capacity defaults to the provider limit and checker timeout to 30000 ms; other applicable limits still apply.
 // Use /task run in the interactive session.
 // check-workspace does not contact a provider; run-workspace requires explicit trust and code-sharing consent.
 // The supplied checker runs with host permissions and must provide its own independent tests and isolation.
@@ -299,7 +299,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Cooperative revision assumed: {}",
                 setup.cooperative_revision_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            setup.print_output_limit();
             if let Some(timeout) = setup.checker_timeout_ms() {
                 println!("Checker timeout: {timeout} ms");
             }
@@ -335,7 +335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Cooperative revision assumed: {}",
                 setup.cooperative_revision_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            setup.print_output_limit();
             if let Some(timeout) = setup.checker_timeout_ms() {
                 println!("Checker timeout: {timeout} ms");
             }
@@ -369,7 +369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Automatic scoped instructions enabled: {}",
                 setup.automatic_instructions_enabled()
             );
-            println!("Maximum model output tokens: {}", setup.max_output_tokens());
+            setup.print_output_limit();
         }
         [action, share, rest @ ..] if action == "run-read-only" && share == "--share-source" => {
             let setup = workspace_setup(rest, true)?;
