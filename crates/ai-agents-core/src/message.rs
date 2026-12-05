@@ -13,11 +13,14 @@ pub enum Role {
     Function,
 }
 
-/// Controller-derived history remains available for provider replay, but is not actor-memory evidence.
+/// Task membership and the provenance of an operator input survive storage independently.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageProvenance {
     pub run_id: String,
+    /// True only for the root operator input; old run-tagged history is conservatively task-derived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub operator_input: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

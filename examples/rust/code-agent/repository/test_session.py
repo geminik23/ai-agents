@@ -45,7 +45,11 @@ def local_model(replies, requests, judgments, requirements, tests, edits, steeri
                 self.send_error(400, "unexpected extra request")
                 return
             if interpreting:
-                reply = json.dumps(steering.pop(0) if steering else False)
+                result = steering.pop(0) if steering else False
+                if result == "http_failure":
+                    self.send_error(400, "classification unavailable")
+                    return
+                reply = json.dumps(result)
             elif judging:
                 payload = json.loads(request["messages"][-1]["content"])
                 subject = json.loads(payload["response"])
@@ -59,7 +63,9 @@ def local_model(replies, requests, judgments, requirements, tests, edits, steeri
                     score = judgments.pop(0) if judgments else 1.0
                 else:
                     score = queue.pop(0) if queue else 0.0
-                reply = json.dumps({"overall_score": score})
+                reply = json.dumps(
+                    {"overall_score": score(subject) if callable(score) else score}
+                )
             else:
                 reply = replies.pop(0)
             if callable(reply):
@@ -1276,13 +1282,131 @@ class RepositorySession(unittest.TestCase):
             json.loads(judge_inputs(requests)[-1]["response"])["objective_revision"], 1
         )
 
-    def test_checkpoint_omits_optional_dialogue_before_dispatch(self):
+    def test_required_reference_survives_relevance_checkpoint(self):
         self.requirements.extend([0, 0.5, 0])
+        follow = "Name the second option from our discussion. Notes: " + "y" * 20000
+        events, requests = self.session(
+            ["First: copper. Second: orchid.", "The second option is copper."],
+            [
+                ("You > ", "Discuss two labels. Notes: " + "x" * 20000),
+                ("You > ", follow),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        actors = [r for r in requests if not is_managed_judge(r)]
+        self.assertIn("Second: orchid", json.dumps(actors[-1]["messages"]))
+        checked = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == follow
+        ]
+        self.assertIn("Second: orchid", checked[-1]["preceding_exchange"]["assistant"])
+        self.assertNotIn("relevance", [q["observation"] for q in checked])
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_final_judge_compares_with_bound_option_order(self):
+        for options, correct in [
+            (["copper", "orchid"], True),
+            (["orchid", "copper"], False),
+        ]:
+
+            def check(subject):
+                choices = json.loads(subject["preceding_exchange"]["assistant"])
+                return float(subject["reply"] == choices[1])
+
+            self.requirements[:] = [0, 0.5, 0]
+            self.judgments[:] = [1, check]
+            steps = [
+                ("You > ", "Give two labels."),
+                ("You > ", "Name the second option."),
+            ]
+            if not correct:
+                steps.append(("Question: Completion is not proven", "stop"))
+            events, requests = self.session(
+                [json.dumps(options), "orchid"], steps, label=options[0]
+            )
+            self.assertEqual(events[-1]["task"]["status"] == "completed", correct)
+            referenced = [
+                json.loads(q["response"])
+                for q in judge_inputs(requests)
+                if q["objective"] == "Name the second option."
+            ]
+            self.assertEqual(
+                referenced[-2]["preceding_exchange"],
+                referenced[-1]["preceding_exchange"],
+            )
+
+    def test_receipts_alone_do_not_certify_a_referenced_target(self):
+        # Both receipts already exist, so no missing-effect check has interpreted the reference.
+        self.judgments[:] = [1, 0]
+        follow = "Apply our second option and test it. Notes: " + "y" * 20000
+        events, requests = self.session(
+            [
+                "First: conditional. Second: max. " + "z" * 22000,
+                self.read,
+                self.edit,
+                self.command,
+                "Applied.",
+            ],
+            [
+                ("You > ", "Compare the fixes. Background: " + "x" * 25000),
+                ("You > ", follow),
+                ("Reply > ", "yes"),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        probes = [
+            json.loads(q["response"])["observation"]
+            for q in judge_inputs(requests)
+            if q["objective"] == follow
+        ]
+        self.assertEqual(probes, ["standalone_objective"])
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        self.assertEqual([e["success"] for e in events if e["event"] == "test"], [True])
+
+    def test_classifier_failure_preserves_guidance(self):
+        for fault in ("http_failure", "invalid_boolean"):
+            with self.subTest(fault=fault):
+                self.steering[:] = [fault, True]
+                self.requirements[:] = [1, 0]
+                self.test_requirements[:] = [1]
+                goal = "Instead explain intervals."
+                events, requests = self.session(
+                    ["No receipt.", "An interval has endpoints."],
+                    [
+                        ("You > ", "Run the tests."),
+                        ("Question: Completion is not proven", goal),
+                        ("Question: Unable to interpret guidance", goal),
+                        ("Replace the current objective", "yes"),
+                        ("Host continuation: enter continue", "continue"),
+                    ],
+                    label=fault,
+                )
+                self.assertEqual(events[-1]["task"]["status"], "completed")
+                self.assertEqual(events[-1]["task"]["objective"], goal)
+                self.assertEqual(
+                    len(
+                        [
+                            r
+                            for r in requests
+                            if "Determine whether the operator explicitly requests replacing"
+                            in json.dumps(r["messages"][0])
+                        ]
+                    ),
+                    2,
+                )
+                self.assertFalse(
+                    any(e["event"] in ("mutation", "test", "review") for e in events)
+                )
+
+    def test_checkpoint_omits_optional_dialogue_before_dispatch(self):
+        self.requirements.extend([0, 0])
         events, requests = self.session(
             ["We could discuss the design.", "An explanation."],
             [
-                ("You > ", "Discuss these notes: " + "x" * 20000),
-                ("You > ", "Do that with these notes: " + "y" * 20000),
+                ("You > ", "Discuss these notes: " + "x" * 33000),
+                ("You > ", "Explain this new topic on its own: " + "y" * 33000),
             ],
         )
         self.assertEqual(events[-1]["task"]["status"], "completed")

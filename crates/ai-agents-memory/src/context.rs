@@ -446,6 +446,7 @@ mod tests {
         let ctx = ConversationContext::new()
             .with_summary("ordinary summary ".repeat(30), 2)
             .with_incomplete_native_exchanges(vec![IncompleteNativeExchange {
+                run_id: None,
                 exchange_id: Some("exchange".into()),
                 missing_result_ids: vec!["call".into()],
                 unverified_legacy: false,

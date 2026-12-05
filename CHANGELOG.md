@@ -4,6 +4,7 @@
 
 ### Added
 - Repository coding agent: select shared or task-only conversation context in YAML, confirm goal changes, and verify approved edits and Cargo tests
+- Task guidance: preserve required references during completion checks and accept fresh guidance after an inconclusive objective-change decision
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents
 - OpenAI Chat: migrate legacy compatibility settings to the native SDK with bounded same-endpoint retries and preserve raw Rust access
 - Anthropic: use native Messages for the default YAML and Rust paths with existing request defaults and signed tool continuation

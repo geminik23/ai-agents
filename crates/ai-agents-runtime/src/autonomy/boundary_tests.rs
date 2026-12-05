@@ -85,16 +85,58 @@ fn autonomy_history_projection_survives_message_round_trip() {
     let user = ChatMessage::user("actual user objective");
     let mut controller_reply = ChatMessage::assistant("controller-only material");
     controller_reply.provenance = Some(ai_agents_core::MessageProvenance {
+        operator_input: false,
         run_id: "run".into(),
     });
-    let exact = vec![user, controller_reply];
+    let mut controller_input = ChatMessage::user("controller instruction");
+    controller_input.provenance =
+        Some(serde_json::from_value(serde_json::json!({"run_id":"legacy"})).unwrap());
+    let exact = vec![user, controller_reply, controller_input];
     let restored: Vec<ChatMessage> =
         serde_json::from_value(serde_json::to_value(&exact).unwrap()).unwrap();
-    assert_eq!(restored.len(), 2);
+    assert_eq!(restored.len(), 3);
     let projected = RuntimeAgent::actor_memory_messages(restored).unwrap();
     assert_eq!(projected.len(), 1);
     assert_eq!(projected[0].content, "actual user objective");
     assert_eq!(exact[1].content, "controller-only material");
+}
+
+// Scoped task ownership must survive persistence without erasing the actual operator's authorship.
+#[tokio::test]
+async fn context_regression_operator_input_remains_actor_evidence() {
+    use crate::autonomy::{AutonomyRunner, ScopedTaskRunStore};
+    for mode in ["session", "task_only"] {
+        let agent = boundary_agent();
+        let config = serde_yaml::from_str(&format!(
+            "enabled: true\nconversation_context: {mode}\ncompletion: {{response_not_empty: true}}"
+        ))
+        .unwrap();
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "actor-test".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent.clone(),
+            config,
+            Default::default(),
+            store,
+            "actor-test".into(),
+        )
+        .unwrap();
+        runner.run("actual operator objective", None).await.unwrap();
+        let snapshot = agent.save_state_full().await.unwrap();
+        for restored in [false, true] {
+            if restored {
+                agent.restore_state(snapshot.clone()).await.unwrap();
+            }
+            let stored = agent.memory.get_messages(None).await.unwrap();
+            assert!(stored.iter().all(|m| m.provenance.is_some()));
+            let facts = RuntimeAgent::actor_memory_messages(stored).unwrap();
+            assert_eq!(
+                facts.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(),
+                ["actual operator objective"]
+            );
+        }
+    }
 }
 
 // A nested ordinary runtime must not inherit another runtime's controller-message classification.

@@ -191,6 +191,7 @@ mod tests {
         let before = serde_json::to_value(store.snapshot().await.unwrap()).unwrap();
         let structured = MemorySnapshot::new(vec![make_message("replace")])
             .with_incomplete_native_exchanges(vec![ai_agents_core::IncompleteNativeExchange {
+                run_id: None,
                 exchange_id: Some("exchange".into()),
                 missing_result_ids: vec!["call".into()],
                 unverified_legacy: false,

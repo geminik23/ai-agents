@@ -12,6 +12,9 @@ use crate::message::ChatMessage;
 pub struct IncompleteNativeExchange {
     /// The recorded exchange identity, unavailable for pre-structured legacy summaries.
     pub exchange_id: Option<String>,
+    /// Owner of the original signed call when known; absence cannot certify a different owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
     pub missing_result_ids: Vec<String>,
     /// Legacy text may have come from a model or user and cannot prove a native exchange existed.
     #[serde(default)]
@@ -113,11 +116,13 @@ mod tests {
     fn incomplete_observations_survive_snapshot_roundtrip() {
         let snapshot = MemorySnapshot::default().with_incomplete_native_exchanges(vec![
             IncompleteNativeExchange {
+                run_id: None,
                 exchange_id: Some("exchange".into()),
                 missing_result_ids: vec!["call".into()],
                 unverified_legacy: false,
             },
             IncompleteNativeExchange {
+                run_id: None,
                 exchange_id: None,
                 missing_result_ids: vec!["legacy".into()],
                 unverified_legacy: true,

@@ -117,7 +117,20 @@ impl AutonomyValidator for Evidence {
             return Ok(unmet(edit_due, test_due));
         }
         let config: JudgeGate = serde_json::from_value(i.config.clone())?;
-        match missing_obligations(changed, !passed.is_empty(), i, task, &config) {
+        // Preserve the input dependency of every assessment used by this validation attempt.
+        let mut dialogue = match i.observations.get("standalone_objective") {
+            None => PriorDialogue::Unassessed,
+            Some(item) if matches!(item.result, ObservationResult::Judge { score: 1.0 }) => {
+                PriorDialogue::Optional
+            }
+            Some(_) => {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Cannot judge the objective without its reference",
+                ));
+            }
+        };
+        match missing_obligations(changed, !passed.is_empty(), i, task, &config, &mut dialogue) {
             Ok((false, false)) => (),
             Ok((edit, test)) => return Ok(unmet(edit, test)),
             Err(next) => return Ok(next),
@@ -140,7 +153,7 @@ impl AutonomyValidator for Evidence {
             task,
             i.scope.objective_revision,
             json!({"reply":answer.value.response,"current_task_receipts":facts}),
-            PriorDialogue::Optional,
+            dialogue,
         ))
     }
 }
@@ -169,14 +182,15 @@ fn unmet(edit: bool, test: bool) -> ValidationDecision {
 
 // A conversational objective can finish without effects. Only resolve individual obligations
 // when they can change the decision, and pin both if the objective requires both.
-fn missing_obligations(
+fn missing_obligations<'a>(
     changed: bool,
     tested: bool,
-    input: &ValidationInput<'_>,
+    input: &'a ValidationInput<'_>,
     task: &TaskValidationContext<'_>,
     config: &JudgeGate,
+    dialogue: &mut PriorDialogue<'a>,
 ) -> std::result::Result<(bool, bool), ValidationDecision> {
-    let check = |kind: Requirement| kind.assess(input, task, config);
+    let mut check = |kind: Requirement| kind.assess(input, task, config, dialogue);
     if !changed && !tested && !check(Requirement::Either)? {
         return Ok((false, false));
     }
@@ -204,11 +218,12 @@ fn missing_obligations(
 }
 
 impl Requirement {
-    fn assess(
+    fn assess<'a>(
         self,
-        i: &ValidationInput<'_>,
+        i: &'a ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
         config: &JudgeGate,
+        dialogue: &mut PriorDialogue<'a>,
     ) -> std::result::Result<bool, ValidationDecision> {
         let (id, action) = match self {
             Self::Test => ("test_requirement", "running repository tests"),
@@ -224,6 +239,20 @@ impl Requirement {
         let reference = format!("referenced_{id}");
         let first = i.observations.get(id);
         let resolved = i.observations.get(&reference);
+        if let Some(observation) = resolved
+            && let ValidationObservationRequest::Judge { response, .. } = &observation.request
+        {
+            match dialogue {
+                PriorDialogue::Bound(sources) => sources.push(response),
+                _ => *dialogue = PriorDialogue::Bound(vec![response]),
+            }
+        } else if *dialogue == PriorDialogue::Unassessed
+            && first.is_some_and(|item| {
+                matches!(item.result, ObservationResult::Judge { score: 0.0 | 1.0 })
+            })
+        {
+            *dialogue = PriorDialogue::Optional;
+        }
         match resolved.or(first).map(|o| &o.result) {
             Some(ObservationResult::Judge { score: 0.0 }) => Ok(false),
             Some(ObservationResult::Judge { score: 1.0 }) => Ok(true),
@@ -234,7 +263,7 @@ impl Requirement {
             {
                 let mut predicate = config.clone();
                 predicate.criteria = vec![format!(
-                    "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Set overall_score to 0.5 if a reference cannot be understood without context. Use preceding dialogue only to resolve that reference."
+                    "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Use 0.5 whenever a reference needed to evaluate fulfillment cannot be resolved from the supplied data, even if the type of action is obvious. Use preceding dialogue only to resolve that reference."
                 )];
                 let (id, dialogue) = if first.is_some() {
                     (reference.as_str(), PriorDialogue::Required)
@@ -259,10 +288,12 @@ impl Requirement {
 }
 
 #[derive(PartialEq)]
-enum PriorDialogue {
+enum PriorDialogue<'a> {
+    Unassessed,
     Omit,
     Optional,
     Required,
+    Bound(Vec<&'a str>),
 }
 
 // Preserve the current objective, revision and receipts. Prior dialogue is optional and is the first
@@ -273,7 +304,7 @@ fn observe(
     task: &TaskValidationContext<'_>,
     revision: u64,
     mut body: Value,
-    dialogue: PriorDialogue,
+    dialogue: PriorDialogue<'_>,
 ) -> ValidationDecision {
     body["observation"] = json!(id);
     body["objective_revision"] = json!(revision);
@@ -297,6 +328,27 @@ fn observe(
     {
         body["current_operator_guidance"] = json!(guidance);
     }
+    // Reentry after a pause may see a different memory projection. The acknowledged lookup
+    // identifies exactly which source material was used to resolve this attempt's objective.
+    if let PriorDialogue::Bound(sources) = &dialogue {
+        let retained = sources.iter().all(|source| {
+            serde_json::from_str::<Value>(source).is_ok_and(|lookup| {
+                [
+                    "preceding_exchange",
+                    "earlier_dialogue",
+                    "current_operator_guidance",
+                ]
+                .iter()
+                .all(|field| lookup.get(*field) == body.get(*field))
+            })
+        });
+        if !retained {
+            return decision(
+                GateOutcome::Unknown,
+                "Resolved reference is no longer available",
+            );
+        }
+    }
     if dialogue == PriorDialogue::Required
         && body.get("preceding_exchange").is_none()
         && task.operator_guidance().is_none()
@@ -314,6 +366,20 @@ fn observe(
     };
     let mut observation = request(&body);
     if !fits(&observation) {
+        // A fully receipted operation may never have needed an effect assessment. Before removing
+        // history, establish that the requested target is intelligible without that history.
+        if dialogue == PriorDialogue::Unassessed && body.get("preceding_exchange").is_some() {
+            let mut standalone = config;
+            standalone.criteria = vec!["Return 1 only if the current objective identifies what would satisfy it without earlier conversation, otherwise return 0.".into()];
+            return observe(
+                "standalone_objective",
+                standalone,
+                task,
+                revision,
+                json!({}),
+                PriorDialogue::Omit,
+            );
+        }
         if dialogue != PriorDialogue::Optional
             || body
                 .as_object_mut()

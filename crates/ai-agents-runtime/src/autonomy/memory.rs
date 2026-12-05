@@ -147,7 +147,22 @@ pub(crate) struct TaskMemory {
     gate: crate::runtime::RootTurnGate,
 }
 
+tokio::task_local! {
+    static OPERATOR_WRITE: crate::runtime::RootTurnGate;
+}
+
 impl TaskMemory {
+    /// Only the canonical root input write can attest operator authorship in this runtime.
+    pub(crate) async fn add_root_input(
+        memory: &dyn Memory,
+        gate: crate::runtime::RootTurnGate,
+        input: &str,
+    ) -> Result<()> {
+        OPERATOR_WRITE
+            .scope(gate, memory.add_message(ChatMessage::user(input)))
+            .await
+    }
+
     /// The decorator is installed before any turn, and keeps the original storage and compression authority.
     pub(crate) fn new(inner: Arc<dyn Memory>, gate: crate::runtime::RootTurnGate) -> Self {
         Self { inner, gate }
@@ -213,6 +228,39 @@ impl TaskMemory {
         }
         messages
     }
+
+    // Apply the same native ownership boundary after compaction and snapshot restoration.
+    fn scoped_context(
+        context: ConversationContext,
+        input: &super::AutonomyTurnInput,
+        policy: super::TaskConversationContext,
+    ) -> Result<ConversationContext> {
+        let messages = Self::select_messages(context.messages, input, policy, true);
+        // Keep markers in storage even when their owning run is outside this model view.
+        // A missing owner is never a certificate that the exchange belongs to somebody else.
+        if context
+            .incomplete_native_exchanges
+            .iter()
+            .any(|observation| {
+                observation.unverified_legacy
+                    || observation.run_id.as_ref().is_none_or(|owner| {
+                        owner.trim().is_empty()
+                            || owner == &input.owner.run_id
+                            || messages.iter().any(|message| {
+                                message
+                                    .provenance
+                                    .as_ref()
+                                    .is_some_and(|source| &source.run_id == owner)
+                            })
+                    })
+            })
+        {
+            return Err(ai_agents_core::AgentError::Config(
+                "cannot project scoped context with unresolved native history".into(),
+            ));
+        }
+        Ok(ConversationContext::with_messages(messages))
+    }
 }
 
 #[async_trait]
@@ -227,6 +275,11 @@ impl ai_agents_core::Memory for TaskMemory {
                     .is_some())
         {
             message.provenance = Some(ai_agents_core::message::MessageProvenance {
+                operator_input: message.role == Role::User
+                    && !input.controller_only()
+                    && OPERATOR_WRITE
+                        .try_with(|gate| Arc::ptr_eq(gate, &self.gate))
+                        .unwrap_or(false),
                 run_id: input.owner.run_id.clone(),
             });
         }
@@ -276,6 +329,11 @@ impl Memory for TaskMemory {
         self.inner.supports_task_admission()
     }
 
+    /// The wrapper preserves a backend's ability to restore signed observations with their source.
+    fn supports_incomplete_native_restore(&self) -> bool {
+        self.inner.supports_incomplete_native_restore()
+    }
+
     /// Unscoped consumers keep the backend projection; scoped runs consume only attributable history.
     async fn get_context(&self) -> Result<ConversationContext> {
         let context = self.inner.get_context().await?;
@@ -285,13 +343,7 @@ impl Memory for TaskMemory {
         let Some(policy) = super::current_execution().and_then(|e| e.conversation_context()) else {
             return Ok(context);
         };
-        let messages = Self::select_messages(context.messages, &input, policy, true);
-        if !context.incomplete_native_exchanges.is_empty() {
-            return Err(ai_agents_core::AgentError::Config(
-                "cannot project scoped context with unresolved native history".into(),
-            ));
-        }
-        Ok(ConversationContext::with_messages(messages))
+        Self::scoped_context(context, &input, policy)
     }
     /// Compression remains owned by the existing implementation, not a second task memory store.
     async fn compress(&self, summarizer: Option<&dyn Summarizer>) -> Result<CompressResult> {
@@ -345,6 +397,41 @@ mod completion_tests {
                 seen[1].iter().any(|m| m.content == "first reply done"),
                 policy == TaskConversationContext::Session
             );
+        }
+    }
+
+    // A current, ownerless or legacy observation cannot be cleared by selecting an independent task.
+    #[test]
+    fn current_and_unattributed_native_observations_remain_protected() {
+        use crate::autonomy::{
+            AutonomyTurnInput, AutonomyTurnSource, RunOwner, TaskConversationContext,
+        };
+        let input = AutonomyTurnInput {
+            owner: RunOwner::new("current".into(), Default::default(), None).unwrap(),
+            objective: "standalone".into(),
+            controller_message: String::new(),
+            source: AutonomyTurnSource::InitialObjective,
+        };
+        for (owner, legacy) in [
+            (Some("current"), false),
+            (Some(""), false),
+            (None, false),
+            (None, true),
+            (Some("previous"), true),
+        ] {
+            let record = ai_agents_core::IncompleteNativeExchange {
+                run_id: owner.map(str::to_owned),
+                exchange_id: Some("signed".into()),
+                missing_result_ids: vec!["missing".into()],
+                unverified_legacy: legacy,
+            };
+            let context = ConversationContext::new().with_incomplete_native_exchanges(vec![record]);
+            for policy in [
+                TaskConversationContext::Session,
+                TaskConversationContext::TaskOnly,
+            ] {
+                assert!(TaskMemory::scoped_context(context.clone(), &input, policy).is_err());
+            }
         }
     }
 

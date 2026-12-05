@@ -1197,6 +1197,21 @@ impl RunExecution {
         Ok(())
     }
 
+    /// Only confirmed accounting and quiescent participants can hand a controller back to ordinary guidance.
+    pub(super) fn has_unsettled_effects(&self, payload: &TaskCheckpointPayload) -> bool {
+        self.participants.unsettled()
+            || self.owner.work.unsettled()
+            || payload.children.iter().any(|child| child.result.is_none())
+            || payload.reservations.iter().any(|r| {
+                matches!(
+                    r.state,
+                    TaskEffectState::Dispatched
+                        | TaskEffectState::Suspended
+                        | TaskEffectState::Uncertain
+                )
+            })
+    }
+
     /// Final cancellation/time checks and CAS share owner admission; failed persistence never publishes success.
     /// A conservative final millisecond closes an active interval even when its last acknowledged write occurred in the same tick.
     /// Close maintenance admission before sampling its live custody; unsettled tails cannot publish successful completion.
@@ -1217,17 +1232,7 @@ impl RunExecution {
                 .checked_add(1)
                 .ok_or_else(|| AgentError::Config("terminal active clock overflow".into()))?,
         );
-        let uncertain = self.participants.unsettled()
-            || self.owner.work.unsettled()
-            || payload.children.iter().any(|child| child.result.is_none())
-            || payload.reservations.iter().any(|r| {
-                matches!(
-                    r.state,
-                    TaskEffectState::Dispatched
-                        | TaskEffectState::Suspended
-                        | TaskEffectState::Uncertain
-                )
-            });
+        let uncertain = self.has_unsettled_effects(&payload);
         let consumed = payload
             .clocks
             .active_millis

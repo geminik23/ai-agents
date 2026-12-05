@@ -97,6 +97,73 @@ fn incomplete_signed_turn() -> Vec<ChatMessage> {
     ]
 }
 
+// A signed exchange compacted in a prior task stays in the snapshot but must not block unrelated work.
+#[tokio::test]
+async fn context_regression_prior_native_observation_allows_independent_run() {
+    let compact = CompactingMemoryConfig {
+        max_recent_messages: 1,
+        compress_threshold: 4,
+        summarize_batch_size: 3,
+        max_summary_length: 100_000,
+    };
+    let memory = CompactingMemory::new(Arc::new(DroppingSummarizer), compact.clone());
+    for mut m in incomplete_signed_turn() {
+        m.provenance = Some(serde_json::from_value(json!({"run_id":"prior-run"})).unwrap());
+        memory.add_message(m).await.unwrap();
+    }
+    memory
+        .add_message(ChatMessage::user("next boundary"))
+        .await
+        .unwrap();
+    memory.compress(None).await.unwrap();
+    let saved = memory.snapshot().await.unwrap();
+    assert_eq!(saved.incomplete_native_exchanges.len(), 1);
+    assert_eq!(
+        saved.incomplete_native_exchanges[0].run_id.as_deref(),
+        Some("prior-run")
+    );
+    let memory = Arc::new(CompactingMemory::new(Arc::new(DroppingSummarizer), compact));
+    let mut provider = MockLLMProvider::new("isolated");
+    provider.add_response(LLMResponse::new("done", FinishReason::Stop));
+    let provider = Arc::new(provider);
+    let agent = Arc::new(
+        AgentBuilder::new()
+            .system_prompt("test")
+            .memory(memory.clone())
+            .llm(provider.clone())
+            .build()
+            .unwrap(),
+    );
+    let mut snapshot = agent.save_state_full().await.unwrap();
+    snapshot.memory = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+    agent.restore_state(snapshot).await.unwrap();
+    let config = serde_yaml::from_str(
+        "enabled: true\nconversation_context: task_only\ncompletion: {response_contains: done}",
+    )
+    .unwrap();
+    let store =
+        Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "scoped".into()).unwrap());
+    let runner =
+        AutonomyRunner::try_new(agent, config, Default::default(), store, "scoped".into()).unwrap();
+    let result = runner.run("Explain ranges.", None).await.unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    assert_eq!(result.run.counters.tool_attempts, 0);
+    assert!(
+        !serde_json::to_string(&provider.last_call().unwrap().messages)
+            .unwrap()
+            .contains("history-call")
+    );
+    assert_eq!(
+        memory
+            .snapshot()
+            .await
+            .unwrap()
+            .incomplete_native_exchanges
+            .len(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn overflow_keeps_controller_objective() {
     let memory = Arc::new(InMemoryStore::new(20));
@@ -414,6 +481,7 @@ async fn overflow_summarizer_cannot_drop_or_receive_protected_task_projection() 
         .restore(
             MemorySnapshot::new(vec![ChatMessage::user("old history ".repeat(1000))])
                 .with_incomplete_native_exchanges(vec![IncompleteNativeExchange {
+                    run_id: None,
                     exchange_id: Some("old-exchange".into()),
                     missing_result_ids: vec!["old-call".into()],
                     unverified_legacy: false,
@@ -573,6 +641,7 @@ async fn incompatible_memory_restoration_rejects_before_changing_existing_state(
     let mut structured = before.clone();
     structured.memory = MemorySnapshot::default().with_incomplete_native_exchanges(vec![
         IncompleteNativeExchange {
+            run_id: None,
             exchange_id: Some("other".into()),
             missing_result_ids: vec!["missing".into()],
             unverified_legacy: false,
@@ -598,6 +667,7 @@ async fn oversized_retained_observation_is_rejected_before_provider() {
         .restore(
             MemorySnapshot::default().with_incomplete_native_exchanges(vec![
                 IncompleteNativeExchange {
+                    run_id: None,
                     exchange_id: Some("historical".into()),
                     missing_result_ids: vec!["x".repeat(2000)],
                     unverified_legacy: false,

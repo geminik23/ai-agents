@@ -268,7 +268,7 @@ lifecycle:
     }
 }
 
-struct Priced(Arc<RecordingProvider>);
+pub(super) struct Priced(pub(super) Arc<dyn LLMProvider>);
 #[async_trait]
 impl LLMProvider for Priced {
     async fn complete(

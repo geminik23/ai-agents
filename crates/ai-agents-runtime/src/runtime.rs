@@ -2635,9 +2635,12 @@ impl RuntimeAgent {
             .root_user_message_committed
             .swap(true, Ordering::SeqCst)
         {
-            self.memory
-                .add_message(ChatMessage::user(processed_input))
-                .await?;
+            crate::autonomy::TaskMemory::add_root_input(
+                self.memory.as_ref(),
+                self.root_turn_gate.clone(),
+                processed_input,
+            )
+            .await?;
             if let Some(context) = self.active_turn_context.write().as_mut() {
                 context.mark_user_message_committed();
             }
@@ -6534,9 +6537,13 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Actor extraction excludes task-derived messages after restore, while semantic runtime subsystems retain task history.
+    // Actor extraction preserves genuine operator input independently of task membership, including after restore.
     fn actor_memory_messages(mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>> {
-        messages.retain(|message| message.provenance.is_none());
+        messages.retain(|message| {
+            message.provenance.as_ref().is_none_or(|source| {
+                source.operator_input && message.role == ai_agents_core::Role::User
+            })
+        });
         Self::readable_native_messages(messages)
     }
 
