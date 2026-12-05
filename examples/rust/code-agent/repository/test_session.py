@@ -814,6 +814,15 @@ class RepositorySession(unittest.TestCase):
                 ("You > ", followup),
             ],
         )
+        review = next(e for e in events if e["event"] == "interaction" and e["kind"] == "objective_review")
+        self.assertEqual(review["prompt"], revised)
+        self.assertIsNotNone(review["expires_at"])
+        related = [e for e in events if e.get("request_id") == review["request_id"]]
+        self.assertEqual([e["event"] for e in related], ["interaction", "reply", "reply_result"])
+        self.assertEqual(related[1]["decision"], "confirm")
+        self.assertTrue(related[2]["proposal_applied"])
+        self.assertEqual(related[2]["objective"], revised)
+        self.assertEqual(related[2]["objective_revision"], review["objective_revision"] + 1)
         actors = [r for r in requests if not is_managed_judge(r)]
         self.assertIn(revised, json.dumps(actors[-1]["messages"]))
         tasks = [e["task"] for e in events if e["event"] == "answer"]
@@ -995,6 +1004,103 @@ class RepositorySession(unittest.TestCase):
             judge = [q for q in judge_inputs(requests) if q["objective"] == follow]
             self.assertIn(options, judge[-1]["response"])
 
+    def test_addressed_goal_confirmation_cannot_be_recorded_twice(self):
+        self.steering.append(True)
+        self.requirements.extend([1, 0])
+        self.test_requirements.append(1)
+
+        def confirm_addressed():
+            journal = self.work / "session/results/events.jsonl"
+            events = [json.loads(line) for line in journal.read_text().splitlines()]
+            review = next(e for e in events if e["event"] == "interaction" and e["kind"] == "objective_review")
+            return f"/task resume {review['run']} {review['prompt_revision']} {review['request_id']} yes"
+
+        events, _ = self.session(
+            ["No receipt.", "Changed objective completed."],
+            [("You > ", "Run the tests."), ("Question: Completion is not proven", "Explain instead."),
+             ("Replace the current objective", confirm_addressed),
+             ("Host continuation: enter continue", confirm_addressed), ("[control rejected]", "continue")],
+        )
+        results = [e for e in events if e["event"] == "reply_result" and e.get("proposal_applied")]
+        self.assertEqual(len(results), 1)
+        ignored = [e for e in events if e["event"] == "reply_not_submitted"]
+        self.assertEqual([e["request_id"] for e in ignored], [results[0]["request_id"]])
+        self.assertEqual(events[-1]["task"]["objective"], "Explain instead.")
+        self.assertFalse(any(e["event"] in ("test", "mutation") for e in events))
+
+    def test_native_ollama_endpoint_through_repository_cli(self):
+        cli = os.environ.get("AI_AGENTS_CLI_BIN")
+        if not cli:
+            self.skipTest("requires the standard CLI")
+        calls = []
+
+        class Ollama(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append((self.path, self.headers.get("Authorization"), body))
+                content = "A local answer."
+                if is_managed_judge(body):
+                    check = json.loads(json.loads(body["messages"][-1]["content"])["response"])
+                    content = json.dumps({"overall_score": int(check["observation"] == "relevance")})
+                response = json.dumps({"model": "fixture", "message": {"role": "assistant", "content": content},
+                                       "done": True, "done_reason": "stop", "prompt_eval_count": 6, "eval_count": 3}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Ollama) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                yaml = self.work / "native.yaml"
+                spec = re.sub(r"^llm: .*", f"llm: {{provider: ollama, model: fixture, base_url: http://127.0.0.1:{server.server_port}}}",
+                              YAML.read_text(), flags=re.MULTILINE)
+                yaml.write_text(spec)
+                from unittest.mock import patch
+                env = {k: v for k, v in os.environ.items() if not k.endswith("API_KEY")}
+                with patch.dict(os.environ, env, clear=True):
+                    subprocess.run([cli, "validate", str(yaml)], cwd=self.root, check=True)
+                    compatible = self.work / "compatible.yaml"
+                    compatible.write_text(spec.replace("provider: ollama", "provider: openai-compatible"))
+                    subprocess.run([cli, "validate", str(compatible)], cwd=self.root, check=True)
+                    self.assertEqual(calls, [])
+                    drive([cli, "run", str(yaml), "--plain", "--share-workspace"], self.work,
+                          [("You > ", "Discuss the repository."), ("You > ", "/quit")], cwd=self.root)
+                    before = len(calls)
+                    refusals = []
+                    for invalid, diagnostic in [
+                        (spec.replace("127.0.0.1", "fixture@127.0.0.1"), "base URL"),
+                        (spec.replace("provider: ollama", "provider: openai"), "explicit"),
+                    ]:
+                        yaml.write_text(invalid)
+                        refused = subprocess.run(
+                            [cli, "run", str(yaml), "--plain", "--share-workspace"],
+                            input="Discuss.\n/quit\n", text=True, capture_output=True, cwd=self.root,
+                            env={**env, "OPENAI_API_KEY": "synthetic-ambient-canary"},
+                            timeout=30,
+                        )
+                        self.assertNotEqual(refused.returncode, 0)
+                        self.assertIn(diagnostic.lower(), refused.stderr.lower())
+                        self.assertNotIn("synthetic-ambient-canary", refused.stderr)
+                        self.assertEqual(len(calls), before)
+                        refusals.append({"reason": diagnostic, "additional_posts": len(calls) - before})
+                if os.environ.get("REPOSITORY_TEST_RESULTS"):
+                    (self.work / "native-requests.json").write_text(json.dumps({
+                        "requests": [{"path": path, "authorization_present": auth is not None}
+                                     for path, auth, _ in calls], "refusals": refusals,
+                    }, indent=2))
+                self.assertTrue(calls)
+                self.assertTrue(all(path == "/api/chat" and auth is None for path, auth, _ in calls))
+                self.assertIn("A local answer.", (self.work / "terminal.txt").read_text())
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_rejected_replacement_keeps_current_obligation(self):
         self.steering.append(True)
         self.requirements.append(1)
@@ -1011,6 +1117,13 @@ class RepositorySession(unittest.TestCase):
                 ("Question: Completion is not proven", "stop"),
             ],
         )
+        review = next(e for e in events if e["event"] == "interaction" and e["kind"] == "objective_review")
+        related = [e for e in events if e.get("request_id") == review["request_id"]]
+        self.assertEqual([e["event"] for e in related], ["interaction", "reply", "reply_result"])
+        self.assertEqual(related[1]["decision"], "reject")
+        self.assertEqual(related[2]["outcome"], "acknowledged")
+        self.assertIs(related[2]["proposal_applied"], False)
+        self.assertEqual(related[2]["objective_revision"], review["objective_revision"])
         self.assertEqual(events[-1]["task"]["objective"], "Run the tests.")
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
         self.assertFalse(any(e["event"] in ("mutation", "test") for e in events))

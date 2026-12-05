@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
 - Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests
 - Task guidance: preserve required references during completion checks and accept fresh guidance after an inconclusive objective-change decision
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents

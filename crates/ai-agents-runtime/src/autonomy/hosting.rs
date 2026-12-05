@@ -276,6 +276,10 @@ impl std::fmt::Debug for TaskHostPrompt {
 /// One exact pending exchange; nested prompts retain the coordinating request ID for the existing response driver.
 /// A view can become stale immediately, so the host must return its original revision and request ID without auto-refresh/replay.
 pub struct TaskHostInteraction {
+    /// Goal generation in the acknowledged snapshot that presented this request.
+    pub objective_revision: u64,
+    /// Original wall-clock expiry of a root controller review, when configured.
+    pub controller_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub key: TaskRunKey,
     pub revision: u64,
     pub request_id: String,
@@ -583,7 +587,15 @@ impl AutonomyRunner {
             return Ok(None);
         };
         let prompt = prompt(pending, &payload.settings, payload.last_response.as_deref())?;
+        // Project the original root review clock; nested leaf deadlines never authorize an outer response.
+        let controller_expires_at = if pending.reviewed_action.get("proposal").is_some() {
+            serde_json::from_value(pending.reviewed_action["expires_at"].clone())?
+        } else {
+            None
+        };
         Ok(Some(TaskHostInteraction {
+            objective_revision: payload.objective_revision,
+            controller_expires_at,
             key: snapshot.key,
             revision,
             request_id: pending.id.clone(),

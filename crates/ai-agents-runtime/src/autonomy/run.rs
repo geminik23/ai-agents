@@ -1278,6 +1278,8 @@ impl TaskCheckpointPayload {
 /// Runtime-facing task view is not the core storage ABI and may contain sensitive objective text.
 #[derive(Debug, Clone)]
 pub struct TaskRun {
+    /// Acknowledged goal generation, independent of the storage revision.
+    pub objective_revision: u64,
     pub key: TaskRunKey,
     pub status: TaskRunStatus,
     pub revision: u64,
@@ -1329,6 +1331,7 @@ impl TaskRun {
             key: snapshot.key.clone(),
             status: snapshot.status,
             revision: snapshot.revision,
+            objective_revision: payload.objective_revision,
             objective: payload.objective,
             actor_id: snapshot.actor_id.clone(),
             profile: payload.profile,

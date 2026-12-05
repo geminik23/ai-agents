@@ -23,7 +23,7 @@ use ai_agents::autonomy::{
 use ai_agents::tools::{
     Tool, ToolCallClassification, ToolPolicyBindings, ToolResult, ToolSafetyMetadata,
 };
-use ai_agents::{TaskHostInteraction, TaskHostPrompt, TaskRunResult};
+use ai_agents::{TaskHostInteraction, TaskHostPrompt, TaskRunResult, TaskStreamOperation};
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -92,6 +92,23 @@ impl State {
             eprintln!("Result recording failed: {error}");
         }
     }
+    // Report only visible guidance/review interactions selected for private local recording.
+    fn record_interaction(&self, i: &TaskHostInteraction, details: impl FnOnce() -> Value) {
+        if self.results.is_none() || i.restoration_review.as_ref().is_some_and(|r| !r.approved) {
+            return;
+        }
+        let kind = match i.prompt {
+            TaskHostPrompt::Question(_) => "question",
+            TaskHostPrompt::ObjectiveReview { .. } => "objective_review",
+            _ => return,
+        };
+        let mut entry = details();
+        entry["run"] = json!(i.key.run_id);
+        entry["request_id"] = json!(i.request_id);
+        entry["prompt_revision"] = json!(i.revision);
+        entry["kind"] = json!(kind);
+        self.record(entry);
+    }
     fn exact_review(&self, id: &str, args: &Value) -> bool {
         let mut review = self.review.lock().unwrap();
         let Some(r) = review.take() else { return false };
@@ -146,7 +163,7 @@ impl CliTaskObserver for State {
             Some(task) => task.final_response.as_ref().map(|r| r.content.as_str()),
             None => Some(primary.content.as_str()),
         };
-        let task = resumed.map(|r| json!({"run_id":r.run.key.run_id,"status":r.run.status,"revision":r.run.revision,"objective":r.run.objective}))
+        let task = resumed.map(|r| json!({"run_id":r.run.key.run_id,"status":r.run.status,"revision":r.run.revision,"objective_revision":r.run.objective_revision,"objective":r.run.objective}))
             .or_else(|| primary.metadata.as_ref()?.get("task_run").cloned());
         self.record(json!({"event":"answer","text":answer,"task":task}));
     }
@@ -156,6 +173,15 @@ impl CliTaskObserver for State {
     }
 
     fn presenting(&self, i: &TaskHostInteraction) {
+        self.record_interaction(i, || {
+            let prompt = match &i.prompt {
+                TaskHostPrompt::Question(question) => json!(question),
+                TaskHostPrompt::ObjectiveReview{objective} => json!(objective),
+                _ => unreachable!("filtered interaction"),
+            };
+            json!({"event":"interaction","prompt":prompt,"objective_revision":i.objective_revision,"expires_at":i.controller_expires_at})
+        });
+
         if let TaskHostPrompt::Approval { trigger, .. } = &i.prompt {
             let mut review = self.review.lock().unwrap();
             if review.as_ref().is_some_and(|r| r.id == i.request_id) {
@@ -175,6 +201,67 @@ impl CliTaskObserver for State {
                 *review = None;
             }
         }
+    }
+
+    fn submitting_reply(&self, i: &TaskHostInteraction, operation: &TaskStreamOperation) {
+        use ai_agents::autonomy::TaskResumeInput;
+        self.record_interaction(i, || {
+            let (decision, answer) = match operation {
+                TaskStreamOperation::ConfirmObjective { .. } => ("confirm", Value::Null),
+                TaskStreamOperation::Resume {
+                    input: TaskResumeInput::UserAnswer { answer, .. },
+                    ..
+                } => {
+                    if matches!(i.prompt, TaskHostPrompt::ObjectiveReview { .. }) {
+                        ("reject", Value::Null)
+                    } else {
+                        ("answer", answer.clone())
+                    }
+                }
+                TaskStreamOperation::Cancel { .. } => ("cancel", Value::Null),
+                TaskStreamOperation::Stop { .. } => ("stop", Value::Null),
+                _ => ("other", Value::Null),
+            };
+            json!({"event":"reply","decision":decision,"answer":answer})
+        });
+    }
+
+    fn stale_reply(&self, run_id: &str, revision: u64, request_id: &str) {
+        if self.results.is_some() {
+            self.record(
+                json!({"event":"reply_not_submitted","outcome":"stale_request","run":run_id,
+                "prompt_revision":revision,"request_id":request_id}),
+            );
+        }
+    }
+
+    fn reply_result(
+        &self,
+        i: &TaskHostInteraction,
+        result: std::result::Result<&TaskRunResult, &anyhow::Error>,
+    ) {
+        use ai_agents::{TaskRunStorageError, error::AgentError};
+        self.record_interaction(i, || match result {
+            Ok(result) => {
+                let mut entry = json!({"event":"reply_result","outcome":"acknowledged","objective":result.run.objective,
+                    "objective_revision":result.run.objective_revision,"revision":result.run.revision,"status":result.run.status});
+                if let TaskHostPrompt::ObjectiveReview {objective} = &i.prompt {
+                    entry["proposal_applied"] = json!(result.run.key == i.key
+                        && i.objective_revision.checked_add(1) == Some(result.run.objective_revision)
+                        && result.run.objective == *objective);
+                }
+                entry
+            }
+            Err(error) => {
+                let outcome = match error.downcast_ref::<AgentError>() {
+                    Some(AgentError::HITLTimeout | AgentError::TaskRunStorage(TaskRunStorageError::AdmissionExpired)) => "expired",
+                    Some(AgentError::TaskRunStorage(TaskRunStorageError::Conflict)) => "conflict",
+                    Some(AgentError::TaskRunStorage(TaskRunStorageError::NotResumable)) => "not_resumable",
+                    _ => "unconfirmed",
+                };
+                json!({"event":"reply_result","outcome":outcome})
+            }
+        });
     }
 }
 struct RepositoryTool {
@@ -388,11 +475,8 @@ fn declaration(yaml: &str, root: &Path) -> Result<PreparedAgentSpec> {
     {
         return Err("repository requires one retained conversation state".into());
     }
-    let model = raw["llm"]
-        .as_object()
-        .ok_or("expected a direct provider configuration")?;
-    if model.contains_key("base_url") && raw["llm"]["provider"] != "openai-compatible" {
-        return Err("use the compatible provider for a custom endpoint".into());
+    if !raw["llm"].is_object() {
+        return Err("expected a direct provider configuration".into());
     }
     let (mut spec, policy) = PreparedAgentSpec::from_yaml_strict(yaml)?.into_parts();
     let root = root.to_str().ok_or("UTF-8 workspace required")?;

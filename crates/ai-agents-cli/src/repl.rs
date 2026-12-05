@@ -46,6 +46,25 @@ pub trait CliTaskObserver: Send + Sync {
     /// Observe a retained task interaction when presented; a presentation grants no authority.
     fn presenting(&self, _interaction: &ai_agents::TaskHostInteraction) {}
 
+    /// Observe the parsed reply sent for this exact prompt. Submission does not establish acceptance.
+    fn submitting_reply(
+        &self,
+        _prompt: &ai_agents::TaskHostInteraction,
+        _operation: &ai_agents::TaskStreamOperation,
+    ) {
+    }
+
+    /// Observe the exact result of this submission, including refusal or missing acknowledgement.
+    fn reply_result(
+        &self,
+        _prompt: &ai_agents::TaskHostInteraction,
+        _result: std::result::Result<&TaskRunResult, &anyhow::Error>,
+    ) {
+    }
+
+    /// An explicitly addressed reply failed its request/revision check before dispatch.
+    fn stale_reply(&self, _run_id: &str, _revision: u64, _request_id: &str) {}
+
     /// Observe the primary chat response and any later root task outcome acknowledged by the foreground driver.
     fn answered_input(
         &self,

@@ -12,6 +12,21 @@ def report(directory):
         kind = event["event"]
         if kind == "request":
             print("\n## Operator\n\n" + event["input"])
+        elif kind in ("interaction", "reply", "reply_result", "reply_not_submitted"):
+            title = {
+                "interaction": "Presented prompt",
+                "reply": "Submitted reply",
+                "reply_result": "Runtime outcome",
+                "reply_not_submitted": "Reply not submitted",
+            }[kind]
+            print(f"\n### {title}\n")
+            if "proposal_applied" in event:
+                print("Proposed goal applied." if event["proposal_applied"] else "Proposed goal was not adopted.")
+            elif event.get("outcome") == "expired":
+                print("The runtime rejected the reply after the request expired.")
+            print("\n```json")
+            print(json.dumps({k: v for k, v in event.items() if k != "event"}, ensure_ascii=False, indent=2))
+            print("```")
         elif kind == "review":
             print("\n### Approval request\n")
             print(json.dumps(event["proposal"], ensure_ascii=False, indent=2))
