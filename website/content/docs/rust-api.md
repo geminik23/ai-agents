@@ -1679,6 +1679,8 @@ async fn main() -> anyhow::Result<()> {
 
 Core types are re-exported under `ai_agents::eval`: `EvalSuite`, `EvalSettings`, `ScenarioBudget`, `EvalRunner`, `EvalRunnerOptions`, `EvalResult`, `ScenarioResult`, `ScenarioStatus`, `FixturesConfig`, `TurnEvidence`, `ToolExecutionRecord`, `LLMJudge`, `JudgeConfig`, `ResetOptions`, and `ResetProfile`.
 
+For suite-only generation defaults, set `EvalSettings::default_max_tokens` to `std::num::NonZeroU32::new(limit)`. Existing exhaustive struct literals can add `default_max_tokens: None` or use `..Default::default()`. See [scenario provider budgets](@/docs/evaluation.md#scenario-provider-budgets).
+
 The runner builds agents through `AgentBuilder`, so the same YAML features used by the CLI are available. Eval fixtures can replace LLMs and tools for deterministic tests, and reports can be written with `write_outputs()`.
 
 Rust options mirror the CLI: `parallel` enables scenario-concurrent runs when isolation allows it, `observability` attaches a safe default overlay, `llm_mode` and `cassette` can force record/replay/real LLM behavior, and streaming turns are collected before assertions run. For each turn, eval captures an observability cursor before execution. `TurnObservabilityEvidence` builds that turn's report, trace ID, and span IDs only from post-cursor events that remain retained in the manager's rolling metrics window; it does not recover evicted events. This does not change `ObservabilityManager::generate_report()`, `raw_events()`, or exporter behavior, which remains a rolling global view. Default JSON outputs redact input, response, and string assertion details while omitting raw turn evidence and response metadata.

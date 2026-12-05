@@ -6,6 +6,7 @@ mod ollama_adapter;
 mod ollama_local;
 pub(crate) mod openai;
 mod openrouter;
+mod output_limit;
 mod pricing;
 mod responses_adapter;
 pub mod unified;

@@ -8,6 +8,7 @@ use std::{pin::Pin, time::Duration};
 
 pub(crate) const CLOUD_API_BASE: &str = "https://ollama.com/api";
 pub(crate) const CLOUD_ORIGIN: &str = "https://ollama.com";
+pub(crate) const OUTPUT_LIMIT_OPTION: &str = "num_predict";
 pub(crate) const LOCAL_ROOT: &str = "http://localhost:11434";
 const MAX_NDJSON_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -191,7 +192,7 @@ fn validate_local_options(options: &Map<String, Value>) -> Result<(), Error> {
             // Existing framework requests encode absent sampling values as explicit nulls.
             "top_k" | "top_p" if value.is_null() => continue,
             "temperature" | "top_p" if !value.is_number() => "a number",
-            "num_predict" | "num_ctx" | "num_gpu" | "top_k" | "seed" if !value.is_i64() => {
+            OUTPUT_LIMIT_OPTION | "num_ctx" | "num_gpu" | "top_k" | "seed" if !value.is_i64() => {
                 "an integer"
             }
             "stop"

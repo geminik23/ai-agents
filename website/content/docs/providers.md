@@ -354,6 +354,8 @@ llm:
 
 The local SDK checks documented option types before sending a request. Use integers for `num_ctx`, `num_gpu`, `num_predict`, `top_k` and `seed`, numbers for `temperature` and `top_p`, and a string array for `stop`. Daemon-specific extensions inside `options` pass through. The legacy `reasoning_effort` field accepts `low`, `medium` or `high` case-insensitively and leaves the daemon’s thinking mode at its default.
 
+For token- or cost-budgeted evaluations, use a positive native `num_predict` or the [suite generation default](@/docs/evaluation.md#scenario-provider-budgets).
+
 Duplicate declarations and invalid native option types fail before the request reaches the daemon. `resilient: true` selects the existing upstream transport before generation and cannot be combined with native options. Ollama reports token usage when available. Hard-priced task admission remains unavailable for this preset.
 
 To access Ollama through its OpenAI-compatible endpoint instead, use `provider: openai-compatible` and include `/v1` in the URL:

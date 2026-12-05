@@ -12,6 +12,7 @@ agent: ../../../../yaml/tools/multi_tool_agent.yaml
 #
 # Flow: one local request -> live model -> safe utility tool -> no HTTP or file tools
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   temperature: 0.0
   seed: 1
   timeout_per_turn_ms: 60000

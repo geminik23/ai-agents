@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(super) const OUTPUT_LIMIT_FIELD: &str = "maxOutputTokens";
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/";
 
 // A path prefix may change, but a credential selected from the official environment belongs to one HTTPS origin.
@@ -461,7 +462,7 @@ fn validate_extra_body(extra: &Map<String, Value>) -> Result<Map<String, Value>,
 fn generation_config(config: &LLMConfig, model: &str) -> Result<Map<String, Value>, LLMError> {
     let mut output = Map::new();
     if let Some(value) = config.max_tokens {
-        output.insert("maxOutputTokens".to_string(), json!(value));
+        output.insert(OUTPUT_LIMIT_FIELD.to_string(), json!(value));
     }
     if let Some(value) = config.temperature {
         output.insert(

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
 - Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 

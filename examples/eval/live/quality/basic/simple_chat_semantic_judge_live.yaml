@@ -22,6 +22,7 @@ agent: ../../../../yaml/basic/simple_chat.yaml
 #
 # NOTE: Keep this suite out of default CI unless you explicitly select the `live` tag.
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   timeout_per_turn_ms: 60000  # live providers can be slower than mock fixtures. default: 30000
   retries: 1                  # retry once to reduce transient provider failures. default: 0
   retry_delay_ms: 1000        # wait between attempts. default: 1000
