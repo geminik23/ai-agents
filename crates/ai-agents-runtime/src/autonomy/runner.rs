@@ -2814,7 +2814,9 @@ impl AutonomyRunner {
                                 },
                             ));
                         }
-                        return self.finish(execution, status, reason, last_response).await;
+                        return self
+                            .finish_decision(execution, status, reason, last_response, Some(&scope))
+                            .await;
                     }
                     CheckpointDecision::Limit => {
                         let state = ControllerContinuation::decision(
@@ -3120,7 +3122,7 @@ impl AutonomyRunner {
                         deadline,
                     },
                     // Only the owned checkpoint supplies the objective after revision, reset or resume.
-                    Some(&payload),
+                    Some((&payload, execution.owner.previous_exchange.as_deref())),
                 ),
             )
             .await?
@@ -3276,16 +3278,32 @@ impl AutonomyRunner {
         })
     }
 
-    /// Returns only the committed status; limit summaries are deterministic and consume no extra provider attempt.
-    async fn finish(
+    /// Non-decision terminal paths retain their normal result without publishing a conversational completion.
+    fn finish<'a>(
+        &'a self,
+        execution: &'a RunExecution,
+        status: TaskRunStatus,
+        reason: String,
+        response: Option<AgentResponse>,
+    ) -> impl std::future::Future<Output = Result<TaskRunResult>> + 'a {
+        self.finish_decision(execution, status, reason, response, None)
+    }
+
+    /// Only a returned answer from the exact acknowledged terminal decision can be offered to a later task.
+    async fn finish_decision(
         &self,
         execution: &RunExecution,
         status: TaskRunStatus,
         reason: String,
         response: Option<AgentResponse>,
+        scope: Option<&EvaluationScope>,
     ) -> Result<TaskRunResult> {
         let snapshot = execution.terminal(status, reason).await?;
-        let run = TaskRun::from_checkpoint(&snapshot, &self.config_identity)?;
+        let payload = TaskRun::validated_payload(&snapshot, &self.config_identity)?;
+        *execution.owner.returned_exchange.lock() = scope.and_then(|scope| {
+            CompletedExchange::from_ack(&snapshot, &payload, scope, response.as_ref()).map(Box::new)
+        });
+        let run = TaskRun::from_validated(&snapshot, payload);
         let final_response = if run.status == TaskRunStatus::Completed {
             response
         } else {

@@ -90,6 +90,7 @@ pub struct TaskValidationContext<'a> {
     pub objective: &'a str,
     run_id: &'a str,
     messages: &'a [ai_agents_core::ChatMessage],
+    previous: Option<&'a CompletedExchange>,
     driver: &'a ValidationDriverState,
 }
 
@@ -141,27 +142,9 @@ impl TaskValidationContext<'_> {
         projected.check_size()
     }
 
-    /// Return the nearest previous task's conversational reply and its user input, excluding the active run and native tool protocol.
+    /// Project the final goal and returned answer of the previous acknowledged completion while its session anchor survives.
     pub fn previous_exchange(&self) -> Option<(&str, &str)> {
-        use ai_agents_core::Role;
-        let end = self.messages.iter().rposition(|message| {
-            message.role == Role::Assistant
-                && message
-                    .provenance
-                    .as_ref()
-                    .is_some_and(|p| p.run_id != self.run_id)
-                && matches!(
-                    ai_agents_core::native_history::decode_native_tool_call_markers(
-                        &message.content
-                    ),
-                    Ok(None)
-                )
-        })?;
-        let user = self.messages[..end]
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User && m.provenance.is_none())?;
-        Some((&user.content, &self.messages[end].content))
+        self.previous?.project(self.messages, self.run_id)
     }
 }
 
@@ -1251,7 +1234,7 @@ impl ValidationDriverState {
         &mut self,
         binding: &BoundValidationCheck,
         context: &ValidationDriveContext<'_>,
-        task: Option<&TaskCheckpointPayload>,
+        task: Option<(&TaskCheckpointPayload, Option<&CompletedExchange>)>,
     ) -> Result<ValidationDriverOutcome> {
         self.publication_identity = None;
         self.check_retained()?;
@@ -1399,12 +1382,13 @@ impl ValidationDriverState {
                     observations: &self.completed,
                 };
                 match task {
-                    Some(task) => binding.adapter.evaluate_task(
+                    Some((task, previous)) => binding.adapter.evaluate_task(
                         &input,
                         &TaskValidationContext {
                             objective: &task.objective,
                             run_id: &self.identity.key.run_id,
                             messages: &task.runtime.snapshot.memory.messages,
+                            previous,
                             driver: self,
                         },
                     )?,

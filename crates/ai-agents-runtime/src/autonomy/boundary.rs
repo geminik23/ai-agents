@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An internal capability is minted only while the runtime's root gate excludes competing admission.
 pub(crate) struct RunOwner {
+    pub(crate) previous_exchange: Option<Box<super::CompletedExchange>>,
+    // Published only on successful release of this owner, after a verified terminal ACK.
+    pub(crate) returned_exchange: parking_lot::Mutex<Option<Box<super::CompletedExchange>>>,
     pub(crate) events: parking_lot::RwLock<Option<Arc<super::events::EventSink>>>,
     pub(crate) run_id: String,
     pub(crate) actor_id: Option<String>,
@@ -43,10 +46,22 @@ impl RunOwner {
         gate: crate::runtime::RootTurnGate,
         actor_id: Option<String>,
     ) -> Result<Arc<Self>> {
+        Self::with_previous_exchange(run_id, gate, actor_id, None)
+    }
+
+    /// Ordinary admission can carry one live contextual reference from this runtime and actor.
+    pub(crate) fn with_previous_exchange(
+        run_id: String,
+        gate: crate::runtime::RootTurnGate,
+        actor_id: Option<String>,
+        previous_exchange: Option<Box<super::CompletedExchange>>,
+    ) -> Result<Arc<Self>> {
         if run_id.trim().is_empty() {
             return Err(AgentError::Config("empty autonomy run identity".into()));
         }
         let owner = Arc::new(Self {
+            previous_exchange,
+            returned_exchange: Default::default(),
             events: parking_lot::RwLock::new(super::events::current_sink()),
             run_id,
             actor_id,

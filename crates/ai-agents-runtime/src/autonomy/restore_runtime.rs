@@ -336,6 +336,7 @@ impl RuntimeAgent {
             ));
         }
         let owner = crate::autonomy::RunOwner::new(run_id, self.root_turn_gate.clone(), actor)?;
+        self.completed_exchange.write().take();
         owner.telemetry.register(self.observability());
         *self.autonomy_owner.write() = Some(owner.clone());
         drop(admission);

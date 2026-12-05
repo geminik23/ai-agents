@@ -621,11 +621,8 @@ impl RuntimeAgent {
             .try_write()
             .map_err(|_| AgentError::Other("runtime has an active host operation".into()))?;
         let runner = self.configured_task_runner()?;
-        let owner = crate::autonomy::RunOwner::new(
-            uuid::Uuid::new_v4().to_string(),
-            self.root_turn_gate.clone(),
-            self.effective_actor_id(),
-        )?;
+        let owner =
+            self.new_autonomy_owner(uuid::Uuid::new_v4().to_string(), self.effective_actor_id())?;
         *owner.state_scope.write() =
             if profile.mode == crate::autonomy::AutonomyMode::StateUntilExit {
                 binding.state.clone()

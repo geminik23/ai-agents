@@ -87,7 +87,7 @@ pub(crate) use boundary::{
 pub(crate) use execution::{
     RunExecution, current_execution, scope_execution, scope_inherited_execution,
 };
-pub(crate) use memory::TaskMemory;
+pub(crate) use memory::{CompletedExchange, TaskMemory};
 pub use runner::TaskRestoreParticipant;
 pub use runner::{
     AutonomyRunner, CancellationDisposition, CancellationOutcome, MAX_TASK_DISPLAY_BYTES,

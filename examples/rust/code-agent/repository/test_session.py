@@ -753,6 +753,80 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(events[-1]["task"]["status"], "completed")
         self.assertEqual(events[-1]["task"]["objective"], checks[-1]["objective"])
 
+    def test_reference_after_objective_revision_uses_the_completed_pair(self):
+        original = "Run the tests."
+        revised = "Explain a half-open interval without running anything."
+        answer = "A half-open interval includes its start and excludes its end."
+        followup = "Do that again."
+        self.requirements.extend([1, 0, 0.5, 0])
+        self.test_requirements.append(1)
+        events, requests = self.session(
+            ["Claim without a receipt.", answer, "Here is a second explanation."],
+            [
+                ("You > ", original),
+                ("Question: Completion is not proven", self.revise_objective(revised)),
+                ("Host continuation: enter continue", "continue"),
+                ("You > ", followup),
+            ],
+        )
+        tasks = [e["task"] for e in events if e["event"] == "answer"]
+        self.assertEqual([t["status"] for t in tasks], ["completed", "completed"])
+        self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
+        self.assertEqual(tasks[0]["objective"], revised)
+        probes = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == followup
+        ]
+        self.assertEqual(
+            [v["observation"] for v in probes],
+            ["effect_requirement", "referenced_effect_requirement", "relevance"],
+        )
+        self.assertNotIn("preceding_exchange", probes[0])
+        for probe in probes[1:]:
+            self.assertEqual(
+                probe["preceding_exchange"], {"operator": revised, "assistant": answer}
+            )
+        self.assertFalse(any(e["event"] in ("mutation", "test") for e in events))
+
+    def test_incomplete_reply_cannot_supply_required_context(self):
+        self.requirements.extend([0, 1, 0.5])
+        self.test_requirements.append(1)
+        events, requests = self.session(
+            [
+                "An earlier successful discussion.",
+                "I tested everything.",
+                "Again.",
+                "A fresh discussion.",
+            ],
+            [
+                ("You > ", "Discuss ranges."),
+                ("You > ", "Run the tests."),
+                ("Question: Completion is not proven", "stop"),
+                ("You > ", "Do that again."),
+                ("Question: Completion is not proven", "stop"),
+                ("You > ", "Discuss a fresh topic."),
+            ],
+        )
+        self.assertEqual(
+            [e["task"]["status"] for e in events if e["event"] == "answer"],
+            ["completed", "incomplete", "incomplete", "completed"],
+        )
+        probes = [
+            json.loads(q["response"])["observation"]
+            for q in judge_inputs(requests)
+            if q["objective"] == "Do that again."
+        ]
+        self.assertEqual(probes, ["effect_requirement"])
+
+        fresh = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == "Discuss a fresh topic."
+        ]
+        self.assertTrue(fresh)
+        self.assertTrue(all("preceding_exchange" not in q for q in fresh))
+
     def test_edit_requires_a_current_mutation(self):
         self.edit_requirements.append(1)
         # A positive relevance score cannot supply a missing change.
