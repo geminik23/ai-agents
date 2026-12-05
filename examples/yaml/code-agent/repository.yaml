@@ -26,7 +26,7 @@ states:
               adapter: repository.receipts
               schedule: completion
               config:
-                criteria: ["Use the current request and the preceding conversation to judge relevance. Requests for discussion or review can finish without effects. If the user requested an edit or test, require corresponding current receipts for the requested change or test. Never credit an unsupported claim of execution."]
+                criteria: ["Evaluate the reply against the current objective. Use preceding dialogue only to resolve references. Prior tasks do not impose new work. Discussion may finish without effects. Verify claims about edits or tests against the current task receipts, including the recorded test results."]
         completion: {validator_passed: work}
         # Change just this action to continue to let the agent rework an unmet objective.
         premature_finish: {action: ask_user, on_unavailable: stop}

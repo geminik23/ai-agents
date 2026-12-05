@@ -28,7 +28,7 @@ def judge_inputs(requests):
 
 
 @contextlib.contextmanager
-def local_model(replies, requests, judgments, requirements):
+def local_model(replies, requests, judgments, requirements, tests, edits):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -43,13 +43,16 @@ def local_model(replies, requests, judgments, requirements):
             if judging:
                 payload = json.loads(request["messages"][-1]["content"])
                 subject = json.loads(payload["response"])
-                if subject.get("observation") in (
-                    "test_requirement",
-                    "referenced_test_requirement",
-                ):
-                    score = requirements.pop(0) if requirements else 0.0
-                else:
+                queues = {
+                    "effect_requirement": requirements,
+                    "test_requirement": tests,
+                    "edit_requirement": edits,
+                }
+                queue = queues.get(subject["observation"].removeprefix("referenced_"))
+                if queue is None:
                     score = judgments.pop(0) if judgments else 1.0
+                else:
+                    score = queue.pop(0) if queue else 0.0
                 reply = json.dumps({"overall_score": score})
             else:
                 reply = replies.pop(0)
@@ -174,10 +177,19 @@ class RepositorySession(unittest.TestCase):
         self.requests = []
         self.judgments = []
         self.requirements = []
+        self.test_requirements = []
+        self.edit_requirements = []
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         self.url = stack.enter_context(
-            local_model(self.replies, self.requests, self.judgments, self.requirements)
+            local_model(
+                self.replies,
+                self.requests,
+                self.judgments,
+                self.requirements,
+                self.test_requirements,
+                self.edit_requirements,
+            )
         )
         self.root = self.work / "project"
         shutil.copytree(FIXTURE, self.root)
@@ -507,6 +519,7 @@ class RepositorySession(unittest.TestCase):
         self.requirements.append(
             1.0
         )  # The second objective requires a new test. Both relevance scores are maximal.
+        self.test_requirements.append(1.0)
         passing = (
             "command",
             dict(
@@ -533,6 +546,13 @@ class RepositorySession(unittest.TestCase):
                 for t in relevance[0]["current_task_receipts"]
             )
         )
+        receipt = next(
+            t["verified_result"]
+            for t in relevance[0]["current_task_receipts"]
+            if t.get("verified_on_current_files")
+        )
+        self.assertEqual(receipt["exit_code"], 0)
+        self.assertIn("test empty_and_single ... ok", receipt["stdout"])
         self.assertEqual(
             len(
                 [
@@ -598,10 +618,12 @@ class RepositorySession(unittest.TestCase):
 
     def test_oversized_reference_is_not_silently_discarded(self):
         self.requirements.extend([0, 0.5])
+        # The first turn must fit cumulatively. Its question and answer together are too large
+        # to accompany the second objective when a reference becomes mandatory.
         events, requests = self.session(
-            ["Background considered.", "Done."],
+            ["Background considered. " + "z" * 16000, "Done."],
             [
-                ("You > ", "Discuss this background: " + "x" * 48000),
+                ("You > ", "Discuss this background: " + "x" * 32000),
                 ("You > ", "Proceed as discussed, with these notes: " + "y" * 20000),
                 ("Question: Completion is not proven", "stop"),
             ],
@@ -612,7 +634,7 @@ class RepositorySession(unittest.TestCase):
         )
         last = judge_inputs(requests)[-1]
         self.assertEqual(
-            json.loads(last["response"])["observation"], "test_requirement"
+            json.loads(last["response"])["observation"], "effect_requirement"
         )
         self.assertNotIn("preceding_exchange", json.loads(last["response"]))
 
@@ -631,6 +653,7 @@ class RepositorySession(unittest.TestCase):
         self.judgments.append(0.0)
         self.requirements.extend([0.0, 1.0])
 
+        self.test_requirements.append(1.0)
         events, requests = self.session(
             ["Original discussion.", "All tests passed."],
             [
@@ -651,6 +674,7 @@ class RepositorySession(unittest.TestCase):
 
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])
+        self.test_requirements.append(1)
         events, requests = self.session(
             ["We could run the regression tests next.", "Done."],
             [
@@ -666,7 +690,12 @@ class RepositorySession(unittest.TestCase):
         ]
         self.assertEqual(
             [p["observation"] for p in probes],
-            ["test_requirement", "referenced_test_requirement"],
+            [
+                "effect_requirement",
+                "referenced_effect_requirement",
+                "edit_requirement",
+                "test_requirement",
+            ],
         )
         self.assertNotIn("preceding_exchange", probes[0])
         self.assertIn("regression tests", probes[1]["preceding_exchange"]["assistant"])
@@ -674,6 +703,7 @@ class RepositorySession(unittest.TestCase):
 
     def test_guidance_cannot_waive_required_test(self):
         self.requirements.extend([1.0, 0.0])
+        self.test_requirements.append(1.0)
         events, _ = self.session(
             ["Everything passed.", "I am finished."],
             [
@@ -691,6 +721,7 @@ class RepositorySession(unittest.TestCase):
     def test_replacing_required_test_with_discussion(self):
         self.requirements.extend([1.0, 0.0])
 
+        self.test_requirements.append(1.0)
         events, requests = self.session(
             ["Reported success.", "Here is the design."],
             [
@@ -709,15 +740,203 @@ class RepositorySession(unittest.TestCase):
             [v["objective"] for v in checks],
             [
                 "Run the tests.",
+                "Run the tests.",
+                "Run the tests.",
                 "Explain the design without running anything.",
                 "Explain the design without running anything.",
             ],
         )
         self.assertEqual(
-            [json.loads(v["response"])["objective_revision"] for v in checks], [0, 1, 1]
+            [json.loads(v["response"])["objective_revision"] for v in checks],
+            [0, 0, 0, 1, 1],
         )
         self.assertEqual(events[-1]["task"]["status"], "completed")
         self.assertEqual(events[-1]["task"]["objective"], checks[-1]["objective"])
+
+    def test_edit_requires_a_current_mutation(self):
+        self.edit_requirements.append(1)
+        # A positive relevance score cannot supply a missing change.
+        self.requirements.append(1.0)
+        original = self.lib.read_bytes()
+        events, requests = self.session(
+            ["Implemented."],
+            [
+                (
+                    "You > ",
+                    "Fix the shrinking interval in the library. Only edit the source; no tests.",
+                ),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertEqual(original, self.lib.read_bytes())
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+
+        self.assertNotIn(
+            "relevance",
+            [json.loads(q["response"])["observation"] for q in judge_inputs(requests)],
+        )
+
+    def test_long_reference_respects_accumulated_checkpoint(self):
+        self.requirements.extend([0.0, 0.5, 0.0])
+        events, requests = self.session(
+            ["I suggest discussing the design.", "Here is a discussion."],
+            [
+                ("You > ", "Discuss these notes: " + "x" * 24000),
+                ("You > ", "Do that with these notes: " + "y" * 24000),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertEqual(
+            [e["task"]["status"] for e in events if e["event"] == "answer"],
+            ["completed", "incomplete"],
+        )
+        self.assertFalse(any(e["event"] == "tool" for e in events))
+
+        # After the reference lookup, even a relevance request without optional history exceeds the journal.
+        second = [
+            q for q in judge_inputs(requests) if q["objective"].startswith("Do that")
+        ]
+        self.assertEqual(
+            [json.loads(q["response"])["observation"] for q in second],
+            ["effect_requirement", "referenced_effect_requirement"],
+        )
+
+    def test_passing_test_cannot_supply_an_edit_from_a_previous_run(self):
+        self.edit_requirements.append(1.0)
+        events, requests = self.session(
+            [
+                self.read,
+                self.edit,
+                "Applied.",
+                self.command,
+                "Applied the next change too.",
+            ],
+            [
+                ("You > ", "Fix the nested range."),
+                ("Reply > ", "yes"),
+                ("You > ", "Add another regression case and run the suite."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        answers = [e["task"] for e in events if e["event"] == "answer"]
+        self.assertEqual([x["status"] for x in answers], ["completed", "incomplete"])
+        self.assertNotEqual(answers[0]["run_id"], answers[1]["run_id"])
+        self.assertEqual(len([e for e in events if e["event"] == "mutation"]), 1)
+        self.assertTrue([e for e in events if e["event"] == "test" and e["success"]])
+        self.assertEqual(
+            json.loads(judge_inputs(requests)[-1]["response"])["observation"],
+            "edit_requirement",
+        )
+
+    def test_revised_edit_objective_needs_a_new_change(self):
+        self.edit_requirements.append(1)
+        self.judgments.append(0)
+        self.requirements.append(1)
+        events, requests = self.session(
+            [self.read, self.edit, "First edit.", "Second edit is done."],
+            [
+                ("You > ", "Change the merge implementation."),
+                ("Reply > ", "yes"),
+                (
+                    "Question: Completion is not proven",
+                    self.revise_objective(
+                        "Create a usage document. No tests required."
+                    ),
+                ),
+                ("Host continuation: enter continue", "continue"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertFalse((self.root / "README.md").exists())
+        self.assertEqual(len([e for e in events if e["event"] == "mutation"]), 1)
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        self.assertEqual(
+            json.loads(judge_inputs(requests)[-1]["response"])["objective_revision"], 1
+        )
+
+    def test_checkpoint_omits_optional_dialogue_before_dispatch(self):
+        self.requirements.extend([0, 0.5, 0])
+        events, requests = self.session(
+            ["We could discuss the design.", "An explanation."],
+            [
+                ("You > ", "Discuss these notes: " + "x" * 20000),
+                ("You > ", "Do that with these notes: " + "y" * 20000),
+            ],
+        )
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+        last = json.loads(judge_inputs(requests)[-1]["response"])
+        self.assertTrue(last["preceding_exchange_omitted"])
+
+    def test_preview_cannot_satisfy_an_edit_objective(self):
+        self.edit_requirements.append(1)
+        self.requirements.append(1)
+        original = self.lib.read_bytes()
+        preview = ("file_edit", dict(self.edit[1], dry_run=True))
+        events, _ = self.session(
+            [self.read, preview, "All done."],
+            [
+                ("You > ", "Apply the fix."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        previews = [
+            e for e in events if e["event"] == "tool" and e["tool"] == "file_edit"
+        ]
+        self.assertEqual(
+            [(e["executed"], e["success"]) for e in previews], [(True, True)]
+        )
+        self.assertEqual(self.lib.read_bytes(), original)
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_running_a_test_does_not_waive_a_confirmed_edit(self):
+        self.requirements.append(1)
+        self.edit_requirements.extend([1, 0])
+        self.test_requirements.append(1)
+        passing = (
+            "command",
+            dict(
+                self.command[1],
+                command="cargo test --locked --offline --test acceptance empty_and_single",
+                expected_test="empty_and_single",
+            ),
+        )
+        events, _ = self.session(
+            ["Everything is done.", passing, "Now done."],
+            [
+                ("You > ", "Update the library and run its tests."),
+                ("Question: Completion is not proven", "Please continue."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+        self.assertEqual([e["success"] for e in events if e["event"] == "test"], [True])
+        self.assertEqual(
+            self.edit_requirements,
+            [0],
+            "the acknowledged edit requirement is still binding",
+        )
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_uncertain_test_requirement_keeps_confirmed_edit(self):
+        self.requirements.extend([1, 0])
+        self.edit_requirements.append(1)
+        self.test_requirements.append(0.5)
+        events, _ = self.session(
+            ["Implemented.", "Done."],
+            [
+                ("You > ", "Change the implementation."),
+                ("Question: Completion is not proven", "Continue."),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertEqual(self.requirements, [0])
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
 
     def test_failure_policy(self):
         for action in ("ask_user", "continue"):

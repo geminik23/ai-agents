@@ -258,6 +258,51 @@ impl ValidationJournal for Journal {
     }
 }
 
+// A result and a tool receipt can each fit independently while their full journal exceeds the restore limit.
+#[tokio::test]
+async fn oversized_terminal_publication_is_unknown_and_restorable() {
+    let (bound, s, _) = bound_script("large_terminal");
+    let check = &bound.checks[0];
+    let mut i = identity(&s);
+    i.config_identity = check.config_identity.clone();
+    let mut state = ValidationDriverState::new(check, i).unwrap();
+    let exec = Executor::default();
+    let evidence = current(&s);
+    let cancellation = ToolCancellationToken::new(Arc::new(AtomicBool::new(false)), None);
+    let result = state
+        .drive(
+            check,
+            &ValidationDriveContext {
+                scope: &s,
+                evidence: &evidence,
+                extensions: &bound.extensions,
+                executor: &exec,
+                journal: &Journal::default(),
+                limits: Default::default(),
+                cancellation: &cancellation,
+                deadline: None,
+            },
+        )
+        .await
+        .unwrap();
+    let ValidationDriverOutcome::Complete(result) = result else {
+        panic!("expected terminal outcome")
+    };
+    assert_eq!(result.outcome, GateOutcome::Unknown);
+    assert_eq!(result.reason, "validation_checkpoint_full");
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    assert!(state.publication_acknowledged());
+    let restored = ValidationDriverState::restore_retained(
+        serde_json::to_value(&state).unwrap(),
+        &state,
+        check,
+        &s,
+        &bound.extensions,
+    )
+    .unwrap();
+    assert!(restored.completed.contains_key("observe"));
+}
+
 // Cached completion and waits cannot bypass acknowledgement after a failed terminal write.
 #[tokio::test]
 async fn driver_retries_publication_and_never_collects_unacknowledged_result() {

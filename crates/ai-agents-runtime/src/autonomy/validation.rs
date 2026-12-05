@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const CHECKPOINT_BYTES: usize = 262_144;
+
 #[cfg(test)]
 #[path = "validation_clock_tests.rs"]
 mod clock_tests;
@@ -65,14 +67,80 @@ pub struct CompletedObservation {
     pub result: ObservationResult,
 }
 
+impl CompletedObservation {
+    /// Use identical receipt and identity encodings for journal admission and actual acknowledgement.
+    fn new(
+        request: ValidationObservationRequest,
+        result: ObservationResult,
+        observed: EvidenceIdentity,
+        attempt: &EvidenceIdentity,
+    ) -> Result<Self> {
+        Ok(Self {
+            identity: Some(observed),
+            request_identity: request_identity(&request, attempt)?,
+            effective_identity: effective_identity(&result)?,
+            request,
+            result,
+        })
+    }
+}
+
 /// Read-only task data from the same owned checkpoint as the validation attempt.
 pub struct TaskValidationContext<'a> {
     pub objective: &'a str,
-    pub(crate) run_id: &'a str,
-    pub(crate) messages: &'a [ai_agents_core::ChatMessage],
+    run_id: &'a str,
+    messages: &'a [ai_agents_core::ChatMessage],
+    driver: &'a ValidationDriverState,
 }
 
 impl TaskValidationContext<'_> {
+    /// Project a single scalar judge request, its in-flight marker and its acknowledged receipt onto the current journal.
+    /// The caller supplies the next adapter checkpoint and a bound on metrics that must survive terminal publication.
+    pub fn validate_judge_checkpoint(
+        &self,
+        request: &ValidationObservationRequest,
+        checkpoint: &Value,
+        terminal_metrics: &Value,
+    ) -> Result<()> {
+        if !matches!(request, ValidationObservationRequest::Judge { .. }) {
+            return Err(AgentError::Config(
+                "expected a scalar judge observation".into(),
+            ));
+        }
+        let mut projected = self.driver.clone();
+        let id = request.id().to_owned();
+        projected.requests.insert(id.clone(), request.clone());
+        projected.pending_batch = vec![id.clone()];
+        projected.in_flight = Some(id.clone());
+        projected.checkpoint = checkpoint.clone();
+        projected.check_size()?;
+
+        // A positive normal f64 in scientific notation bounds the JSON width of any permitted score in [0, 1].
+        let result = ObservationResult::Judge {
+            score: f64::MIN_POSITIVE,
+        };
+        let mut observed = projected.identity.clone();
+        observed.sequence = observed
+            .sequence
+            .checked_add(projected.completed.len() as u64)
+            .ok_or_else(|| AgentError::Config("observation sequence overflow".into()))?;
+        observed.mutation_generation = u64::MAX;
+        observed.validation_dependencies = projected.input_dependencies.clone().unwrap_or_default();
+        let receipt = CompletedObservation::new(
+            request.clone(),
+            result,
+            observed.clone(),
+            &projected.identity,
+        )?;
+        projected.completed.insert(id, receipt);
+        projected.in_flight = None;
+        projected.pending_batch.clear();
+        // Leave room for the callback round and an acknowledged unavailable result even at the byte boundary.
+        projected.rounds = projected.rounds.saturating_add(1);
+        projected.set_result(&projected.checkpoint_full(observed, terminal_metrics.clone()))?;
+        projected.check_size()
+    }
+
     /// Return the nearest previous task's conversational reply and its user input, excluding the active run and native tool protocol.
     pub fn previous_exchange(&self) -> Option<(&str, &str)> {
         use ai_agents_core::Role;
@@ -297,6 +365,30 @@ pub enum ValidationDriverOutcome {
 }
 
 impl ValidationDriverState {
+    /// Enforce the same serialized checkpoint limit for projected and live journal states.
+    fn check_size(&self) -> Result<()> {
+        bounded_value(&serde_json::to_value(self)?, CHECKPOINT_BYTES)
+    }
+
+    /// A checkpoint that cannot publish the adapter's complete evidence can only report an unavailable outcome.
+    fn checkpoint_full(&self, identity: EvidenceIdentity, metrics: Value) -> ValidationResult {
+        ValidationResult {
+            check_id: self.check_id.clone(),
+            identity,
+            outcome: GateOutcome::Unknown,
+            reason: "validation_checkpoint_full".into(),
+            metrics,
+            evidence_refs: vec![],
+        }
+    }
+
+    /// Bind the published result to its exact serialized identity, also used to reserve terminal journal space.
+    fn set_result(&mut self, result: &ValidationResult) -> Result<()> {
+        self.result_identity = Some(canonical_identity(&serde_json::to_value(result)?)?);
+        self.result = Some(result.clone());
+        Ok(())
+    }
+
     /// Starts a fresh explicit attempt; earlier observations cannot be implicitly relabelled as fresh.
     pub fn new(binding: &BoundValidationCheck, identity: EvidenceIdentity) -> Result<Self> {
         if binding.check.adapter == "internal.replan"
@@ -380,7 +472,7 @@ impl ValidationDriverState {
         scope: &EvaluationScope,
         extensions: &FrozenAutonomyExtensions,
     ) -> Result<Self> {
-        bounded_value(&value, 262_144)?;
+        bounded_value(&value, CHECKPOINT_BYTES)?;
         let mut state: Self = serde_json::from_value(value)?;
         state.check_projection = state.check_deadline.and_then(|deadline| {
             std::time::Instant::now()
@@ -564,7 +656,7 @@ impl ValidationDriverState {
         );
         projected.checkpoint = json!({"adapter_state":self.checkpoint,"external_signal":signal.payload,"condition_request":signal.request_id});
         projected.wait = None;
-        bounded_value(&serde_json::to_value(projected)?, 262_144)?;
+        bounded_value(&serde_json::to_value(projected)?, CHECKPOINT_BYTES)?;
         let wait = self
             .wait
             .as_ref()
@@ -661,7 +753,7 @@ impl ValidationDriverState {
                 "invalid validation checkpoint identity/bounds".into(),
             ));
         }
-        bounded_value(&serde_json::to_value(self)?, 262_144)?;
+        self.check_size()?;
         for (id, request) in &self.requests {
             validate_request(request, binding, &self.identity)?;
             if let ValidationObservationRequest::Tool {
@@ -1035,13 +1127,7 @@ impl ValidationDriverState {
             {
                 observed.mutation_generation = after.mutation_generation;
             }
-            let completed = CompletedObservation {
-                identity: Some(observed),
-                request_identity: request_identity(&request, &self.identity)?,
-                effective_identity: effective_identity(&result)?,
-                request,
-                result,
-            };
+            let completed = CompletedObservation::new(request, result, observed, &self.identity)?;
             self.completed.insert(id, completed);
             self.in_flight = None;
             self.pending_batch.remove(0);
@@ -1165,7 +1251,7 @@ impl ValidationDriverState {
         &mut self,
         binding: &BoundValidationCheck,
         context: &ValidationDriveContext<'_>,
-        task: Option<&TaskValidationContext<'_>>,
+        task: Option<&TaskCheckpointPayload>,
     ) -> Result<ValidationDriverOutcome> {
         self.publication_identity = None;
         self.check_retained()?;
@@ -1313,7 +1399,15 @@ impl ValidationDriverState {
                     observations: &self.completed,
                 };
                 match task {
-                    Some(task) => binding.adapter.evaluate_task(&input, task)?,
+                    Some(task) => binding.adapter.evaluate_task(
+                        &input,
+                        &TaskValidationContext {
+                            objective: &task.objective,
+                            run_id: &self.identity.key.run_id,
+                            messages: &task.runtime.snapshot.memory.messages,
+                            driver: self,
+                        },
+                    )?,
                     None => binding.adapter.evaluate(&input)?,
                 }
             };
@@ -1338,7 +1432,7 @@ impl ValidationDriverState {
                     identity.mutation_generation = publication.mutation_generation;
                     identity.validation_dependencies =
                         self.input_dependencies.clone().unwrap_or_default();
-                    let result = ValidationResult {
+                    let mut result = ValidationResult {
                         check_id: self.check_id.clone(),
                         identity,
                         outcome: if stale { GateOutcome::Unknown } else { outcome },
@@ -1350,9 +1444,20 @@ impl ValidationDriverState {
                         metrics,
                         evidence_refs,
                     };
-                    self.result_identity =
-                        Some(canonical_identity(&serde_json::to_value(&result)?)?);
-                    self.result = Some(result.clone());
+                    self.set_result(&result)?;
+                    if self.check_size().is_err() {
+                        // Preserve bounded adapter metrics such as confirmed obligations even when the full publication cannot fit.
+                        result = self.checkpoint_full(result.identity, result.metrics);
+                        if self
+                            .set_result(&result)
+                            .and_then(|()| self.check_size())
+                            .is_err()
+                        {
+                            result.metrics = Value::Null;
+                            self.set_result(&result)?;
+                            self.check_size()?;
+                        }
+                    }
                     self.acknowledge(journal).await?;
                     self.check_live(context, bounds)?;
                     let current = self.capture_publication(context)?;

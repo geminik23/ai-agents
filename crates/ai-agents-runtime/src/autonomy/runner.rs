@@ -3120,11 +3120,7 @@ impl AutonomyRunner {
                         deadline,
                     },
                     // Only the owned checkpoint supplies the objective after revision, reset or resume.
-                    Some(&TaskValidationContext {
-                        objective: &payload.objective,
-                        run_id: &snapshot.key.run_id,
-                        messages: &payload.runtime.snapshot.memory.messages,
-                    }),
+                    Some(&payload),
                 ),
             )
             .await?
