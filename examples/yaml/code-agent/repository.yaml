@@ -1,4 +1,5 @@
-# Open a trusted local repository with code-agent-setup repository. Its host supplies paths and Cargo.
+# From a trusted repository, run ai-agents-cli run /path/to/this.yaml.
+metadata: {cli_host: repository}
 name: RepositoryCodingAgent
 llm: {provider: openai, model: gpt-6-luna, tool_choice: auto, reasoning_effort: none}
 system_prompt: |
@@ -20,6 +21,7 @@ states:
   states:
     repository:
       autonomy:
+        review_objective_changes: true
         conversation_context: session
         enabled: true
         mode: state_until_exit

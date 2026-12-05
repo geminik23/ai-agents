@@ -74,7 +74,14 @@ impl RunOptions {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        CliCommand::Run(args) => run_agent(RunOptions::from_run_args(&args)).await,
+        CliCommand::Run(args) => {
+            run_with_host_options(
+                RunOptions::from_run_args(&args),
+                args.share_workspace,
+                args.results,
+            )
+            .await
+        }
         CliCommand::Task(args) => crate::task::run(args).await,
         CliCommand::Eval(args) => crate::eval::run_eval(args).await,
         CliCommand::Validate(args) => {
@@ -85,12 +92,51 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    let prepared = load_prepared_spec(&options.agent_path)?;
+    run_with_host_options(options, false, None).await
+}
+
+async fn run_with_host_options(
+    options: RunOptions,
+    share_workspace: bool,
+    results: Option<PathBuf>,
+) -> Result<()> {
+    let (yaml, prepared) = read_prepared(&options.agent_path)?;
     let spec = prepared.spec().clone();
     let metadata = ResolvedCliMetadata::from_metadata_value(spec.metadata.as_ref())
         .merge_overrides(options.to_overrides());
 
     let is_tui = !options.plain && std::io::stdout().is_terminal();
+    if repository_host(&spec)? {
+        #[cfg(target_os = "linux")]
+        {
+            anyhow::ensure!(
+                options.contexts.is_empty()
+                    && options.context_file.is_none()
+                    && options.actor.is_none(),
+                "repository host owns its workspace context and actor"
+            );
+            return crate::repository::run(
+                &yaml,
+                &std::env::current_dir()?,
+                crate::repository::RepositoryOptions {
+                    results,
+                    check_only: false,
+                    plain: !is_tui,
+                    share: share_workspace,
+                    config: resolve_cli_config(&spec, &metadata),
+                    theme: metadata.theme,
+                },
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("repository host requires Linux");
+    }
+    anyhow::ensure!(
+        results.is_none() && !share_workspace,
+        "repository options require a repository host"
+    );
     if !is_tui {
         // Plain mode: standard fmt subscriber to stdout.
         crate::init_tracing();
@@ -257,8 +303,32 @@ pub(crate) fn inject_context(agent: &RuntimeAgent, options: &RunOptions) -> Resu
     Ok(())
 }
 
+fn repository_host(spec: &AgentSpec) -> Result<bool> {
+    match spec.metadata.as_ref().and_then(|m| m.get("cli_host")) {
+        None => Ok(false),
+        Some(value) if value.as_str() == Some("repository") => Ok(true),
+        Some(_) => anyhow::bail!("unsupported CLI host"),
+    }
+}
+
 pub async fn validate_agent(path: &Path) -> Result<()> {
-    let spec = load_spec(path)?;
+    let (yaml, prepared) = read_prepared(path)?;
+    let spec = prepared.spec();
+    if repository_host(spec)? {
+        #[cfg(target_os = "linux")]
+        crate::repository::run(
+            &yaml,
+            &std::env::current_dir()?,
+            crate::repository::RepositoryOptions {
+                check_only: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        #[cfg(not(target_os = "linux"))]
+        anyhow::bail!("repository host requires Linux");
+    }
     println!(
         "Valid agent spec: {} v{} ({})",
         spec.name,
@@ -274,6 +344,10 @@ pub fn load_spec(path: &Path) -> Result<AgentSpec> {
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
 pub(crate) fn load_prepared_spec(path: &Path) -> Result<ai_agents::spec::PreparedAgentSpec> {
+    Ok(read_prepared(path)?.1)
+}
+
+fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentSpec)> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read agent file: {}", path.display()))?;
 
@@ -290,7 +364,7 @@ pub(crate) fn load_prepared_spec(path: &Path) -> Result<ai_agents::spec::Prepare
         .validate()
         .with_context(|| format!("agent spec validation failed: {}", path.display()))?;
 
-    Ok(prepared)
+    Ok((content, prepared))
 }
 
 pub async fn build_agent(path: &Path) -> Result<RuntimeAgent> {

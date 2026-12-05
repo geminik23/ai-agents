@@ -126,6 +126,13 @@ pub enum TaskStreamOperation {
         revision: u64,
         reason: String,
     },
+    /// Adopt the exact operator-reviewed proposal while its own approval remains live.
+    ConfirmObjective {
+        run_id: String,
+        revision: u64,
+        request_id: String,
+        objective: String,
+    },
     ModifyObjective {
         run_id: String,
         revision: u64,
@@ -656,6 +663,15 @@ impl AutonomyRunner {
                         revision,
                         reason,
                     } => self.stop_paused(&run_id, revision, &reason).await,
+                    TaskStreamOperation::ConfirmObjective {
+                        run_id,
+                        revision,
+                        request_id,
+                        objective,
+                    } => {
+                        self.confirm_objective_paused(&run_id, revision, &request_id, &objective)
+                            .await
+                    }
                     TaskStreamOperation::ModifyObjective {
                         run_id,
                         revision,

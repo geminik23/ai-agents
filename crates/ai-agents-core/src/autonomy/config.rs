@@ -443,6 +443,9 @@ pub enum TaskConversationContext {
 pub struct AutonomyProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_context: Option<TaskConversationContext>,
+    /// Interpret operator guidance at a paused completion gate and request review of a proposed replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_objective_changes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

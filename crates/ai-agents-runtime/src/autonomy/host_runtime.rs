@@ -153,7 +153,7 @@ impl AutonomyRunner {
             control_binding: self.agent.task_review_binding(),
             expires_at: timeout
                 .map(|duration| {
-                    chrono::Utc::now()
+                    super::super::approval_clock::utc_now()
                         .checked_add_signed(
                             chrono::Duration::from_std(duration)
                                 .map_err(|_| TaskRunStorageError::InvalidCheckpoint)?,
@@ -169,7 +169,7 @@ impl AutonomyRunner {
         if let Some(duration) = timeout {
             execution.approval_deadlines.lock().insert(
                 review.id.clone(),
-                std::time::Instant::now()
+                super::super::approval_clock::now()
                     .checked_add(duration)
                     .ok_or(TaskRunStorageError::InvalidCheckpoint)?,
             );
@@ -212,6 +212,27 @@ impl AutonomyRunner {
             expected_revision,
             objective,
             reason,
+            None,
+        ))
+        .await;
+        self.automatic_operation_result(result)
+    }
+
+    /// Confirm only the displayed pending question under the retained owner's original clocks.
+    pub(crate) async fn confirm_objective_paused(
+        &self,
+        run_id: &str,
+        revision: u64,
+        request_id: &str,
+        objective: &str,
+    ) -> Result<TaskRunResult> {
+        let _delivery = self.automatic_delivery_guard(run_id);
+        let result = Box::pin(self.modify_objective_paused_inner(
+            run_id,
+            revision,
+            objective,
+            "operator confirmed revised objective",
+            Some(request_id),
         ))
         .await;
         self.automatic_operation_result(result)
@@ -224,6 +245,7 @@ impl AutonomyRunner {
         expected_revision: u64,
         objective: &str,
         reason: &str,
+        review_id: Option<&str>,
     ) -> Result<TaskRunResult> {
         let _resume = self.resume_gate.lock().await;
         if !self.store.supports_objective_revision() {
@@ -283,6 +305,7 @@ impl AutonomyRunner {
             retained_controller,
             whole_expiry,
             inherited_expiry,
+            review_deadline,
         ) = {
             let retained = self.paused.lock();
             let retained = retained
@@ -312,6 +335,28 @@ impl AutonomyRunner {
                 retained.controller.clone(),
                 retained.whole_expiry,
                 retained.inherited_expiry,
+                if let Some(id) = review_id {
+                    let review = retained.controller.as_ref().and_then(|c| c.review.as_ref())
+                        .filter(|r| r.id == id && matches!(&r.proposal, ControllerProposal::Question { replacement:Some(text), .. } if text == objective))
+                        .filter(|r| r.state_generation == self.agent.state_machine().map(|m|m.generation()))
+                        .ok_or(TaskRunStorageError::NotResumable)?;
+                    if payload.pending.as_ref().is_none_or(|p| p.id != id) {
+                        return Err(TaskRunStorageError::NotResumable.into());
+                    }
+                    let monotonic = retained.approval_deadlines.get(id).copied();
+                    if review.expires_at.is_some() != monotonic.is_some()
+                        || review
+                            .expires_at
+                            .is_some_and(|expiry| super::super::approval_clock::utc_now() >= expiry)
+                        || monotonic
+                            .is_some_and(|expiry| super::super::approval_clock::now() >= expiry)
+                    {
+                        return Err(TaskRunStorageError::AdmissionExpired.into());
+                    }
+                    monotonic
+                } else {
+                    None
+                },
             )
         };
         let incoming = super::super::execution::sample_inherited_deadline()?.map(|sample| sample.1);
@@ -526,7 +571,7 @@ impl AutonomyRunner {
                     reason: reason.into(),
                 },
                 &self.host,
-                whole_expiry,
+                [whole_expiry, review_deadline].into_iter().flatten().min(),
             )
             .await?
             .ok_or(TaskRunStorageError::Conflict)?;
@@ -917,7 +962,7 @@ impl AutonomyRunner {
                     ..
                 },
                 Some(text),
-            ) if payload.settings.conversation_context.is_some() => Some((reason, text)),
+            ) if payload.settings.review_objective_changes == Some(true) => Some((reason, text)),
             _ => None,
         };
         let mut cleanup = OwnedTurnCleanup::new(owner.clone());

@@ -8,6 +8,70 @@ use std::sync::{Arc, atomic::Ordering};
 
 const TASK: &str = "name: HostControls\nsystem_prompt: Helpful\nautonomy:\n  enabled: true\n  max_turns: 4\n  max_llm_calls: 4\n  completion: {response_contains: done}\n  premature_finish: {action: ask_user, on_unavailable: stop}\n";
 
+// Confirmation consumes the pending proposal only before its own original deadline.
+#[tokio::test]
+async fn objective_confirmation_obeys_request_identity_and_deadline() {
+    use std::time::Duration;
+    for elapsed_ms in [999, 1000, 1001] {
+        let clock = super::invocation_clock::ManualClock::new(Duration::ZERO);
+        super::approval_clock::MANUAL
+            .scope(clock.clone(), async {
+                let mut provider = ai_agents_llm::mock::MockLLMProvider::new("review");
+                provider.set_response("draft");
+                let yaml = TASK.replace(
+                    "  enabled: true",
+                    "  enabled: true\n  review_objective_changes: true",
+                ) + "hitl: {default_timeout_seconds: 1}\n";
+                let agent = AgentBuilder::from_yaml(&yaml)
+                    .unwrap()
+                    .llm(Arc::new(provider.clone()))
+                    .auto_configure_features()
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let original = agent.run_task("original", None).await.unwrap();
+                let id = &original.run.key.run_id;
+                provider.set_response("true");
+                let next = agent
+                    .resume_task(
+                        id,
+                        original.run.revision,
+                        TaskResumeInput::UserAnswer {
+                            request_id: original.run.pending.unwrap().id,
+                            answer: json!("new objective"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let runner = agent.task_runner().unwrap();
+                let rid = &next.run.pending.as_ref().unwrap().id;
+                assert!(
+                    runner
+                        .confirm_objective_paused(id, next.run.revision, "stale", "new objective")
+                        .await
+                        .is_err()
+                );
+                clock.advance_to(clock.now() + Duration::from_millis(elapsed_ms));
+                let outcome = runner
+                    .confirm_objective_paused(id, next.run.revision, rid, "new objective")
+                    .await;
+                assert_eq!(outcome.is_ok(), elapsed_ms < 1000);
+                let snapshot = runner.task_store().load(id).await.unwrap().unwrap();
+                let payload: TaskCheckpointPayload =
+                    serde_json::from_value(snapshot.payload).unwrap();
+                assert_eq!(payload.objective_revision, u64::from(elapsed_ms < 1000));
+                assert_eq!(payload.counters.tool_attempts, 0);
+                assert!(
+                    runner
+                        .confirm_objective_paused(id, next.run.revision, rid, "new objective")
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+    }
+}
+
 // A classifier failure cannot consume guidance twice or release custody of an unknown dispatch.
 #[tokio::test]
 async fn guidance_failure_has_an_acknowledged_disposition() {
@@ -16,7 +80,7 @@ async fn guidance_failure_has_an_acknowledged_disposition() {
         provider.set_response("draft");
         let yaml = TASK.replace(
             "  enabled: true",
-            "  enabled: true\n  conversation_context: session\n  max_cost_usd: '0.001'",
+            "  enabled: true\n  conversation_context: session\n  review_objective_changes: true\n  max_cost_usd: '0.001'",
         );
         let agent = AgentBuilder::from_yaml(&yaml)
             .unwrap()

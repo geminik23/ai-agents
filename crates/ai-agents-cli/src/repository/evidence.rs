@@ -102,59 +102,129 @@ impl AutonomyValidator for Evidence {
             }
             facts.push(fact);
         }
-        let remembered = |key: &str| {
-            i.evidence.validations.iter().any(|v| {
+        let matching_results = || {
+            i.evidence.validations.iter().filter(|v| {
                 v.identity.key == i.scope.key
                     && v.identity.objective_revision == i.scope.objective_revision
                     && v.identity.config_identity == i.identity.config_identity
-                    && v.metrics[key] == true
             })
         };
-        let edit_due = !changed && remembered("edit_required");
-        let test_due =
-            !required.is_subset(&passed) || (passed.is_empty() && remembered("test_required"));
-        if edit_due || test_due {
-            return Ok(unmet(edit_due, test_due));
-        }
-        let config: JudgeGate = serde_json::from_value(i.config.clone())?;
-        // Preserve the input dependency of every assessment used by this validation attempt.
-        let mut dialogue = match i.observations.get("standalone_objective") {
-            None => PriorDialogue::Unassessed,
-            Some(item) if matches!(item.result, ObservationResult::Judge { score: 1.0 }) => {
-                PriorDialogue::Optional
-            }
-            Some(_) => {
+        let remembered = |key: &str| matching_results().any(|v| v.metrics[key] == true);
+        let mut selection = Selection::default();
+        for reference in matching_results().filter_map(|v| v.metrics.get("required_dialogue")) {
+            let prior: Selection = serde_json::from_value(reference.clone())?;
+            if !selection.include(prior) {
                 return Ok(decision(
                     GateOutcome::Unknown,
-                    "Cannot judge the objective without its reference",
+                    "Conflicting selection evidence",
                 ));
             }
-        };
-        match missing_obligations(changed, !passed.is_empty(), i, task, &config, &mut dialogue) {
-            Ok((false, false)) => (),
-            Ok((edit, test)) => return Ok(unmet(edit, test)),
-            Err(next) => return Ok(next),
         }
-        if let Some(item) = i.observations.get("relevance") {
-            let outcome = match item.result {
-                ObservationResult::Judge { score }
-                    if score >= config.pass_threshold.unwrap_or(0.8) =>
-                {
-                    GateOutcome::Pass
+        for observation in i.observations.values() {
+            if !selection.observe(&observation.request)? {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Resolved selection source changed",
+                ));
+            }
+        }
+        if selection
+            .source
+            .as_ref()
+            .is_some_and(|source| *source != dialogue_identity(task))
+        {
+            return Ok(decision(
+                GateOutcome::Unknown,
+                "Required selection source is unavailable",
+            ));
+        }
+        let evaluate = || -> ai_agents::Result<ValidationDecision> {
+            let edit_due = !changed && remembered("edit_required");
+            let test_due =
+                !required.is_subset(&passed) || (passed.is_empty() && remembered("test_required"));
+            if edit_due || test_due {
+                return Ok(unmet(edit_due, test_due));
+            }
+            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            // Preserve the input dependency of every assessment used by this validation attempt.
+            let mut dialogue = match i.observations.get("standalone_objective") {
+                None => PriorDialogue::Unassessed,
+                Some(item) if matches!(item.result, ObservationResult::Judge { score: 1.0 }) => {
+                    PriorDialogue::Optional
                 }
-                ObservationResult::Judge { .. } => GateOutcome::Fail,
-                _ => GateOutcome::Unknown,
+                Some(_) => {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Cannot judge the objective without its reference",
+                    ));
+                }
             };
-            return Ok(decision(outcome, "Request and current repository evidence"));
+            match missing_obligations(changed, !passed.is_empty(), i, task, &config, &mut dialogue)
+            {
+                Ok((false, false)) => (),
+                Ok((edit, test)) => return Ok(unmet(edit, test)),
+                Err(next) => return Ok(next),
+            }
+            if let Some(item) = i.observations.get("relevance") {
+                let outcome = match item.result {
+                    ObservationResult::Judge { score }
+                        if score >= config.pass_threshold.unwrap_or(0.8) =>
+                    {
+                        GateOutcome::Pass
+                    }
+                    ObservationResult::Judge { .. } => GateOutcome::Fail,
+                    _ => GateOutcome::Unknown,
+                };
+                return Ok(decision(outcome, "Request and current repository evidence"));
+            }
+            let mut body = json!({"reply":answer.value.response,"current_task_receipts":facts});
+            if selection.source.is_some() {
+                dialogue = PriorDialogue::Required;
+                body["selection_guidance"] = json!(selection.guidance);
+            }
+            Ok(observe(
+                "relevance",
+                config,
+                task,
+                i.scope.objective_revision,
+                body,
+                dialogue,
+            ))
+        };
+        let mut outcome = evaluate()?;
+        if let ValidationDecision::NeedObservations {
+            requests,
+            checkpoint,
+        } = &outcome
+            && let [request] = requests.as_slice()
+        {
+            let mut projected = selection.clone();
+            if !projected.observe(request)? {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Selection evidence conflicts with current request",
+                ));
+            }
+            if projected.source.is_some() {
+                let mut reserved = obligation_metrics(false, false);
+                reserved["required_dialogue"] = json!(projected);
+                if task
+                    .validate_judge_checkpoint(request, checkpoint, &reserved)
+                    .is_err()
+                {
+                    outcome = decision(
+                        GateOutcome::Unknown,
+                        "Required selection and receipts exceed the checkpoint bound",
+                    );
+                }
+            }
         }
-        Ok(observe(
-            "relevance",
-            config,
-            task,
-            i.scope.objective_revision,
-            json!({"reply":answer.value.response,"current_task_receipts":facts}),
-            dialogue,
-        ))
+        if selection.source.is_some()
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["required_dialogue"] = json!(selection);
+        }
+        Ok(outcome)
     }
 }
 
@@ -170,12 +240,67 @@ fn obligation_metrics(edit: bool, test: bool) -> Value {
     json!({"edit_required":edit, "test_required":test})
 }
 
+// Keep the source digest and only the operator clarifications needed to reproduce a resolved choice.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Selection {
+    source: Option<String>,
+    guidance: BTreeSet<String>,
+}
+
+impl Selection {
+    fn include(&mut self, other: Self) -> bool {
+        if self.source.is_some() && self.source != other.source {
+            return false;
+        }
+        self.source = other.source;
+        self.guidance.extend(other.guidance);
+        true
+    }
+
+    fn observe(&mut self, request: &ValidationObservationRequest) -> ai_agents::Result<bool> {
+        if let ValidationObservationRequest::Judge { id, response, .. } = request
+            && id.starts_with("referenced_")
+        {
+            let data: Value = serde_json::from_str(response)?;
+            return Ok(self.include(Self {
+                source: Some(source_identity(&data)),
+                guidance: data["current_operator_guidance"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+            }));
+        }
+        Ok(true)
+    }
+}
+
+fn source_identity(data: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let projection = json!([data.get("earlier_dialogue"), data.get("preceding_exchange")]);
+    format!("{:x}", Sha256::digest(projection.to_string()))
+}
+
+fn dialogue_identity(task: &TaskValidationContext<'_>) -> String {
+    let mut data = json!({});
+    if let Some((user, assistant)) = task.previous_exchange() {
+        data["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
+        let earlier = task.earlier_dialogue();
+        if !earlier.is_empty() {
+            data["earlier_dialogue"] = json!(earlier);
+        }
+    }
+    source_identity(&data)
+}
+
 fn unmet(edit: bool, test: bool) -> ValidationDecision {
+    let metrics = obligation_metrics(edit, test);
+
     ValidationDecision::Complete {
         outcome: GateOutcome::Fail,
         reason: "Required repository effects lack eligible receipts for the current objective"
             .into(),
-        metrics: obligation_metrics(edit, test),
+        metrics,
         evidence_refs: vec![],
     }
 }
@@ -246,10 +371,13 @@ impl Requirement {
                 PriorDialogue::Bound(sources) => sources.push(response),
                 _ => *dialogue = PriorDialogue::Bound(vec![response]),
             }
-        } else if *dialogue == PriorDialogue::Unassessed
-            && first.is_some_and(|item| {
-                matches!(item.result, ObservationResult::Judge { score: 0.0 | 1.0 })
-            })
+        }
+        // Only the joint negative below certifies both a standalone target and no required effect.
+        // An answer about one missing effect cannot make the target's source optional.
+        if self == Self::Either
+            && *dialogue == PriorDialogue::Unassessed
+            && first
+                .is_some_and(|item| matches!(item.result, ObservationResult::Judge { score: 0.0 }))
         {
             *dialogue = PriorDialogue::Optional;
         }
@@ -265,6 +393,9 @@ impl Requirement {
                 predicate.criteria = vec![format!(
                     "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Use 0.5 whenever a reference needed to evaluate fulfillment cannot be resolved from the supplied data, even if the type of action is obvious. Use preceding dialogue only to resolve that reference."
                 )];
+                if self == Self::Either && first.is_none() {
+                    predicate.criteria.push("A zero score certifies BOTH that this objective is self-contained for judging its answer and that neither effect is required. If earlier dialogue is needed to identify the requested answer or target, return 0.5 even for discussion only.".into());
+                }
                 let (id, dialogue) = if first.is_some() {
                     (reference.as_str(), PriorDialogue::Required)
                 } else {
@@ -352,6 +483,9 @@ fn observe(
     if dialogue == PriorDialogue::Required
         && body.get("preceding_exchange").is_none()
         && task.operator_guidance().is_none()
+        && body["selection_guidance"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
     {
         return decision(
             GateOutcome::Unknown,

@@ -18,8 +18,4 @@ name = "code-agent-setup"
 path = "src/code_agent_setup.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-serde_yaml = "0.9"
-tempfile = "3"
-uuid.workspace = true
 clap = { version = "4.5", features = ["derive"] }
-rustix = { version = "1", features = ["fs", "event"] }

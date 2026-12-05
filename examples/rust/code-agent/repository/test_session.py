@@ -123,10 +123,11 @@ def local_model(replies, requests, judgments, requirements, tests, edits, steeri
             thread.join()
 
 
-def drive(cmd, folder, steps):
+def drive(cmd, folder, steps, cwd=None):
     with (
         subprocess.Popen(
             cmd,
+            cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -258,7 +259,7 @@ class RepositorySession(unittest.TestCase):
             spec = spec.replace("action: ask_user", "action: " + action)
         (directory / "agent.yaml").write_text(spec)
         cmd = [
-            os.environ["CODE_AGENT_BIN"],
+            os.environ.get("CODE_AGENT_BIN", "code-agent-setup"),
             "repository",
             str(self.root),
             "--agent",
@@ -271,7 +272,10 @@ class RepositorySession(unittest.TestCase):
         from unittest.mock import patch
 
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test"}):
-            drive(cmd, directory, steps + [("You > ", "/quit")])
+            cli = os.environ.get("AI_AGENTS_CLI_BIN")
+            if cli:
+                cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace", "--results", str(directory / "results")]
+            drive(cmd, directory, steps + [("You > ", "/quit")], cwd=self.root if cli else None)
         if os.environ.get("REPOSITORY_TEST_RESULTS"):
             (directory / "provider-requests.json").write_text(
                 json.dumps(self.requests[begin:], indent=2)
@@ -315,6 +319,9 @@ class RepositorySession(unittest.TestCase):
                 ("Reply > ", "yes"),
             ],
         )
+        write = next(t["function"] for t in requests[0]["tools"] if t["function"]["name"] == "file_write")
+        self.assertNotIn("overwrite", write["parameters"]["properties"])
+        self.assertFalse(write["parameters"]["additionalProperties"])
         history = [
             r
             for r in requests
@@ -1364,6 +1371,69 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(probes, ["standalone_objective"])
         self.assertEqual(events[-1]["task"]["status"], "incomplete")
         self.assertEqual([e["success"] for e in events if e["event"] == "test"], [True])
+
+    def test_required_choice_survives_guidance_and_an_approved_wrong_edit(self):
+        self.requirements.extend([0, 0.5, 1])
+        self.edit_requirements.append(1)
+        self.test_requirements.extend([0, 0])
+        follow = "Apply the second implementation. Notes: " + "y" * 10000
+        events, requests = self.session(
+            ["First use max. Second use a conditional. " + "z" * 15000,
+             "I made the change.", self.read, self.edit, "Applied. " + "w" * 30000],
+            [("You > ", "Discuss two fixes. " + "x" * 15000),
+             ("You > ", follow), ("Question: Completion is not proven", "Continue the original request."),
+             ("Reply > ", "yes"), ("Question: Completion is not proven", "stop")],
+        )
+        self.assertIn("last.1.max(end)", self.lib.read_text())
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        self.assertFalse(any(q["objective"] == follow and json.loads(q["response"])["observation"] == "relevance" for q in judge_inputs(requests)))
+
+    def test_rework_checks_selected_implementation_against_the_applied_edit(self):
+        for action, choices, matches in [
+            ("ask_user", ["max", "conditional"], False),
+            ("continue", ["conditional", "max"], True),
+        ]:
+            with self.subTest(action=action):
+                self.lib.write_text((FIXTURE / "src/lib.rs").read_text())
+                self.requirements[:] = [0, 0.5, 1]
+                self.edit_requirements[:] = [1]
+                self.test_requirements[:] = [0, 0]
+
+                def check_change(subject):
+                    chosen = json.loads(subject["preceding_exchange"]["assistant"])[1]
+                    edits = [r["change"]["new_text"] for r in subject["current_task_receipts"] if r.get("changed")]
+                    return float(chosen == "max" and edits == [self.edit[1]["new_text"]])
+
+                self.judgments[:] = [1, check_change]
+                steps = [("You > ", "Compare two fixes."), ("You > ", "Implement the second one.")]
+                if action == "ask_user":
+                    steps.append(("Question: Completion is not proven", "Continue the original request."))
+                steps.append(("Reply > ", "yes"))
+                if not matches:
+                    steps.append(("Question: Completion is not proven", "stop"))
+                events, _ = self.session(
+                    [json.dumps(choices), "Changed.", self.read, self.edit, "Applied."],
+                    steps, action=action, label=action,
+                )
+                self.assertEqual(events[-1]["task"]["status"] == "completed", matches)
+                self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+
+    def test_context_alone_never_dispatches_objective_review(self):
+        for policy in ("task_only", "session", None):
+            with self.subTest(policy=policy):
+                self.test_requirements.extend([1])
+                self.requirements.extend([1])
+                events, requests = self.session(
+                    ["Not tested.", "Still not tested."],
+                    [("You > ", "Run the tests."), ("Question: Completion is not proven", "Explain instead."),
+                     ("Question: Completion is not proven", "stop")],
+                    label=policy or "legacy",
+                    configure=lambda text: text.replace("        review_objective_changes: true\n", "").replace(
+                        "        conversation_context: session\n",
+                        f"        conversation_context: {policy}\n" if policy else ""),
+                )
+                self.assertFalse(any("Determine whether the operator" in str(r["messages"][0]) for r in requests))
+                self.assertFalse(any(e["event"] in ("mutation","test") for e in events))
 
     def test_classifier_failure_preserves_guidance(self):
         for fault in ("http_failure", "invalid_boolean"):

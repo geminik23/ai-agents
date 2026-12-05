@@ -60,6 +60,7 @@ fn merge_profile(base: &mut AutonomyProfile, overlay: &AutonomyProfile) -> Resul
     replace!(
         enabled,
         conversation_context,
+        review_objective_changes,
         mode,
         max_turns,
         max_active_time_seconds,

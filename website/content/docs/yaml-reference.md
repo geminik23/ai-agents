@@ -31,6 +31,7 @@ Top-level `autonomy` contains flat default profile fields, optional `default_pro
 | `enabled` | boolean / `false` | Opt-in; a profile declaration or YAML load does not execute a task |
 | `mode` | enum / `until_complete` when enabled | `disabled`, `until_complete`, `state_until_exit`, `skill_until_complete`; incompatible invocation scopes reject |
 | `conversation_context` | `session` or `task_only`, optional | Select task history for model requests. Session tasks can use retained, acknowledged exchanges from the same runtime and actor. Task-only entry starts with the new objective and retains its own turns across an approval pause. Omission preserves the original memory projection. |
+| `review_objective_changes` | boolean, default off | At a retained completion-guidance question, use a managed model request to identify a possible replacement goal. Only a current operator confirmation can adopt the proposal. Independent of conversation history. |
 | `objective`, `objective_template` | optional nonempty strings | Mutually exclusive; automatic scopes combine/resolve accepted input, while explicit invocation supplies its accepted objective; templates support accepted `input`, `user_input`, `objective`, current `context` and `state` |
 | `execution.strategy` | enum / scope-dependent | `skill` for skill scope, otherwise `lifecycle` with stages, otherwise `model_led`; incompatible explicit combinations reject |
 | `max_turns` | positive integer or `unlimited` / unbounded | Work-cycle allowance, not an invoice or a tool counter |

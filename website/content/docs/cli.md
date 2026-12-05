@@ -54,6 +54,10 @@ The published CLI provides `run`, `eval` and `validate`. The development checkou
 ai-agents-cli run <agent.yaml> [OPTIONS]
 ```
 
+#### Work in a repository
+
+On Linux, start the development CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+
 ### `eval`
 
 ```sh

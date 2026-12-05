@@ -39,7 +39,7 @@ Ordinary model-callable tools are fail-closed through explicit grants. Optional 
 
 The development checkout includes a direct Rust Chat Completions client with ordered text, image and audio inputs, streamed text and assembled function calls. The OpenAI preset can also select the Responses API for stateless text and native function calls. Anthropic uses native Messages with existing defaults, text streaming and signed tool replay. Explicit Messages settings provide native thinking options. OpenAI Decisions supports typed single-choice classification in Rust and opt-in selection in `route_to_agent`. Local Ollama uses native chat and text streaming with explicit daemon options. Ollama Cloud adds native chat, text streaming, and single-tool turns. OpenRouter uses its own Chat integration for existing YAML and can resume native tool calls with reasoning history on a pinned route. Rust applications can also list models from OpenAI, Anthropic, and Ollama Cloud without creating an agent. See the [provider guide](https://ai-agents.rs/docs/providers/) for framework integration.
 
-Try the [repository Coding Agent](examples/README.md#work-in-a-repository) to discuss a change, review edits and run relevant tests in one YAML-configured session.
+Try the [repository Coding Agent](examples/README.md#work-in-a-repository) to discuss a change, review edits and run relevant tests in one YAML-configured session with the development Linux CLI.
 
 ## Feature Status
 

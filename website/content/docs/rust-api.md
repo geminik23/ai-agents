@@ -672,6 +672,9 @@ Categories cover task start/resume, stages, optional todos/artifacts, tool reque
 
 `TaskStreamOperation` selects initial task/explicit skill execution, retained resume, paused cancel/stop, objective/limit changes, confirmed external/controller delivery loss or restoration review. All use the existing authentication, exact-revision and current-policy contracts. Restoration review still does not answer the original pending question or approve its tool. A safe pause ends this operation's stream while retaining the runner's owner; explicit resume creates the next stream. Consume the operation result before responding to a pending notice, because final pause preparation may be part of the operation. Existing host preparation/startup/reconstruction APIs remain explicit; reconnecting does not execute saved display events.
 
+For a displayed `TaskHostPrompt::ObjectiveReview`, submit `TaskStreamOperation::ConfirmObjective` with the displayed request ID, revision and objective. This consumes only that live proposal. `ModifyObjective` remains a separate operation for a host authorized to initiate a goal change. Development consumers with exhaustive operation matches must handle the confirmation variant.
+
+
 ### Results, privacy and ownership
 
 The final status event follows the existing public operation's acknowledged outcome and ownership handoff, including requested persistence preparation for safe pauses. A storage/API error produces `OperationError`, not a fabricated successful task status. `take_result()` returns the exact original `Result<TaskRunResult>` once the operation finishes; its objective, pending details and evidence are trusted-host data, not a safe JSON export. Status, revision and counters in final events match that result. EOF without a result is not success.

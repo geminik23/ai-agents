@@ -12,6 +12,7 @@ pub(crate) struct CompletedExchange {
     reply: ChatMessage,
     // Only keep goal metadata for answers still present in the backing memory.
     revised: bool,
+    legacy_input: bool,
     earlier: Vec<ExchangeAnchor>,
 }
 
@@ -22,6 +23,7 @@ struct ExchangeAnchor {
     timestamp: chrono::DateTime<chrono::Utc>,
     name: Option<String>,
     revised: bool,
+    legacy_input: bool,
     digest: [u8; 32],
 }
 
@@ -59,6 +61,7 @@ impl CompletedExchange {
             timestamp: previous.reply.timestamp.unwrap(),
             name: previous.reply.name.clone(),
             revised: previous.revised,
+            legacy_input: previous.legacy_input,
             digest: Sha256::digest(answer.as_bytes()).into(),
         });
     }
@@ -114,6 +117,7 @@ impl CompletedExchange {
             objective: payload.objective.clone(),
             reply: reply.clone(),
             revised: payload.objective_revision != 0,
+            legacy_input: payload.settings.conversation_context.is_none(),
             earlier: Vec::new(),
         })
     }
@@ -186,30 +190,46 @@ impl TaskMemory {
                 if source.iter().any(|m| a.matches(m)) {
                     goals.insert(
                         a.run.as_str(),
-                        (a.objective.as_str(), Some(a.timestamp), a.revised),
+                        (
+                            a.objective.as_str(),
+                            Some(a.timestamp),
+                            a.revised,
+                            a.legacy_input,
+                        ),
                     );
                 }
             }
             if let Some(origin) = &p.reply.provenance {
                 goals.insert(
                     origin.run_id.as_str(),
-                    (p.objective.as_str(), p.reply.timestamp, p.revised),
+                    (
+                        p.objective.as_str(),
+                        p.reply.timestamp,
+                        p.revised,
+                        p.legacy_input,
+                    ),
                 );
             }
         }
         let mut messages = Vec::new();
 
+        let mut projected_inputs = std::collections::BTreeSet::new();
         for m in source {
             let Some(origin) = &m.provenance else {
                 continue;
             };
             if origin.run_id != *run {
-                let Some(&(objective, terminal_time, revised)) = goals.get(origin.run_id.as_str())
+                let Some(&(objective, terminal_time, revised, legacy_input)) =
+                    goals.get(origin.run_id.as_str())
                 else {
                     continue;
                 };
                 // A run ID alone cannot assign earlier native effects to a revised goal.
                 // Keep the original transcript in storage and expose the confirmed pair as one historical observation.
+                // Legacy tasks did not tag the operator input. Only the terminal ACK authenticates its objective.
+                if legacy_input && !revised && projected_inputs.insert(origin.run_id.clone()) {
+                    messages.push(ChatMessage::user(objective));
+                }
                 if revised {
                     if m.role == Role::Assistant && m.timestamp == terminal_time {
                         if annotate {
@@ -396,6 +416,89 @@ mod completion_tests {
             assert_eq!(
                 seen[1].iter().any(|m| m.content == "first reply done"),
                 policy == TaskConversationContext::Session
+            );
+        }
+    }
+
+    // Both the acting provider and a managed judge receive the same ACK-backed legacy exchange.
+    #[tokio::test]
+    async fn legacy_completion_projects_its_confirmed_question_only_to_session() {
+        use crate::autonomy::*;
+        use serde_json::{Value, json};
+        struct HistoryProbe(AdapterDescriptor);
+        impl AutonomyValidator for HistoryProbe {
+            fn descriptor(&self) -> &AdapterDescriptor {
+                &self.0
+            }
+            fn validate_config(&self, _: &Value) -> Result<()> {
+                Ok(())
+            }
+            fn evaluate(&self, _: &ValidationInput<'_>) -> Result<ValidationDecision> {
+                panic!("probe requires the task's owned validation context")
+            }
+            fn evaluate_task(
+                &self,
+                input: &ValidationInput<'_>,
+                task: &TaskValidationContext<'_>,
+            ) -> Result<ValidationDecision> {
+                if input.observations.is_empty() {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![ValidationObservationRequest::Judge {
+                            id: "history".into(),
+                            config: serde_json::from_value(
+                                json!({"criteria":["Check the previous exchange"]}),
+                            )?,
+                            objective: task.objective.into(),
+                            response: json!(task.previous_exchange()).to_string(),
+                        }],
+                        checkpoint: Value::Null,
+                    });
+                }
+                Ok(ValidationDecision::Complete {
+                    outcome: GateOutcome::Pass,
+                    reason: "captured request".into(),
+                    metrics: json!({}),
+                    evidence_refs: vec![],
+                })
+            }
+        }
+        for policy in ["session", "task_only"] {
+            let provider =
+                RecordingProvider::new(&["Yes. done", "second done", r#"{"overall_score":1}"#]);
+            let mut extensions = AutonomyExtensions::builtins();
+            extensions
+                .register_validator(Arc::new(HistoryProbe(AdapterDescriptor {
+                    id: "test.history".into(),
+                    contract_version: 1,
+                    needs_judge: true,
+                    ..Default::default()
+                })))
+                .unwrap();
+            let agent=crate::AgentBuilder::from_yaml("name: Mixed\nsystem_prompt: Help\nautonomy: {enabled: true, completion: {response_contains: done}}\n").unwrap().llm(provider.clone()).autonomy_extensions(extensions).build().unwrap();
+            agent.run_task("Choose Indigo?", None).await.unwrap();
+            let profile=serde_json::from_value(json!({"conversation_context":policy,"validation":{"checks":[{"id":"probe","adapter":"test.history","schedule":"completion"}]},"completion":{"validator_passed":"probe"}})).unwrap();
+            let result = agent
+                .run_task_with_overrides("What name?", None, &profile)
+                .await
+                .unwrap();
+            assert_eq!(result.run.status, TaskRunStatus::Completed);
+            let seen = provider.captured_messages();
+            assert_eq!(seen.len(), 3);
+            for request in &seen[1..] {
+                let text = request
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert_eq!(text.contains("Choose Indigo?"), policy == "session");
+                assert_eq!(text.contains("Yes. done"), policy == "session");
+            }
+            assert_eq!(
+                seen[1]
+                    .iter()
+                    .filter(|m| m.role == Role::User && m.content == "What name?")
+                    .count(),
+                1
             );
         }
     }

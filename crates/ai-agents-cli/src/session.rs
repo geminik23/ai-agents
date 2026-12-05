@@ -1301,11 +1301,11 @@ fn response_operation(prompt: &TaskPrompt, line: &str) -> Result<TaskStreamOpera
     }
     Ok(match &i.prompt {
         TaskHostPrompt::ObjectiveReview { objective } => match approval(line)? {
-            ApprovalResult::Approved => TaskStreamOperation::ModifyObjective {
+            ApprovalResult::Approved => TaskStreamOperation::ConfirmObjective {
                 run_id: i.key.run_id.clone(),
                 revision: i.revision,
                 objective: objective.clone(),
-                reason: "operator confirmed revised objective".into(),
+                request_id: i.request_id.clone(),
             },
             ApprovalResult::Rejected { .. } => base(TaskResumeInput::UserAnswer {
                 request_id: i.request_id.clone(),

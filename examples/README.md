@@ -659,26 +659,29 @@ Rust examples are for embedding and extension scenarios.
 
 Open a trusted repository once. Ask the agent to compare two approaches, say “implement the second one”, then ask for the relevant tests or an update to the README. Each request uses the same conversation. The host shows the proposed edit or Cargo operands before execution. A request to save a design uses an ordinary file of your choosing.
 
-From the development checkout on Linux with rustup, Python 3 and bubblewrap installed:
+Use the development CLI on Linux with rustup, Python 3 and bubblewrap installed. From the framework checkout, build the CLI and try the example in a disposable repository:
 
 ```bash
 export CARGO_TARGET_DIR="$PWD/target/repository-build"
-cargo build --manifest-path examples/Cargo.toml -p example-code-agent
-export CODE_AGENT_BIN="$CARGO_TARGET_DIR/debug/code-agent-setup"
+cargo build --locked -p ai-agents-cli
+export AI_AGENTS_CLI_BIN="$CARGO_TARGET_DIR/debug/ai-agents-cli"
+agent="$PWD/examples/yaml/code-agent/repository.yaml"
+report="$PWD/examples/rust/code-agent/repository/report.py"
 trial=$(mktemp -d)
 cp -R examples/rust/code-agent/repair-eval/fixture "$trial/project"
 printf '# Range repair\n\nMerge half-open integer ranges.\n' > "$trial/project/README.md"
-agent=examples/yaml/code-agent/repository.yaml
-"$CODE_AGENT_BIN" repository "$trial/project" --agent "$agent" --check
+(cd "$trial/project" && "$AI_AGENTS_CLI_BIN" validate "$agent")
 python3 examples/rust/code-agent/repository/test_session.py -v
 ```
 
-With `OPENAI_API_KEY` in the environment, start the interactive session below. You can substitute your trusted project directory for `"$trial/project"`. The sample has a nested-interval bug. Try “Investigate the shrinking union and compare two fixes. Just discuss them first.” After the agent answers, select an approach in your own words. Use the common REPL exit command when finished.
+With the development binary on your PATH, open your trusted repository and run `ai-agents-cli run /absolute/path/to/repository.yaml`. The CLI asks before sharing source and test output with the configured provider. For a recorded trial using the sample and `OPENAI_API_KEY`:
 
 ```bash
-"$CODE_AGENT_BIN" repository "$trial/project" --agent "$agent" --share-workspace --results "$trial/results"
-python3 examples/rust/code-agent/repository/report.py "$trial/results" > "$trial/session.md"
+(cd "$trial/project" && "$AI_AGENTS_CLI_BIN" run "$agent" --results "$trial/results")
+python3 "$report" "$trial/results" > "$trial/session.md"
 ```
+
+Ask “Investigate the shrinking union and compare two fixes. Just discuss them first.” Select an approach in your own words, ask for the relevant tests, then ask for an update to the existing README. Each edit and test gets its own review. Use `--plain` for a line-based terminal session.
 
 Open `$trial/session.md` for requests, answers, approvals, applied diffs and test output. `events.jsonl` contains the underlying observations. Keep these files private. Source, conversation, reviewed changes and test output may reach the configured provider. The completion judge uses that provider. The host checks whether the objective requires any missing effect. A requested edit needs a successful file mutation in this run and objective revision. A requested test needs a matching pass on the current source. Previews and a model’s claim of success cannot supply either receipt. Discussion can finish with no tool calls. The requirement check starts with the current objective alone. With `conversation_context: session`, a reference can use retained earlier choices and the confirmed final objective of the preceding task. Change just this field to `task_only` to start each task independently while keeping its own approval and tool turns. Both modes require fresh authority and receipts. At a completion-guidance question a proposed replacement is shown for explicit confirmation before it becomes the objective. Reset or restore clears this live reference. If an effect assessment needed a prior exchange to interpret the objective, the relevance check requires that same evidence. An independently understandable request can omit optional dialogue to fit the checkpoint. The host checks the size of the accumulated validation journal before sending each observation. If the essential request and its receipt cannot fit, the default policy asks for guidance.
 
