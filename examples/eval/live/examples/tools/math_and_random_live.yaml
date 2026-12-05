@@ -12,6 +12,7 @@ agent: ../../../../yaml/tools/math_and_random.yaml
 #
 # Flow: one utility request -> live model -> local utility tool evidence -> flexible summary
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   temperature: 0.0
   seed: 1
   timeout_per_turn_ms: 60000

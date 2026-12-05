@@ -231,6 +231,7 @@ Swap the `llm` block in your YAML to switch providers. Everything else stays the
 llm:
   provider: anthropic
   model: claude-haiku-4-5-20251001
+  max_tokens: 8192
 ```
 
 ```sh

@@ -12,10 +12,22 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(super) const OUTPUT_LIMIT_FIELD: &str = "maxOutputTokens";
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/";
+
+// A path prefix may change, but a credential selected from the official environment belongs to one HTTPS origin.
+pub(super) fn official_origin(base: &str) -> bool {
+    parse_base_url(base).is_ok_and(|url| {
+        url.origin()
+            == Url::parse(DEFAULT_BASE_URL)
+                .expect("static Google URL")
+                .origin()
+    })
+}
+
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
-const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
+use crate::MAX_SSE_FRAME_BYTES;
 
 /// First-party GenerateContent adapter used only by the normal framework Google path.
 pub(crate) struct GoogleProvider {
@@ -49,13 +61,13 @@ impl GoogleProvider {
         default_config: LLMConfig,
     ) -> Result<Self, LLMError> {
         validate_model_name(&model)?;
+        if api_key.trim().is_empty() {
+            return Err(LLMError::Config(
+                "Google requires a nonempty API key".into(),
+            ));
+        }
         let base_url = parse_base_url(base_url.as_deref().unwrap_or(DEFAULT_BASE_URL))?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .map_err(|error| {
-                LLMError::Config(format!("failed to build Google HTTP client: {error}"))
-            })?;
+        let client = authenticated_client(None)?;
         Ok(Self {
             model,
             api_key,
@@ -65,6 +77,43 @@ impl GoogleProvider {
             tool_choice: None,
             client,
         })
+    }
+
+    // The raw upstream Google client hardcodes the official v1beta route, including for model listing.
+    // Refuse to rebind a custom endpoint's key to that route, and keep authenticated redirects disabled.
+    pub(super) fn raw_client(
+        &self,
+        config: &LLMConfig,
+        system: Option<&str>,
+        tools: Option<Vec<llm::chat::Tool>>,
+    ) -> Result<Box<dyn llm::LLMProvider>, LLMError> {
+        if self.base_url.as_str() != DEFAULT_BASE_URL {
+            return Err(LLMError::Config(
+                "raw Google client requires the official v1beta endpoint".into(),
+            ));
+        }
+        super::unified::legacy_reasoning_effort(config)?;
+        let timeout = effective_timeout(config)?;
+        let backend = Box::new(llm::backends::google::Google::with_client(
+            authenticated_client(timeout)?,
+            self.api_key.clone(),
+            Some(self.model.clone()),
+            config.max_tokens,
+            config.temperature,
+            timeout.map(|duration| duration.as_secs()),
+            system.filter(|v| !v.is_empty()).map(str::to_owned),
+            config.top_p,
+            config.top_k,
+            None,
+            tools,
+        ));
+        if let Some(policy) = super::unified::legacy_resilience(config) {
+            Ok(Box::new(llm::resilient_llm::ResilientLLM::new(
+                backend, policy,
+            )))
+        } else {
+            Ok(backend)
+        }
     }
 
     pub(crate) fn set_feature_override(&mut self, feature: LLMFeature, enabled: bool) {
@@ -77,6 +126,34 @@ impl GoogleProvider {
 
     pub(crate) fn set_tool_choice(&mut self, choice: ToolChoice) {
         self.tool_choice = Some(choice);
+    }
+
+    // Binding uses the adapter's actual parsed route, including significant repeated path separators.
+    pub(super) fn accounting_endpoint(&self) -> &str {
+        self.base_url.as_str()
+    }
+
+    // Pricing validates the same native history, generation merge and transport restrictions as actual dispatch.
+    pub(super) fn validate_priced_request(
+        &self,
+        request: &ai_agents_core::autonomy::ProviderRequest<'_>,
+    ) -> Result<(), LLMError> {
+        if let Some(tools) = request.tools
+            && !self.supports_tool_choice(&tools.choice)
+        {
+            return Err(LLMError::Config(
+                "unsupported priced Google tool choice".into(),
+            ));
+        }
+        native_call_ids(request.messages)?;
+        build_request(
+            request.messages,
+            self.effective_config(request.config),
+            request.tools.map(|tools| tools.tools.as_slice()),
+            &self.model,
+            &self.base_url,
+        )?;
+        Ok(())
     }
 
     fn effective_config<'a>(&'a self, config: Option<&'a LLMConfig>) -> &'a LLMConfig {
@@ -227,6 +304,16 @@ impl LLMProvider for GoogleProvider {
     }
 }
 
+fn authenticated_client(timeout: Option<Duration>) -> Result<Client, LLMError> {
+    let mut builder = Client::builder().redirect(Policy::none());
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|_| LLMError::Config("could not construct Google HTTP client".into()))
+}
+
 fn validate_model_name(model: &str) -> Result<(), LLMError> {
     if model.is_empty()
         || !model
@@ -375,7 +462,7 @@ fn validate_extra_body(extra: &Map<String, Value>) -> Result<Map<String, Value>,
 fn generation_config(config: &LLMConfig, model: &str) -> Result<Map<String, Value>, LLMError> {
     let mut output = Map::new();
     if let Some(value) = config.max_tokens {
-        output.insert("maxOutputTokens".to_string(), json!(value));
+        output.insert(OUTPUT_LIMIT_FIELD.to_string(), json!(value));
     }
     if let Some(value) = config.temperature {
         output.insert(
@@ -575,10 +662,17 @@ fn convert_messages(
 
     let mut contents = Vec::new();
     let mut pending: Option<PendingExchange> = None;
+    let mut remaining_users = messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .count();
     for message in messages
         .iter()
         .filter(|message| message.role != Role::System)
     {
+        if message.role == Role::User {
+            remaining_users -= 1;
+        }
         if matches!(message.role, Role::Tool | Role::Function)
             && let Some(results) = decode_native_tool_result_markers(&message.content)?
         {
@@ -590,7 +684,12 @@ fn convert_messages(
             continue;
         }
 
-        flush_pending(&mut contents, pending.take(), message.role == Role::User)?;
+        // A later user boundary makes an unfinished exchange historical even when its turn has trailing assistant text.
+        flush_pending(
+            &mut contents,
+            pending.take(),
+            message.role == Role::User || remaining_users > 0,
+        )?;
         if message.role == Role::Assistant
             && let Some(call_markers) = decode_native_tool_call_markers(&message.content)?
         {
@@ -986,6 +1085,20 @@ fn parse_response(
         model: Some(requested_model.to_string()),
         metadata: HashMap::new(),
     };
+    // Display usage may synthesize a missing total; only explicit complete billing reports may release a priced bound.
+    if crate::current_invocation_admission()
+        .is_some_and(|admission| admission.requires_priced_llm())
+    {
+        normalized.metadata.insert(
+            "_ai_agents_complete_priced_usage".into(),
+            Value::Bool(
+                response
+                    .get("usageMetadata")
+                    .and_then(|usage| usage.get("totalTokenCount"))
+                    .is_some(),
+            ),
+        );
+    }
     if !calls.is_empty() {
         let state = build_provider_state(requested_model, endpoint, content, &calls)?;
         normalized.set_provider_state(state)?;
@@ -1267,10 +1380,14 @@ async fn read_bounded(response: Response, limit: usize) -> Result<Vec<u8>, LLMEr
 fn google_sse_stream(
     response: Response,
 ) -> impl futures::Stream<Item = Result<LLMChunk, LLMError>> + Send {
+    // Capture the opening request class; a returned stream can be polled outside its task-local opening scope.
+    let priced = crate::current_invocation_admission()
+        .is_some_and(|admission| admission.requires_priced_llm());
     async_stream::stream! {
         let mut bytes_stream = response.bytes_stream();
         let mut pending = Vec::<u8>::new();
         let mut latest_usage = None;
+        let mut complete_final_usage = false;
         let mut terminal_reason = None;
         while let Some(chunk) = bytes_stream.next().await {
             let chunk = match chunk {
@@ -1294,8 +1411,10 @@ fn google_sse_stream(
                 match parse_sse_frame(&frame) {
                     Ok(None) => {}
                     Ok(Some(event)) => {
-                        if let Some(usage) = event.usage {
-                            latest_usage = Some(usage);
+                        if event.has_usage {
+                            if priced || event.usage.is_some() { latest_usage = event.usage; }
+                            // Early cumulative counters are not final billing evidence; later partial reports invalidate older totals.
+                            complete_final_usage = event.complete_usage && (terminal_reason.is_some() || event.finish_reason.is_some());
                         }
                         if terminal_reason.is_some()
                             && (!event.text.is_empty()
@@ -1336,7 +1455,7 @@ fn google_sse_stream(
             return;
         }
         match terminal_reason {
-            Some(reason) => yield Ok(LLMChunk::final_chunk("", reason, latest_usage)),
+            Some(reason) => yield Ok(LLMChunk::final_chunk("", reason, if priced && !complete_final_usage { None } else { latest_usage })),
             None => yield Err(protocol_error("Google SSE ended before a terminal finishReason")),
         }
     }
@@ -1345,6 +1464,8 @@ fn google_sse_stream(
 struct SseEvent {
     text: String,
     usage: Option<TokenUsage>,
+    has_usage: bool,
+    complete_usage: bool,
     finish_reason: Option<String>,
     has_function_calls: bool,
 }
@@ -1368,6 +1489,12 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<SseEvent>, LLMError> {
     let value: Value = serde_json::from_str(&data)
         .map_err(|error| protocol_error(format!("invalid Google SSE JSON: {error}")))?;
     let usage = parse_usage(value.get("usageMetadata"))?;
+    let has_usage = value.get("usageMetadata").is_some();
+    let complete_usage = usage.is_some()
+        && value
+            .get("usageMetadata")
+            .and_then(|usage| usage.get("totalTokenCount"))
+            .is_some();
     let candidate = value
         .get("candidates")
         .and_then(Value::as_array)
@@ -1382,9 +1509,11 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<SseEvent>, LLMError> {
                 "Google blocked the prompt ({reason})"
             )));
         }
-        return Ok(usage.map(|usage| SseEvent {
+        return Ok(has_usage.then_some(SseEvent {
             text: String::new(),
-            usage: Some(usage),
+            usage,
+            has_usage,
+            complete_usage,
             finish_reason: None,
             has_function_calls: false,
         }));
@@ -1398,6 +1527,8 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<SseEvent>, LLMError> {
     Ok(Some(SseEvent {
         text: visible_text(parts)?,
         usage,
+        has_usage,
+        complete_usage,
         finish_reason: candidate
             .get("finishReason")
             .and_then(Value::as_str)
@@ -1430,6 +1561,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn authenticated_google_transport_does_not_follow_redirects() {
+        let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", origin.local_addr().unwrap());
+        let location = target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = origin.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(connection.read(&mut buf).await.unwrap() > 0);
+            connection.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/different\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let client = authenticated_client(None).unwrap();
+        tokio::select! {
+            result = client.post(url).header("x-goog-api-key","synthetic").send() => assert_eq!(result.unwrap().status(),StatusCode::TEMPORARY_REDIRECT),
+            _ = target.accept() => panic!("redirect reached a different origin"),
+        }
+        server.await.unwrap();
+        assert!(futures::poll!(Box::pin(target.accept())).is_pending());
+    }
 
     async fn fake_http_server(
         responses: Vec<(&'static str, String)>,
@@ -1879,10 +2031,16 @@ mod tests {
         ];
         let error = convert_messages(&current, "gemini-3.7-flash", &base_url).unwrap_err();
         assert!(matches!(error, LLMError::Serialization(_)));
+        let mut current_with_tail = current;
+        current_with_tail.push(ChatMessage::assistant("unfinished current turn"));
+        let error =
+            convert_messages(&current_with_tail, "gemini-3.7-flash", &base_url).unwrap_err();
+        assert!(matches!(error, LLMError::Serialization(_)));
 
         let historical = vec![
             ChatMessage::user("old request"),
-            ChatMessage::assistant(assistant),
+            ChatMessage::assistant(&assistant),
+            ChatMessage::assistant("previous turn ended without a result"),
             ChatMessage::user("new request"),
         ];
         let (_, contents) = convert_messages(&historical, "gemini-3.7-flash", &base_url).unwrap();
