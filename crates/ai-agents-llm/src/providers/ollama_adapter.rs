@@ -84,7 +84,10 @@ fn options(config: &LLMConfig) -> Result<Options, LLMError> {
             config.top_p.map(decimal).transpose().map_err(sdk_error)?,
         ),
         ("top_k", config.top_k.map(|value| json!(value))),
-        ("num_predict", config.max_tokens.map(|value| json!(value))),
+        (
+            OUTPUT_LIMIT_OPTION,
+            config.max_tokens.map(|value| json!(value)),
+        ),
         (
             "stop",
             config.stop_sequences.as_ref().map(|value| json!(value)),

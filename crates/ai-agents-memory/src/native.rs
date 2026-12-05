@@ -93,7 +93,10 @@ impl NativeRetentionInspection {
     }
 
     /// Returns signed assistant indexes and observations whose final result was not recorded.
-    pub(crate) fn incomplete_exchanges(&self) -> Vec<(usize, IncompleteNativeExchange)> {
+    pub(crate) fn incomplete_exchanges(
+        &self,
+        messages: &[ChatMessage],
+    ) -> Vec<(usize, IncompleteNativeExchange)> {
         self.core
             .exchanges()
             .iter()
@@ -102,6 +105,10 @@ impl NativeRetentionInspection {
                 (
                     exchange.message_start(),
                     IncompleteNativeExchange {
+                        run_id: messages[exchange.message_start()]
+                            .provenance
+                            .as_ref()
+                            .map(|source| source.run_id.clone()),
                         exchange_id: Some(exchange.state().exchange_id().to_string()),
                         missing_result_ids: exchange
                             .missing_result_ids()
@@ -162,6 +169,7 @@ pub(crate) fn extract_legacy_incomplete(
             break;
         }
         observations.push(IncompleteNativeExchange {
+            run_id: None,
             exchange_id: None,
             missing_result_ids: status.missing_result_ids,
             unverified_legacy: true,

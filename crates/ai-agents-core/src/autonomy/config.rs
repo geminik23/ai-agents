@@ -429,10 +429,23 @@ pub struct AutonomyPersistenceConfig {
     pub resume_on_start: Option<bool>,
 }
 
+/// Selects which conversational history an admitted task can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskConversationContext {
+    Session,
+    TaskOnly,
+}
+
 /// Raw profile settings preserve omission, false, and empty lists until after merging.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutonomyProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_context: Option<TaskConversationContext>,
+    /// Interpret operator guidance at a paused completion gate and request review of a proposed replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_objective_changes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

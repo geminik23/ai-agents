@@ -8,6 +8,163 @@ use std::sync::{Arc, atomic::Ordering};
 
 const TASK: &str = "name: HostControls\nsystem_prompt: Helpful\nautonomy:\n  enabled: true\n  max_turns: 4\n  max_llm_calls: 4\n  completion: {response_contains: done}\n  premature_finish: {action: ask_user, on_unavailable: stop}\n";
 
+// Confirmation consumes the pending proposal only before its own original deadline.
+#[tokio::test]
+async fn objective_confirmation_obeys_request_identity_and_deadline() {
+    use std::time::Duration;
+    for elapsed_ms in [999, 1000, 1001] {
+        let clock = super::invocation_clock::ManualClock::new(Duration::ZERO);
+        super::approval_clock::MANUAL
+            .scope(clock.clone(), async {
+                let mut provider = ai_agents_llm::mock::MockLLMProvider::new("review");
+                provider.set_response("draft");
+                let yaml = TASK.replace(
+                    "  enabled: true",
+                    "  enabled: true\n  review_objective_changes: true",
+                ) + "hitl: {default_timeout_seconds: 1}\n";
+                let agent = AgentBuilder::from_yaml(&yaml)
+                    .unwrap()
+                    .llm(Arc::new(provider.clone()))
+                    .auto_configure_features()
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                let original = agent.run_task("original", None).await.unwrap();
+                let id = &original.run.key.run_id;
+                provider.set_response("true");
+                let next = agent
+                    .resume_task(
+                        id,
+                        original.run.revision,
+                        TaskResumeInput::UserAnswer {
+                            request_id: original.run.pending.unwrap().id,
+                            answer: json!("new objective"),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let runner = agent.task_runner().unwrap();
+                let rid = &next.run.pending.as_ref().unwrap().id;
+                assert!(
+                    runner
+                        .confirm_objective_paused(id, next.run.revision, "stale", "new objective")
+                        .await
+                        .is_err()
+                );
+                clock.advance_to(clock.now() + Duration::from_millis(elapsed_ms));
+                let outcome = runner
+                    .confirm_objective_paused(id, next.run.revision, rid, "new objective")
+                    .await;
+                assert_eq!(outcome.is_ok(), elapsed_ms < 1000);
+                let snapshot = runner.task_store().load(id).await.unwrap().unwrap();
+                let payload: TaskCheckpointPayload =
+                    serde_json::from_value(snapshot.payload).unwrap();
+                assert_eq!(payload.objective_revision, u64::from(elapsed_ms < 1000));
+                assert_eq!(payload.counters.tool_attempts, 0);
+                assert!(
+                    runner
+                        .confirm_objective_paused(id, next.run.revision, rid, "new objective")
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+    }
+}
+
+// A classifier failure cannot consume guidance twice or release custody of an unknown dispatch.
+#[tokio::test]
+async fn guidance_failure_has_an_acknowledged_disposition() {
+    for uncertain in [false, true] {
+        let mut provider = ai_agents_llm::mock::MockLLMProvider::new("steering");
+        provider.set_response("draft");
+        let yaml = TASK.replace(
+            "  enabled: true",
+            "  enabled: true\n  conversation_context: session\n  review_objective_changes: true\n  max_cost_usd: '0.001'",
+        );
+        let agent = AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .automatic_task_options(AutomaticTaskOptions {
+                ceilings: AutonomyHostCeilings {
+                    max_cost_usd: Some(UsdAmount::parse("0.001").unwrap()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .llm(Arc::new(crate::autonomy::lp_controller_tests::Priced(
+                Arc::new(provider.clone()),
+            )))
+            .build()
+            .unwrap();
+        let first = agent.run_task("original", None).await.unwrap();
+        assert_eq!(first.run.status, TaskRunStatus::Paused);
+        let id = &first.run.key.run_id;
+        let old = first.run.pending.as_ref().unwrap().id.clone();
+        if uncertain {
+            provider.set_error("unknown dispatch outcome");
+        } else {
+            provider.set_response("not a boolean");
+        }
+        let next = agent
+            .resume_task(
+                id,
+                first.run.revision,
+                TaskResumeInput::UserAnswer {
+                    request_id: old.clone(),
+                    answer: json!("new guidance"),
+                },
+            )
+            .await
+            .unwrap();
+        let store = agent.task_runner().unwrap();
+        let saved = store.task_store().load(id).await.unwrap().unwrap();
+        let payload: TaskCheckpointPayload = serde_json::from_value(saved.payload).unwrap();
+        assert_eq!(
+            payload
+                .consumed_request_ids
+                .iter()
+                .filter(|i| *i == &old)
+                .count(),
+            1
+        );
+        assert_eq!(payload.objective, "original");
+        assert_eq!(payload.objective_revision, 0);
+        assert_eq!(payload.counters.llm_attempts, 2);
+        assert_eq!(payload.counters.tool_attempts, 0);
+        assert_eq!(payload.counters.command_attempts, 0);
+        assert_eq!(payload.reservations.len(), 2);
+        assert!(
+            payload
+                .reservations
+                .iter()
+                .all(|r| r.charged_micro_usd == r.reserved_micro_usd && r.reserved_micro_usd == 10)
+        );
+        assert_eq!(payload.counters.charged_micro_usd, 20);
+        assert_eq!(next.run.status, saved.status);
+        if uncertain {
+            assert_eq!(saved.status, TaskRunStatus::RecoveryRequired);
+            assert!(payload.pending.is_none());
+        } else {
+            assert_eq!(saved.status, TaskRunStatus::Paused);
+            assert_ne!(payload.pending.unwrap().id, old);
+            assert!(
+                agent
+                    .resume_task(
+                        id,
+                        first.run.revision,
+                        TaskResumeInput::UserAnswer {
+                            request_id: old,
+                            answer: json!("stale")
+                        }
+                    )
+                    .await
+                    .is_err()
+            );
+            agent.cancel_task(id, next.run.revision).await.unwrap();
+        }
+    }
+}
+
 // Exact inspection keeps sensitive observations host-local and rejects stale revisions without consuming the pending request.
 #[tokio::test]
 async fn task_inspection_is_revision_bound_read_only_and_content_free_in_debug() {
@@ -658,7 +815,7 @@ fn host_controls_nested_question_projection_and_diagnostic_redaction() {
         kind: TaskPendingKind::UserQuestion,
         reviewed_action: json!({"child_operation":"child", "request":leaf}),
     };
-    let projected = prompt(&outer, &AutonomyProfile::default()).unwrap();
+    let projected = prompt(&outer, &AutonomyProfile::default(), None).unwrap();
     assert_eq!(format!("{projected:?}"), "Question");
     match projected {
         TaskHostPrompt::Question(question) => {
@@ -691,18 +848,19 @@ fn host_controls_controller_proposals_have_distinct_typed_prompts() {
         .unwrap(),
     };
     assert!(matches!(
-        prompt(&review(ControllerProposal::Continue), &profile).unwrap(),
+        prompt(&review(ControllerProposal::Continue), &profile, None).unwrap(),
         TaskHostPrompt::Continue
     ));
     assert!(
-        matches!(prompt(&review(ControllerProposal::Stage { lifecycle }), &profile).unwrap(), TaskHostPrompt::StageReview { next_stage: Some(stage), finishes_lifecycle: false, .. } if stage == "review")
+        matches!(prompt(&review(ControllerProposal::Stage { lifecycle }), &profile, None).unwrap(), TaskHostPrompt::StageReview { next_stage: Some(stage), finishes_lifecycle: false, .. } if stage == "review")
     );
     assert!(matches!(
         prompt(
             &review(ControllerProposal::Plan {
                 instruction: "PLAN_SECRET".into()
             }),
-            &profile
+            &profile,
+            None
         )
         .unwrap(),
         TaskHostPrompt::PlanReview { .. }
@@ -729,6 +887,7 @@ fn host_controls_controller_proposals_have_distinct_typed_prompts() {
             }),
         }),
         &profile,
+        None,
     )
     .unwrap();
     assert!(

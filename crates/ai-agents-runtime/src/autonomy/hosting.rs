@@ -233,6 +233,9 @@ pub enum TaskHostPrompt {
         trigger: Value,
     },
     Question(ai_agents_tools::QuestionRequest),
+    ObjectiveReview {
+        objective: String,
+    },
     Continue,
     Capacity {
         reason: String,
@@ -258,6 +261,7 @@ impl std::fmt::Debug for TaskHostPrompt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Approval { .. } => "Approval",
+            Self::ObjectiveReview { .. } => "ObjectiveReview",
             Self::Question(_) => "Question",
             Self::Continue => "Continue",
             Self::Capacity { .. } => "Capacity",
@@ -272,6 +276,10 @@ impl std::fmt::Debug for TaskHostPrompt {
 /// One exact pending exchange; nested prompts retain the coordinating request ID for the existing response driver.
 /// A view can become stale immediately, so the host must return its original revision and request ID without auto-refresh/replay.
 pub struct TaskHostInteraction {
+    /// Goal generation in the acknowledged snapshot that presented this request.
+    pub objective_revision: u64,
+    /// Original wall-clock expiry of a root controller review, when configured.
+    pub controller_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub key: TaskRunKey,
     pub revision: u64,
     pub request_id: String,
@@ -578,8 +586,16 @@ impl AutonomyRunner {
         let Some(pending) = payload.pending.as_ref() else {
             return Ok(None);
         };
-        let prompt = prompt(pending, &payload.settings)?;
+        let prompt = prompt(pending, &payload.settings, payload.last_response.as_deref())?;
+        // Project the original root review clock; nested leaf deadlines never authorize an outer response.
+        let controller_expires_at = if pending.reviewed_action.get("proposal").is_some() {
+            serde_json::from_value(pending.reviewed_action["expires_at"].clone())?
+        } else {
+            None
+        };
         Ok(Some(TaskHostInteraction {
+            objective_revision: payload.objective_revision,
+            controller_expires_at,
             key: snapshot.key,
             revision,
             request_id: pending.id.clone(),
@@ -601,7 +617,11 @@ impl AutonomyRunner {
 
 // Only known framework prompt schemas are projected; traversal preserves the outer response identity and never copies executable cursor state.
 // The retained trigger lets a trusted host review the exact request without turning it into new authority.
-fn prompt(pending: &TaskPendingRequest, settings: &AutonomyProfile) -> Result<TaskHostPrompt> {
+fn prompt(
+    pending: &TaskPendingRequest,
+    settings: &AutonomyProfile,
+    last_response: Option<&str>,
+) -> Result<TaskHostPrompt> {
     let mut leaf = pending.clone();
     for _ in 0..32 {
         let value = &leaf.reviewed_action;
@@ -630,6 +650,25 @@ fn prompt(pending: &TaskPendingRequest, settings: &AutonomyProfile) -> Result<Ta
             let review: ControllerReview = serde_json::from_value(value.clone())?;
             return Ok(match review.proposal {
                 ControllerProposal::Continue => TaskHostPrompt::Continue,
+                ControllerProposal::Question {
+                    replacement: Some(objective),
+                    ..
+                } if leaf.id == pending.id => TaskHostPrompt::ObjectiveReview { objective },
+                ControllerProposal::Question {
+                    mut prompt,
+                    limit: None,
+                    ..
+                } if leaf.id == pending.id && settings.conversation_context.is_some() => {
+                    // Give the authenticated operator the actual clarification alongside the failed completion gate.
+                    if let Some(reply) = last_response.filter(|text| !text.is_empty()) {
+                        prompt.push_str(&format!("\nAgent reply (unverified): {reply:?}"));
+                    }
+                    TaskHostPrompt::Question(ai_agents_tools::QuestionRequest {
+                        question: prompt,
+                        allow_other: true,
+                        ..Default::default()
+                    })
+                }
                 ControllerProposal::Question { prompt, .. } => {
                     TaskHostPrompt::Question(ai_agents_tools::QuestionRequest {
                         question: prompt,

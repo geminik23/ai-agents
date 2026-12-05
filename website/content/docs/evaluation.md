@@ -467,6 +467,7 @@ Use a scenario `budget` for live or otherwise provider-backed flows that can mak
 
 ```yaml
 settings:
+  default_max_tokens: 2000  # Per generation in this evaluation
   retries: 0
 
 observability:
@@ -486,9 +487,13 @@ scenarios:
       - input: Run the bounded pipeline.
 ```
 
+Set `settings.default_max_tokens` to supply a positive per-request output limit for this suite. An explicit agent or named role limit takes precedence. A per-call replacement configuration must carry its own wire limit when a token or cost budget applies. Ordinary runs of the same agent continue to use its original declaration. A call-count-only budget permits an omitted output limit.
+
+The reservation uses the limit sent by the selected transport. For native local Ollama, declare `provider_options.options.num_predict` or let the suite supply it. The legacy top-level `max_tokens` on that preset never reaches the daemon. An unlimited native setting or a legacy transport without a transmitted bound cannot admit a token- or cost-budgeted call. This includes the current DeepSeek, Phind and resilient local Ollama paths.
+
 A scenario budget is independent of the development task controller's optional cumulative defaults: it still applies when the task itself has no configured count limit. `max_llm_calls` limits calls across every alias, child agent using the shared registry, turn, agent reset, and retry in that scenario. Token and cost limits reserve a conservative maximum before each provider call, then settle against provider usage or a fallback estimate. A call is rejected before it starts when its reservation would exceed a configured limit; if reported usage exceeds the reservation, the response fails and no later provider call may start.
 
-`max_cost_usd` requires suite-level `observability.cost` pricing for every provider/model alias that may execute. Missing pricing fails before the provider call. Budget values must be finite and greater than zero. Scenario retries share the same budget rather than receiving a fresh allowance, so a declared budget must cover every intended attempt.
+`max_cost_usd` requires suite-level `observability.cost` pricing for every provider/model alias that may execute. Missing pricing fails before the provider call. Budget values must be finite and greater than zero. Scenario retries share one budget. The runner counts an invocation of the registered provider. A transport configured to retry internally can send multiple HTTP requests during one invocation. Use a single transport attempt when the scenario budget must bound individual HTTP requests.
 
 Post-run assertions such as `observability.total_llm_calls_lte` run after usage has occurred, while a declared scenario budget guards before provider execution. A dry configuration check validates schema and budget wiring without executing a provider.
 

@@ -12,6 +12,9 @@ use futures::Stream;
 
 use crate::suite::ScenarioBudget;
 
+#[cfg(test)]
+mod transport_tests;
+
 pub(crate) const BUDGET_ERROR_PREFIX: &str = "eval budget exceeded";
 
 #[derive(Debug, Clone)]
@@ -19,6 +22,40 @@ pub(crate) struct BudgetProviderConfig {
     pub provider: String,
     pub model: String,
     pub max_output_tokens: Option<u32>,
+}
+
+impl BudgetProviderConfig {
+    pub(crate) fn from_declaration(config: &ai_agents_runtime::spec::LLMConfig) -> Self {
+        // Real and recording fixtures require a registered preset before this wrapper is installed.
+        // Synthetic-only provider names retain the explicit simulated request limit.
+        let max_output_tokens = match config
+            .provider
+            .parse::<ai_agents_llm::providers::ProviderType>()
+        {
+            Ok(preset) => preset
+                .request_output_limit(&config.to_provider_config(preset))
+                .map(|limit| limit.get()),
+            Err(_) => config.max_tokens.filter(|limit| *limit > 0),
+        };
+        Self {
+            provider: config.provider.clone(),
+            model: config.model.clone(),
+            max_output_tokens,
+        }
+    }
+
+    fn output_limit(&self, override_config: Option<&LLMConfig>) -> Option<u32> {
+        let Some(config) = override_config else {
+            return self.max_output_tokens;
+        };
+        match self
+            .provider
+            .parse::<ai_agents_llm::providers::ProviderType>()
+        {
+            Ok(preset) => preset.request_output_limit(config).map(|limit| limit.get()),
+            Err(_) => config.max_tokens.filter(|limit| *limit > 0),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -124,14 +161,15 @@ impl ScenarioBudgetTracker {
     ) -> Result<BudgetReservation, LLMError> {
         let input_tokens =
             upper_bound_message_tokens(messages).saturating_add(additional_input_tokens);
-        let ceiling = config.map_or(provider.max_output_tokens, |cfg| cfg.max_tokens);
+        // Per-call configs replace the provider defaults at dispatch. Reserve the same wire limit.
+        let ceiling = provider.output_limit(config);
         if ceiling.is_none()
             && (self.budget.max_total_tokens.is_some() || self.budget.max_cost_usd.is_some())
         {
             return Err(mark_failed(
                 &mut self.lock_state(),
                 format!(
-                    "{BUDGET_ERROR_PREFIX}: token or cost admission requires an explicit output ceiling"
+                    "{BUDGET_ERROR_PREFIX}: token or cost admission requires an explicit output ceiling that the selected transport sends"
                 ),
             ));
         }

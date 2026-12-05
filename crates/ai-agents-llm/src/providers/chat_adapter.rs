@@ -478,7 +478,7 @@ mod tests {
             assert_eq!(body["presence_penalty"], 0.5);
             assert_eq!(body["response_format"], json!({"type":"json_object"}));
             assert_eq!(body["reasoning_effort"], "high");
-            assert_eq!(body["max_completion_tokens"], 2048);
+            assert!(body.get("max_completion_tokens").is_none());
             for field in ["frequency_penalty", "reasoning", "reasoning_budget_tokens"] {
                 assert!(body.get(field).is_none(), "{field}: {body}");
             }

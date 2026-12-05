@@ -87,6 +87,15 @@ impl TaskRunStore for FaultStore {
         deadline: Option<std::time::Instant>,
     ) -> Result<Option<TaskRunSnapshot>> {
         let selected = self.phase == "objective" && self.armed.swap(false, Ordering::SeqCst);
+        if selected && self.mode == "expire_before_write" {
+            let deadline =
+                deadline.expect("the confirmation must carry its original deadline to storage");
+            tokio::time::sleep_until(deadline.into()).await;
+            return self
+                .inner
+                .apply_host_control(id, revision, action, host, Some(deadline))
+                .await;
+        }
         if selected && self.mode == "reject" {
             self.reached.add_permits(1);
             return Ok(None);
@@ -480,6 +489,68 @@ async fn host_control_failure_objective_handoff_receipts_preserve_protection() {
             }
         }
     }
+}
+
+// Storage latency can expire a confirmed proposal after its initial admission but before the CAS.
+#[tokio::test]
+async fn objective_confirmation_expires_inside_store_before_goal_change() {
+    let provider = RecordingProvider::new(&["draft", "true"]);
+    let agent = Arc::new(
+        AgentBuilder::from_yaml(
+            "name: GoalReview\nsystem_prompt: help\nhitl: {default_timeout_seconds: 2}\n",
+        )
+        .unwrap()
+        .llm(provider.clone())
+        .auto_configure_features()
+        .unwrap()
+        .build()
+        .unwrap(),
+    );
+    let inner = support::store(agent.info().id, "host.v1", false).await;
+    let store = FaultStore::new(inner, "objective", "expire_before_write");
+    let mut config = crate::autonomy::runner_tests::config(8);
+    config.defaults.review_objective_changes = Some(true);
+    config.defaults.premature_finish =
+        Some(serde_yaml::from_str("action: ask_user\non_unavailable: stop").unwrap());
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store.clone(),
+        "host.v1".into(),
+    )
+    .unwrap();
+    let paused = runner.run("original", None).await.unwrap();
+    let id = &paused.run.key.run_id;
+    let proposal = runner
+        .resume(
+            id,
+            paused.run.revision,
+            TaskResumeInput::UserAnswer {
+                request_id: paused.run.pending.unwrap().id,
+                answer: json!("new objective"),
+            },
+        )
+        .await
+        .unwrap();
+    store.armed.store(true, Ordering::SeqCst);
+    assert!(
+        runner
+            .confirm_objective_paused(
+                id,
+                proposal.run.revision,
+                &proposal.run.pending.unwrap().id,
+                "new objective"
+            )
+            .await
+            .is_err()
+    );
+    assert!(!store.armed.load(Ordering::SeqCst));
+    let saved = store.load(id).await.unwrap().unwrap();
+    let payload: TaskCheckpointPayload = serde_json::from_value(saved.payload).unwrap();
+    assert_eq!(payload.objective, "original");
+    assert_eq!(payload.objective_revision, 0);
+    assert_eq!(payload.counters.tool_attempts, 0);
 }
 
 /// A certified no-write refusal preserves the pause; cancellation winning that CAS remains normally cleanable.

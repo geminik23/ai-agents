@@ -464,13 +464,14 @@ impl EvalRunner {
             }
         };
         let content = std::fs::read_to_string(&agent_path)?;
-        let spec = AgentSpec::from_yaml_strict(&content).map_err(|error| {
+        let mut spec = AgentSpec::from_yaml_strict(&content).map_err(|error| {
             EvalError::Config(format!(
                 "invalid agent configuration '{}': {}",
                 agent_path.display(),
                 error
             ))
         })?;
+        apply_eval_llm_settings(&mut spec, &suite.settings)?;
         spec.validate().map_err(|error| {
             EvalError::Config(format!(
                 "invalid agent configuration '{}': {}",
@@ -1111,7 +1112,7 @@ impl EvalRunner {
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
         let (parsed, task_policy) = prepared.into_parts();
         let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
-        apply_eval_llm_settings(&mut spec, &self.suite.settings);
+        apply_eval_llm_settings(&mut spec, &self.suite.settings)?;
         isolate_spec_storage(&mut spec, attempt_context);
         apply_workspace_policy(
             &mut spec,
@@ -1143,14 +1144,9 @@ impl EvalRunner {
                     log: llm_log.clone(),
                 });
                 match &budget {
-                    Some(budget) => budget.wrap(
-                        observed,
-                        BudgetProviderConfig {
-                            provider: config.provider.clone(),
-                            model: config.model.clone(),
-                            max_output_tokens: config.effective_max_tokens(),
-                        },
-                    ),
+                    Some(budget) => {
+                        budget.wrap(observed, BudgetProviderConfig::from_declaration(config))
+                    }
                     None => observed,
                 }
             },
@@ -1962,25 +1958,46 @@ fn final_observability_report(
     ))
 }
 
-fn apply_eval_llm_settings(spec: &mut AgentSpec, settings: &crate::suite::EvalSettings) {
+fn apply_eval_llm_settings(
+    spec: &mut AgentSpec,
+    settings: &crate::suite::EvalSettings,
+) -> Result<()> {
     if let LLMConfigOrSelector::Config(config) = &mut spec.llm {
-        apply_llm_config_settings(config, settings);
+        apply_llm_config_settings(config, settings)?;
     }
     for config in spec.llms.values_mut() {
-        apply_llm_config_settings(config, settings);
+        apply_llm_config_settings(config, settings)?;
     }
+    Ok(())
 }
 
 fn apply_llm_config_settings(
     config: &mut ai_agents_runtime::spec::LLMConfig,
     settings: &crate::suite::EvalSettings,
-) {
+) -> Result<()> {
+    if let Some(limit) = settings.default_max_tokens {
+        if let Ok(preset) = config
+            .provider
+            .parse::<ai_agents_llm::providers::ProviderType>()
+        {
+            let mut generation = config.to_provider_config(preset);
+            preset
+                .apply_default_output_limit(&mut generation, limit)
+                .map_err(|error| EvalError::Config(error.to_string()))?;
+            config.max_tokens = generation.max_tokens;
+            config.extra = generation.extra;
+        } else {
+            // Custom fixture names can simulate a request; real construction still requires a preset.
+            config.max_tokens.get_or_insert(limit.get());
+        }
+    }
     if let Some(temperature) = settings.temperature {
         config.temperature = Some(temperature);
     }
     if let Some(seed) = settings.seed {
         config.extra.insert("seed".to_string(), json!(seed));
     }
+    Ok(())
 }
 
 /// Process-wide exclusion held for an eval attempt's environment access.
@@ -2138,6 +2155,41 @@ mod tests {
 
     fn attempt_workspace(id: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ai-agents-eval-{id}"))
+    }
+
+    #[test]
+    fn suite_output_default_preserves_role_limits_and_the_ordinary_agent() {
+        let source = r#"
+name: roles
+system_prompt: test
+llm: {default: writer}
+llms:
+  writer: {provider: openai, model: writer}
+  judge: {provider: openai, model: judge, max_tokens: 17}
+  local: {provider: ollama, model: local, provider_options: {options: {seed: 13}}}
+  router: {provider: openai, model: router, protocol: decisions}
+  custom: {provider: synthetic, model: fixture}
+"#;
+        let ordinary = AgentSpec::from_yaml_strict(source).unwrap();
+        let mut evaluated = ordinary.clone();
+        let settings = serde_yaml::from_str("default_max_tokens: 99").unwrap();
+        apply_eval_llm_settings(&mut evaluated, &settings).unwrap();
+        assert!(ordinary.llms["writer"].max_tokens.is_none());
+        assert_eq!(evaluated.llms["writer"].max_tokens, Some(99));
+        assert_eq!(evaluated.llms["judge"].max_tokens, Some(17));
+        assert_eq!(
+            evaluated.llms["local"].extra["provider_options"],
+            json!({"options":{"seed":13, "num_predict":99}})
+        );
+        assert!(evaluated.llms["local"].max_tokens.is_none());
+        assert!(evaluated.llms["router"].max_tokens.is_none());
+        assert_eq!(
+            BudgetProviderConfig::from_declaration(&evaluated.llms["custom"]).max_output_tokens,
+            Some(99)
+        );
+        assert!(
+            serde_yaml::from_str::<crate::suite::EvalSettings>("default_max_tokens: 0").is_err()
+        );
     }
 
     #[test]

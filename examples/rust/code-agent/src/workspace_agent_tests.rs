@@ -349,10 +349,10 @@ async fn cancel_if_paused(runner: &AutonomyRunner, result: &TaskRunResult) {
 async fn workspace_configuration_is_narrow_and_provider_free() {
     let sandbox = Sandbox::new();
     let mut setup = sandbox.setup();
-    assert_eq!(setup.max_output_tokens(), 2000);
+    assert_eq!(setup.max_output_tokens(), None);
     assert!(setup.set_max_output_tokens(0).is_err());
     setup.set_max_output_tokens(4096).unwrap();
-    assert_eq!(setup.max_output_tokens(), 4096);
+    assert_eq!(setup.max_output_tokens(), Some(4096));
     assert_eq!(setup.checker_timeout_ms(), Some(30000));
     assert!(setup.set_checker_timeout_ms(0).is_err());
     setup.set_checker_timeout_ms(45000).unwrap();
@@ -4157,6 +4157,11 @@ async fn repair_eval_rejects_an_unaffordable_call_before_transport() {
         serde_json::from_value(config.extra["declared_pricing"].clone()).unwrap();
     pricing.endpoint = endpoint.clone();
     let provider = ProviderBuilder::new()
+        .max_tokens(
+            config
+                .max_tokens
+                .expect("repair eval declares its output budget"),
+        )
         .provider(ProviderType::OpenAI)
         .model(&config.model)
         .base_url(endpoint)

@@ -208,6 +208,9 @@ pub struct EvalSettings {
     /// Optional temperature override for eval LLMs.
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Suite-only default for an omitted generation ceiling. Explicit agent and role limits take precedence.
+    #[serde(default)]
+    pub default_max_tokens: Option<std::num::NonZeroU32>,
     /// Optional provider seed stored in LLM extra config.
     #[serde(default)]
     pub seed: Option<u64>,
@@ -244,6 +247,7 @@ impl Default for EvalSettings {
     fn default() -> Self {
         Self {
             temperature: None,
+            default_max_tokens: None,
             seed: None,
             timeout_per_turn_ms: default_turn_timeout(),
             timeout_per_scenario_ms: None,

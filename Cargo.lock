@@ -59,6 +59,7 @@ version = "1.1.2"
 dependencies = [
  "ai-agents",
  "ai-agents-eval",
+ "ai-agents-llm",
  "anyhow",
  "async-trait",
  "chrono",
@@ -69,12 +70,16 @@ dependencies = [
  "libc",
  "ratatui",
  "ratatui-textarea",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

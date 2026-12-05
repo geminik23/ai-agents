@@ -206,6 +206,7 @@ fn development_standalone_and_provenance_migration_surface_compiles() {
     };
     assert!(message.provenance.is_none());
     let source = ai_agents::MessageProvenance {
+        operator_input: false,
         run_id: "run".into(),
     };
     assert_eq!(source.run_id, "run");

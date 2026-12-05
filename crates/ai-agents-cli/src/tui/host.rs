@@ -54,6 +54,16 @@ pub(crate) async fn run_with_startup(
         }
         let (tx, rx) = mpsc::channel(32);
         let result = if let Some(rest) = line.strip_prefix("/task run ") {
+            if let Some(observer) = &io.task_observer
+                && let Err(message) = observer.before_task().await
+            {
+                io.send_ui(Output::Rejected {
+                    generation: io.generation(),
+                    message,
+                })
+                .await?;
+                continue;
+            }
             let parsed = if let Some(rest) = rest.strip_prefix("--profile ") {
                 rest.split_once(' ')
                     .map(|(p, o)| (Some(p.to_owned()), o.to_owned()))
@@ -91,6 +101,16 @@ pub(crate) async fn run_with_startup(
             .await?;
             continue;
         } else {
+            if let Some(observer) = &io.task_observer
+                && let Err(message) = observer.starting_input(line)
+            {
+                io.send_ui(Output::Rejected {
+                    generation: io.generation(),
+                    message,
+                })
+                .await?;
+                continue;
+            }
             io.drive(
                 crate::session::chat_work(agent.clone(), line.into(), config.clone(), tx),
                 rx,
@@ -99,6 +119,16 @@ pub(crate) async fn run_with_startup(
         };
         match result {
             Ok(result) => {
+                if let crate::session::OperationResult::Chat(response) = &result.primary
+                    && let Some(observer) = &io.task_observer
+                {
+                    let task = response
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.get("task_run")?.get("run_id")?.as_str())
+                        .and_then(|id| result.results.get(id));
+                    observer.answered_input(response, task);
+                }
                 let quit = result.quit;
                 if !io.output_suppressed() {
                     io.send_ui(Output::Result {

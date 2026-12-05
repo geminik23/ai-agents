@@ -173,6 +173,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
     ui_generation: u64,
@@ -266,6 +267,7 @@ impl FrontendSession {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
             callbacks,
@@ -295,6 +297,7 @@ impl FrontendSession {
                 ui: true,
                 ui_generation: 0,
                 endpoint: None,
+                task_observer: None,
                 prompt_sequence: 0,
                 queued: VecDeque::new(),
                 callbacks,
@@ -316,6 +319,9 @@ impl FrontendSession {
     }
 
     fn prompt_output(&mut self, prompt: &Prompt) -> Output {
+        if let (Some(observer), Prompt::Task(task)) = (&self.task_observer, prompt) {
+            observer.presenting(&task.interaction);
+        }
         if !self.ui {
             return diagnostic(
                 match prompt {
@@ -705,6 +711,7 @@ impl FrontendSession {
                 match respond(
                     presented.take().unwrap(),
                     &line,
+                    self.task_observer.clone(),
                     host.clone(),
                     updates_tx.clone(),
                     self.json,
@@ -787,7 +794,7 @@ impl FrontendSession {
                         Some(Input::UiLine { generation, line }) => {
                             if generation != self.ui_generation {pending_output=Some(Output::Diagnostic("stale operation input was not submitted\n".into()));}
                             else if line.starts_with("/task ") {
-                                match command(&line,&host,updates_tx.clone(),self.json) {
+                                match command(&line,&host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                     Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                     Err(error)=>pending_output=Some(Output::Diagnostic(format!("[control rejected] {error}\n"))),
                                 }
@@ -798,7 +805,7 @@ impl FrontendSession {
                             if visible_prompt != Some(id) || presented.is_none() {
                                 pending_output=Some(Output::Diagnostic("[input error] stale or closed prompt\n".into()));
                             } else {
-                                match respond(presented.take().unwrap(), &line, host.clone(), updates_tx.clone(), self.json) {
+                                match respond(presented.take().unwrap(), &line, self.task_observer.clone(), host.clone(), updates_tx.clone(), self.json) {
                                     Ok(Some((id, control))) => {busy.insert(id); controls.push(control);dirty=true;},
                                     Ok(None) => {dirty=true;},
                                     Err((prompt,error)) => {presented=Some(*prompt);pending_output=Some(Output::Diagnostic(format!("[input error] {error}\n")));}
@@ -807,7 +814,7 @@ impl FrontendSession {
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
-                            match command(&line, &host,updates_tx.clone(),self.json) {
+                            match command(&line, &host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                 Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                 Err(error)=>pending_output=Some(diagnostic(format!("[control rejected] {error}\n"),self.json)),
                             }
@@ -952,8 +959,20 @@ fn render_task_prompt(prompt: &TaskPrompt) -> String {
                 Ok(text) => text.chars().count() > 16_384,
                 Err(_) => true,
             };
+            let mut preview = String::new();
+            if !unavailable && trigger["name"] == "file_edit" {
+                let args = &trigger["args"];
+                if let (Some(path), Some(old), Some(new)) = (
+                    args["path"].as_str(),
+                    args["old_text"].as_str(),
+                    args["new_text"].as_str(),
+                ) {
+                    // Debug formatting escapes control characters in model-supplied terminal text.
+                    preview = format!("Proposed edit in {path:?}\n- {old:?}\n+ {new:?}\n");
+                }
+            }
             format!(
-                "Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
+                "{preview}Approval: {message}\n{}{}\nEnter yes / no, or JSON {{\"changes\":{{...}}}}",
                 approval_context(&review),
                 if unavailable {
                     "\n[approval is unavailable: reject, stop or cancel]"
@@ -961,6 +980,13 @@ fn render_task_prompt(prompt: &TaskPrompt) -> String {
                     ""
                 },
             )
+        }
+        TaskHostPrompt::ObjectiveReview { objective } => {
+            let expiry = i
+                .controller_expires_at
+                .map(|v| format!(" (expires {})", v.to_rfc3339()))
+                .unwrap_or_default();
+            format!("Replace the current objective with {objective:?}?{expiry} Enter yes or no.")
         }
         TaskHostPrompt::Question(q) => format!(
             "Question: {}\nOptions: {:?}; multi-select: {}; free text: {}\nEnter option numbers, free text, or an exact JSON answer",
@@ -1158,6 +1184,7 @@ fn question(request: &QuestionRequest, line: &str) -> Result<Value> {
 fn respond(
     prompt: Prompt,
     line: &str,
+    observer: Option<Arc<dyn crate::CliTaskObserver>>,
     session: TaskHostSession,
     updates: DisplaySender,
     json_mode: bool,
@@ -1199,7 +1226,7 @@ fn respond(
         },
         Prompt::Task(prompt) => {
             let operation = if line.starts_with("/task ") {
-                return match command(line, &session, updates.clone(), json_mode) {
+                return match command(line, &session, updates.clone(), json_mode, observer) {
                     Ok(control) => Ok(Some(control)),
                     Err(error) => Err((Box::new(Prompt::Task(prompt)), error)),
                 };
@@ -1210,21 +1237,21 @@ fn respond(
                 }
             };
             let id = prompt.run.key.run_id.clone();
-            let run = prompt.run;
+            let TaskPrompt { run, interaction } = *prompt;
             Ok(Some((
                 id.clone(),
                 Box::pin(async move {
                     let result = session
                         .scope(async {
-                            let mut stream =
-                                run.runner.stream_operation(operation, Default::default())?;
-                            while let Some(event) = stream.next_event().await {
-                                updates.send(event_text(&event, json_mode)).await.ok();
-                            }
-                            stream
-                                .take_result()
-                                .context("control returned no exact result")?
-                                .map_err(Into::into)
+                            dispatch_control(
+                                &run,
+                                operation,
+                                Some(&interaction),
+                                observer.as_deref(),
+                                &updates,
+                                json_mode,
+                            )
+                            .await
                         })
                         .await
                         .map(Some);
@@ -1279,6 +1306,19 @@ fn response_operation(prompt: &TaskPrompt, line: &str) -> Result<TaskStreamOpera
         }
     }
     Ok(match &i.prompt {
+        TaskHostPrompt::ObjectiveReview { objective } => match approval(line)? {
+            ApprovalResult::Approved => TaskStreamOperation::ConfirmObjective {
+                run_id: i.key.run_id.clone(),
+                revision: i.revision,
+                objective: objective.clone(),
+                request_id: i.request_id.clone(),
+            },
+            ApprovalResult::Rejected { .. } => base(TaskResumeInput::UserAnswer {
+                request_id: i.request_id.clone(),
+                answer: json!("Keep the existing objective."),
+            }),
+            _ => bail!("enter yes or no for the displayed objective"),
+        },
         TaskHostPrompt::Question(request) => base(TaskResumeInput::UserAnswer {
             request_id: i.request_id.clone(),
             answer: question(request, line)?,
@@ -1344,6 +1384,7 @@ fn command(
     session: &TaskHostSession,
     updates: DisplaySender,
     json_mode: bool,
+    observer: Option<Arc<dyn crate::CliTaskObserver>>,
 ) -> Result<(String, Control)> {
     let mut words = line.splitn(5, ' ');
     let _ = words.next();
@@ -1447,6 +1488,7 @@ fn command(
                             .ok();
                         return Ok(None);
                     }
+                    let mut replied_prompt = None;
                     let operation = match action.as_str() {
                         "stop" => TaskStreamOperation::Stop {
                             run_id: id,
@@ -1472,42 +1514,92 @@ fn command(
                         "resume" => {
                             let (request, answer) =
                                 payload.split_once(' ').context("expected REQUEST ANSWER")?;
+                            let stale = || {
+                                if let Some(observer) = observer.as_deref() {
+                                    observer.stale_reply(&id, revision, request);
+                                }
+                            };
                             let interaction = run
                                 .runner
                                 .task_interaction(&id, revision)
-                                .await?
-                                .ok_or(ai_agents::TaskRunStorageError::NotResumable)?;
+                                .await
+                                .inspect_err(|error| {
+                                    if matches!(
+                                        error,
+                                        ai_agents::error::AgentError::TaskRunStorage(
+                                            ai_agents::TaskRunStorageError::Conflict
+                                        )
+                                    ) {
+                                        stale();
+                                    }
+                                })?
+                                .ok_or_else(|| {
+                                    stale();
+                                    ai_agents::TaskRunStorageError::NotResumable
+                                })?;
                             if interaction.request_id != request {
+                                stale();
                                 return Err(ai_agents::error::AgentError::Config(
                                     "request identity mismatch".into(),
                                 )
                                 .into());
                             }
-                            response_operation(
-                                &TaskPrompt {
-                                    run: run.clone(),
-                                    interaction,
-                                },
-                                answer,
-                            )
-                            .map_err(|error| InputRejection(error.to_string()))?
+                            let prompt = TaskPrompt {
+                                run: run.clone(),
+                                interaction,
+                            };
+                            let operation = response_operation(&prompt, answer)
+                                .map_err(|error| InputRejection(error.to_string()))?;
+                            replied_prompt = Some(prompt.interaction);
+                            operation
                         }
                         _ => bail!("supported controls: resume/cancel/stop/objective/limits"),
                     };
-                    let mut stream = run.runner.stream_operation(operation, Default::default())?;
-                    while let Some(event) = stream.next_event().await {
-                        updates.send(event_text(&event, json_mode)).await.ok();
-                    }
-                    Ok(Some(
-                        stream
-                            .take_result()
-                            .context("control returned no result")??,
-                    ))
+                    dispatch_control(
+                        &run,
+                        operation,
+                        replied_prompt.as_ref(),
+                        observer.as_deref(),
+                        &updates,
+                        json_mode,
+                    )
+                    .await
+                    .map(Some)
                 })
                 .await;
             (result_id, result)
         }),
     ))
+}
+
+// Use the operation's own acknowledged result. Reading the latest run after dispatch can race a later control.
+async fn dispatch_control(
+    run: &TaskHostRun,
+    operation: TaskStreamOperation,
+    prompt: Option<&TaskHostInteraction>,
+    observer: Option<&dyn crate::CliTaskObserver>,
+    updates: &DisplaySender,
+    json_mode: bool,
+) -> Result<TaskRunResult> {
+    let observed = observer.zip(prompt);
+    if let Some((observer, prompt)) = observed {
+        observer.submitting_reply(prompt, &operation);
+    }
+    let result = async {
+        let mut stream = run.runner.stream_operation(operation, Default::default())?;
+        while let Some(event) = stream.next_event().await {
+            updates.send(event_text(&event, json_mode)).await.ok();
+        }
+        stream
+            .take_result()
+            .context("control returned no exact result")?
+            .map_err(Into::into)
+    }
+    .await;
+    if let Some((observer, prompt)) = observed {
+        observer.reply_result(prompt, result.as_ref());
+    }
+    result
 }
 
 pub(crate) async fn task_work(
@@ -1800,6 +1892,7 @@ mod tests {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
             callbacks,

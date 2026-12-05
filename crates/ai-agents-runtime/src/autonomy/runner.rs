@@ -2814,7 +2814,9 @@ impl AutonomyRunner {
                                 },
                             ));
                         }
-                        return self.finish(execution, status, reason, last_response).await;
+                        return self
+                            .finish_decision(execution, status, reason, last_response, Some(&scope))
+                            .await;
                     }
                     CheckpointDecision::Limit => {
                         let state = ControllerContinuation::decision(
@@ -3056,6 +3058,10 @@ impl AutonomyRunner {
             }
             let snapshot = execution.load_owned().await?;
             let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload)?;
+            // Objective text and revision must describe the same validation owner, including after a retained revision change.
+            if snapshot.key != scope.key || payload.objective_revision != scope.objective_revision {
+                return Err(TaskRunStorageError::Conflict.into());
+            }
             let monotonic_anchor = std::time::Instant::now();
             let remaining = execution.remaining_duration();
             let deadline = remaining
@@ -3103,7 +3109,7 @@ impl AutonomyRunner {
             };
             match ai_agents_llm::scope_invocation_bounds(
                 bounds,
-                driver.drive(
+                driver.drive_with_task(
                     check,
                     &ValidationDriveContext {
                         scope,
@@ -3115,6 +3121,8 @@ impl AutonomyRunner {
                         cancellation: &cancellation,
                         deadline,
                     },
+                    // Only the owned checkpoint supplies the objective after revision, reset or resume.
+                    Some((&payload, execution.owner.previous_exchange.as_deref())),
                 ),
             )
             .await?
@@ -3270,16 +3278,39 @@ impl AutonomyRunner {
         })
     }
 
-    /// Returns only the committed status; limit summaries are deterministic and consume no extra provider attempt.
-    async fn finish(
+    /// Non-decision terminal paths retain their normal result without publishing a conversational completion.
+    fn finish<'a>(
+        &'a self,
+        execution: &'a RunExecution,
+        status: TaskRunStatus,
+        reason: String,
+        response: Option<AgentResponse>,
+    ) -> impl std::future::Future<Output = Result<TaskRunResult>> + 'a {
+        self.finish_decision(execution, status, reason, response, None)
+    }
+
+    /// Only a returned answer from the exact acknowledged terminal decision can be offered to a later task.
+    async fn finish_decision(
         &self,
         execution: &RunExecution,
         status: TaskRunStatus,
         reason: String,
         response: Option<AgentResponse>,
+        scope: Option<&EvaluationScope>,
     ) -> Result<TaskRunResult> {
         let snapshot = execution.terminal(status, reason).await?;
-        let run = TaskRun::from_checkpoint(&snapshot, &self.config_identity)?;
+        let payload = TaskRun::validated_payload(&snapshot, &self.config_identity)?;
+        *execution.owner.returned_exchange.lock() = scope.and_then(|scope| {
+            let mut completed =
+                CompletedExchange::from_ack(&snapshot, &payload, scope, response.as_ref())?;
+            if payload.settings.conversation_context == Some(TaskConversationContext::Session)
+                && let Some(previous) = execution.owner.previous_exchange.as_deref()
+            {
+                completed.retain_earlier(previous, &payload.runtime.snapshot.memory.messages);
+            }
+            Some(Box::new(completed))
+        });
+        let run = TaskRun::from_validated(&snapshot, payload);
         let final_response = if run.status == TaskRunStatus::Completed {
             response
         } else {

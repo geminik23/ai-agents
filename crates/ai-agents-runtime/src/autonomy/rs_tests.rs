@@ -176,6 +176,7 @@ async fn rs_paid_native_question_resume_keeps_exact_usage_on_memory_and_sqlite()
             complete_usage: true,
         };
         let provider = ProviderBuilder::new()
+            .max_tokens(2048)
             .provider(ProviderType::OpenAI)
             .model(PAID_FIXTURE_MODEL)
             .api_key("isolated-fixture")

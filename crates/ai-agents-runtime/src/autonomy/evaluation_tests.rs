@@ -520,6 +520,25 @@ impl AutonomyValidator for ScriptValidator {
                 checkpoint: json!({}),
             });
         }
+        if self.mode == "large_terminal" {
+            if input.observations.is_empty() {
+                return Ok(ValidationDecision::NeedObservations {
+                    requests: vec![ValidationObservationRequest::Tool {
+                        id: "observe".into(),
+                        tool: "probe".into(),
+                        arguments: json!({"notes":"x".repeat(30_000)}),
+                        host_binding: None,
+                    }],
+                    checkpoint: Value::Null,
+                });
+            }
+            return Ok(ValidationDecision::Complete {
+                outcome: GateOutcome::Pass,
+                reason: "observed".into(),
+                metrics: json!({"notes":"y".repeat(30_000)}),
+                evidence_refs: vec!["observe".into()],
+            });
+        }
         if !input.observations.is_empty() && self.mode == "complete" {
             return Ok(ValidationDecision::Complete {
                 outcome: GateOutcome::Pass,

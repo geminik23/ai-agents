@@ -21,6 +21,10 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(target_os = "linux")]
+#[path = "repository.rs"]
+pub mod repository;
+
 #[path = "repair_eval.rs"]
 pub mod repair_eval;
 
@@ -749,6 +753,13 @@ impl WorkspaceSetup {
         Ok(())
     }
 
+    pub fn print_output_limit(&self) {
+        match self.max_output_tokens() {
+            Some(limit) => println!("Maximum model output tokens: {limit}"),
+            None => println!("Maximum model output tokens: not configured"),
+        }
+    }
+
     pub fn checker_timeout_ms(&self) -> Option<u64> {
         self.checker.as_ref().map(|_| {
             self.spec
@@ -760,11 +771,9 @@ impl WorkspaceSetup {
         })
     }
 
-    pub fn max_output_tokens(&self) -> u32 {
+    pub fn max_output_tokens(&self) -> Option<u32> {
         match &self.spec.llm {
-            LLMConfigOrSelector::Config(config) => config
-                .effective_max_tokens()
-                .expect("workspace setup uses the Chat protocol"),
+            LLMConfigOrSelector::Config(config) => config.effective_max_tokens(),
             _ => unreachable!("workspace setup requires a direct provider configuration"),
         }
     }
@@ -927,7 +936,7 @@ pub async fn run(setup: WorkspaceSetup) -> Result<()> {
         "Automatic scoped instructions enabled: {}",
         setup.automatic_instructions_enabled()
     );
-    println!("Maximum model output tokens: {}", setup.max_output_tokens());
+    setup.print_output_limit();
     if let Some(timeout) = setup.checker_timeout_ms() {
         println!("Checker timeout: {timeout} ms");
     } else {

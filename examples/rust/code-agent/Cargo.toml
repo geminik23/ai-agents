@@ -16,3 +16,6 @@ serde_json = { workspace = true }
 [[bin]]
 name = "code-agent-setup"
 path = "src/code_agent_setup.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+clap = { version = "4.5", features = ["derive"] }

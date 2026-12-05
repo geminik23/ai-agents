@@ -80,6 +80,7 @@ fn declared_provider(endpoint: &str) -> ai_agents_llm::providers::UnifiedLLMProv
         complete_usage: true,
     };
     ProviderBuilder::new()
+        .max_tokens(2048)
         .provider(ProviderType::OpenAI)
         .model(FIXTURE_MODEL)
         .api_key("public-isolated-fixture")
@@ -321,6 +322,7 @@ async fn rs_public_child_cannot_replace_the_same_targets_pinned_pricing() {
         .system_prompt("work")
         .llm(Arc::new(
             ProviderBuilder::new()
+                .max_tokens(2048)
                 .provider(ProviderType::OpenAICompatible)
                 .model(FIXTURE_MODEL)
                 .api_key("isolated-other-alias")

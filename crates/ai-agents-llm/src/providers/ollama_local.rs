@@ -44,7 +44,11 @@ pub(super) fn request(
         .unwrap_or_default();
     for (name, field, declared) in [
         ("temperature", "temperature", config.temperature.is_some()),
-        ("num_predict", "max_tokens", config.max_tokens.is_some()),
+        (
+            OUTPUT_LIMIT_OPTION,
+            "max_tokens",
+            config.max_tokens.is_some(),
+        ),
         ("top_p", "top_p", config.top_p.is_some()),
         ("top_k", "top_k", config.top_k.is_some()),
         ("num_ctx", "num_ctx", false),

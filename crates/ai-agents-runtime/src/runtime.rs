@@ -1000,6 +1000,8 @@ pub struct RuntimeAgentState {
     root_turn_gate: RootTurnGate,
     /// A foreground run retains this reservation between turns and after abandoned work.
     autonomy_owner: crate::autonomy::RunOwnerSlot,
+    // Consumed by the next admitted task; reset and restore discard live-only completion provenance.
+    completed_exchange: RwLock<Option<Box<crate::autonomy::CompletedExchange>>>,
     /// Session mutations and direct host operations exclude run reservation without changing ordinary root reentry.
     autonomy_mutations: tokio::sync::RwLock<()>,
     autonomy_extensions: Arc<crate::autonomy::FrozenAutonomyExtensions>,
@@ -1289,6 +1291,7 @@ impl RuntimeAgent {
                 runtime_control: Arc::new(RuntimeControlState::default()),
                 root_turn_gate,
                 autonomy_owner: Arc::new(RwLock::new(None)),
+                completed_exchange: Default::default(),
                 autonomy_mutations: tokio::sync::RwLock::new(()),
                 autonomy_extensions: crate::autonomy::AutonomyExtensions::builtins().freeze(),
                 configured_task_recipe: None,
@@ -1906,9 +1909,8 @@ impl RuntimeAgent {
                 owner
             } else {
                 self.check_autonomy_access()?;
-                crate::autonomy::RunOwner::new(
+                self.new_autonomy_owner(
                     execution.run_id.clone(),
-                    self.root_turn_gate.clone(),
                     actor
                         .as_ref()
                         .and_then(|context| context.effective_actor_id().map(str::to_string))
@@ -2123,6 +2125,25 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    /// Move a single completion link across normal admission while the root gate excludes competing tasks.
+    pub(crate) fn new_autonomy_owner(
+        &self,
+        run_id: String,
+        actor_id: Option<String>,
+    ) -> Result<Arc<crate::autonomy::RunOwner>> {
+        let previous = self
+            .completed_exchange
+            .write()
+            .take()
+            .filter(|p| p.actor_id == actor_id);
+        crate::autonomy::RunOwner::with_previous_exchange(
+            run_id,
+            self.root_turn_gate.clone(),
+            actor_id,
+            previous,
+        )
+    }
+
     /// Reserves a runtime under the root gate; subsequent turns use the private capability, not public chat.
     pub(crate) async fn reserve_autonomy_run(
         &self,
@@ -2156,11 +2177,7 @@ impl RuntimeAgent {
             .autonomy_mutations
             .try_write()
             .map_err(|_| AgentError::Other("runtime has an active host operation".into()))?;
-        let owner = crate::autonomy::RunOwner::new(
-            run_id,
-            self.root_turn_gate.clone(),
-            self.effective_actor_id(),
-        )?;
+        let owner = self.new_autonomy_owner(run_id, self.effective_actor_id())?;
         owner.telemetry.register(self.observability());
         *self.autonomy_owner.write() = Some(owner.clone());
         drop(admission);
@@ -2187,6 +2204,12 @@ impl RuntimeAgent {
         {
             return Err(AgentError::Other("autonomy runtime owner mismatch".into()));
         }
+        // A dropped or failed release cannot make an undelivered result the next task's context.
+        *self.completed_exchange.write() = owner
+            .returned_exchange
+            .lock()
+            .take()
+            .filter(|_| !owner.is_abandoned());
         *current = None;
         owner.responses.lock().clear();
         owner.skill_finishing.lock().clear();
@@ -2414,13 +2437,16 @@ impl RuntimeAgent {
         self.actor_id.read().clone()
     }
 
-    /// Set the current actor ID (player, user, another agent, etc.).
+    /// Set the current actor ID and invalidate the previous task reference when the actor changes.
     pub fn set_actor_id(&self, actor_id: &str) -> ai_agents_core::Result<()> {
         let _mutations = self
             .autonomy_mutations
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        if self.actor_id.read().as_deref() != Some(actor_id) {
+            self.completed_exchange.write().take();
+        }
         *self.actor_id.write() = Some(actor_id.to_string());
         {
             let mut meta = self.session_metadata.write();
@@ -2432,13 +2458,14 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Clears the actor binding only outside unrelated task ownership, retaining the session actor roster.
+    /// Clear the actor binding and its live dialogue reference outside unrelated task ownership, retaining the session actor roster.
     pub fn clear_actor_id(&self) -> Result<()> {
         let _mutations = self
             .autonomy_mutations
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        self.completed_exchange.write().take();
         *self.actor_id.write() = None;
         self.session_metadata.write().actor_id = None;
         Ok(())
@@ -2608,9 +2635,12 @@ impl RuntimeAgent {
             .root_user_message_committed
             .swap(true, Ordering::SeqCst)
         {
-            self.memory
-                .add_message(ChatMessage::user(processed_input))
-                .await?;
+            crate::autonomy::TaskMemory::add_root_input(
+                self.memory.as_ref(),
+                self.root_turn_gate.clone(),
+                processed_input,
+            )
+            .await?;
             if let Some(context) = self.active_turn_context.write().as_mut() {
                 context.mark_user_message_committed();
             }
@@ -4407,7 +4437,7 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Restores ordinary session state only outside a foreground task; it is not task continuation resume.
+    /// Restore ordinary session state outside foreground ownership; transcript bytes cannot recreate a live completion receipt.
     pub async fn restore_state(&self, snapshot: AgentSnapshot) -> Result<()> {
         self.check_autonomy_access()?;
         self.validate_incomplete_memory_restore(&snapshot.memory)?;
@@ -4424,6 +4454,7 @@ impl RuntimeAgent {
         if let Some(disambiguator) = self.disambiguation_manager.as_ref() {
             disambiguator.clear_pending().await;
         }
+        self.completed_exchange.write().take();
         self.memory.restore(snapshot.memory).await?;
         self.active_native_exchanges.write().clear();
 
@@ -6506,9 +6537,13 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Actor extraction excludes task-derived messages after restore, while semantic runtime subsystems retain task history.
+    // Actor extraction preserves genuine operator input independently of task membership, including after restore.
     fn actor_memory_messages(mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>> {
-        messages.retain(|message| message.provenance.is_none());
+        messages.retain(|message| {
+            message.provenance.as_ref().is_none_or(|source| {
+                source.operator_input && message.role == ai_agents_core::Role::User
+            })
+        });
         Self::readable_native_messages(messages)
     }
 
@@ -16359,7 +16394,7 @@ Respond in JSON format:
         &self.skills
     }
 
-    /// Clears conversation and pending ownership only when no foreground task reserves the runtime.
+    /// Clear conversation, pending ownership and the live completion reference only when no foreground task reserves the runtime.
     async fn reset_runtime_state(&self) -> Result<()> {
         self.check_autonomy_access()?;
         let _mutations = self.autonomy_mutations.read().await;
@@ -16376,6 +16411,7 @@ Respond in JSON format:
         if let Some(disambiguator) = self.disambiguation_manager.as_ref() {
             disambiguator.clear_pending().await;
         }
+        self.completed_exchange.write().take();
         self.memory.clear().await?;
         self.active_native_exchanges.write().clear();
         *self.iteration_count.write() = 0;

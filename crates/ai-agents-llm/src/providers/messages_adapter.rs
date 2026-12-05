@@ -134,6 +134,13 @@ fn default_thinking(config: &LLMConfig) -> Result<Option<Thinking>, LLMError> {
     Ok(Some(Thinking::Enabled { budget_tokens }))
 }
 
+fn output_limit(config: &LLMConfig) -> Result<u32, LLMError> {
+    config
+        .max_tokens
+        .filter(|limit| *limit > 0)
+        .ok_or_else(|| configuration("Messages requires explicit positive max_tokens"))
+}
+
 pub(super) fn validate_default_generation(
     model: &str,
     config: &LLMConfig,
@@ -149,7 +156,7 @@ pub(super) fn validate_default_generation(
         true,
         model,
         thinking.as_ref(),
-        config.max_tokens.unwrap_or(300),
+        output_limit(config)?,
         selection.and_then(choice).as_ref(),
     )
     .map_err(sdk_error)
@@ -455,7 +462,7 @@ fn request(
             } else {
                 default_thinking(config)?
             };
-            (config, config.max_tokens.unwrap_or(300), thinking, None)
+            (config, output_limit(config)?, thinking, None)
         }
         RequestConfig::Explicit(config) => {
             if config.extra.keys().any(|key| {
@@ -473,10 +480,7 @@ fn request(
             {
                 return Err(configuration("unsupported Messages request setting"));
             }
-            let limit = config
-                .max_tokens
-                .filter(|max| *max > 0)
-                .ok_or_else(|| configuration("Messages requires explicit positive max_tokens"))?;
+            let limit = output_limit(config)?;
             let options = options(config)?;
             let effort = config
                 .reasoning_effort
@@ -640,12 +644,24 @@ mod tests {
             )
             .unwrap()
         };
-        let rust = LLMConfig::default();
+        let rust = LLMConfig::default().with_max_tokens(2048);
         let default_rust = wire(&rust, &[], false);
         assert_eq!(default_rust.max_tokens, 2048);
         assert_eq!(default_rust.top_p, Some(0.9));
+        assert!(
+            request(
+                &client,
+                "fixture",
+                &[],
+                RequestConfig::DefaultAnthropic(&fallback),
+                None,
+                false
+            )
+            .is_err()
+        );
+        let fallback = fallback.with_max_tokens(32768);
         let request = wire(&fallback, &[], false);
-        assert_eq!(request.max_tokens, 300);
+        assert_eq!(request.max_tokens, 32768);
         assert_eq!(request.temperature, Some(0.7));
         assert_eq!(request.top_p, None);
         assert_eq!(request.timeout, Some(Duration::from_secs(30)));
@@ -758,7 +774,7 @@ mod tests {
             {"type":"text","text":"first"}, {"type":"thinking","thinking":"hidden","signature":"fixture"},
             {"type":"text","text":""},{"type":"text","text":"second"}
         ])).await;
-        let cfg = LLMConfig::default();
+        let cfg = LLMConfig::default().with_max_tokens(2048);
         for (settings, expected) in [
             (RequestConfig::DefaultAnthropic(&cfg), "first\n\nsecond"),
             (RequestConfig::Explicit(&cfg), "firstsecond"),
@@ -779,7 +795,7 @@ mod tests {
 
     #[tokio::test]
     async fn messages_second_request_labels_plain_tool_results_only_for_default_anthropic() {
-        let cfg = LLMConfig::default();
+        let cfg = LLMConfig::default().with_max_tokens(2048);
         let prompt_call = r#"{"tool":"echo","arguments":{"message":"ok"}}"#;
         for (settings, expected) in [
             (
@@ -833,8 +849,9 @@ mod tests {
             MessagesClient::compatible("http://localhost/v1", MessagesAuth::None, API_VERSION)
                 .unwrap();
         let adaptive = LLMConfig::default()
+            .with_max_tokens(2048)
             .with_extra("provider_options", json!({"thinking":{"type":"adaptive"}}));
-        let manual = LLMConfig::default().with_extra(
+        let manual = LLMConfig::default().with_max_tokens(2048).with_extra(
             "provider_options",
             json!({"thinking":{"type":"enabled","budget_tokens":1024}}),
         );

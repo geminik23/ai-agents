@@ -28,6 +28,12 @@ pub enum Command {
 
 #[derive(Debug, Clone, Parser)]
 pub struct RunArgs {
+    /// Confirm sharing repository input with the configured provider.
+    #[arg(long)]
+    pub share_workspace: bool,
+    /// Record sensitive repository session evidence in a new directory outside the workspace.
+    #[arg(long)]
+    pub results: Option<PathBuf>,
     /// Path to the agent YAML file
     pub agent: PathBuf,
 

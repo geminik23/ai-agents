@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+### Changed
+- Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
+- Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
+- Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
+
 ### Added
+- Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
+- Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests
+- Task guidance: preserve required references during completion checks and accept fresh guidance after an inconclusive objective-change decision
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents
 - OpenAI Chat: migrate legacy compatibility settings to the native SDK with bounded same-endpoint retries and preserve raw Rust access
 - Anthropic: use native Messages for the default YAML and Rust paths with existing request defaults and signed tool continuation

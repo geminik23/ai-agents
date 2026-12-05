@@ -1278,6 +1278,8 @@ impl TaskCheckpointPayload {
 /// Runtime-facing task view is not the core storage ABI and may contain sensitive objective text.
 #[derive(Debug, Clone)]
 pub struct TaskRun {
+    /// Acknowledged goal generation, independent of the storage revision.
+    pub objective_revision: u64,
     pub key: TaskRunKey,
     pub status: TaskRunStatus,
     pub revision: u64,
@@ -1302,14 +1304,34 @@ pub struct TaskRun {
 impl TaskRun {
     /// Converts validated recovery data into a runtime-facing view without making it a storage ABI or safe display summary.
     pub fn from_checkpoint(snapshot: &TaskRunSnapshot, config_identity: &str) -> Result<Self> {
+        Ok(Self::from_validated(
+            snapshot,
+            Self::validated_payload(snapshot, config_identity)?,
+        ))
+    }
+
+    /// Decode and verify the exact envelope once before deriving a run view or live dialogue reference.
+    pub(super) fn validated_payload(
+        snapshot: &TaskRunSnapshot,
+        config_identity: &str,
+    ) -> Result<TaskCheckpointPayload> {
         snapshot.validate()?;
         let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload.clone())
             .map_err(|_| TaskRunStorageError::InvalidCheckpoint)?;
         payload.validate(snapshot, config_identity)?;
-        Ok(Self {
+        Ok(payload)
+    }
+
+    /// Project the payload already checked against this envelope without duplicating its memory snapshot.
+    pub(super) fn from_validated(
+        snapshot: &TaskRunSnapshot,
+        payload: TaskCheckpointPayload,
+    ) -> Self {
+        Self {
             key: snapshot.key.clone(),
             status: snapshot.status,
             revision: snapshot.revision,
+            objective_revision: payload.objective_revision,
             objective: payload.objective,
             actor_id: snapshot.actor_id.clone(),
             profile: payload.profile,
@@ -1325,7 +1347,7 @@ impl TaskRun {
             evidence: payload.evidence,
             created_at: snapshot.created_at,
             updated_at: snapshot.updated_at,
-        })
+        }
     }
 }
 

@@ -37,3 +37,12 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile = "3"
+uuid.workspace = true
+rustix = { version = "1", features = ["fs", "event"] }
+sha2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ai-agents-llm.workspace = true

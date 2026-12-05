@@ -12,7 +12,19 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
+pub(super) const OUTPUT_LIMIT_FIELD: &str = "maxOutputTokens";
 const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/";
+
+// A path prefix may change, but a credential selected from the official environment belongs to one HTTPS origin.
+pub(super) fn official_origin(base: &str) -> bool {
+    parse_base_url(base).is_ok_and(|url| {
+        url.origin()
+            == Url::parse(DEFAULT_BASE_URL)
+                .expect("static Google URL")
+                .origin()
+    })
+}
+
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 use crate::MAX_SSE_FRAME_BYTES;
@@ -49,13 +61,13 @@ impl GoogleProvider {
         default_config: LLMConfig,
     ) -> Result<Self, LLMError> {
         validate_model_name(&model)?;
+        if api_key.trim().is_empty() {
+            return Err(LLMError::Config(
+                "Google requires a nonempty API key".into(),
+            ));
+        }
         let base_url = parse_base_url(base_url.as_deref().unwrap_or(DEFAULT_BASE_URL))?;
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .build()
-            .map_err(|error| {
-                LLMError::Config(format!("failed to build Google HTTP client: {error}"))
-            })?;
+        let client = authenticated_client(None)?;
         Ok(Self {
             model,
             api_key,
@@ -65,6 +77,43 @@ impl GoogleProvider {
             tool_choice: None,
             client,
         })
+    }
+
+    // The raw upstream Google client hardcodes the official v1beta route, including for model listing.
+    // Refuse to rebind a custom endpoint's key to that route, and keep authenticated redirects disabled.
+    pub(super) fn raw_client(
+        &self,
+        config: &LLMConfig,
+        system: Option<&str>,
+        tools: Option<Vec<llm::chat::Tool>>,
+    ) -> Result<Box<dyn llm::LLMProvider>, LLMError> {
+        if self.base_url.as_str() != DEFAULT_BASE_URL {
+            return Err(LLMError::Config(
+                "raw Google client requires the official v1beta endpoint".into(),
+            ));
+        }
+        super::unified::legacy_reasoning_effort(config)?;
+        let timeout = effective_timeout(config)?;
+        let backend = Box::new(llm::backends::google::Google::with_client(
+            authenticated_client(timeout)?,
+            self.api_key.clone(),
+            Some(self.model.clone()),
+            config.max_tokens,
+            config.temperature,
+            timeout.map(|duration| duration.as_secs()),
+            system.filter(|v| !v.is_empty()).map(str::to_owned),
+            config.top_p,
+            config.top_k,
+            None,
+            tools,
+        ));
+        if let Some(policy) = super::unified::legacy_resilience(config) {
+            Ok(Box::new(llm::resilient_llm::ResilientLLM::new(
+                backend, policy,
+            )))
+        } else {
+            Ok(backend)
+        }
     }
 
     pub(crate) fn set_feature_override(&mut self, feature: LLMFeature, enabled: bool) {
@@ -255,6 +304,16 @@ impl LLMProvider for GoogleProvider {
     }
 }
 
+fn authenticated_client(timeout: Option<Duration>) -> Result<Client, LLMError> {
+    let mut builder = Client::builder().redirect(Policy::none());
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder
+        .build()
+        .map_err(|_| LLMError::Config("could not construct Google HTTP client".into()))
+}
+
 fn validate_model_name(model: &str) -> Result<(), LLMError> {
     if model.is_empty()
         || !model
@@ -403,7 +462,7 @@ fn validate_extra_body(extra: &Map<String, Value>) -> Result<Map<String, Value>,
 fn generation_config(config: &LLMConfig, model: &str) -> Result<Map<String, Value>, LLMError> {
     let mut output = Map::new();
     if let Some(value) = config.max_tokens {
-        output.insert("maxOutputTokens".to_string(), json!(value));
+        output.insert(OUTPUT_LIMIT_FIELD.to_string(), json!(value));
     }
     if let Some(value) = config.temperature {
         output.insert(
@@ -1502,6 +1561,27 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn authenticated_google_transport_does_not_follow_redirects() {
+        let origin = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let target = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", origin.local_addr().unwrap());
+        let location = target.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut connection, _) = origin.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            assert!(connection.read(&mut buf).await.unwrap() > 0);
+            connection.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{location}/different\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let client = authenticated_client(None).unwrap();
+        tokio::select! {
+            result = client.post(url).header("x-goog-api-key","synthetic").send() => assert_eq!(result.unwrap().status(),StatusCode::TEMPORARY_REDIRECT),
+            _ = target.accept() => panic!("redirect reached a different origin"),
+        }
+        server.await.unwrap();
+        assert!(futures::poll!(Box::pin(target.accept())).is_pending());
+    }
 
     async fn fake_http_server(
         responses: Vec<(&'static str, String)>,

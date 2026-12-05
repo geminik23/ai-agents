@@ -306,9 +306,11 @@ impl Memory for CompactingMemory {
         let summarizer = summarizer.unwrap_or(self.summarizer.as_ref());
         let protected_count = protected_recent_count(&self.config, message_count);
         let configured_compressible_count = message_count - protected_count;
-        let inspection = {
+        let (inspection, observed) = {
             let messages = self.messages.read();
-            NativeRetentionInspection::inspect(&messages)?
+            let inspection = NativeRetentionInspection::inspect(&messages)?;
+            let observed = inspection.incomplete_exchanges(&messages);
+            (inspection, observed)
         };
         let compressible_count = inspection
             .protected_suffix_start()
@@ -343,8 +345,7 @@ impl Memory for CompactingMemory {
         // Projection happens before the dynamic summarizer boundary so custom implementations
         // cannot observe or accidentally persist provider replay state.
         let mut messages_to_summarize = readable_projection(&original_messages_to_summarize)?;
-        let incomplete_exchanges = inspection
-            .incomplete_exchanges()
+        let incomplete_exchanges = observed
             .into_iter()
             .filter(|(message_index, _)| *message_index < batch_size)
             .collect::<Vec<_>>();
@@ -1597,6 +1598,7 @@ compress_thresold: 10
     #[tokio::test]
     async fn excessive_incomplete_status_rejects_compression_without_mutation() {
         let first = IncompleteNativeExchange {
+            run_id: None,
             exchange_id: Some("first-incomplete".into()),
             missing_result_ids: vec!["first-incomplete-call".into()],
             unverified_legacy: false,
