@@ -351,31 +351,36 @@ fn declaration(options: &Options, root: &Path) -> Result<PreparedAgentSpec> {
     }) {
         return Err("unsupported repository host setting".into());
     }
-    if raw["tool_security"] != json!({"enabled":true,"fail_closed":true})
+    let security = &raw["tool_security"];
+    if security["enabled"] != true
+        || security["fail_closed"] != true
         || raw["context"] != json!({"workspace_root":{"type":"runtime","required":true}})
     {
         return Err("repository requires host-owned paths and fail-closed tool security".into());
     }
+    if let Some(policies) = security["tools"].as_object() {
+        for (tool, policy) in policies {
+            if !tools.contains(&Value::String(tool.clone()))
+                || policy
+                    .as_object()
+                    .is_none_or(|p| p.keys().any(|k| k != "blocked_paths"))
+            {
+                return Err(
+                    "repository tool policies support additional blocked paths on granted tools"
+                        .into(),
+                );
+            }
+        }
+    }
     let states = &raw["states"];
     let name = states["initial"].as_str().ok_or("missing initial state")?;
-    let state = &states["states"][name];
-    let settings = &state["autonomy"];
-    if states["states"].as_object().map(|s| s.len()) != Some(1)
-        || state
-            .as_object()
-            .is_none_or(|s| s.keys().any(|k| k != "autonomy"))
-        || settings["mode"] != "state_until_exit"
-        || settings["enabled"] != true
-        || raw["autonomy"]["hitl"]
-            != json!({"on_approval_required":"pause_run","on_user_question":"pause_run"})
-        || settings["validation"]["checks"].as_array().map(|c| c.len()) != Some(1)
-        || settings["validation"]["checks"][0]["adapter"] != "repository.receipts"
-        || settings["completion"]
-            != json!({"validator_passed":settings["validation"]["checks"][0]["id"]})
+    if states["states"].as_object().is_none_or(|s| s.len() != 1)
+        || states["states"][name].as_object().is_none_or(|s| {
+            s.keys()
+                .any(|k| !matches!(k.as_str(), "autonomy" | "tools"))
+        })
     {
-        return Err(
-            "repository work requires one retained state with a mandatory receipt check".into(),
-        );
+        return Err("repository requires one retained conversation state".into());
     }
     let model = raw["llm"]
         .as_object()
@@ -412,14 +417,45 @@ fn declaration(options: &Options, root: &Path) -> Result<PreparedAgentSpec> {
             json!({"allowed_commands":command::commands().iter().map(|a|json!({"argv":a})).collect::<Vec<_>>(),"command_templates":command::templates(),"working_dirs":[root],"deny_shell":true,"deny_interactive":true,"env_passthrough":[],"require_confirmation":true}),
         ),
     ] {
-        spec.tool_security
-            .tools
-            .insert(id.into(), serde_json::from_value(config)?);
+        let mut effective: ai_agents::tool_security::ToolPolicyConfig =
+            serde_json::from_value(config)?;
+        if let Some(extra) = spec.tool_security.tools.remove(id) {
+            effective.blocked_paths = extra
+                .blocked_paths
+                .into_iter()
+                .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
+                .collect();
+        }
+        spec.tool_security.tools.insert(id.into(), effective);
     }
     spec.hitl = Some(Default::default());
     spec.observability.export.write_report = false;
     spec.validate()?;
     Ok(PreparedAgentSpec::new(spec, policy))
+}
+
+fn requires_receipt(gate: &ai_agents::autonomy::CompletionGate, id: &str) -> bool {
+    use ai_agents::autonomy::CompletionGate;
+    match gate {
+        CompletionGate::ValidatorPassed(check) => check == id,
+        CompletionGate::All(children) => children.iter().any(|g| requires_receipt(g, id)),
+        _ => false,
+    }
+}
+
+fn installed_toolchain() -> Result<PathBuf> {
+    let toolchain = std::process::Command::new("rustup")
+        .args(["which", "rustc"])
+        .output()?;
+    if !toolchain.status.success() {
+        return Err("rustup which rustc failed".into());
+    }
+    let rustc = fs::canonicalize(String::from_utf8(toolchain.stdout)?.trim())?;
+    Ok(rustc
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing installed Rust toolchain")?
+        .to_owned())
 }
 
 pub fn start(args: &[String]) -> Result<()> {
@@ -474,6 +510,36 @@ pub fn start(args: &[String]) -> Result<()> {
         .and_then(|v| v.checks.as_ref())
         .and_then(|checks| checks.first())
         .ok_or("missing receipt validation")?;
+    use ai_agents::autonomy::{AutonomyMode, InteractionAction};
+    if !resolved.enabled
+        || resolved.mode != AutonomyMode::StateUntilExit
+        || resolved.settings.hitl.as_ref().is_none_or(|h| {
+            h.on_approval_required != Some(InteractionAction::PauseRun)
+                || h.on_user_question != Some(InteractionAction::PauseRun)
+        })
+        || check.adapter != "repository.receipts"
+        || check.required == Some(false)
+        || resolved
+            .settings
+            .validation
+            .as_ref()
+            .and_then(|v| v.checks.as_ref())
+            .is_none_or(|cs| cs.len() != 1)
+        || !resolved
+            .settings
+            .completion
+            .as_ref()
+            .is_some_and(|g| requires_receipt(g, &check.id))
+    {
+        return Err(
+            "repository requires retained approvals and a required receipt validation".into(),
+        );
+    }
+    let command_enabled = spec.tools.iter().flatten().any(|t| t.name() == "command")
+        && states.states[&states.initial]
+            .tools
+            .as_ref()
+            .is_none_or(|ts| ts.iter().any(|t| t.id() == "command"));
     evidence::install(&mut extensions, state.clone(), &check.id)?;
     if options.check {
         extensions.freeze().bind(
@@ -494,18 +560,7 @@ pub fn start(args: &[String]) -> Result<()> {
         return Ok(());
     }
     state.refresh()?;
-    let toolchain = std::process::Command::new("rustup")
-        .args(["which", "rustc"])
-        .output()?;
-    if !toolchain.status.success() {
-        return Err("rustup which rustc failed".into());
-    }
-    let rustc = fs::canonicalize(String::from_utf8(toolchain.stdout)?.trim())?;
-    let cargo = rustc
-        .parent()
-        .and_then(Path::parent)
-        .ok_or("missing installed Rust toolchain")?
-        .to_owned();
+    let cargo = command_enabled.then(installed_toolchain).transpose()?;
     let guard = WorkspaceGuard::new(root.clone(), WorkspaceScope::Root, Vec::new())?;
     let base = guarded_registry(&guard)?;
     let mut registry = ToolRegistry::new();
@@ -543,11 +598,13 @@ pub fn start(args: &[String]) -> Result<()> {
                 .task_interaction_delivery(true)
                 .build_task_host()
                 .await?;
-            agent.set_command_runner(Arc::new(command::CargoRunner {
-                root: root.clone(),
-                toolchain: cargo,
-                state: state.clone(),
-            }));
+            if let Some(cargo) = cargo {
+                agent.set_command_runner(Arc::new(command::CargoRunner {
+                    root: root.clone(),
+                    toolchain: cargo,
+                    state: state.clone(),
+                }));
+            }
 
             CliRepl::new(agent)
                 .task_observer(state.clone())

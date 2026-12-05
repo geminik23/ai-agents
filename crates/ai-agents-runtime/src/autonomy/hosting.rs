@@ -233,6 +233,9 @@ pub enum TaskHostPrompt {
         trigger: Value,
     },
     Question(ai_agents_tools::QuestionRequest),
+    ObjectiveReview {
+        objective: String,
+    },
     Continue,
     Capacity {
         reason: String,
@@ -258,6 +261,7 @@ impl std::fmt::Debug for TaskHostPrompt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Approval { .. } => "Approval",
+            Self::ObjectiveReview { .. } => "ObjectiveReview",
             Self::Question(_) => "Question",
             Self::Continue => "Continue",
             Self::Capacity { .. } => "Capacity",
@@ -578,7 +582,7 @@ impl AutonomyRunner {
         let Some(pending) = payload.pending.as_ref() else {
             return Ok(None);
         };
-        let prompt = prompt(pending, &payload.settings)?;
+        let prompt = prompt(pending, &payload.settings, payload.last_response.as_deref())?;
         Ok(Some(TaskHostInteraction {
             key: snapshot.key,
             revision,
@@ -601,7 +605,11 @@ impl AutonomyRunner {
 
 // Only known framework prompt schemas are projected; traversal preserves the outer response identity and never copies executable cursor state.
 // The retained trigger lets a trusted host review the exact request without turning it into new authority.
-fn prompt(pending: &TaskPendingRequest, settings: &AutonomyProfile) -> Result<TaskHostPrompt> {
+fn prompt(
+    pending: &TaskPendingRequest,
+    settings: &AutonomyProfile,
+    last_response: Option<&str>,
+) -> Result<TaskHostPrompt> {
     let mut leaf = pending.clone();
     for _ in 0..32 {
         let value = &leaf.reviewed_action;
@@ -630,6 +638,25 @@ fn prompt(pending: &TaskPendingRequest, settings: &AutonomyProfile) -> Result<Ta
             let review: ControllerReview = serde_json::from_value(value.clone())?;
             return Ok(match review.proposal {
                 ControllerProposal::Continue => TaskHostPrompt::Continue,
+                ControllerProposal::Question {
+                    replacement: Some(objective),
+                    ..
+                } if leaf.id == pending.id => TaskHostPrompt::ObjectiveReview { objective },
+                ControllerProposal::Question {
+                    mut prompt,
+                    limit: None,
+                    ..
+                } if leaf.id == pending.id && settings.conversation_context.is_some() => {
+                    // Give the authenticated operator the actual clarification alongside the failed completion gate.
+                    if let Some(reply) = last_response.filter(|text| !text.is_empty()) {
+                        prompt.push_str(&format!("\nAgent reply (unverified): {reply:?}"));
+                    }
+                    TaskHostPrompt::Question(ai_agents_tools::QuestionRequest {
+                        question: prompt,
+                        allow_other: true,
+                        ..Default::default()
+                    })
+                }
                 ControllerProposal::Question { prompt, .. } => {
                     TaskHostPrompt::Question(ai_agents_tools::QuestionRequest {
                         question: prompt,

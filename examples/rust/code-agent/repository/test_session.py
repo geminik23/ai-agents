@@ -28,7 +28,7 @@ def judge_inputs(requests):
 
 
 @contextlib.contextmanager
-def local_model(replies, requests, judgments, requirements, tests, edits):
+def local_model(replies, requests, judgments, requirements, tests, edits, steering):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -37,10 +37,16 @@ def local_model(replies, requests, judgments, requirements, tests, edits):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(request)
             judging = is_managed_judge(request)
-            if not judging and not replies:
+            interpreting = (
+                "Determine whether the operator explicitly requests replacing"
+                in json.dumps(request["messages"][0])
+            )
+            if not judging and not interpreting and not replies:
                 self.send_error(400, "unexpected extra request")
                 return
-            if judging:
+            if interpreting:
+                reply = json.dumps(steering.pop(0) if steering else False)
+            elif judging:
                 payload = json.loads(request["messages"][-1]["content"])
                 subject = json.loads(payload["response"])
                 queues = {
@@ -112,13 +118,16 @@ def local_model(replies, requests, judgments, requirements, tests, edits):
 
 
 def drive(cmd, folder, steps):
-    with subprocess.Popen(
-        cmd,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    ) as proc, (folder / "terminal.txt").open("wb") as log:
+    with (
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        ) as proc,
+        (folder / "terminal.txt").open("wb") as log,
+    ):
         try:
             pending = b""
             for prompt, answer in steps:
@@ -178,6 +187,7 @@ class RepositorySession(unittest.TestCase):
         self.judgments = []
         self.requirements = []
         self.test_requirements = []
+        self.steering = []
         self.edit_requirements = []
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -189,6 +199,7 @@ class RepositorySession(unittest.TestCase):
                 self.requirements,
                 self.test_requirements,
                 self.edit_requirements,
+                self.steering,
             )
         )
         self.root = self.work / "project"
@@ -212,7 +223,16 @@ class RepositorySession(unittest.TestCase):
             },
         )
 
-    def session(self, replies, steps, action="ask_user", label="session"):
+    def session(
+        self,
+        replies,
+        steps,
+        action="ask_user",
+        label="session",
+        context=None,
+        configure=None,
+        unused_replies=(),
+    ):
         self.replies.extend(replies)
         begin = len(self.requests)
         directory = self.work / label
@@ -221,6 +241,12 @@ class RepositorySession(unittest.TestCase):
             "provider: openai,",
             f"provider: openai-compatible, function_calling: true, base_url: {self.url},",
         )
+        if configure is not None:
+            spec = configure(spec)
+        if context is not None:
+            spec = spec.replace(
+                "conversation_context: session", f"conversation_context: {context}"
+            )
         if action != "ask_user":
             self.assertEqual(spec.count("action: ask_user"), 1)
             spec = spec.replace("action: ask_user", "action: " + action)
@@ -241,11 +267,15 @@ class RepositorySession(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test"}):
             drive(cmd, directory, steps + [("You > ", "/quit")])
         if os.environ.get("REPOSITORY_TEST_RESULTS"):
+            (directory / "provider-requests.json").write_text(
+                json.dumps(self.requests[begin:], indent=2)
+            )
             checks = judge_inputs(self.requests[begin:])
             (directory / "validation-requests.json").write_text(
                 json.dumps(checks, indent=2)
             )
-        self.assertFalse(self.replies)
+        self.assertEqual(self.replies, list(unused_replies))
+        self.replies.clear()
         events = [
             json.loads(line)
             for line in (directory / "results/events.jsonl").read_text().splitlines()
@@ -759,16 +789,20 @@ class RepositorySession(unittest.TestCase):
         answer = "A half-open interval includes its start and excludes its end."
         followup = "Do that again."
         self.requirements.extend([1, 0, 0.5, 0])
+        self.steering.append(True)
         self.test_requirements.append(1)
         events, requests = self.session(
             ["Claim without a receipt.", answer, "Here is a second explanation."],
             [
                 ("You > ", original),
-                ("Question: Completion is not proven", self.revise_objective(revised)),
+                ("Question: Completion is not proven", revised),
+                ("Replace the current objective", "yes"),
                 ("Host continuation: enter continue", "continue"),
                 ("You > ", followup),
             ],
         )
+        actors = [r for r in requests if not is_managed_judge(r)]
+        self.assertIn(revised, json.dumps(actors[-1]["messages"]))
         tasks = [e["task"] for e in events if e["event"] == "answer"]
         self.assertEqual([t["status"] for t in tasks], ["completed", "completed"])
         self.assertNotEqual(tasks[0]["run_id"], tasks[1]["run_id"])
@@ -788,6 +822,318 @@ class RepositorySession(unittest.TestCase):
                 probe["preceding_exchange"], {"operator": revised, "assistant": answer}
             )
         self.assertFalse(any(e["event"] in ("mutation", "test") for e in events))
+
+    def test_older_choice_in_model_and_judge(self):
+        options = "First retain the leading value. Second keep the trailing value."
+        self.requirements.extend([0, 0, 0.5, 0])
+        follow = "Explain the second suggestion from our first discussion."
+        _, requests = self.session(
+            [options, "A range includes its start.", "Keep the trailing value."],
+            [
+                ("You > ", "Compare duplicate key policies."),
+                ("You > ", "Explain range notation."),
+                ("You > ", follow),
+            ],
+        )
+        actors = [r for r in requests if not is_managed_judge(r)]
+        self.assertIn(options, json.dumps(actors[-1]["messages"]))
+        referenced = [
+            q
+            for q in judge_inputs(requests)
+            if q["objective"] == follow
+            and json.loads(q["response"])["observation"].startswith("referenced_")
+        ]
+        self.assertTrue(referenced)
+        self.assertIn(options, referenced[0]["response"])
+
+    def test_independent_task_excludes_prior_exchange(self):
+        marker = "prior-only-cobalt"
+        self.requirements.extend([0, 0.5])
+        events, requests = self.session(
+            [marker, "Which suggestion do you mean?"],
+            [
+                ("You > ", "Discuss " + marker),
+                ("You > ", "Do that again."),
+                ("Question: Completion is not proven", "stop"),
+            ],
+            context="task_only",
+        )
+        actors = [r for r in requests if not is_managed_judge(r)]
+        self.assertIn(marker, json.dumps(actors[0]))
+        tail = requests[requests.index(actors[-1]) :]
+        self.assertTrue(all(marker not in json.dumps(r) for r in tail))
+        self.assertFalse(
+            any(e["event"] in ("review", "mutation", "test") for e in events)
+        )
+
+    def test_yaml_alone_changes_what_the_followup_can_reference(self):
+        choices = "Keep the leading or trailing value: copper-orchid."
+        follow = "Describe the latter approach from our first discussion."
+        steps = [
+            ("You > ", "Compare duplicate-key policies."),
+            ("You > ", "Define a half-open interval."),
+            ("You > ", follow),
+        ]
+
+        def answer(request):
+            available = choices in json.dumps(request["messages"])
+            return (
+                "Keep the trailing value."
+                if available
+                else "Which approaches are you comparing?"
+            )
+
+        for context in ("session", "task_only"):
+            self.requirements[:] = [0, 0, 0.5, 0]
+            replies = [choices, "The end is excluded.", answer]
+            controls = (
+                []
+                if context == "session"
+                else [("Question: Completion is not proven", "stop")]
+            )
+            events, requests = self.session(
+                replies, steps + controls, label=context, context=context
+            )
+            actors = [r for r in requests if not is_managed_judge(r)]
+            tail = requests[requests.index(actors[-1]) :]
+            if context == "task_only":
+                self.assertNotIn("copper-orchid", json.dumps(tail))
+                self.assertEqual(events[-1]["task"]["status"], "incomplete")
+            else:
+                self.assertIn(choices, json.dumps(actors[-1]["messages"]))
+                probes = [
+                    q for q in judge_inputs(tail) if "referenced_" in q["response"]
+                ]
+                self.assertTrue(probes)
+                self.assertIn(choices, probes[0]["response"])
+                self.assertEqual(events[-1]["task"]["status"], "completed")
+            self.assertFalse(
+                any(e["event"] in ("review", "mutation", "test") for e in events)
+            )
+        yaml = (self.work / "session/agent.yaml").read_text()
+        self.assertEqual(
+            yaml.replace(
+                "conversation_context: session", "conversation_context: task_only"
+            ),
+            (self.work / "task_only/agent.yaml").read_text(),
+        )
+
+    def test_omitted_policy_preserves_legacy_judge_disclosure(self):
+        answer = "A tool-assisted discussion of range bounds."
+        _, requests = self.session(
+            [self.read, answer, "A new discussion."],
+            [
+                ("You > ", "Inspect the source and describe its interface."),
+                ("You > ", "Discuss a fresh topic."),
+            ],
+            configure=lambda yaml: yaml.replace(
+                "        conversation_context: session\n", ""
+            ),
+        )
+        fresh = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == "Discuss a fresh topic."
+        ]
+        self.assertTrue(fresh)
+        self.assertTrue(all("preceding_exchange" not in q for q in fresh))
+
+    def test_selected_earlier_option_is_the_applied_change(self):
+        original = self.lib.read_bytes()
+        alternatives = (
+            "last.1 = last.1.max(end);",
+            "if end > last.1 { last.1 = end; }",
+        )
+        for index, (first, second) in enumerate((alternatives, alternatives[::-1])):
+            self.lib.write_bytes(original)
+            options = f"First use {first} Second use {second}"
+            follow = (
+                "Apply the second earlier option and test it.",
+                "Implement the latter suggestion from our original discussion and verify it.",
+            )[index]
+
+            def select(request):
+                self.assertIn(options, json.dumps(request["messages"]))
+                return ("file_edit", dict(self.edit[1], new_text=second))
+
+            events, requests = self.session(
+                [
+                    options,
+                    "Half-open ranges exclude their end.",
+                    self.read,
+                    select,
+                    self.command,
+                    "Implemented and verified.",
+                ],
+                [
+                    ("You > ", "Compare two possible implementations."),
+                    ("You > ", "Explain half-open notation."),
+                    ("You > ", follow),
+                    ("Reply > ", "yes"),
+                    ("Reply > ", "yes"),
+                ],
+                label=f"order-{index}",
+            )
+            self.assertIn(second, self.lib.read_text())
+            self.assertEqual(
+                [e["success"] for e in events if e["event"] == "test"], [True]
+            )
+            self.assertEqual(events[-1]["task"]["status"], "completed")
+            judge = [q for q in judge_inputs(requests) if q["objective"] == follow]
+            self.assertIn(options, judge[-1]["response"])
+
+    def test_rejected_replacement_keeps_current_obligation(self):
+        self.steering.append(True)
+        self.requirements.append(1)
+        self.test_requirements.append(1)
+        events, _ = self.session(
+            ["No receipt.", "A discussion."],
+            [
+                ("You > ", "Run the tests."),
+                (
+                    "Question: Completion is not proven",
+                    "Change to explaining half-open ranges.",
+                ),
+                ("Replace the current objective", "no"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+        )
+        self.assertEqual(events[-1]["task"]["objective"], "Run the tests.")
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        self.assertFalse(any(e["event"] in ("mutation", "test") for e in events))
+
+    def test_repeat_revised_test_requires_new_approval(self):
+        self.steering.append(True)
+        self.judgments.append(0)
+        revised = "Run the regression suite and report the actual result."
+        self.lib.write_text(
+            self.lib.read_text().replace("last.1 = end;", "last.1 = last.1.max(end);")
+        )
+        events, requests = self.session(
+            [
+                "Incomplete discussion.",
+                self.command,
+                "It passed.",
+                self.command,
+                "It passed again.",
+            ],
+            [
+                ("You > ", "Discuss merge behavior."),
+                ("Question: Completion is not proven", revised),
+                ("Replace the current objective", "yes"),
+                ("Host continuation: enter continue", "continue"),
+                ("Reply > ", "yes"),
+                ("You > ", "그 작업을 한 번 더 부탁해."),
+                ("Reply > ", "yes"),
+            ],
+        )
+        reviews = [e for e in events if e["event"] == "review"]
+        self.assertEqual(len({e["run"] for e in reviews}), 2)
+        self.assertEqual(
+            [e["success"] for e in events if e["event"] == "test"], [True, True]
+        )
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+        follow = "그 작업을 한 번 더 부탁해."
+        probes = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == follow
+        ]
+        self.assertEqual(probes[-1]["preceding_exchange"]["operator"], revised)
+
+    def test_revised_completion_does_not_replay_retired_native_commands(self):
+        self.steering.append(True)
+        revised = "Explain intervals only, retiring the previous command objective."
+        answer = "One endpoint is excluded."
+        events, requests = self.session(
+            [self.command, "The suite failed.", answer, "One endpoint is excluded."],
+            [
+                ("You > ", "Run the regression suite."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", revised),
+                ("Replace the current objective", "yes"),
+                ("Host continuation: enter continue", "continue"),
+                ("You > ", "그 설명을 한 번 더 들려줘."),
+            ],
+        )
+        primary = [r for r in requests if not is_managed_judge(r)][-1]
+        self.assertIn(revised, json.dumps(primary["messages"]))
+        self.assertIn(answer, json.dumps(primary["messages"]))
+        self.assertFalse(
+            any(m.get("tool_calls") or m["role"] == "tool" for m in primary["messages"])
+        )
+        self.assertEqual(
+            [e["success"] for e in events if e["event"] == "test"], [False]
+        )
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+
+    def test_task_only_uses_new_clarification(self):
+        self.requirements.extend([0, 0.5, 0.5, 0])
+        hint = "I mean explain the role of a manifest. Discussion only."
+        events, requests = self.session(
+            ["Earlier answer.", "Which topic?", "It describes a package."],
+            [
+                ("You > ", "Discuss the old topic: azure-canary."),
+                ("You > ", "Explain that again."),
+                ("Question: Completion is not proven", hint),
+            ],
+            context="task_only",
+        )
+        self.assertIn(
+            'Agent reply (unverified): "Which topic?"',
+            (self.work / "session/terminal.txt").read_text(),
+        )
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+        checked = [
+            json.loads(q["response"])
+            for q in judge_inputs(requests)
+            if q["objective"] == "Explain that again."
+        ]
+        self.assertTrue(
+            any(q.get("current_operator_guidance") == hint for q in checked)
+        )
+        self.assertNotIn("azure-canary", json.dumps(checked))
+        self.assertFalse(
+            any(e["event"] in ("review", "mutation", "test") for e in events)
+        )
+
+    def test_effective_profile_and_read_only_state_without_rustup(self):
+        from unittest.mock import patch
+
+        def narrow(yaml):
+            yaml = yaml.replace(
+                "autonomy:\n  hitl:",
+                "autonomy:\n  profiles:\n    retained: {enabled: true, mode: state_until_exit, completion: {response_not_empty: true}}\n  hitl:",
+            )
+            yaml = yaml.replace(
+                "        enabled: true\n        mode: state_until_exit",
+                "        profile: retained",
+            )
+            yaml = yaml.replace(
+                "    repository:\n      autonomy:",
+                "    repository:\n      tools: [file_read, file_list]\n      autonomy:",
+            )
+            yaml = yaml.replace(
+                "{validator_passed: work}", "{all: [{validator_passed: work}]}"
+            )
+            return yaml.replace(
+                "tool_security: {enabled: true, fail_closed: true}",
+                "tool_security: {enabled: true, fail_closed: true, tools: {file_read: {blocked_paths: [src/lib.rs]}}}",
+            )
+
+        with patch.dict(os.environ, {"PATH": str(self.work / "no-toolchain")}):
+            events, requests = self.session(
+                [self.read, "Read denied."],
+                [("You > ", "Inspect the library.")],
+                configure=narrow,
+            )
+        tools = requests[0]["tools"]
+        self.assertEqual(
+            {t["function"]["name"] for t in tools}, {"file_read", "file_list"}
+        )
+        reads = [e for e in events if e["event"] == "tool" and e["tool"] == "file_read"]
+        self.assertTrue(reads)
+        self.assertTrue(all(not e["executed"] for e in reads))
 
     def test_incomplete_reply_cannot_supply_required_context(self):
         self.requirements.extend([0, 1, 0.5])
@@ -1013,9 +1359,10 @@ class RepositorySession(unittest.TestCase):
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
 
     def test_failure_policy(self):
+        rework = [self.read, self.edit, self.command, "The fix passed."]
+        replies = [self.command, "The regression failed.", *rework]
         for action in ("ask_user", "continue"):
             with self.subTest(action=action):
-                replies = [self.command, "The regression failed."]
                 steps = [
                     ("You > ", "Check the regression and repair the failure."),
                     ("Reply > ", "yes"),
@@ -1023,11 +1370,14 @@ class RepositorySession(unittest.TestCase):
                 if action == "ask_user":
                     steps.append(("Question: Completion is not proven", "stop"))
                 else:
-                    replies.extend(
-                        [self.read, self.edit, self.command, "The fix passed."]
-                    )
                     steps.extend([("Reply > ", "yes"), ("Reply > ", "yes")])
-                events, _ = self.session(replies, steps, action, action)
+                events, _ = self.session(
+                    replies,
+                    steps,
+                    action,
+                    action,
+                    unused_replies=rework if action == "ask_user" else (),
+                )
                 self.assertEqual(
                     [e["success"] for e in events if e["event"] == "test"],
                     [False] if action == "ask_user" else [False, True],

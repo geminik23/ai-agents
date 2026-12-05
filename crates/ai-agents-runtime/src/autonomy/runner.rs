@@ -3301,7 +3301,14 @@ impl AutonomyRunner {
         let snapshot = execution.terminal(status, reason).await?;
         let payload = TaskRun::validated_payload(&snapshot, &self.config_identity)?;
         *execution.owner.returned_exchange.lock() = scope.and_then(|scope| {
-            CompletedExchange::from_ack(&snapshot, &payload, scope, response.as_ref()).map(Box::new)
+            let mut completed =
+                CompletedExchange::from_ack(&snapshot, &payload, scope, response.as_ref())?;
+            if payload.settings.conversation_context == Some(TaskConversationContext::Session)
+                && let Some(previous) = execution.owner.previous_exchange.as_deref()
+            {
+                completed.retain_earlier(previous, &payload.runtime.snapshot.memory.messages);
+            }
+            Some(Box::new(completed))
         });
         let run = TaskRun::from_validated(&snapshot, payload);
         let final_response = if run.status == TaskRunStatus::Completed {

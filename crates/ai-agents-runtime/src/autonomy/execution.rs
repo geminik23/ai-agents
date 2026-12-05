@@ -389,6 +389,11 @@ impl RunExecution {
         *self.lifecycle.write() = (profile.clone(), state.clone());
     }
 
+    /// Read the context policy of this admitted run, including after a checkpoint resume.
+    pub(crate) fn conversation_context(&self) -> Option<TaskConversationContext> {
+        self.lifecycle.read().0.conversation_context
+    }
+
     /// Child operation cursors share the coordinator cycle rather than restarting their own allowance.
     pub(crate) fn current_cycle(&self) -> u64 {
         self.scope.read().as_ref().map_or(0, |scope| scope.cycle)

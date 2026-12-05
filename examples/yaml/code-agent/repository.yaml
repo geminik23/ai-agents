@@ -4,6 +4,8 @@ llm: {provider: openai, model: gpt-6-luna, tool_choice: auto, reasoning_effort: 
 system_prompt: |
   Collaborate with the operator in {{ context.workspace_root }}. Use the conversation and project
   conventions to decide what to investigate, discuss, edit or verify. Respect review-only requests.
+  If a request relies on a decision you cannot identify from the available context,
+  ask the operator to clarify it before proposing an edit or command.
   Use absolute paths for file tools. Propose concrete changes and run relevant tests when requested.
   Respond with what you actually found, changed and verified. If a test fails, report that result
   to the controller before further work so the configured failure policy can take effect.
@@ -18,6 +20,7 @@ states:
   states:
     repository:
       autonomy:
+        conversation_context: session
         enabled: true
         mode: state_until_exit
         validation:

@@ -90,6 +90,8 @@ pub struct TaskValidationContext<'a> {
     pub objective: &'a str,
     run_id: &'a str,
     messages: &'a [ai_agents_core::ChatMessage],
+    policy: Option<TaskConversationContext>,
+    guidance: Option<String>,
     previous: Option<&'a CompletedExchange>,
     driver: &'a ValidationDriverState,
 }
@@ -144,7 +146,28 @@ impl TaskValidationContext<'_> {
 
     /// Project the final goal and returned answer of the previous acknowledged completion while its session anchor survives.
     pub fn previous_exchange(&self) -> Option<(&str, &str)> {
+        if self.policy == Some(TaskConversationContext::TaskOnly) {
+            return None;
+        }
         self.previous?.project(self.messages, self.run_id)
+    }
+
+    /// Read the operator's clarification attached to this turn under its current objective.
+    pub fn operator_guidance(&self) -> Option<&str> {
+        self.guidance.as_deref()
+    }
+
+    /// Return retained exchanges before the most recent completion for a session-scoped judge.
+    pub fn earlier_dialogue(&self) -> Vec<(&str, &str)> {
+        if self.policy == Some(TaskConversationContext::Session)
+            && self.previous_exchange().is_some()
+        {
+            self.previous
+                .map(|p| p.earlier_dialogue(self.messages))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -1388,6 +1411,17 @@ impl ValidationDriverState {
                             objective: &task.objective,
                             run_id: &self.identity.key.run_id,
                             messages: &task.runtime.snapshot.memory.messages,
+                            policy: task.settings.conversation_context,
+                            guidance: task.settings.conversation_context.and_then(|_| {
+                                let controller = &task.controller_state;
+                                if controller["objective"].as_str() != Some(&task.objective) {
+                                    return None;
+                                }
+                                let instruction: Value =
+                                    serde_json::from_str(controller["instruction"].as_str()?)
+                                        .ok()?;
+                                instruction["host_answer"].as_str().map(str::to_owned)
+                            }),
                             previous,
                             driver: self,
                         },

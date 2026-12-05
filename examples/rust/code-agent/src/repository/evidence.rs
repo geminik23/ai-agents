@@ -227,7 +227,11 @@ impl Requirement {
         match resolved.or(first).map(|o| &o.result) {
             Some(ObservationResult::Judge { score: 0.0 }) => Ok(false),
             Some(ObservationResult::Judge { score: 1.0 }) => Ok(true),
-            _ if first.is_none() || (resolved.is_none() && task.previous_exchange().is_some()) => {
+            _ if first.is_none()
+                || (resolved.is_none()
+                    && (task.operator_guidance().is_some()
+                        || task.previous_exchange().is_some())) =>
+            {
                 let mut predicate = config.clone();
                 predicate.criteria = vec![format!(
                     "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Set overall_score to 0.5 if a reference cannot be understood without context. Use preceding dialogue only to resolve that reference."
@@ -282,9 +286,21 @@ fn observe(
     if dialogue != PriorDialogue::Omit
         && let Some((user, assistant)) = task.previous_exchange()
     {
+        let earlier = task.earlier_dialogue();
+        if !earlier.is_empty() {
+            body["earlier_dialogue"] = json!(earlier);
+        }
         body["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
     }
-    if dialogue == PriorDialogue::Required && body.get("preceding_exchange").is_none() {
+    if dialogue != PriorDialogue::Omit
+        && let Some(guidance) = task.operator_guidance()
+    {
+        body["current_operator_guidance"] = json!(guidance);
+    }
+    if dialogue == PriorDialogue::Required
+        && body.get("preceding_exchange").is_none()
+        && task.operator_guidance().is_none()
+    {
         return decision(
             GateOutcome::Unknown,
             "No prior exchange available for the required reference",
@@ -310,6 +326,7 @@ fn observe(
                 "Required judge evidence exceeds the checkpoint bound",
             );
         }
+        body.as_object_mut().unwrap().remove("earlier_dialogue");
         body["preceding_exchange_omitted"] = json!(true);
         observation = request(&body);
         if !fits(&observation) {

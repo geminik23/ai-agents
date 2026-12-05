@@ -76,6 +76,8 @@ pub(crate) enum ControllerProposal {
         instruction: String,
     },
     Question {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replacement: Option<String>,
         reason: String,
         prompt: String,
         limit: Option<Box<ControllerLimit>>,

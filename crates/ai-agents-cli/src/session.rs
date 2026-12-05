@@ -980,6 +980,9 @@ fn render_task_prompt(prompt: &TaskPrompt) -> String {
                 },
             )
         }
+        TaskHostPrompt::ObjectiveReview { objective } => {
+            format!("Replace the current objective with {objective:?}? Enter yes or no.")
+        }
         TaskHostPrompt::Question(q) => format!(
             "Question: {}\nOptions: {:?}; multi-select: {}; free text: {}\nEnter option numbers, free text, or an exact JSON answer",
             q.question, q.options, q.multi_select, q.allow_other
@@ -1297,6 +1300,19 @@ fn response_operation(prompt: &TaskPrompt, line: &str) -> Result<TaskStreamOpera
         }
     }
     Ok(match &i.prompt {
+        TaskHostPrompt::ObjectiveReview { objective } => match approval(line)? {
+            ApprovalResult::Approved => TaskStreamOperation::ModifyObjective {
+                run_id: i.key.run_id.clone(),
+                revision: i.revision,
+                objective: objective.clone(),
+                reason: "operator confirmed revised objective".into(),
+            },
+            ApprovalResult::Rejected { .. } => base(TaskResumeInput::UserAnswer {
+                request_id: i.request_id.clone(),
+                answer: json!("Keep the existing objective."),
+            }),
+            _ => bail!("enter yes or no for the displayed objective"),
+        },
         TaskHostPrompt::Question(request) => base(TaskResumeInput::UserAnswer {
             request_id: i.request_id.clone(),
             answer: question(request, line)?,

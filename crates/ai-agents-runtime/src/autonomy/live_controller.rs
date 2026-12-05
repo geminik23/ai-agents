@@ -204,6 +204,7 @@ impl AutonomyRunner {
             todo,
             state,
             ControllerProposal::Question {
+                replacement: None,
                 reason: reason.into(),
                 prompt,
                 limit: limit.map(Box::new),
