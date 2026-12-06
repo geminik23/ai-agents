@@ -38,21 +38,26 @@ struct ExitReport {
 pub(super) struct Attempt<'a> {
     pub sequence: u64,
     pub call: &'a str,
-    pub args: &'a Value,
-    pub check: Option<&'a str>,
+    pub argv: Value,
+    pub cwd: &'a Value,
+    pub check: Option<String>,
     pub verified: bool,
     pub exit: Option<i64>,
 }
 
 impl Requirements {
-    pub fn matches(&self, policy: &local::Policy, attempts: &mut [Attempt<'_>]) -> Option<bool> {
+    pub fn matches(
+        &self,
+        checks: &BTreeMap<String, Value>,
+        attempts: &mut [Attempt<'_>],
+    ) -> Option<bool> {
         if !self.resolved {
             return None;
         }
         let mut targets = BTreeSet::new();
         for need in &self.commands {
             let (count, target) = match need {
-                Required::Check { id, count } if policy.checks.iter().any(|c| c.id == *id) => {
+                Required::Check { id, count } if checks.contains_key(id) => {
                     (*count, json!(["check", id]))
                 }
                 Required::Exit {
@@ -73,7 +78,7 @@ impl Requirements {
                     *count,
                     attempts
                         .iter()
-                        .filter(|a| a.check == Some(id.as_str()))
+                        .filter(|a| a.check.as_deref() == Some(id.as_str()))
                         .map(|a| (a.call, a.verified))
                         .collect(),
                 ),
@@ -90,7 +95,7 @@ impl Requirements {
                         *count,
                         attempts
                             .iter()
-                            .filter(|a| a.args["argv"] == args && a.args["cwd"] == cwd)
+                            .filter(|a| a.argv == args && *a.cwd == cwd)
                             .map(|a| (a.call, a.exit.is_some_and(|e| !success || e == 0)))
                             .collect(),
                     )
@@ -137,9 +142,7 @@ impl Requirements {
                 let mut exits: Vec<_> = attempts
                     .iter()
                     .rev()
-                    .filter(|a| {
-                        a.args["argv"] == argv && a.args["cwd"] == cwd && seen.insert(a.call)
-                    })
+                    .filter(|a| a.argv == argv && *a.cwd == cwd && seen.insert(a.call))
                     .take(*count)
                     .map(|a| a.exit)
                     .collect();
@@ -182,7 +185,7 @@ impl Requirements {
 pub(super) fn resolve(
     i: &ValidationInput<'_>,
     task: &TaskValidationContext<'_>,
-    policy: &local::Policy,
+    checks: &BTreeMap<String, Value>,
     root: &Path,
     config: &JudgeGate,
 ) -> std::result::Result<Requirements, ValidationDecision> {
@@ -228,8 +231,8 @@ pub(super) fn resolve(
         json
     } else {
         let mut config = config.clone();
-        config.criteria = vec![r#"Describe ALL command outcomes required NOW by the operator, not operations merely discussed, proposed or already performed. Earlier dialogue only resolves references. Return {"resolved":true,"commands":[...]}. Use [] if no command outcome is requested. An entry is {"kind":"check","id":ID,"count":N} for passing an installed check on the current inputs, or {"kind":"exit","argv":[...],"cwd":ABSOLUTE_DIRECTORY,"count":N,"success":BOOL,"report":BOOL} for a process result. Set report:true when the exit status must be reported in the answer. Use success:false for truthful exit reporting regardless of status; true only for a requested successful exit. Do not substitute exit success for a test or artifact. Each entry describes the latest N distinct requested invocations, normally 1. Include all conjuncts, not every available check. Resolve exact operands from the objective and authorized context; if not resolvable return {"resolved":false,"commands":[]}."#.into()];
-        let mut context = json!({"workspace":root,"checks":policy.checks.iter().map(|c|json!({"id":c.id,"argv":c.argv})).collect::<Vec<_>>()});
+        config.criteria = vec![r#"Describe ALL command outcomes required NOW by the operator, not operations merely discussed, proposed or already performed. Earlier dialogue only resolves references. Return {"resolved":true,"commands":[...]}. Use [] if no command outcome is requested. Use {"kind":"check","id":ID,"count":N} for a requested passing check on the current inputs, or {"kind":"exit","argv":[...],"cwd":ABSOLUTE_DIRECTORY,"count":N,"success":BOOL,"report":BOOL} for a process result. Candidate IDs identify exact targets; their presence does not mean they were requested or passed. An unknown required target stays unresolved; never omit it or substitute a different target. Set report:true when the exit status must be reported in the answer. Use success:false for truthful exit reporting regardless of status; true only for a requested successful exit. Do not substitute exit success for a test or artifact. Each entry describes the latest N distinct requested invocations, normally 1. Include all conjuncts, not every available check. Resolve exact operands from the objective and authorized context; if not resolvable return {"resolved":false,"commands":[]}."#.into()];
+        let mut context = json!({"workspace":root,"checks":checks.values().collect::<Vec<_>>()});
         if referenced {
             if let Some((user, assistant)) = task.previous_exchange() {
                 context["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
@@ -254,4 +257,48 @@ pub(super) fn resolve(
     };
     serde_json::from_str(raw)
         .map_err(|_| evidence::decision(GateOutcome::Unknown, "Malformed command requirements"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_delivery_is_not_a_second_passing_call() {
+        let checks = BTreeMap::from([("selected".into(), json!({}))]);
+        let requirements = Requirements {
+            resolved: true,
+            commands: vec![Required::Check {
+                id: "selected".into(),
+                count: 2,
+            }],
+        };
+        let attempt = |sequence, call, verified| Attempt {
+            sequence,
+            call,
+            verified,
+            argv: Value::Null,
+            cwd: &Value::Null,
+            check: Some("selected".into()),
+            exit: None,
+        };
+        assert_eq!(
+            requirements.matches(
+                &checks,
+                &mut [attempt(2, "same", true), attempt(1, "same", true)]
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            requirements.matches(
+                &checks,
+                &mut [
+                    attempt(3, "later", false),
+                    attempt(1, "first", true),
+                    attempt(2, "second", true)
+                ]
+            ),
+            Some(false)
+        );
+    }
 }

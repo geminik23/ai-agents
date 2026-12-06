@@ -54,6 +54,11 @@ states: {initial: work, states: {work: {}}}
             .unwrap()
     };
     let score = |n: f64| text(&json!({"overall_score":n}).to_string());
+    let selected = evidence::restricted_check_id(
+        &json!(root),
+        &json!(["cargo", "test", "--locked", "--offline", "--lib"]),
+        "selected",
+    );
     for response in [
         text("Yes."),
         text("Claimed complete."),
@@ -73,6 +78,10 @@ states: {initial: work, states: {work: {}}}
             json!({"cwd":root,"argv":["cargo","test","--locked","--offline","--lib"],"expected_test":"selected"}),
         ),
         text("Changed to nine and verified selected."),
+        text(
+            &json!({"resolved":true,"commands":[{"kind":"check", "id":selected,"count":1}]})
+                .to_string(),
+        ),
         score(1.),
         text("Nine."),
     ] {

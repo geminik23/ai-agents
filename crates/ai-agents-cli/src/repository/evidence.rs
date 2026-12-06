@@ -10,6 +10,13 @@ struct Evidence {
     state: Arc<State>,
 }
 
+// Stable across attempts and input revisions; eligibility still comes from each individual host receipt.
+// Keep paths and escaped argv out of the identifier the interpreter must reproduce verbatim.
+pub(super) fn restricted_check_id(cwd: &Value, argv: &Value, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(json!([cwd, argv, name]).to_string()))
+}
+
 pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
     ValidationDecision::Complete {
         outcome,
@@ -56,8 +63,14 @@ impl AutonomyValidator for Evidence {
         };
         let revision = self.state.current();
         let tested = self.state.tested.lock().unwrap();
-        let mut required = BTreeSet::new();
-        let mut passed = BTreeSet::new();
+        let mut checks = BTreeMap::new();
+        if let Some(policy) = &self.state.local {
+            for c in &policy.checks {
+                checks.insert(c.id.clone(), json!({"id":c.id,"argv":c.argv}));
+            }
+        }
+        let mut has_current_pass = false;
+        let mut restricted_latest = BTreeMap::new();
         let mut changed = false;
         let mut facts = Vec::new();
         let mut attempts = Vec::new();
@@ -92,21 +105,43 @@ impl AutonomyValidator for Evidence {
                     })
                     && check
                         .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt));
+                let check_id = if local.is_none() {
+                    // The restricted runner returns its exact normalized argv, not a shell display string.
+                    // The host attestation above still binds a pass to the actual call, reviewed operands and source.
+                    let id = restricted_check_id(&tool.executed_arguments["cwd"], argv, name);
+                    checks
+                        .entry(id.clone())
+                        .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
+                    let latest = restricted_latest
+                        .entry(id.clone())
+                        .or_insert((observation.identity.sequence, current));
+                    if latest.0 < observation.identity.sequence {
+                        *latest = (observation.identity.sequence, current);
+                    }
+                    Some(id)
+                } else {
+                    check.map(|c| c.id.clone())
+                };
+                let exit = (eligible
+                    && attestation.is_some()
+                    && receipt["execution_state"] == "finished"
+                    && receipt["termination"] == "exited")
+                    .then(|| receipt["exit_code"].as_i64())
+                    .flatten();
+                attempts.push(outcomes::Attempt {
+                    sequence: observation.identity.sequence,
+                    call: &tool.call_id,
+                    argv: if local.is_some() {
+                        tool.executed_arguments["argv"].clone()
+                    } else {
+                        argv.clone()
+                    },
+                    cwd: &tool.executed_arguments["cwd"],
+                    check: check_id,
+                    verified: current,
+                    exit,
+                });
                 if local.is_some() {
-                    let exit = (eligible
-                        && attestation.is_some()
-                        && receipt["execution_state"] == "finished"
-                        && receipt["termination"] == "exited")
-                        .then(|| receipt["exit_code"].as_i64())
-                        .flatten();
-                    attempts.push(outcomes::Attempt {
-                        sequence: observation.identity.sequence,
-                        call: &tool.call_id,
-                        args: &tool.executed_arguments,
-                        check: check.map(|c| c.id.as_str()),
-                        verified: current,
-                        exit,
-                    });
                     fact["exit_code"] = json!(exit);
                 }
                 if local.is_some() && check.is_none() {
@@ -117,18 +152,12 @@ impl AutonomyValidator for Evidence {
                     facts.push(fact);
                     continue;
                 }
-                // Display argv may be redacted. Keep distinct operator checks distinct even then.
-                let contract = (
-                    argv.to_string(),
-                    check.map_or(name, |c| c.id.as_str()).to_owned(),
-                );
-                required.insert(contract.clone());
 
                 if current {
                     // The relevance judge receives the finished receipt used by the selected check.
                     fact["verified_result"] =
                         json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]});
-                    passed.insert(contract);
+                    has_current_pass = true;
                 }
                 fact["command"] = argv.clone();
                 if let Some(c) = check {
@@ -184,12 +213,20 @@ impl AutonomyValidator for Evidence {
         let mut retained = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
             let config: JudgeGate = serde_json::from_value(i.config.clone())?;
-            if let Some(policy) = &self.state.local {
-                let needs = match outcomes::resolve(i, task, policy, &self.state.root, &config) {
+            // Preserve the restricted adapter's existing requirement to repair a failed target.
+            // Only resolve multiplicity once actual receipts could otherwise allow completion.
+            if restricted_latest.values().any(|(_, pass)| !pass) {
+                return Ok(unmet(false, true));
+            }
+            if self.state.local.is_some()
+                || !attempts.is_empty()
+                || matching_results().any(|r| r.metrics.get("command_requirements").is_some())
+            {
+                let needs = match outcomes::resolve(i, task, &checks, &self.state.root, &config) {
                     Ok(needs) => needs,
                     Err(next) => return Ok(next),
                 };
-                let proven = needs.matches(policy, &mut attempts);
+                let proven = needs.matches(&checks, &mut attempts);
                 if proven.is_some() {
                     retained = Some(json!(needs));
                 }
@@ -216,8 +253,7 @@ impl AutonomyValidator for Evidence {
                 }
             }
             let edit_due = !changed && remembered("edit_required");
-            let test_due = (self.state.local.is_none() && !required.is_subset(&passed))
-                || (passed.is_empty() && remembered("test_required"));
+            let test_due = !has_current_pass && remembered("test_required");
             if edit_due || test_due {
                 return Ok(unmet(edit_due, test_due));
             }
@@ -237,7 +273,7 @@ impl AutonomyValidator for Evidence {
             match missing_obligations(
                 self.state.local.is_some(),
                 changed,
-                !passed.is_empty(),
+                has_current_pass,
                 i,
                 task,
                 &config,

@@ -59,6 +59,8 @@ def local_model(
                     )
                 else:
                     outcome = (outcomes or {}).get(payload["objective"], [])
+                    if callable(outcome):
+                        outcome = outcome(payload["context"])
                     reply = (
                         outcome
                         if isinstance(outcome, str)
@@ -320,6 +322,71 @@ class RepositorySession(unittest.TestCase):
             for line in (directory / "results/events.jsonl").read_text().splitlines()
         ]
         return events, self.requests[begin:]
+
+    def test_restricted_repeated_named_check(self):
+        objective = "Run cargo test --locked --offline --test acceptance twice and require contained_then_overlapping to pass both times."
+        argv = self.command[1]["command"].split()
+
+        def requested_checks(context):
+            target = next(
+                c
+                for c in context["checks"]
+                if c["argv"] == argv
+                and c["expected_test"] == self.command[1]["expected_test"]
+            )
+            return [{"kind": "check", "id": target["id"], "count": 2}]
+
+        self.outcomes[objective] = requested_checks
+        case = self.root / "tests/acceptance.rs"
+        for label, exits in [
+            ("once", [0]),
+            ("twice", [0, 0]),
+            ("later-failure", [0, 101]),
+        ]:
+            with self.subTest(label=label):
+                # The restricted runner creates a fresh read-only source projection every time.
+                # Cross a deadline between approvals to change the test result, not the command or its source revision.
+                cutoff = time.time_ns() + 15_000_000_000
+                condition = (
+                    f"std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() < {cutoff}"
+                    if label == "later-failure"
+                    else "true"
+                )
+                case.write_text(
+                    f"#[test] fn contained_then_overlapping() {{ assert!({condition}); }}\n"
+                )
+
+                def approve_after_cutoff():
+                    time.sleep(max(0, (cutoff - time.time_ns()) / 1e9))
+                    return "yes"
+
+                steps = [("You > ", objective), ("Reply > ", "yes")]
+                if len(exits) == 2:
+                    steps.append(
+                        (
+                            "Reply > ",
+                            approve_after_cutoff if label == "later-failure" else "yes",
+                        )
+                    )
+                events, _ = self.session(
+                    [self.command] * len(exits) + ["Both passed."],
+                    steps,
+                    action="fail",
+                    label=label,
+                )
+                calls = [e for e in events if e["event"] == "test"]
+                self.assertEqual(
+                    [json.loads(e["output"])["exit_code"] for e in calls], exits
+                )
+                self.assertEqual(
+                    [e["verified"] for e in calls],
+                    [exit_code == 0 for exit_code in exits],
+                )
+                self.assertEqual(len({e["call"] for e in calls}), len(exits))
+                self.assertEqual(
+                    events[-1]["task"]["status"],
+                    "completed" if exits == [0, 0] else "failed",
+                )
 
     def test_local_repair_requires_new_call_on_edited_source(self):
         import sys
