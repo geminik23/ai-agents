@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- Handoff routing: require an explicit stay or exact recipient ID in a decision object; ambiguous replies now return an error instead of guessing from prose
 - Group decisions: directed speaker selection requires an exact participant ID, and malformed consensus replies no longer end or extend the conversation
 - Group chat: reviewers approve only with a standalone approval marker, and invalid termination replies from a configured manager now return an error instead of guessing whether to continue
 - Repository verification: repeated checks in the restricted runner require distinct passing calls on the current source

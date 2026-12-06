@@ -98,6 +98,10 @@ impl LLMProvider for RestoreProvider {
             || systems.contains("restore-state-root")
         {
             "done: saved work".into()
+        } else if systems
+            .starts_with("You are evaluating whether a conversation should be handed off")
+        {
+            r#"{"action":"stay"}"#.into()
         } else if systems.starts_with("Analyze this conversation transcript.") {
             "yes".into()
         } else if messages.len() == 1
