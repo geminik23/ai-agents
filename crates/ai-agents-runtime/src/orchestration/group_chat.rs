@@ -304,7 +304,7 @@ async fn group_chat_dispatch(
                         &format!("round:{round}:termination"),
                     )
                     .await?;
-                    if decision.action == "end" {
+                    if matches!(decision, ManagerDecision::End) {
                         return Ok(build_result(&transcript, rounds_completed, "manager_ended"));
                     }
                 } else if stall_count >= config.termination.max_stall_rounds {
@@ -633,14 +633,15 @@ async fn check_consensus(llm: &dyn LLMProvider, transcript: &[ChatTurn]) -> Resu
     Ok(response.content.trim().to_lowercase().starts_with("yes"))
 }
 
-/// Manager decision for continuing or ending a group chat.
-#[allow(dead_code)]
-struct ManagerDecision {
-    action: String,
-    reason: String,
+/// Only the action field controls the next round; explanatory fields are not decisions.
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum ManagerDecision {
+    Continue,
+    End,
 }
 
-/// Ask the manager agent whether the conversation should continue.
+/// Ask the registered manager once; malformed output cannot authorize another round or a normal termination.
 async fn ask_manager_continue(
     manager: &RuntimeAgent,
     topic: &str,
@@ -654,57 +655,20 @@ async fn ask_manager_continue(
          Topic: {}\n\n\
          Conversation so far:\n{}\n\n\
          Should the conversation continue for another round?\n\
-         Respond in JSON: {{\"action\": \"continue\" or \"end\", \"reason\": \"brief explanation\"}}",
+         Return only one JSON object with action set to exactly \"continue\" or \"end\". \
+                  You may include a brief explanation in a separate reason field.",
         topic, transcript_text
     );
 
     let response = chat_agent(manager, &prompt, actor_context, coordinate).await?;
-    let raw = response.content.trim().to_string();
-
-    // Try JSON extraction.
-    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
-        let action = parsed
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("continue")
-            .to_string();
-        let reason = parsed
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Ok(ManagerDecision { action, reason });
-    }
-
-    // Try extracting JSON from mixed text.
-    if let Some(start) = raw.find('{')
-        && let Some(end) = raw.rfind('}')
-        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw[start..=end])
+    let raw = response.content.trim();
+    // Serde also accepts a positional sequence for this enum; the manager protocol is object-only.
+    if raw.starts_with('{')
+        && let Ok(decision) = serde_json::from_str(raw)
     {
-        let action = parsed
-            .get("action")
-            .and_then(|v| v.as_str())
-            .unwrap_or("continue")
-            .to_string();
-        let reason = parsed
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Ok(ManagerDecision { action, reason });
+        return Ok(decision);
     }
-
-    // Fuzzy text fallback.
-    let lower = raw.to_lowercase();
-    let action = if lower.contains("end") || lower.contains("stop") || lower.contains("conclude") {
-        "end".to_string()
-    } else {
-        "continue".to_string()
-    };
-    Ok(ManagerDecision {
-        action,
-        reason: raw,
-    })
+    Err(AgentError::ParseError("Invalid group manager termination response: expected one JSON object with action 'continue' or 'end'".into()))
 }
 
 /// Ask the manager agent to select the next speaker.
@@ -870,7 +834,7 @@ async fn run_maker_checker(
 
         let checker_prompt = format!(
             "Review this content against these criteria: {}\n\nContent:\n{}\n\n\
-             If it meets the criteria, respond with 'APPROVED'. \
+             If it meets the criteria, respond with only 'APPROVED'. \
              Otherwise, provide specific feedback for improvement.",
             criteria, current_draft
         );
@@ -894,7 +858,8 @@ async fn run_maker_checker(
                 .await;
         }
 
-        cursor.accepted = feedback.to_uppercase().contains("APPROVED");
+        // A rejection may quote the approval token. Persist acceptance only for the complete marker.
+        cursor.accepted = feedback.trim().eq_ignore_ascii_case("APPROVED");
         cursor.iteration = iteration + 1;
         cursor.reviewing = false;
         cursor.transcript = transcript.clone();
@@ -1082,6 +1047,146 @@ async fn run_debate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Exercise the actual dispatch and count model calls, not just parsed values.
+    async fn scripted_participant(
+        registry: &AgentRegistry,
+        id: &str,
+        replies: &[&str],
+    ) -> std::sync::Arc<ai_agents_llm::mock::MockLLMProvider> {
+        use ai_agents_llm::{FinishReason, LLMResponse, mock::MockLLMProvider};
+        let yaml = format!("name: {id}\nsystem_prompt: group participant\n");
+        let mut provider = MockLLMProvider::new(id);
+        for reply in replies {
+            provider.add_response(LLMResponse::new(*reply, FinishReason::Stop));
+        }
+        let provider = std::sync::Arc::new(provider);
+        let agent = crate::AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .llm(provider.clone())
+            .build()
+            .unwrap();
+        registry
+            .register(crate::spawner::SpawnedAgent::from_runtime(
+                id.into(),
+                agent,
+                crate::spec::AgentSpec::from_yaml_strict(&yaml).unwrap(),
+            ))
+            .await
+            .unwrap();
+        provider
+    }
+
+    // Returning a draft at the limit is not an acknowledgement from the reviewer.
+    #[tokio::test]
+    async fn group_decision_checker_requires_standalone_approval() {
+        for (feedback, on_max, expected) in [
+            ("  aPpRoVeD\n", "fail", "accepted"),
+            (
+                "Not approved: totals differ",
+                "accept_last",
+                "max_iterations",
+            ),
+            ("‘APPROVED’라고 표시하지 마세요", "escalate", "escalated"),
+            ("APPROVED, except for the totals", "fail", "error"),
+        ] {
+            let registry = AgentRegistry::new();
+            let maker = scripted_participant(&registry, "maker", &["draft"]).await;
+            let checker = scripted_participant(&registry, "checker", &[feedback]).await;
+            let config = serde_json::from_value(serde_json::json!({"participants":[{"id":"maker"},{"id":"checker"}],"style":"maker_checker","maker_checker":{"acceptance_criteria":"숫자 일치","max_iterations":1,"on_max_iterations":on_max}})).unwrap();
+            let result =
+                Box::pin(group_chat(&registry, "Review totals", &config, None, None)).await;
+            if expected == "error" {
+                assert!(
+                    matches!(result,Err(AgentError::Other(message)) if message.contains("failed to reach acceptance"))
+                );
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.termination_reason, expected, "{feedback}");
+                assert_eq!(result.response.content, "draft");
+                assert_eq!(result.transcript.len(), 2);
+            }
+            assert_eq!((maker.call_count(), checker.call_count()), (1, 1));
+        }
+    }
+
+    // A later explicit approval returns the new draft, not the draft rejected in the first iteration.
+    #[tokio::test]
+    async fn group_decision_checker_can_accept_a_revision() {
+        let registry = AgentRegistry::new();
+        let maker = scripted_participant(&registry, "maker", &["draft", "revision"]).await;
+        let checker =
+            scripted_participant(&registry, "checker", &["Not approved", "APPROVED"]).await;
+        let config = serde_json::from_value(serde_json::json!({
+            "participants": [{"id":"maker"},{"id":"checker"}], "style":"maker_checker",
+            "maker_checker": {"acceptance_criteria":"complete", "max_iterations":2}
+        }))
+        .unwrap();
+        let result = Box::pin(group_chat(&registry, "Discuss", &config, None, None))
+            .await
+            .unwrap();
+        assert_eq!(result.termination_reason, "accepted");
+        assert_eq!(result.response.content, "revision");
+        assert_eq!((maker.call_count(), checker.call_count()), (2, 2));
+    }
+
+    // Invalid manager output must neither end normally nor dispatch another round.
+    #[tokio::test]
+    async fn group_decision_manager_requires_an_explicit_action() {
+        let config = serde_json::from_value(serde_json::json!({"participants":[{"id":"worker"}],"max_rounds":2,"manager":{"agent":"moderator"},"termination":{"method":"manager_decides"}})).unwrap();
+        for (first, rounds) in [
+            (r#"{"action":"continue","reason":"do not end yet"}"#, 2),
+            (r#"{"action":"end","reason":"논의 완료"}"#, 1),
+            ("Continue; decision pending", 0),
+            (r#"example: {"action":"end"}"#, 0),
+            (r#"{"reason":"end"}"#, 0),
+            (r#"{"action":"stop"}"#, 0),
+            (r#"{"action":"continue","action":"end"}"#, 0),
+            (r#"["end"]"#, 0),
+        ] {
+            let registry = AgentRegistry::new();
+            let worker = scripted_participant(&registry, "worker", &["first", "second"]).await;
+            let manager =
+                scripted_participant(&registry, "moderator", &[first, r#"{"action":"end"}"#]).await;
+            let result = Box::pin(group_chat(&registry, "Discuss", &config, None, None)).await;
+            if rounds == 0 {
+                assert!(
+                    matches!(result,Err(AgentError::ParseError(message)) if message.contains("manager termination")),
+                    "{first}"
+                );
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.termination_reason, "manager_ended");
+                assert_eq!(result.rounds_completed, rounds);
+            }
+            assert_eq!(
+                (worker.call_count(), manager.call_count()),
+                (rounds.max(1) as usize, rounds.max(1) as usize),
+                "{first}"
+            );
+        }
+    }
+
+    // Without a manager agent, the existing stall and round-limit policies remain independent.
+    #[tokio::test]
+    async fn group_decision_without_manager_preserves_limits() {
+        for (method, reason, rounds) in [
+            ("manager_decides", "stall_detected", 2),
+            ("max_rounds", "max_rounds_reached", 3),
+        ] {
+            let config = serde_json::from_value(serde_json::json!({"participants":[{"id":"worker"}],"max_rounds":3,"termination":{"method":method,"max_stall_rounds":1}})).unwrap();
+            let registry = AgentRegistry::new();
+            let worker = scripted_participant(&registry, "worker", &["same", "same", "same"]).await;
+            let result = Box::pin(group_chat(&registry, "Discuss", &config, None, None))
+                .await
+                .unwrap();
+            assert_eq!(
+                (result.termination_reason.as_str(), result.rounds_completed),
+                (reason, rounds)
+            );
+            assert_eq!(worker.call_count(), rounds as usize);
+        }
+    }
 
     #[test]
     fn test_build_result_formats_full_transcript() {

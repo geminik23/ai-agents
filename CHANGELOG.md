@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Changed
+- Group chat: reviewers approve only with a standalone approval marker, and invalid termination replies from a configured manager now return an error instead of guessing whether to continue
 - Repository verification: repeated checks in the restricted runner require distinct passing calls on the current source
 - Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
 - Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
