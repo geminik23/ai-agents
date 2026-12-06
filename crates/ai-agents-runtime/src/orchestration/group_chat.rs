@@ -427,7 +427,24 @@ fn get_turn_order(
     }
 }
 
-/// Ask the LLM to pick the next speaker based on the conversation so far.
+// Resolve against this group's exact IDs, not all agents registered with the host.
+fn selected_participant(
+    reply: &str,
+    participants: &[ai_agents_state::ChatParticipant],
+) -> Result<String> {
+    let id = reply.trim();
+    participants
+        .iter()
+        .find(|p| p.id == id && !id.is_empty())
+        .map(|p| p.id.clone())
+        .ok_or_else(|| {
+            AgentError::ParseError(
+                "Invalid group speaker selection: expected one exact participant ID".into(),
+            )
+        })
+}
+
+/// Ask the configured speaker model once; an invalid selection cannot dispatch a participant.
 async fn select_next_speaker(
     llm: &dyn LLMProvider,
     participants: &[ai_agents_state::ChatParticipant],
@@ -470,21 +487,7 @@ async fn select_next_speaker(
     .await
     .map_err(|e| AgentError::LLM(format!("Speaker selection failed: {}", e)))?;
 
-    let raw = response.content.trim().to_lowercase();
-
-    // Fuzzy match against participant IDs.
-    for p in participants {
-        if raw.contains(&p.id.to_lowercase()) {
-            return Ok(p.id.clone());
-        }
-    }
-
-    // Fallback: first participant.
-    tracing::warn!(
-        llm_output = raw,
-        "LLM speaker selection did not match any participant ID, falling back to first"
-    );
-    Ok(participants[0].id.clone())
+    selected_participant(&response.content, participants)
 }
 
 /// Run one round where the LLM picks each speaker one at a time.
@@ -611,7 +614,7 @@ fn find_role<'a>(
         .and_then(|p| p.role.as_deref())
 }
 
-/// Ask an LLM whether participants have reached consensus.
+/// Only an explicit negative decision permits ordinary round progression; malformed replies are not votes.
 async fn check_consensus(llm: &dyn LLMProvider, transcript: &[ChatTurn]) -> Result<bool> {
     let transcript_text = format_transcript(transcript);
     let messages = vec![
@@ -630,7 +633,16 @@ async fn check_consensus(llm: &dyn LLMProvider, transcript: &[ChatTurn]) -> Resu
     .await
     .map_err(|e| AgentError::LLM(format!("Consensus check failed: {}", e)))?;
 
-    Ok(response.content.trim().to_lowercase().starts_with("yes"))
+    let vote = response.content.trim();
+    if vote.eq_ignore_ascii_case("yes") {
+        Ok(true)
+    } else if vote.eq_ignore_ascii_case("no") {
+        Ok(false)
+    } else {
+        Err(AgentError::ParseError(
+            "Invalid group consensus decision: expected only 'yes' or 'no'".into(),
+        ))
+    }
 }
 
 /// Only the action field controls the next round; explanatory fields are not decisions.
@@ -671,7 +683,7 @@ async fn ask_manager_continue(
     Err(AgentError::ParseError("Invalid group manager termination response: expected one JSON object with action 'continue' or 'end'".into()))
 }
 
-/// Ask the manager agent to select the next speaker.
+/// A registered manager retains its child-call coordinate but uses the same participant contract as the speaker model.
 async fn manager_select_speaker(
     manager: &RuntimeAgent,
     participants: &[ai_agents_state::ChatParticipant],
@@ -706,21 +718,7 @@ async fn manager_select_speaker(
     );
 
     let response = chat_agent(manager, &prompt, actor_context, coordinate).await?;
-    let raw = response.content.trim().to_lowercase();
-
-    // Fuzzy match against participant IDs.
-    for p in participants {
-        if raw.contains(&p.id.to_lowercase()) {
-            return Ok(p.id.clone());
-        }
-    }
-
-    // Fallback: first participant.
-    tracing::warn!(
-        llm_output = raw,
-        "Manager speaker selection did not match any participant, falling back to first"
-    );
-    Ok(participants[0].id.clone())
+    selected_participant(&response.content, participants)
 }
 
 fn build_result(transcript: &[ChatTurn], rounds: u32, reason: &str) -> GroupChatResult {
@@ -1075,6 +1073,138 @@ mod tests {
             .await
             .unwrap();
         provider
+    }
+
+    // Both selector sources must dispatch the declared target independently of declaration order.
+    #[tokio::test]
+    async fn group_selection_contract_exact_participant() {
+        for managed in [false, true] {
+            for ids in [["dev", "devops"], ["devops", "dev"]] {
+                for (reply, valid) in [
+                    (" devops\n", true),
+                    ("DevOps", false),
+                    ("not devops", false),
+                    ("moderator", false), // Registered, but not a participant.
+                    ("", false),
+                ] {
+                    let registry = AgentRegistry::new();
+                    let dev = scripted_participant(&registry, "dev", &["one", "two"]).await;
+                    let ops = scripted_participant(&registry, "devops", &["one", "two"]).await;
+                    let moderator =
+                        scripted_participant(&registry, "moderator", &[reply, reply]).await;
+                    let mut router = ai_agents_llm::mock::MockLLMProvider::new("router");
+                    router.set_response(reply);
+                    let mut manager = serde_json::json!({"method":"llm_directed"});
+                    if managed {
+                        manager["agent"] = "moderator".into();
+                    }
+                    let config=serde_json::from_value(serde_json::json!({"participants":ids.map(|id|serde_json::json!({"id":id})),"manager":manager,"max_rounds":1,"termination":{"method":"max_rounds"}})).unwrap();
+                    let result = Box::pin(group_chat(
+                        &registry,
+                        "Discuss",
+                        &config,
+                        Some(&router),
+                        None,
+                    ))
+                    .await;
+                    if valid {
+                        let result = result.unwrap();
+                        assert_eq!(result.termination_reason, "max_rounds_reached");
+                        assert_eq!(
+                            result
+                                .transcript
+                                .iter()
+                                .map(|t| t.speaker.as_str())
+                                .collect::<Vec<_>>(),
+                            ["devops", "devops"]
+                        );
+                    } else {
+                        assert!(
+                            matches!(result, Err(AgentError::ParseError(_))),
+                            "{managed} {reply}"
+                        );
+                    }
+                    assert_eq!(
+                        (dev.call_count(), ops.call_count()),
+                        (0, if valid { 2 } else { 0 })
+                    );
+                    let selections = if valid { 2 } else { 1 };
+                    assert_eq!(
+                        (router.call_count(), moderator.call_count()),
+                        if managed {
+                            (0, selections)
+                        } else {
+                            (selections, 0)
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    // A malformed post-round decision is neither consensus nor permission to run another round.
+    #[tokio::test]
+    async fn group_selection_contract_consensus() {
+        for (style, termination) in [
+            ("consensus", "max_rounds"),
+            ("brainstorm", "consensus_reached"),
+        ] {
+            for (reply, last, expected, rounds) in [
+                (" yEs\n", "no", Some("consensus_reached"), 1),
+                (" NO ", "yes", Some("consensus_reached"), 2),
+                ("no", "no", Some("max_rounds_reached"), 2),
+                ("Yes, but we disagree", "yes", None, 1),
+                ("아직 논의 중", "yes", None, 1),
+            ] {
+                let registry = AgentRegistry::new();
+                let worker = scripted_participant(&registry, "worker", &["one", "two"]).await;
+                let mut judge = ai_agents_llm::mock::MockLLMProvider::new("judge");
+                judge.set_responses(vec![reply.into(), last.into()], false);
+                let config=serde_json::from_value(serde_json::json!({"participants":[{"id":"worker"}],"style":style,"max_rounds":2,"termination":{"method":termination}})).unwrap();
+                let result = Box::pin(group_chat(
+                    &registry,
+                    "합의 여부",
+                    &config,
+                    Some(&judge),
+                    None,
+                ))
+                .await;
+                if let Some(reason) = expected {
+                    let result = result.unwrap();
+                    assert_eq!(result.termination_reason, reason);
+                    assert_eq!(result.rounds_completed as usize, rounds);
+                } else {
+                    assert!(matches!(result, Err(AgentError::ParseError(_))), "{reply}");
+                }
+                assert_eq!((worker.call_count(), judge.call_count()), (rounds, rounds));
+            }
+        }
+    }
+
+    // Non-directed turn policies never spend a selection call, even with a provider available.
+    #[tokio::test]
+    async fn group_selection_contract_non_directed() {
+        for method in ["round_robin", "random"] {
+            let registry = AgentRegistry::new();
+            let dev = scripted_participant(&registry, "dev", &["a"]).await;
+            let ops = scripted_participant(&registry, "devops", &["b"]).await;
+            let router = ai_agents_llm::mock::MockLLMProvider::new("unused");
+            let config=serde_json::from_value(serde_json::json!({"participants":[{"id":"dev"},{"id":"devops"}],"manager":{"method":method},"max_rounds":1,"termination":{"method":"max_rounds"}})).unwrap();
+            let result = Box::pin(group_chat(
+                &registry,
+                "Discuss",
+                &config,
+                Some(&router),
+                None,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(result.termination_reason, "max_rounds_reached");
+            assert_eq!(
+                (dev.call_count(), ops.call_count(), router.call_count()),
+                (1, 1, 0)
+            );
+        }
     }
 
     // Returning a draft at the limit is not an acknowledgement from the reviewer.

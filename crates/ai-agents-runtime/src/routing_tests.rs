@@ -453,6 +453,10 @@ async fn hierarchy_orchestration_tools_and_vote_tiebreak_are_independent() {
         .unwrap()
         .set_response(r#"{"action":"stay"}"#);
     providers
+        .get_mut(&LLMRole::OrchestrationSpeaker)
+        .unwrap()
+        .set_response("a");
+    providers
         .get_mut(&LLMRole::OrchestrationConsensus)
         .unwrap()
         .set_response("YES");
