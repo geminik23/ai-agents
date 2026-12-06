@@ -1823,6 +1823,11 @@ fn decision_options<'a>(request: &ChoiceRequest<'a>) -> Vec<ChoiceOption<'a>> {
 
 #[async_trait]
 impl LLMProvider for UnifiedLLMProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.provider_type
+            .auxiliary_config(&self.default_config, max_tokens)
+    }
+
     fn uses_choice_for_routing(&self) -> bool {
         matches!(self.sdk, Some(SdkBackend::Decisions(_)))
     }
@@ -2945,6 +2950,83 @@ mod tests {
             }
         });
         (format!("http://{address}/v1/"), receiver)
+    }
+
+    // Capture actual requests after the managed wrapper; disallowed explicit options never reach the socket.
+    #[tokio::test]
+    async fn host_settings_auxiliary_sampling_reaches_the_chat_wire() {
+        use serde_json::Value;
+        use std::sync::Arc;
+        let (url, mut received) = local_chat_fixture().await;
+        for (model, temp, top_p, valid) in [
+            ("gpt-5-mini", None, None, true),
+            ("gpt-5-mini", Some(0.25), None, false),
+            ("test-model", Some(0.25), Some(0.5), true),
+        ] {
+            let config = LLMConfig {
+                temperature: temp,
+                top_p,
+                ..LLMConfig::default()
+            };
+            let provider = UnifiedLLMProvider::from_spec_config(
+                ProviderType::OpenAI,
+                model,
+                Some("fixture-key".into()),
+                Some(url.clone()),
+                config,
+            );
+            let provider = match provider {
+                Ok(p) => p,
+                Err(LLMError::Config(_)) if !valid => continue,
+                Err(e) => panic!("{e}"),
+            };
+            let provider = crate::managed::managed_provider(Arc::new(provider));
+            let cfg = provider.auxiliary_config(800);
+            let response = provider
+                .complete(&[ChatMessage::user("extract")], Some(&cfg))
+                .await;
+            if !valid {
+                assert!(matches!(response, Err(LLMError::Config(_))));
+                continue;
+            }
+            response.unwrap();
+            let body = received.recv().await.unwrap();
+            assert_eq!(body.get("temperature"), temp.map(Value::from).as_ref());
+            assert_eq!(body.get("top_p"), top_p.map(Value::from).as_ref());
+            assert_eq!(body["max_completion_tokens"], 800);
+        }
+    }
+
+    // A sampling setting legal only at a particular reasoning effort must remain legal in the bounded call.
+    #[tokio::test]
+    async fn host_settings_auxiliary_preserves_effective_request_on_wire() {
+        let (url, mut requests) = local_chat_fixture().await;
+        let provider = UnifiedLLMProvider::from_spec_config(
+            ProviderType::OpenAI,
+            "gpt-6.1-terra",
+            Some("fixture".into()),
+            Some(url),
+            LLMConfig {
+                temperature: Some(0.25),
+                top_p: None,
+                reasoning_effort: Some("none".into()),
+                max_tokens: Some(37),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let provider = crate::managed::managed_provider(std::sync::Arc::new(provider));
+        let cfg = provider.auxiliary_config(800);
+        let messages = [ChatMessage::user("question")];
+        for config in [None, Some(&cfg)] {
+            provider.complete(&messages, config).await.unwrap();
+        }
+        let base = requests.recv().await.unwrap();
+        let aux = requests.recv().await.unwrap();
+        assert_eq!(base, aux);
+        assert_eq!(aux["temperature"], 0.25);
+        assert_eq!(aux["reasoning_effort"], "none");
+        assert_eq!(aux["max_completion_tokens"], 37);
     }
 
     // Concurrent calls share a transport, but each wire payload must keep its own prompt and options.

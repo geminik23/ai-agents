@@ -82,6 +82,16 @@ struct WebSearchOutput {
 
 #[async_trait]
 impl Tool for WebSearchTool {
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        Some(crate::footprint::bind_operation(
+            &self.provider,
+            "web_search",
+            "Web search provider is unavailable",
+            |p| p.is_available(),
+            |slot| Arc::new(Self::with_provider_slot(slot)),
+        ))
+    }
+
     fn prepare_write_footprint(
         &self,
         args: &Value,

@@ -14,6 +14,9 @@ pub struct RelationshipConfig {
     /// Enables relationship loading, prompt injection, evaluation, and persistence.
     #[serde(default)]
     pub enabled: bool,
+    /// Optional context path for presentation only; actor identity remains host-owned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_path: Option<String>,
     /// Selects one-sided or two-sided relationship semantics.
     #[serde(default)]
     pub model: RelationshipModel,
@@ -38,6 +41,7 @@ impl Default for RelationshipConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            display_name_path: None,
             model: RelationshipModel::OneSided,
             dimensions: RelationshipDimensionsConfig::default(),
             auto_update: AutoUpdateConfig::default(),

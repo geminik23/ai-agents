@@ -212,6 +212,10 @@ impl GoogleProvider {
 
 #[async_trait]
 impl LLMProvider for GoogleProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        super::ProviderType::Google.auxiliary_config(&self.default_config, max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],

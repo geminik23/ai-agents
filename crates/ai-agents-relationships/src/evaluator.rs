@@ -4,7 +4,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tracing::{debug, warn};
 
-use ai_agents_core::{AgentError, ChatMessage, LLMConfig, LLMProvider, Result, Role};
+use ai_agents_core::{AgentError, ChatMessage, LLMProvider, Result, Role};
 
 use crate::types::{
     Relationship, RelationshipDimensionDefinition, RelationshipEvaluation, RelationshipModel,
@@ -180,11 +180,7 @@ impl RelationshipEvaluatorTrait for RelationshipEvaluator {
 
         let prompt = self.build_prompt(current, messages, dimensions);
         let llm_messages = vec![ChatMessage::user(prompt)];
-        let config = LLMConfig {
-            temperature: Some(0.1),
-            max_tokens: Some(1024),
-            ..Default::default()
-        };
+        let config = self.llm.auxiliary_config(1024);
 
         let response = self
             .llm
@@ -277,15 +273,23 @@ mod tests {
         async fn complete(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<LLMResponse, LLMError> {
-            Ok(LLMResponse::new("{}", FinishReason::Stop))
+            let cfg = config.unwrap();
+            assert_eq!(
+                (cfg.temperature, cfg.top_p, cfg.max_tokens),
+                (None, None, Some(1024))
+            );
+            Ok(LLMResponse::new(
+                r#"{"changes":[],"notable_event":null}"#,
+                FinishReason::Stop,
+            ))
         }
 
         async fn complete_stream(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            _config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<
             Box<dyn futures::Stream<Item = std::result::Result<LLMChunk, LLMError>> + Unpin + Send>,
             LLMError,
@@ -312,6 +316,16 @@ mod tests {
     fn test_extract_json_object_fenced() {
         let text = "```json\n{\"changes\":[],\"notable_event\":null}\n```";
         assert!(extract_json_object(text).is_some());
+    }
+
+    #[tokio::test]
+    async fn host_settings_relationship_request_preserves_absent_sampling() {
+        let dims = crate::defaults::builtin_dimensions();
+        let rel = Relationship::new("actor", None, &dims, RelationshipModel::OneSided);
+        RelationshipEvaluator::new(Arc::new(TestLLM))
+            .evaluate_turn(&rel, &[ChatMessage::user("hi")], &dims)
+            .await
+            .unwrap();
     }
 
     #[test]

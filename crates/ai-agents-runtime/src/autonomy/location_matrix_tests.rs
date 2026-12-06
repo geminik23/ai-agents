@@ -170,9 +170,6 @@ async fn location_fallback_question_resumes_actual_hop_without_repeating_failed_
                 calls: calls.clone(),
                 fail: true,
             }))
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap(),
     );

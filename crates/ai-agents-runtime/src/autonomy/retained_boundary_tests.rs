@@ -165,6 +165,33 @@ async fn retained_boundary_command_evidence_matches_actual_operation() {
         }
     }
 }
+// A parked approval cannot be spent against a replacement runner inside the same registered command tool.
+#[tokio::test]
+async fn host_binding_retained_command_rejects_replaced_backend() {
+    for sqlite in super::continuation_test_support::backends() {
+        let f = command_fixture(*sqlite, true).await;
+        let first = f.runner.run("objective", None).await.unwrap();
+        let pending = first.run.pending.expect("approval must park");
+        let replacement = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        f.agent
+            .set_command_runner(Arc::new(CommandProbe(replacement.clone())));
+        let result = f
+            .runner
+            .resume(
+                &first.run.key.run_id,
+                first.run.revision,
+                TaskResumeInput::Approval {
+                    request_id: pending.id,
+                    result: ApprovalResult::Approved,
+                },
+            )
+            .await;
+        assert!(!result.is_ok_and(|r| r.run.status == TaskRunStatus::Completed));
+        assert!(f.calls.lock().is_empty());
+        assert!(replacement.lock().is_empty());
+    }
+}
+
 // Fixed host bindings still reject changed arguments before the isolated implementation executes.
 #[tokio::test]
 async fn retained_boundary_fixed_command_rejects_replacement() {

@@ -206,9 +206,7 @@ async fn fixture_with_targets(
             .approval_handler(Arc::new(NoApproval))
             .hooks(response_gate.clone());
         let builder = if question {
-            builder.tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
+            builder
         } else {
             builder.tool(Arc::new(Count(effect.clone())))
         };

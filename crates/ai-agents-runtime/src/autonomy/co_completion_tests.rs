@@ -185,9 +185,6 @@ async fn co_completion_duplicate_concurrent_slots_resume_or_cancel_without_false
                 .llm(provider.clone())
                 .auto_configure_features()
                 .unwrap()
-                .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                    Arc::new(parking_lot::RwLock::new(None)),
-                )))
                 .build()
                 .unwrap(),
             yaml,

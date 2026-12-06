@@ -1289,6 +1289,7 @@ impl WebFetchResolver for FixtureWebFetchResolver {
 }
 
 /// Tool implementation returning a configured eval fixture result.
+#[derive(Clone)]
 struct MockTool {
     /// Stable identifier for this item.
     id: String,
@@ -1310,6 +1311,14 @@ impl MockTool {
 
 #[async_trait]
 impl Tool for MockTool {
+    // Preserve preparation requirements but never dispatch the real backend or certify a canned result as its observation.
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        let mut bound = self.contract.as_ref()?.bind_host_operation()?;
+        bound.operation = "eval.fixture";
+        bound.tool = Arc::new(self.clone());
+        Some(bound)
+    }
+
     fn id(&self) -> &str {
         &self.id
     }
@@ -1385,6 +1394,14 @@ impl RecordingTool {
 
 #[async_trait]
 impl Tool for RecordingTool {
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        let mut binding = self.inner.bind_host_operation()?;
+        binding.tool = Arc::new(Self {
+            inner: binding.tool,
+        });
+        Some(binding)
+    }
+
     fn id(&self) -> &str {
         self.inner.id()
     }
@@ -1816,13 +1833,28 @@ impl FixtureTemplates {
 }
 
 // Keep fixture transport offline while using the preset's real request capabilities.
-#[derive(Default)]
 struct FixtureTools {
     preset: Option<ProviderType>,
     model: String,
     config: LLMConfig,
     enabled: Option<bool>,
     choice: Option<ToolChoice>,
+}
+
+impl Default for FixtureTools {
+    fn default() -> Self {
+        Self {
+            preset: None,
+            model: String::new(),
+            config: LLMConfig {
+                temperature: None,
+                top_p: None,
+                ..Default::default()
+            },
+            enabled: None,
+            choice: None,
+        }
+    }
 }
 
 impl FixtureTools {
@@ -1833,7 +1865,17 @@ impl FixtureTools {
             model: config.model.clone(),
             config: preset
                 .map(|p| config.to_provider_config(p))
-                .unwrap_or_default(),
+                .unwrap_or_else(|| LLMConfig {
+                    temperature: config.temperature,
+                    top_p: config.top_p,
+                    max_tokens: config.max_tokens,
+                    timeout_seconds: config.timeout_seconds,
+                    reasoning: config.reasoning,
+                    reasoning_effort: config.reasoning_effort.clone(),
+                    reasoning_budget_tokens: config.reasoning_budget_tokens,
+                    extra: config.extra.clone(),
+                    ..Default::default()
+                }),
             enabled: config.function_calling,
             choice: config.tool_choice.clone(),
         };
@@ -1843,6 +1885,17 @@ impl FixtureTools {
                 .map_err(|error| EvalError::Config(error.to_string()))?;
         }
         Ok(tools)
+    }
+
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.preset.map_or_else(
+            || {
+                let mut config = self.config.clone();
+                config.max_tokens = Some(config.max_tokens.unwrap_or(max_tokens).min(max_tokens));
+                config
+            },
+            |preset| preset.auxiliary_config(&self.config, max_tokens),
+        )
     }
 
     fn allows_prompt(&self) -> bool {
@@ -1991,6 +2044,10 @@ impl ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ReplayLLMProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.tools.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],
@@ -2048,6 +2105,10 @@ impl LLMProvider for ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for SequenceLLMProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.tools.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         _messages: &[ChatMessage],
@@ -2259,6 +2320,10 @@ impl RecordingLLMProvider {
 
 #[async_trait]
 impl LLMProvider for RecordingLLMProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],

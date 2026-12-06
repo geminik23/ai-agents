@@ -79,6 +79,10 @@ struct RecordingProvider {
 }
 #[async_trait]
 impl ai_agents_core::LLMProvider for RecordingProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> ai_agents_core::LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ai_agents_core::ChatMessage],

@@ -30,7 +30,7 @@ pub use traits::memory::{IncompleteNativeExchange, Memory, MemorySnapshot};
 pub use traits::storage::{
     AgentSnapshot, AgentStorage, NoopStorage, SpawnedAgentEntry, StorageCapability,
 };
-pub use traits::tool::{Tool, ToolInfo, ToolInvoker, ToolResult};
+pub use traits::tool::{HostToolBinding, Tool, ToolInfo, ToolInvoker, ToolResult};
 pub use types::{
     AgentInfo, AgentResponse, CommandBindingKind, CommandPolicyBinding, DomainPolicyBinding,
     FactCategory, FactFilter, FinishReason, KeyFact, LLMChunk, LLMConfig, LLMFeature, LLMResponse,

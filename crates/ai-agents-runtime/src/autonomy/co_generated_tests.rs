@@ -339,9 +339,6 @@ async fn co_completion_generated_composition_reuses_actual_child_and_shared_allo
                     .llm(peer.clone())
                     .auto_configure_features()
                     .unwrap()
-                    .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                        Arc::new(parking_lot::RwLock::new(None)),
-                    )))
                     .build()
                     .unwrap(),
                 peer_yaml,

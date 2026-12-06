@@ -95,6 +95,10 @@ impl ObservedLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ObservedLLMProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
     fn uses_choice_for_routing(&self) -> bool {
         self.inner.uses_choice_for_routing()
     }
@@ -338,6 +342,12 @@ impl ObservedTool {
 
 #[async_trait]
 impl Tool for ObservedTool {
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        let mut binding = self.inner.bind_host_operation()?;
+        binding.tool = Arc::new(Self::new(binding.tool, self.manager.clone()));
+        Some(binding)
+    }
+
     fn id(&self) -> &str {
         self.inner.id()
     }

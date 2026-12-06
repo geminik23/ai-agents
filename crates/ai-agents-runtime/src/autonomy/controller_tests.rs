@@ -284,9 +284,6 @@ pub(super) fn fixture_configured(
         .tool(Arc::new(Probe(calls.clone())))
         .tool(Arc::new(FailProbe(calls.clone())))
         .tool(Arc::new(Mutation(calls.clone())))
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     if mode == "host" {

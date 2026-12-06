@@ -295,6 +295,7 @@ impl ToolApprovalBinding {
 
 // A retained approval pins the reviewed implementation and generations independently of serialized receipt data.
 struct RetainedToolReview {
+    backend: Option<Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>,
     tool: Arc<dyn ai_agents_core::Tool>,
     tools: Arc<ToolRegistry>,
     name: String,
@@ -312,7 +313,11 @@ impl std::fmt::Debug for RetainedToolReview {
 impl ai_agents_core::autonomy::TaskFinalAdmission for RetainedToolReview {
     // Old approval cannot be rebound to a currently valid but different implementation or generation.
     fn validate(&self) -> Result<()> {
-        if self.control.version.load(Ordering::SeqCst) != self.control_version
+        if self
+            .backend
+            .as_ref()
+            .is_some_and(|guard| guard.validate().is_err())
+            || self.control.version.load(Ordering::SeqCst) != self.control_version
             || self.state.as_ref().map(|state| state.generation()) != self.generation
             || self
                 .tools
@@ -1355,7 +1360,7 @@ impl RuntimeAgent {
             tools: self
                 .get_top_level_tool_ids_for_scope(scope.as_deref())
                 .into_iter()
-                .filter(|id| self.validation_operation_available(id))
+                .filter(|id| self.validation_operation_available(id, None))
                 .collect(),
             judge: self.llm_registry.default().is_ok(),
             planner: self.llm_registry.default().is_ok(),
@@ -1364,8 +1369,15 @@ impl RuntimeAgent {
     }
 
     /// Capability presence does not authorize a call; host-bound calls retain the complete shared execution path.
-    pub(crate) fn validation_operation_available(&self, tool: &str) -> bool {
-        self.tools.resolve(tool).is_some() && self.host_tool_unavailability(tool).is_none()
+    pub(crate) fn validation_operation_available(
+        &self,
+        tool: &str,
+        required: Option<&str>,
+    ) -> bool {
+        self.tools.resolve(tool).is_some_and(|resolved| {
+            let binding = resolved.tool.bind_host_operation();
+            Self::host_tool_unavailability(binding.as_ref(), required).is_none()
+        })
     }
 
     /// Retains mutation freshness across independent SDK driver round trips without constructing a task ledger.
@@ -3456,7 +3468,20 @@ impl RuntimeAgent {
         context
     }
 
+    // An explicit display source never falls back to another identity hint, including when its value is absent.
     fn resolve_actor_name_from_context(&self) -> Option<String> {
+        if let Some(path) = self
+            .relationship_manager
+            .as_ref()
+            .and_then(|manager| manager.config().display_name_path.as_deref())
+        {
+            return self.context_manager.get_path(path).and_then(|value| {
+                value
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
+        }
         for path in ["actor.name", "user.name", "player.name", "customer.name"] {
             if let Some(value) = self.context_manager.get_path(path)
                 && let Some(name) = value.as_str()
@@ -7354,23 +7379,17 @@ impl RuntimeAgent {
         }
     }
 
-    /// Returns the existing model output and evidence reason when a host-backed tool cannot run.
-    fn host_tool_unavailability(&self, canonical_id: &str) -> Option<(&'static str, &'static str)> {
-        match canonical_id {
-            "command" if !self.tools.command_runner_available() => Some((
-                "Command runner is unavailable",
-                "command runner is unavailable",
-            )),
-            "diagnostics" if !self.tools.diagnostics_available() => Some((
-                "Diagnostics provider is unavailable",
-                "diagnostics provider is unavailable",
-            )),
-            "web_search" if !self.tools.web_search_available() => Some((
-                "Web search provider is unavailable",
-                "web search provider is unavailable",
-            )),
-            _ => None,
+    // Ordinary execution depends only on the installed implementation. Fixed observations additionally need an explicit executable operation binding.
+    fn host_tool_unavailability(
+        binding: Option<&ai_agents_core::HostToolBinding>,
+        required: Option<&str>,
+    ) -> Option<&'static str> {
+        if required.is_some_and(|op| binding.is_none_or(|b| b.operation != op)) {
+            return Some("Fixed validation operation is not installed");
         }
+        binding
+            .filter(|b| b.guard.validate().is_err())
+            .map(|b| b.unavailable)
     }
 
     /// Executes a tool request through scope, policy, HITL, timeout, bounded recovery, and evidence recording.
@@ -7646,6 +7665,12 @@ impl RuntimeAgent {
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
+        let reviewed_backend = resolved.tool.bind_host_operation();
+        // A different recovery hop runs only under its own existing scope and cannot prove the original operation.
+        let observing =
+            crate::autonomy::required_host_operation(&self.info.id, &request).filter(|op| {
+                !matches!(request.source, ToolCallSource::Fallback { .. }) || *op == canonical_id
+            });
         let admitted_canonical_id = canonical_id.clone();
         let fallback_state = fallback_state.with_current(canonical_id.clone());
         let bindings = resolved.tool.policy_bindings();
@@ -7713,7 +7738,8 @@ impl RuntimeAgent {
                 &security_result,
                 SecurityCheckResult::RequireConfirmation { .. }
             ))
-            && let Some((output, reason)) = self.host_tool_unavailability(&canonical_id)
+            && let Some(reason) =
+                Self::host_tool_unavailability(reviewed_backend.as_ref(), observing)
         {
             let record = self.record_from_parts(
                 &request,
@@ -7723,7 +7749,7 @@ impl RuntimeAgent {
                 start,
                 false,
                 false,
-                output.to_string(),
+                reason.to_string(),
                 metadata,
                 ToolPolicyDecisionRecord::unavailable(reason),
                 Some(ToolApprovalRecord {
@@ -7824,7 +7850,10 @@ impl RuntimeAgent {
                     message.clone(),
                     None,
                 );
-                match self.request_hitl_approval(check_result).await? {
+                match self
+                    .request_bound_approval(check_result, reviewed_backend.as_ref())
+                    .await?
+                {
                     ApprovalResult::Approved => {
                         merge_approved_record(&mut approval_record);
                     }
@@ -7968,7 +7997,10 @@ impl RuntimeAgent {
                 message.clone(),
                 None,
             );
-            match self.request_hitl_approval(check_result).await? {
+            match self
+                .request_bound_approval(check_result, reviewed_backend.as_ref())
+                .await?
+            {
                 ApprovalResult::Approved => {
                     merge_approved_record(&mut approval_record);
                 }
@@ -8086,7 +8118,10 @@ impl RuntimeAgent {
                 )
                 .await?;
             if check_result.is_required() {
-                match self.request_hitl_approval(check_result).await? {
+                match self
+                    .request_bound_approval(check_result, reviewed_backend.as_ref())
+                    .await?
+                {
                     ApprovalResult::Approved => {
                         merge_approved_record(&mut approval_record);
                     }
@@ -8201,7 +8236,10 @@ impl RuntimeAgent {
                 )
                 .await?;
             if condition_check.is_required() {
-                match self.request_hitl_approval(condition_check).await? {
+                match self
+                    .request_bound_approval(condition_check, reviewed_backend.as_ref())
+                    .await?
+                {
                     ApprovalResult::Approved => {
                         merge_approved_record(&mut approval_record);
                     }
@@ -8673,7 +8711,12 @@ impl RuntimeAgent {
             return Ok(record);
         }
 
-        if let Some((_, reason)) = self.host_tool_unavailability(&canonical_id) {
+        let backend = if approval_binding.is_some() {
+            reviewed_backend
+        } else {
+            resolved.tool.bind_host_operation()
+        };
+        if let Some(reason) = Self::host_tool_unavailability(backend.as_ref(), observing) {
             let record = final_denial(
                 canonical_id,
                 reason.to_string(),
@@ -8834,16 +8877,20 @@ impl RuntimeAgent {
             admitted_write_footprint: None,
         };
         // Arm custody only on the first implementation poll; progress or capability denial is proven non-invocation.
+        let actual_operation = backend.as_ref().map(|b| b.operation);
         let (mut result, timed_out, cancelled, invoked, eligible) = TOOL_EFFECT_CUSTODY
             .scope(
                 resource_guards.effect_custody.clone(),
-                Box::pin(self.run_tool_with_retries(
-                    &canonical_id,
-                    resolved.tool.clone(),
-                    executed_arguments.clone(),
-                    tool_context,
-                    timeout,
-                    tool_config.max_retries,
+                Box::pin(ai_agents_llm::scope_invocation_evidence(
+                    backend.iter().map(|b| b.guard.clone()).collect(),
+                    Box::pin(self.run_tool_with_retries(
+                        &canonical_id,
+                        backend.map_or_else(|| resolved.tool.clone(), |b| b.tool),
+                        executed_arguments.clone(),
+                        tool_context,
+                        timeout,
+                        tool_config.max_retries,
+                    )),
                 )),
             )
             .await?;
@@ -8896,6 +8943,16 @@ impl RuntimeAgent {
             output_truncated,
             versions,
         );
+        // Do not promote an independent tool's self-reported JSON or metadata to typed host evidence.
+        record.metadata.remove("_fixed_host_operation");
+        if invoked
+            && eligible
+            && let Some(operation) = actual_operation
+        {
+            record
+                .metadata
+                .insert("_fixed_host_operation".into(), Value::from(operation));
+        }
         // Tool metadata cannot forge eligibility: install the executor's private decision after merging the actual result metadata.
         if crate::autonomy::current_execution().is_some() {
             record
@@ -16505,11 +16562,15 @@ Respond in JSON format:
         &self.approval_handler
     }
 
-    /// Build a context map with language hints from context_manager for HITL message localization.
+    /// Preserve legacy literal keys before nested hints; localization never changes the pending approval owner.
     fn build_hitl_language_context(&self) -> HashMap<String, Value> {
         let mut ctx = HashMap::new();
         for key in &["user.language", "input.detected.language", "language"] {
-            if let Some(val) = self.context_manager.get(key) {
+            if let Some(val) = self
+                .context_manager
+                .get(key)
+                .or_else(|| self.context_manager.get_path(key))
+            {
                 ctx.insert(key.to_string(), val);
             }
         }
@@ -16521,6 +16582,15 @@ Respond in JSON format:
     /// Explicit reject/policy-only task profiles cannot satisfy a still-required human approval, including during resumed work.
     /// Parking pins the actually reviewed tool and control/state generations on the live owner rather than recreating authority from a receipt.
     async fn request_hitl_approval(&self, check_result: HITLCheckResult) -> Result<ApprovalResult> {
+        Box::pin(self.request_bound_approval(check_result, None)).await
+    }
+
+    // A parked tool approval must retain the backend selected before human review, not rediscover it on resume.
+    async fn request_bound_approval(
+        &self,
+        check_result: HITLCheckResult,
+        backend: Option<&ai_agents_core::HostToolBinding>,
+    ) -> Result<ApprovalResult> {
         let Some(request) = check_result.into_request() else {
             return Ok(ApprovalResult::Approved);
         };
@@ -16554,6 +16624,7 @@ Respond in JSON format:
                 .map(|(call, resolved)| {
                     let snapshot = self.runtime_safety_snapshot();
                     Arc::new(RetainedToolReview {
+                        backend: backend.map(|b| b.guard.clone()),
                         tool: resolved.tool,
                         tools: self.tools.clone(),
                         name: call.requested_name,
@@ -23911,6 +23982,154 @@ spawner:
         assert!(!record.executed);
         assert!(record.output.contains("maximum of 16 hops"));
         assert_eq!(agent.tool_call_history().len(), tool_count);
+    }
+
+    // The approval binds the provider behind the registered tool even when its outer registry identity is unchanged.
+    #[tokio::test]
+    async fn host_binding_backend_swap_during_approval_never_invokes_either_provider() {
+        struct Counter(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait]
+        impl ai_agents_tools::DiagnosticsProvider for Counter {
+            // Count actual body entries, not successful lookups or reviews.
+            async fn diagnostics(
+                &self,
+                _: ai_agents_tools::DiagnosticsRequest,
+            ) -> ai_agents_tools::DiagnosticsResponse {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                ai_agents_tools::DiagnosticsResponse {
+                    available: true,
+                    diagnostics: vec![],
+                    message: None,
+                }
+            }
+        }
+        let entered = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let agent=AgentBuilder::from_yaml("name: Bound\nsystem_prompt: test\ntools: [diagnostics]\nhitl:\n  tools:\n    diagnostics:\n      require_approval: true\nobservability:\n  enabled: true").unwrap().llm(Arc::new(mock_with_response("ok"))).auto_configure_features().unwrap().approval_handler(Arc::new(BlockingApprovalHandler {entered:entered.clone(),release:release.clone(),result:ApprovalResult::Approved})).build().unwrap();
+        let original = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let replacement = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        agent.set_diagnostics_provider(Arc::new(Counter(original.clone())));
+        let call = agent.invoke_tool(ToolExecutionRequest::new(
+            "review",
+            "Diagnostics",
+            serde_json::json!({}),
+            ToolCallSource::Manual,
+        ));
+        let swap = async {
+            entered.wait().await;
+            agent.set_diagnostics_provider(Arc::new(Counter(replacement.clone())));
+            release.notify_one();
+        };
+        let (record, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(call, swap)
+        })
+        .await
+        .unwrap();
+        let record = record.unwrap();
+        assert!(!record.executed && !record.success);
+        assert_eq!(
+            (
+                original.load(Ordering::SeqCst),
+                replacement.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+    }
+
+    // Contrast ordinary invocation with fixed validation, using a host implementation with no command runner.
+    #[tokio::test]
+    async fn host_binding_independent_command_probe() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let agent = AgentBuilder::from_yaml("name: Bound\nsystem_prompt: test\ntools: [command]")
+            .unwrap()
+            .llm(Arc::new(mock_with_response("ok")))
+            .tool(Arc::new(RecoveryTestTool {
+                id: "command".into(),
+                succeeds: true,
+                calls: calls.clone(),
+                max_output_chars: None,
+            }))
+            .build()
+            .unwrap();
+        assert!(!agent.validation_operation_available("command", Some("command")));
+        let record = agent
+            .invoke_tool(ToolExecutionRequest::new(
+                "custom",
+                "command",
+                serde_json::json!({}),
+                ToolCallSource::Manual,
+            ))
+            .await
+            .unwrap();
+        assert!(
+            record.executed && calls.load(Ordering::SeqCst) == 1,
+            "{} (calls={})",
+            record.output,
+            calls.load(Ordering::SeqCst)
+        );
+    }
+
+    // A duplicate explicit registration must not silently select the first implementation.
+    #[test]
+    fn host_settings_duplicate_single_registration_is_visible() {
+        let result = AgentBuilder::new()
+            .system_prompt("test")
+            .llm(Arc::new(mock_with_response("ok")))
+            .tool(Arc::new(ContextEchoTool))
+            .tool(Arc::new(ContextEchoTool))
+            .build();
+        assert!(
+            matches!(result, Err(AgentError::Config(ref reason)) if reason.contains(ContextEchoTool.id()))
+        );
+    }
+
+    // Bulk extension is a non-overwriting merge, unlike explicit single-tool registration.
+    #[test]
+    fn host_settings_extend_tools_retains_the_first_handle() {
+        let first: Arc<dyn Tool> = Arc::new(ContextEchoTool);
+        let mut extra = ToolRegistry::new();
+        extra.register(Arc::new(ContextEchoTool)).unwrap();
+        let agent = AgentBuilder::new()
+            .system_prompt("test")
+            .llm(Arc::new(mock_with_response("ok")))
+            .tool(first.clone())
+            .extend_tools(extra)
+            .build()
+            .unwrap();
+        assert!(Arc::ptr_eq(&agent.tools.get(first.id()).unwrap(), &first));
+    }
+
+    // Presentation inputs describe an actor without becoming actor or approval authority.
+    #[tokio::test]
+    async fn host_settings_display_path_and_locale_preserve_identity() {
+        let agent = AgentBuilder::from_yaml("name: Display\nsystem_prompt: test\nmemory:\n  relationships:\n    enabled: true\n    display_name_path: member.label\n    auto_update: {enabled: false}\n    persistence: {enabled: false}\n").unwrap()
+            .llm(Arc::new(mock_with_response("ok"))).auto_configure_features().unwrap().build().unwrap();
+        agent.set_actor_id("actor-1").unwrap();
+        agent
+            .set_context(
+                "user",
+                serde_json::json!({"name":"not the selected name", "language":"ja"}),
+            )
+            .unwrap();
+        assert_eq!(agent.resolve_actor_name_from_context(), None);
+        agent
+            .set_context("member.label", serde_json::json!("이름"))
+            .unwrap();
+        agent.maybe_load_actor_relationship().await.unwrap();
+        let rel = agent
+            .relationship_manager
+            .as_ref()
+            .unwrap()
+            .get("actor-1")
+            .unwrap();
+        assert_eq!(rel.actor_name.as_deref(), Some("이름"));
+        assert_eq!(rel.actor_id, "actor-1");
+        assert_eq!(agent.build_hitl_language_context()["user.language"], "ja");
+        agent
+            .context_manager
+            .set("user.language", serde_json::json!("ko"))
+            .unwrap();
+        assert_eq!(agent.build_hitl_language_context()["user.language"], "ko");
     }
 
     #[tokio::test]

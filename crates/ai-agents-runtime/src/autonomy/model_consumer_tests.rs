@@ -164,10 +164,7 @@ async fn fixture_options(
             .unwrap()
             .llm(provider.clone())
             .auto_configure_features()
-            .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )));
+            .unwrap();
         let worker = if id == "b" {
             builder.hooks(gate.clone())
         } else {

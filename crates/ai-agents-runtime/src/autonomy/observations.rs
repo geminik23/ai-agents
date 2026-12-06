@@ -39,6 +39,14 @@ impl EvaluationEvidence {
                     complete: true,
                     value: record.as_ref().clone(),
                 });
+                // A custom validator may observe an ordinary tool with a reserved-looking name. Keep its ordinary record without treating its output as host proof.
+                let fixed = super::builtins::fixed_host_operation(&state.adapter)
+                    == Some(tool.as_str())
+                    || record
+                        .metadata
+                        .get("_fixed_host_operation")
+                        .and_then(Value::as_str)
+                        == Some(tool.as_str());
                 if tool == "command" {
                     let output: Value = serde_json::from_str(&record.output).unwrap_or(Value::Null);
                     if let Some(command) = record
@@ -52,7 +60,8 @@ impl EvaluationEvidence {
                                 .as_ref()
                                 .unwrap_or(&state.identity)
                                 .clone(),
-                            complete: super::evidence::executed(record)
+                            complete: fixed
+                                && super::evidence::executed(record)
                                 && !record.output_truncated
                                 && super::builtins::command_output_consistent(&output)
                                 && command_operands_match(arguments, &record.executed_arguments),
@@ -77,7 +86,8 @@ impl EvaluationEvidence {
                     let output: Value = serde_json::from_str(&record.output).unwrap_or(Value::Null);
                     let counts = super::builtins::diagnostics_counts(&output);
                     let available = output.get("available").and_then(Value::as_bool) == Some(true);
-                    let complete = counts.is_some()
+                    let complete = fixed
+                        && counts.is_some()
                         && super::builtins::diagnostics_query_matches(arguments, record)
                         && available
                         && output.get("truncated").and_then(Value::as_bool) == Some(false)

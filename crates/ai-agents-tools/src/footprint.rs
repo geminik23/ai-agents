@@ -23,6 +23,29 @@ impl TaskFinalAdmission for HostBinding {
     }
 }
 
+// Pin the backend used by the body, not just the outer tool holding a replaceable slot.
+// Even a replacement after final admission cannot redirect the already selected invocation.
+pub(crate) fn bind_operation<T: ?Sized + Send + Sync + 'static>(
+    slot: &Arc<RwLock<Arc<T>>>,
+    operation: &'static str,
+    unavailable: &'static str,
+    ready: fn(&T) -> bool,
+    make: impl FnOnce(Arc<RwLock<Arc<T>>>) -> Arc<dyn ai_agents_core::Tool>,
+) -> ai_agents_core::HostToolBinding {
+    let backend = slot.read().clone();
+    let tool = make(Arc::new(RwLock::new(backend.clone())));
+    let live = slot.clone();
+    let guard = Arc::new(HostBinding(Box::new(move || {
+        Arc::ptr_eq(&live.read(), &backend) && ready(backend.as_ref())
+    })));
+    ai_agents_core::HostToolBinding {
+        operation,
+        tool,
+        guard,
+        unavailable,
+    }
+}
+
 // This process-local receipt is inert checkpoint data, never restoration authority; the paired guard retains the real allocation.
 fn prefix<T: ?Sized>(provider: &Arc<T>) -> String {
     format!("host:{:p}:", Arc::as_ptr(provider))

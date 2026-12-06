@@ -100,6 +100,7 @@ pub struct AgentBuilder {
     llm_registry: Option<LLMRegistry>,
     memory: Option<Arc<dyn Memory>>,
     tools: Option<ToolRegistry>,
+    tool_registration_error: Option<String>,
     skills: Vec<SkillDefinition>,
     skill_loader: Option<SkillLoader>,
     yaml_dir: Option<PathBuf>,
@@ -201,6 +202,7 @@ impl AgentBuilder {
             llm_registry: None,
             memory: None,
             tools: None,
+            tool_registration_error: None,
             skills: Vec::new(),
             skill_loader: None,
             yaml_dir: None,
@@ -331,6 +333,7 @@ impl AgentBuilder {
             llm_registry: None,
             memory: None,
             tools: None,
+            tool_registration_error: None,
             skills: Vec::new(),
             skill_loader: None,
             yaml_dir: None,
@@ -766,10 +769,13 @@ impl AgentBuilder {
     /// Register a single tool into the existing registry.
     ///
     /// If no registry exists yet, creates an empty one first.
-    /// Use this to add custom tools on top of auto-configured builtins.
+    /// A conflicting registration is reported at build time rather than silently running a different implementation.
     pub fn tool(mut self, tool: Arc<dyn Tool>) -> Self {
         let registry = self.tools.get_or_insert_with(ToolRegistry::new);
-        let _ = registry.register(tool);
+        if let Err(error) = registry.register(tool) {
+            self.tool_registration_error
+                .get_or_insert_with(|| error.to_string());
+        }
         self
     }
 
@@ -1474,6 +1480,9 @@ impl AgentBuilder {
 
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
+        if let Some(error) = self.tool_registration_error.take() {
+            return Err(AgentError::Config(error));
+        }
         self.prepare_routing(false)?;
         // Late fluent overrides must not reuse a namespace bound to different task-loop semantics or skills.
         if let Some(scope) = &self.bound_task_scope {

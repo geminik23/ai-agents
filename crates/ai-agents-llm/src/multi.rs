@@ -102,6 +102,10 @@ impl MultiLLMRouter {
 
 #[async_trait]
 impl LLMProvider for MultiLLMRouter {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.primary.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],

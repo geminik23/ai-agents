@@ -175,10 +175,7 @@ async fn skill_fixture_options(question: bool, repeated: bool, expiry: bool) -> 
             id: "second",
             calls: second.clone(),
             fail: false,
-        }))
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )));
+        }));
     let agent = Arc::new(builder.build().unwrap());
     let store = Arc::new(
         ScopedTaskRunStore::in_memory(agent.info().id, None, "locations.v1".into()).unwrap(),

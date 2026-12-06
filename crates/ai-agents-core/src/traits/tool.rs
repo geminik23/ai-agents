@@ -85,6 +85,16 @@ pub struct ToolInfo {
     pub policy_bindings: ToolPolicyBindings,
 }
 
+/// Process-local executable snapshot supplied by a trusted host adapter, never by serialized tool metadata.
+/// The guard validates that the backend captured by `tool` is still installed and ready.
+#[derive(Clone)]
+pub struct HostToolBinding {
+    pub operation: &'static str,
+    pub tool: std::sync::Arc<dyn Tool>,
+    pub guard: std::sync::Arc<dyn crate::autonomy::TaskFinalAdmission>,
+    pub unavailable: &'static str,
+}
+
 /// Core tool trait for external capabilities.
 ///
 /// Implement this to add custom tools that the agent can invoke during conversation.
@@ -92,6 +102,12 @@ pub struct ToolInfo {
 /// `schemars::JsonSchema` to derive input schemas automatically.
 #[async_trait]
 pub trait Tool: Send + Sync {
+    /// Capture a live host operation for admission and dispatch. Independent tools need no host backend.
+    /// Transparent wrappers must wrap the pinned executable as well as forward its guard.
+    fn bind_host_operation(&self) -> Option<HostToolBinding> {
+        None
+    }
+
     /// Unique identifier for this tool (e.g. `"calculator"`).
     fn id(&self) -> &str;
     /// Human-readable display name.

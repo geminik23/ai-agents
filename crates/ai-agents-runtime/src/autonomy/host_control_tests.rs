@@ -396,9 +396,6 @@ async fn host_control_canonical_todo_handoff_retires_stale_handles_and_preserves
                 .auto_configure_features()
                 .unwrap()
                 .tool(Arc::new(SeedTodo))
-                .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                    Arc::new(parking_lot::RwLock::new(None)),
-                )))
                 .build()
                 .unwrap(),
         );
@@ -593,9 +590,6 @@ async fn host_control_plan_response_state_actions_finish_once_without_plan_regen
             .llm(provider.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap(),
     );

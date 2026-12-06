@@ -44,6 +44,15 @@ struct EvidenceConfig {
     validator: Option<String>,
 }
 
+// Only these validators require the corresponding installed host operation rather than an ordinary callable tool.
+pub(crate) fn fixed_host_operation(adapter: &str) -> Option<&'static str> {
+    match adapter {
+        "builtin.command" => Some("command"),
+        "builtin.diagnostics" => Some("diagnostics"),
+        _ => None,
+    }
+}
+
 pub struct BuiltinValidator {
     descriptor: AdapterDescriptor,
     kind: String,
