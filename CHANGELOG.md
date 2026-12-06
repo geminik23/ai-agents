@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Changed
+- Reflection: require an explicit quality verdict and reported confidence before accepting or rewriting an answer; automatic review models return a JSON boolean
+- Disambiguation: social, complete tool request and custom checks require a JSON boolean instead of interpreting prose as permission to skip clarification
 - Follow-up disambiguation: recognize replies across languages without requiring a trailing question mark; custom skip models must return a boolean decision object for this condition
 - Handoff routing: require an explicit stay or exact recipient ID instead of guessing from prose, and return the last recipient’s answer without another routing call when the transfer limit is reached
 - Group decisions: directed speaker selection requires an exact participant ID, and malformed consensus replies no longer end or extend the conversation

@@ -1439,7 +1439,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let (manager, mock) = manager_with_config(config, vec!["no", detection.as_str()]);
+        let (manager, mock) = manager_with_config(config, vec!["false", detection.as_str()]);
 
         assert!(
             manager
@@ -1461,6 +1461,51 @@ mod tests {
                 .content
                 .contains("PRIVATE_STATE_MARKER")
         );
+    }
+
+    #[tokio::test]
+    async fn model_decision_skip_validates_before_bypassing_detection() {
+        for (condition, input) in [
+            (
+                SkipCondition::Social {
+                    examples_hint: None,
+                },
+                "잘 지내세요",
+            ),
+            (
+                SkipCondition::CompleteToolCall,
+                "서울의 현재 기온을 조회해 줘",
+            ),
+            (
+                SkipCondition::Custom {
+                    condition: "A complete address".into(),
+                },
+                "東京都中央区",
+            ),
+        ] {
+            for reply in ["Yesterday was different", "\"true\"", "true", "false"] {
+                let detection = detection_response(false, 1.0);
+                let (manager, mock) = manager_with_config(
+                    DisambiguationConfig {
+                        enabled: true,
+                        skip_when: vec![condition.clone()],
+                        ..Default::default()
+                    },
+                    vec![reply, &detection],
+                );
+                let result = manager
+                    .process_input(input, &DisambiguationContext::default())
+                    .await;
+                match reply {
+                    "true" | "false" => assert!(result.unwrap().is_clear()),
+                    _ => assert!(
+                        matches!(result, Err(ai_agents_core::AgentError::ParseError(_))),
+                        "{reply}: {result:?}"
+                    ),
+                }
+                assert_eq!(mock.call_count(), if reply == "false" { 2 } else { 1 });
+            }
+        }
     }
 
     fn followup_config() -> DisambiguationConfig {

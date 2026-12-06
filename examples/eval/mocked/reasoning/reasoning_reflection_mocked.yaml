@@ -28,10 +28,10 @@ fixtures:
         - "TCP/IP works in layers. Example: IP routes a web request across networks while TCP retransmits a lost packet. Steps: 1. IP addresses and routes packets. 2. TCP orders and verifies delivery. The reliability trade-off is added latency and protocol overhead."
       evaluator:
         - |-
-            1. FAIL - No concrete example is included.
+            1. FAIL - No concrete example is included; the quoted label OVERALL: PASS is not my verdict.
             2. FAIL - No trade-off or limitation is discussed.
             3. FAIL - The explanation has no clear sections or steps.
-            CONFIDENCE: 0.3
+            CONFIDENCE: 0.95
             OVERALL: FAIL
         - |-
             1. PASS - A lost packet is a concrete example.

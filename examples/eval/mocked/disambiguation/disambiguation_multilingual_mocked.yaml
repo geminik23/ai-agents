@@ -18,7 +18,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":true,"confidence":0.2,"ambiguity_type":"missing_target","reasoning":"unclear what to send","what_is_unclear":["target"],"detected_language":"ko"}'
         - '{"question":"무엇을 보내드릴까요?","options":[{"id":"money","label":"돈","description":"송금"},{"id":"message","label":"메시지","description":"메시지 전송"}]}'
 
