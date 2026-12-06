@@ -179,7 +179,9 @@ impl ValidationJournal for TaskValidationJournal {
                                 }
                             }
                         }
-                        ValidationObservationRequest::Judge { .. }
+                        // Interpretation consumes the same admitted model capacity as scalar judging.
+                        ValidationObservationRequest::Interpret { .. }
+                        | ValidationObservationRequest::Judge { .. }
                         | ValidationObservationRequest::Plan { .. } => {
                             payload.counters.llm_attempts = payload
                                 .counters

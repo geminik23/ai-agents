@@ -20,14 +20,14 @@ pub(super) struct Policy {
     #[serde(default)]
     pub deny_programs: Vec<String>,
     #[serde(default)]
-    checks: Vec<Check>,
+    pub(super) checks: Vec<Check>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Check {
     pub id: String,
-    argv: Vec<String>,
+    pub(super) argv: Vec<String>,
     evidence: Proof,
 }
 
@@ -131,6 +131,17 @@ impl Policy {
 }
 
 impl Check {
+    // External artifacts are not watched workspace inputs. Track replacement even with identical content.
+    pub fn artifact_version(&self) -> Option<(u64, u64, i64, i64)> {
+        let Proof::FreshFile { path, .. } = &self.evidence else {
+            return None;
+        };
+        let meta = fs::symlink_metadata(path).ok()?;
+        (meta.is_file()
+            && meta.nlink() == 1
+            && path.parent()?.canonicalize().ok()? == path.parent()?)
+        .then(|| (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()))
+    }
     // Only a new or changed operator-owned output can prove that this invocation built the artifact.
     pub fn ready(&self) -> bool {
         match &self.evidence {

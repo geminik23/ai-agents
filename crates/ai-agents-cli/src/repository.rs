@@ -35,6 +35,7 @@ mod command;
 mod evidence;
 #[path = "repository/local.rs"]
 mod local;
+mod outcomes;
 #[path = "repository/tree.rs"]
 mod tree;
 use tree::Watch;
@@ -46,14 +47,21 @@ struct Review {
 }
 
 // The foreground owns a single review at a time. The transcript is evidence, never a grant.
+struct CommandProof {
+    revision: String,
+    passed: bool,
+    artifact: Option<(u64, u64, i64, i64)>,
+    operands: Value,
+}
+
 struct State {
     local: Option<local::Policy>,
     root: PathBuf,
     watch: Mutex<Option<Watch>>,
     review: Mutex<Option<Review>>,
     results: Option<PathBuf>,
-    // Approved test receipts at the last visible tree revision, keyed by actual tool call.
-    tested: Mutex<BTreeMap<String, String>>,
+    // Only the installed workspace tool can attest to the source revision and proof at execution.
+    tested: Mutex<BTreeMap<String, CommandProof>>,
     // After a failed test the controller must see that failure before any further effects.
     awaiting_validation: Mutex<bool>,
 }
@@ -133,6 +141,19 @@ impl HostRevisionSource for State {
                 "repository changed; review the current inputs in a new task".into(),
             )
         })?;
+        // Gate freshness includes external outputs without treating the build's own writes as source edits.
+        if let Some(policy) = &self.local {
+            use sha2::{Digest, Sha256};
+            let artifacts: Vec<_> = policy
+                .checks
+                .iter()
+                .map(local::Check::artifact_version)
+                .collect();
+            return Ok(format!(
+                "{:x}",
+                Sha256::digest(json!([version, artifacts]).to_string())
+            ));
+        }
         Ok(version)
     }
 }
@@ -477,6 +498,7 @@ impl Tool for RepositoryTool {
         } else if id == "command" {
             let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
             let named_test = args["expected_test"].as_str().unwrap_or_default();
+            let artifact = check.and_then(local::Check::artifact_version);
             let passed = result.success
                 && if self.state.local.is_some() {
                     fresh && check.is_some_and(|c| c.matches(&receipt))
@@ -487,15 +509,19 @@ impl Tool for RepositoryTool {
                 && (self.state.local.is_none() || check.is_some() || !command::finished(&receipt))
             {
                 *self.state.awaiting_validation.lock().unwrap() = true;
-            } else if passed
-                && self.state.current() == version
+            }
+            if self.state.current() == version
                 && let Some(ref revision) = version
             {
-                self.state
-                    .tested
-                    .lock()
-                    .unwrap()
-                    .insert(call.clone(), revision.clone());
+                self.state.tested.lock().unwrap().insert(
+                    call.clone(),
+                    CommandProof {
+                        revision: revision.clone(),
+                        passed,
+                        artifact,
+                        operands: args.clone(),
+                    },
+                );
             }
             self.state.record(json!({"event":if self.state.local.is_none() || check.is_some(){"test"}else{"command"},"check":check.map(|c|&c.id),"verified":passed && version.is_some() && self.state.current()==version,"call":call,"args":args,"success":receipt["success"],"output":result.output}));
         }
@@ -791,7 +817,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     let mut profiles = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     let mut command_enabled = false;
-    for st in states.states.values() {
+    for (state_name, st) in &states.states {
         let resolved = ai_agents::autonomy::resolve_profile(
             &spec.autonomy,
             ai_agents::autonomy::AutonomyScope::State,
@@ -830,6 +856,27 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
             return Err(
                 "repository requires retained approvals and a required receipt validation".into(),
             );
+        }
+        for check in checks {
+            if state.local.is_some()
+                && check.adapter == "builtin.command"
+                && check.required.unwrap_or(true)
+            {
+                return Err(format!("state {state_name}, check {}: builtin.command supplies a command string; trusted workspace execution requires reviewed argv. Use an operator argv check instead", check.id).into());
+            }
+            if matches!(
+                check.adapter.as_str(),
+                "repository.receipts" | "builtin.judge"
+            ) && let Some(alias) = check.config.as_ref().and_then(|v| v["llm"].as_str())
+                && !(spec.llms.contains_key(alias)
+                    || spec.llms.is_empty() && spec.llm.as_config().is_some() && alias == "default")
+            {
+                return Err(format!(
+                    "state {state_name}, check {}: unknown judge alias {alias}",
+                    check.id
+                )
+                .into());
+            }
         }
         ids.insert(receipts[0].id.clone());
         let tools: std::collections::BTreeSet<String> = spec

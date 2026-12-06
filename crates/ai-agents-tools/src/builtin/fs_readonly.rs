@@ -452,7 +452,7 @@ impl GlobTool {
                     Err(_) => continue,
                 };
                 let is_dir = metadata.is_dir();
-                if is_dir && is_default_ignored_dir(&file_name) {
+                if file_name == ".git" || is_dir && is_default_ignored_dir(&file_name) {
                     continue;
                 }
                 if is_dir {
@@ -907,7 +907,7 @@ impl Tool for FileListTool {
                 }
                 let path = entry.path();
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                if !input.include_hidden && file_name.starts_with('.') {
+                if file_name == ".git" || !input.include_hidden && file_name.starts_with('.') {
                     if file_name == ".git" {
                         notes.push("blocked .git directory".to_string());
                     }
@@ -944,6 +944,9 @@ impl Tool for FileListTool {
                             policy = Some("symlink_escape".to_string());
                             follow_for_recurse = false;
                             notes.push(format!("blocked symlink escape: {}", relative));
+                        }
+                        Ok(target) if ignored_link_target(&canonical_root, &target, &file_name) => {
+                            continue;
                         }
                         Ok(target) if target.is_dir() => {
                             kind = "symlink_dir".to_string();
@@ -1189,6 +1192,24 @@ fn ensure_no_blocked_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Directory aliases cannot reintroduce excluded trees, but an ordinary file may be named build.
+fn ignored_link_target(root: &Path, target: &Path, link_name: &str) -> bool {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return true;
+    };
+    let is_dir = target.is_dir();
+    let directories = if is_dir {
+        relative
+    } else {
+        relative.parent().unwrap_or(Path::new(""))
+    };
+    ensure_no_blocked_components(relative).is_err()
+        || is_dir && is_default_ignored_dir(link_name)
+        || directories
+            .iter()
+            .any(|part| is_default_ignored_dir(&part.to_string_lossy()))
+}
+
 fn is_default_ignored_dir(name: &str) -> bool {
     DEFAULT_IGNORED_DIRS.iter().any(|ignored| ignored == &name)
 }
@@ -1293,7 +1314,10 @@ async fn collect_files(
                 continue;
             }
             let file_name = entry.file_name().to_string_lossy().to_string();
-            let metadata = match entry.metadata() {
+            if file_name == ".git" {
+                continue;
+            }
+            let metadata = match entry.file_type() {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
@@ -1560,6 +1584,53 @@ mod tests {
         for result in [glob, grep, file_list] {
             assert!(!result.success);
             assert!(result.output.contains("max_results must be greater than 0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_separates_protected_paths_from_generated_directories() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::create_dir(root.join("nested/.git")).unwrap();
+        fs::create_dir(root.join("nested/build")).unwrap();
+        for path in ["build", ".git", "nested/build/generated", "nested/.git/raw"] {
+            fs::write(root.join(path), "needle").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("nested/build"), root.join("generated-link")).unwrap();
+        let ctx = ai_agents_core::ToolExecutionContext::test("test");
+        let glob = GlobTool::new()
+            .execute(serde_json::json!({"path":root,"pattern":"**"}), ctx.clone())
+            .await;
+        let grep = GrepTool::new()
+            .execute(
+                serde_json::json!({"path":root,"pattern":"needle"}),
+                ctx.clone(),
+            )
+            .await;
+        let list = FileListTool::new()
+            .execute(
+                serde_json::json!({"path":root,"include_hidden":true,"recursive":true}),
+                ctx,
+            )
+            .await;
+        for (result, field) in [(glob, "paths"), (grep, "files"), (list, "entries")] {
+            assert!(result.success, "{}", result.output);
+            let data = value(&result.output);
+            let paths: Vec<_> = data[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().or_else(|| v["path"].as_str()).unwrap())
+                .collect();
+            assert!(paths.contains(&"build"), "{paths:?}");
+            assert!(
+                paths.iter().all(|p| !p.contains(".git")
+                    && !p.starts_with("nested/build")
+                    && !p.starts_with("generated-link/")),
+                "{paths:?}"
+            );
         }
     }
 

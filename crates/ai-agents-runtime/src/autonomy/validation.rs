@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 const CHECKPOINT_BYTES: usize = 262_144;
+pub(super) const INTERPRETATION_BYTES: usize = 16_384;
 
 #[cfg(test)]
 #[path = "validation_clock_tests.rs"]
@@ -27,6 +28,13 @@ pub enum ValidationObservationRequest {
         arguments: Value,
         host_binding: Option<String>,
     },
+    /// Resolve task semantics into bounded, untrusted JSON without granting tool authority.
+    Interpret {
+        id: String,
+        config: JudgeGate,
+        objective: String,
+        context: Value,
+    },
     Judge {
         id: String,
         config: JudgeGate,
@@ -43,7 +51,10 @@ impl ValidationObservationRequest {
     /// IDs are stable within exactly one run/check/attempt.
     pub fn id(&self) -> &str {
         match self {
-            Self::Tool { id, .. } | Self::Judge { id, .. } | Self::Plan { id, .. } => id,
+            Self::Tool { id, .. }
+            | Self::Judge { id, .. }
+            | Self::Plan { id, .. }
+            | Self::Interpret { id, .. } => id,
         }
     }
 }
@@ -51,9 +62,19 @@ impl ValidationObservationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObservationResult {
-    Plan { plan: Value },
-    Tool { record: Box<ToolExecutionRecord> },
-    Judge { score: f64 },
+    Plan {
+        plan: Value,
+    },
+    Tool {
+        record: Box<ToolExecutionRecord>,
+    },
+    Judge {
+        score: f64,
+    },
+    /// Preserve the JSON text so the adapter can reject duplicate fields with its typed decoder.
+    Interpretation {
+        json: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +131,31 @@ impl TaskValidationContext<'_> {
                 "expected a scalar judge observation".into(),
             ));
         }
+        self.validate_model_observation_checkpoint(request, checkpoint, terminal_metrics)
+    }
+
+    /// Check both dispatch and acknowledgement against the same journal, including the largest permitted model reply.
+    pub fn validate_model_observation_checkpoint(
+        &self,
+        request: &ValidationObservationRequest,
+        checkpoint: &Value,
+        terminal_metrics: &Value,
+    ) -> Result<()> {
+        let result = match request {
+            // A positive normal f64 in scientific notation bounds any scalar score in [0, 1].
+            ValidationObservationRequest::Judge { .. } => ObservationResult::Judge {
+                score: f64::MIN_POSITIVE,
+            },
+            // Any byte from valid JSON text expands by at most two bytes when stored as a JSON string.
+            ValidationObservationRequest::Interpret { .. } => ObservationResult::Interpretation {
+                json: "\\".repeat(INTERPRETATION_BYTES),
+            },
+            _ => {
+                return Err(AgentError::Config(
+                    "expected a managed model observation".into(),
+                ));
+            }
+        };
         let mut projected = self.driver.clone();
         let id = request.id().to_owned();
         projected.requests.insert(id.clone(), request.clone());
@@ -118,10 +164,6 @@ impl TaskValidationContext<'_> {
         projected.checkpoint = checkpoint.clone();
         projected.check_size()?;
 
-        // A positive normal f64 in scientific notation bounds the JSON width of any permitted score in [0, 1].
-        let result = ObservationResult::Judge {
-            score: f64::MIN_POSITIVE,
-        };
         let mut observed = projected.identity.clone();
         observed.sequence = observed
             .sequence
@@ -1632,7 +1674,8 @@ fn validate_request(
                 return Err(AgentError::Config("undeclared planner observation".into()));
             }
         }
-        ValidationObservationRequest::Judge { config, .. } => {
+        ValidationObservationRequest::Interpret { config, .. }
+        | ValidationObservationRequest::Judge { config, .. } => {
             if !binding.adapter.descriptor().needs_judge {
                 return Err(AgentError::Config("undeclared validation judge".into()));
             }
@@ -1679,6 +1722,14 @@ fn validate_observation_result(
                                     .unwrap_or(Value::Null),
                             )
                 })) =>
+        {
+            Ok(())
+        }
+        (
+            ValidationObservationRequest::Interpret { .. },
+            ObservationResult::Interpretation { json },
+        ) if json.len() <= INTERPRETATION_BYTES
+            && serde_json::from_str::<Value>(json).is_ok_and(|value| value.is_object()) =>
         {
             Ok(())
         }

@@ -10,7 +10,7 @@ struct Evidence {
     state: Arc<State>,
 }
 
-fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
+pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
     ValidationDecision::Complete {
         outcome,
         reason: reason.into(),
@@ -60,6 +60,7 @@ impl AutonomyValidator for Evidence {
         let mut passed = BTreeSet::new();
         let mut changed = false;
         let mut facts = Vec::new();
+        let mut attempts = Vec::new();
         for observation in &i.evidence.tools {
             if !observation.complete || !observation.identity.eligible(i.scope, false, false) {
                 continue;
@@ -79,9 +80,38 @@ impl AutonomyValidator for Evidence {
                     .unwrap_or(&tool.executed_arguments["command"]);
                 let local = self.state.local.as_ref();
                 let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
+                let attestation = tested.get(&tool.call_id).filter(|proof| {
+                    Some(&proof.revision) == revision.as_ref()
+                        && proof.operands == tool.executed_arguments
+                });
+                let current = eligible
+                    && tool.success
+                    && attestation.is_some_and(|proof| {
+                        proof.passed
+                            && proof.artifact == check.and_then(local::Check::artifact_version)
+                    })
+                    && check
+                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt));
+                if local.is_some() {
+                    let exit = (eligible
+                        && attestation.is_some()
+                        && receipt["execution_state"] == "finished"
+                        && receipt["termination"] == "exited")
+                        .then(|| receipt["exit_code"].as_i64())
+                        .flatten();
+                    attempts.push(outcomes::Attempt {
+                        sequence: observation.identity.sequence,
+                        call: &tool.call_id,
+                        args: &tool.executed_arguments,
+                        check: check.map(|c| c.id.as_str()),
+                        verified: current,
+                        exit,
+                    });
+                    fact["exit_code"] = json!(exit);
+                }
                 if local.is_some() && check.is_none() {
                     fact["command"] = argv.clone();
-                    fact["exit_code"] = receipt["exit_code"].clone();
+
                     fact["execution_state"] = receipt["execution_state"].clone();
                     fact["verified_on_current_files"] = json!(false);
                     facts.push(fact);
@@ -93,12 +123,7 @@ impl AutonomyValidator for Evidence {
                     check.map_or(name, |c| c.id.as_str()).to_owned(),
                 );
                 required.insert(contract.clone());
-                let current = eligible
-                    && tool.success
-                    && revision.is_some()
-                    && check
-                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt))
-                    && tested.get(&tool.call_id) == revision.as_ref();
+
                 if current {
                     // The relevance judge receives the finished receipt used by the selected check.
                     fact["verified_result"] =
@@ -156,14 +181,46 @@ impl AutonomyValidator for Evidence {
                 "Required selection source is unavailable",
             ));
         }
-        let evaluate = || -> ai_agents::Result<ValidationDecision> {
+        let mut retained = None;
+        let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
+            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            if let Some(policy) = &self.state.local {
+                let needs = match outcomes::resolve(i, task, policy, &self.state.root, &config) {
+                    Ok(needs) => needs,
+                    Err(next) => return Ok(next),
+                };
+                let proven = needs.matches(policy, &mut attempts);
+                if proven.is_some() {
+                    retained = Some(json!(needs));
+                }
+                match proven {
+                    Some(true) => {
+                        if let Err(next) =
+                            needs.verify_report(&attempts, i, &answer.value.response, &config)
+                        {
+                            return Ok(next);
+                        }
+                    }
+                    Some(false) => {
+                        return Ok(decision(
+                            GateOutcome::Fail,
+                            "Requested command outcomes lack current execution evidence",
+                        ));
+                    }
+                    None => {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Requested command targets or counts could not be resolved",
+                        ));
+                    }
+                }
+            }
             let edit_due = !changed && remembered("edit_required");
-            let test_due =
-                !required.is_subset(&passed) || (passed.is_empty() && remembered("test_required"));
+            let test_due = (self.state.local.is_none() && !required.is_subset(&passed))
+                || (passed.is_empty() && remembered("test_required"));
             if edit_due || test_due {
                 return Ok(unmet(edit_due, test_due));
             }
-            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
             // Preserve the input dependency of every assessment used by this validation attempt.
             let mut dialogue = match i.observations.get("standalone_objective") {
                 None => PriorDialogue::Unassessed,
@@ -230,11 +287,19 @@ impl AutonomyValidator for Evidence {
                     "Selection evidence conflicts with current request",
                 ));
             }
-            if projected.source.is_some() {
+            if matches!(request, ValidationObservationRequest::Interpret { .. })
+                || (matches!(request, ValidationObservationRequest::Judge { .. })
+                    && (projected.source.is_some() || retained.is_some()))
+            {
                 let mut reserved = obligation_metrics(false, false);
-                reserved["required_dialogue"] = json!(projected);
+                if projected.source.is_some() {
+                    reserved["required_dialogue"] = json!(projected);
+                }
+                if let Some(needs) = &retained {
+                    reserved["command_requirements"] = needs.clone();
+                }
                 if task
-                    .validate_judge_checkpoint(request, checkpoint, &reserved)
+                    .validate_model_observation_checkpoint(request, checkpoint, &reserved)
                     .is_err()
                 {
                     outcome = decision(
@@ -243,6 +308,11 @@ impl AutonomyValidator for Evidence {
                     );
                 }
             }
+        }
+        if let Some(requirements) = retained
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["command_requirements"] = requirements;
         }
         if selection.source.is_some()
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
@@ -291,10 +361,14 @@ impl Selection {
     }
 
     fn observe(&mut self, request: &ValidationObservationRequest) -> ai_agents::Result<bool> {
-        if let ValidationObservationRequest::Judge { id, response, .. } = request
-            && id.starts_with("referenced_")
-        {
-            let data: Value = serde_json::from_str(response)?;
+        if request.id().starts_with("referenced_") {
+            let data: Value = match request {
+                ValidationObservationRequest::Judge { response, .. } => {
+                    serde_json::from_str(response)?
+                }
+                ValidationObservationRequest::Interpret { context, .. } => context.clone(),
+                _ => return Ok(true),
+            };
             return Ok(self.include(Self {
                 source: Some(source_identity(&data)),
                 guidance: data["current_operator_guidance"]

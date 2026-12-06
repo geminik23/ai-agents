@@ -28,7 +28,9 @@ def judge_inputs(requests):
 
 
 @contextlib.contextmanager
-def local_model(replies, requests, judgments, requirements, tests, edits, steering):
+def local_model(
+    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None
+):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -41,10 +43,28 @@ def local_model(replies, requests, judgments, requirements, tests, edits, steeri
                 "Determine whether the operator explicitly requests replacing"
                 in json.dumps(request["messages"][0])
             )
-            if not judging and not interpreting and not replies:
+            resolving = "Interpret the objective" in json.dumps(request["messages"][0])
+            if not judging and not interpreting and not resolving and not replies:
                 self.send_error(400, "unexpected extra request")
                 return
-            if interpreting:
+            if resolving:
+                payload = json.loads(request["messages"][-1]["content"])
+                if payload["objective"] == "Extract reported process exits":
+                    reply = json.dumps(
+                        {
+                            "exits": {"Exit code 1.": [1], "Exit code 0.": [0]}.get(
+                                payload["context"]["reply"], []
+                            )
+                        }
+                    )
+                else:
+                    outcome = (outcomes or {}).get(payload["objective"], [])
+                    reply = (
+                        outcome
+                        if isinstance(outcome, str)
+                        else json.dumps({"resolved": True, "commands": outcome})
+                    )
+            elif interpreting:
                 result = steering.pop(0) if steering else False
                 if result == "http_failure":
                     self.send_error(400, "classification unavailable")
@@ -195,6 +215,7 @@ class RepositorySession(unittest.TestCase):
         self.requirements = []
         self.test_requirements = []
         self.steering = []
+        self.outcomes = {}
         self.edit_requirements = []
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -207,6 +228,7 @@ class RepositorySession(unittest.TestCase):
                 self.test_requirements,
                 self.edit_requirements,
                 self.steering,
+                self.outcomes,
             )
         )
         self.root = self.work / "project"
@@ -299,6 +321,273 @@ class RepositorySession(unittest.TestCase):
         ]
         return events, self.requests[begin:]
 
+    def test_local_repair_requires_new_call_on_edited_source(self):
+        import sys
+
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        argv = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; print('checked'); sys.exit(int('last.1.max(end)' not in Path('src/lib.rs').read_text()))",
+        ]
+        policy = {
+            "checks": [
+                {
+                    "id": "repair",
+                    "argv": argv,
+                    "evidence": {"type": "stdout_line", "line": "checked"},
+                }
+            ]
+        }
+        objective = "Repair the failure and verify the current source."
+        self.outcomes[objective] = [{"kind": "check", "id": "repair", "count": 1}]
+        command = ("command", {"argv": argv, "cwd": str(self.root)})
+        events, _ = self.session(
+            [command, "Failed.", self.read, self.edit, command, "Verified."],
+            [("You > ", objective)] + [("Reply > ", "yes")] * 3,
+            action="continue",
+            trusted_policy=policy,
+        )
+        calls = [e for e in events if e["event"] == "test"]
+        self.assertEqual([e["verified"] for e in calls], [False, True])
+        self.assertEqual(len({e["call"] for e in calls}), 2)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+
+    def test_local_preparation_matches_startup(self):
+        cli = os.environ.get("AI_AGENTS_CLI_BIN")
+        if not cli:
+            self.skipTest("requires standard CLI")
+        policy = self.work / "operator.json"
+        policy.write_text("{}")
+        base = YAML.read_text().replace(
+            "provider: openai,", f"provider: openai-compatible, base_url: {self.url},"
+        )
+        for label, extra, reason in [
+            ("baseline", "", ""),
+            (
+                "judge",
+                "- id: bad\n              adapter: builtin.judge\n              config: {llm: absent, criteria: [verify]}",
+                "unknown judge alias absent",
+            ),
+            (
+                "command",
+                "- id: bad\n              adapter: builtin.command\n              config: {command: echo}",
+                "requires reviewed argv",
+            ),
+        ]:
+            spec = self.work / (label + ".yaml")
+            spec.write_text(
+                base.replace(
+                    "        completion:",
+                    ("            " + extra + "\n" if extra else "")
+                    + "        completion:",
+                )
+            )
+            for operation in [["validate"], ["run", "--share-workspace", "--plain"]]:
+                result = subprocess.run(
+                    [cli, *operation, str(spec), "--trusted-workspace", str(policy)],
+                    input="/quit\n",
+                    text=True,
+                    capture_output=True,
+                    cwd=self.root,
+                    env={**os.environ, "OPENAI_API_KEY": "offline-test"},
+                    timeout=60,
+                )
+                self.assertEqual(result.returncode == 0, not reason, result.stderr)
+                self.assertIn(reason, result.stdout + result.stderr)
+            self.assertFalse(self.requests)
+
+    def test_local_objective_receipts(self):
+        import sys
+
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        counter = self.work / "calls"
+        guide = self.work / "guide"
+        check = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; p=Path(sys.argv[1]); n=len(p.read_bytes()) if p.exists() else 0; p.write_bytes(b'x'*(n+1)); print('checked'); sys.exit(int(n>0 and not p.with_suffix('.repeat').exists()))",
+            str(counter),
+        ]
+        build = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).write_text('built')",
+            str(guide),
+        ]
+        policy = {
+            "checks": [
+                {
+                    "id": "check",
+                    "argv": check,
+                    "evidence": {"type": "stdout_line", "line": "checked"},
+                },
+                {
+                    "id": "guide",
+                    "argv": build,
+                    "evidence": {
+                        "type": "fresh_file",
+                        "path": str(guide),
+                        "text": "built",
+                    },
+                },
+            ]
+        }
+        for label, objective, commands, exits, completed in [
+            (
+                "repeat",
+                "Run check twice; both must pass.",
+                [check, check],
+                [0, 1],
+                False,
+            ),
+            (
+                "repeat-pass",
+                "Run check twice; both must pass.",
+                [check, check],
+                [0, 0],
+                True,
+            ),
+            ("repeat-missing", "Run check twice; both must pass.", [check], [0], False),
+            (
+                "missing-guide",
+                "Verify check and a freshly built guide.",
+                [check],
+                [0],
+                False,
+            ),
+            (
+                "guide-only",
+                "Verify check and a freshly built guide.",
+                [build],
+                [0],
+                False,
+            ),
+            ("removed-guide", "Verify a freshly built guide.", [build], [0], False),
+            ("no-exit", "Run /bin/false and report the exit code.", [], [], False),
+            ("check-only", "Verify check only.", [check], [0], True),
+            ("unknown-check", "Verify A and another check.", [], [], False),
+            ("duplicate-fields", "Verify check.", [], [], False),
+            (
+                "both",
+                "Verify check and a freshly built guide.",
+                [check, build],
+                [0, 0],
+                True,
+            ),
+            (
+                "report",
+                "Run /bin/false and report the exit code.",
+                [["/bin/false"]],
+                [1],
+                True,
+            ),
+            (
+                "wrong-report",
+                "Run /bin/false and report the exit code.",
+                [["/bin/false"]],
+                [1],
+                False,
+            ),
+        ]:
+            with self.subTest(label=label):
+                self.outcomes[objective] = (
+                    [
+                        {
+                            "kind": "exit",
+                            "cwd": str(self.root),
+                            "argv": ["/bin/false"],
+                            "success": False,
+                            "count": 1,
+                            "report": True,
+                        }
+                    ]
+                    if label in ("no-exit", "report", "wrong-report")
+                    else [
+                        {
+                            "kind": "check",
+                            "id": "check",
+                            "count": 2 if label.startswith("repeat") else 1,
+                        }
+                    ]
+                    + (
+                        [{"kind": "check", "id": "guide", "count": 1}]
+                        if label in ("missing-guide", "both")
+                        else []
+                    )
+                )
+                if label in ("guide-only", "removed-guide"):
+                    self.outcomes[objective] = [
+                        {"kind": "check", "id": i, "count": 1}
+                        for i in (
+                            ("guide", "check") if label == "guide-only" else ("guide",)
+                        )
+                    ]
+                if label == "unknown-check":
+                    self.outcomes[objective] = [
+                        {"kind": "check", "id": i, "count": 1}
+                        for i in ("check", "unknown")
+                    ]
+                if label == "duplicate-fields":
+                    self.outcomes[objective] = (
+                        '{"resolved":true,"commands":[{"kind":"check","id":"check","count":1}],"commands":[]}'
+                    )
+
+                def removed_after_build(request):
+                    self.assertEqual(guide.read_text(), "built")
+                    guide.unlink()
+                    return "Built the guide."
+
+                counter.unlink(missing_ok=True)
+                guide.unlink(missing_ok=True)
+                counter.with_suffix(".repeat").unlink(missing_ok=True)
+                if label == "repeat-pass":
+                    counter.with_suffix(".repeat").touch()
+                events, _ = self.session(
+                    [
+                        ("command", {"cwd": str(self.root), "argv": argv})
+                        for argv in commands
+                    ]
+                    + [
+                        (
+                            removed_after_build
+                            if label == "removed-guide"
+                            else (
+                                "Exit code 0."
+                                if label == "wrong-report"
+                                else (
+                                    "Exit code 1."
+                                    if "exit code" in objective
+                                    else "Done."
+                                )
+                            )
+                        )
+                    ],
+                    [("You > ", objective)] + [("Reply > ", "yes")] * len(commands),
+                    trusted_policy=policy,
+                    action="fail",
+                    label=label,
+                )
+                calls = [e for e in events if e["event"] in ("test", "command")]
+                self.assertEqual(len({e["call"] for e in calls}), len(commands))
+                self.assertEqual(
+                    [json.loads(e["output"])["exit_code"] for e in calls], exits
+                )
+                self.assertEqual(
+                    [e["verified"] for e in calls], [x == 0 for x in exits]
+                )
+                self.assertEqual(
+                    counter.read_bytes() if counter.exists() else b"",
+                    b"x" * commands.count(check),
+                )
+                self.assertEqual(
+                    guide.exists(), build in commands and label != "removed-guide"
+                )
+                self.assertEqual(events[-1]["task"]["status"] == "completed", completed)
+
     def test_local_workspace_python_and_document(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN") or not shutil.which("pytest"):
             self.skipTest("requires standard CLI and pytest")
@@ -348,6 +637,9 @@ class RepositorySession(unittest.TestCase):
                 },
             ],
         }
+
+        for objective, identifier in [('Find the build script and verify doubling.', 'math'), ('Build the guide and verify its contents.', 'guide'), ('Verify a freshly built guide.', 'guide')]:
+            self.outcomes[objective] = [{'kind':'check','id':identifier,'count':1}]
 
         def cmd(argv):
             return ("command", {"cwd": str(self.root), "argv": argv})
@@ -444,6 +736,7 @@ class RepositorySession(unittest.TestCase):
             str(marker),
         ]
         action = ("command", {"cwd": str(self.root), "argv": argv})
+        self.outcomes['Run the operation once.'] = [{'kind':'exit','cwd':str(self.root),'argv':argv,'success':False,'count':1,'report':False}]
         events, _ = self.session(
             [action, "Executed once."],
             [("You > ", "Run the operation once."), ("Reply > ", "yes")],
@@ -486,6 +779,7 @@ class RepositorySession(unittest.TestCase):
                 }
             ]
         }
+        self.outcomes['Verify the selected test.'] = [{'kind':'check','id':'named-case','count':1}]
         events, _ = self.session(
             [("command", args), "Exited successfully."],
             [
@@ -545,6 +839,7 @@ class RepositorySession(unittest.TestCase):
         }
         self.requirements.append(1)
         self.test_requirements.append(1)
+        self.outcomes['Verify case A in target A.'] = [{'kind':'check','id':'case-in-target-a','count':1}]
         events, _ = self.session(
             [("command", {"cwd": str(self.root), "argv": other}), "Case A passed."],
             [
@@ -585,9 +880,10 @@ class RepositorySession(unittest.TestCase):
                 ),
             ),
         ]:
+            self.outcomes['Try the operation.'] = [{'kind':'exit','cwd':args['cwd'],'argv':args['argv'],'success':False,'count':1,'report':False}]
             events, _ = self.session(
                 [("command", args), "No execution."],
-                [("You > ", "Try the operation.")],
+                [("You > ", "Try the operation."), ("Question: Completion is not proven", "stop")],
                 trusted_policy=policy,
                 label=name,
                 configure=configure,
