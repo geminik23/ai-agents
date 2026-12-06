@@ -679,6 +679,8 @@ When using `manager_decides` with a registered `manager.agent`, that agent is th
 
 For handoff, return one decision object such as `{"action":"billing","reason":"請求についての質問"}`. Only `action` selects the destination: `stay` keeps the current agent, and a transfer requires the exact, case-sensitive ID of an available recipient. `reason` and `confidence` are optional metadata, not routing signals. A missing, duplicate or invalid action is an error, not an implicit `stay`; the runtime does not retry the decision or call a recipient on its basis.
 
+The transfer limit counts handoffs, not replies. With `max_handoffs: 1`, A may hand off to B. B still returns its own answer, but the runtime does not ask the evaluator where to go next or emit another transfer event. With a limit of zero, only A answers and the handoff evaluator is never called.
+
 Return the object directly or in a single Markdown fence (unlabelled or `json`). To include a one-line preamble, put `Decision:` on a separate line before the object or fence, as below. Keep other objects and fences out of the preamble. Previously a name in prose, an inline example, or a differently capitalized ID could select a recipient. Migrate such responses to an explicit object instead of relying on extraction from arbitrary text.
 
 ```text

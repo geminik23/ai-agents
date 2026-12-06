@@ -81,7 +81,8 @@ async fn handoff_dispatch(
             decision: None,
             finished: false,
         });
-    if cursor.step > max_handoffs.saturating_add(1) {
+    // Do not certify or replay a cursor that already advanced past its transfer allowance.
+    if cursor.step > max_handoffs {
         return Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into());
     }
     let mut current_agent = cursor.current_agent.clone();
@@ -159,6 +160,11 @@ async fn handoff_dispatch(
             && let Some(reason) = execution.stop_reason()
         {
             return Err(AgentError::Other(reason));
+        }
+
+        // Step counts transfers, not answers. The last recipient may suspend and must finish before this check.
+        if step == max_handoffs {
+            break;
         }
 
         // Build the list of agents we could hand off to (excluding current).
@@ -452,11 +458,97 @@ mod tests {
         }
     }
 
+    // Give each registered agent an identifiable answer and an independent invocation counter.
+    async fn recipient(
+        registry: &AgentRegistry,
+        id: &str,
+    ) -> std::sync::Arc<ai_agents_llm::mock::MockLLMProvider> {
+        let yaml = format!("name: {id}\nsystem_prompt: participant\n");
+        let mut provider = ai_agents_llm::mock::MockLLMProvider::new(id);
+        provider.set_response(format!("reply from {id}"));
+        let provider = std::sync::Arc::new(provider);
+        let agent = crate::AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .llm(provider.clone())
+            .build()
+            .unwrap();
+        registry
+            .register(crate::spawner::SpawnedAgent::from_runtime(
+                id.into(),
+                agent,
+                crate::spec::AgentSpec::from_yaml_strict(&yaml).unwrap(),
+            ))
+            .await
+            .unwrap();
+        provider
+    }
+
+    // The last allowed recipient still answers; an extra decision cannot fail it or invent another transfer.
+    #[tokio::test]
+    async fn handoff_limit_matches_dispatch_and_final_response() {
+        let ids: Vec<String> = ["intake", "billing", "review"].map(str::to_owned).into();
+        for (limit, extra) in [
+            (1, r#"{"action":"review"}"#),
+            (0, "invalid"),
+            (1, "invalid"),
+            (2, "invalid"),
+        ] {
+            let registry = AgentRegistry::new();
+            let mut agents = Vec::new();
+            for id in &ids {
+                agents.push(recipient(&registry, id).await);
+            }
+            let mut router = ai_agents_llm::mock::MockLLMProvider::new("router");
+            let mut decisions: Vec<_> = ids
+                .iter()
+                .skip(1)
+                .take(limit)
+                .map(|id| serde_json::json!({"action":id}).to_string())
+                .collect();
+            decisions.push(extra.into());
+            router.set_responses(decisions, false);
+            let hooks = Transfers::default();
+            let result = Box::pin(handoff(
+                &registry,
+                "question",
+                &ids[0],
+                &ids,
+                limit as u32,
+                &router,
+                Some(&hooks),
+            ))
+            .await
+            .unwrap();
+            let expected: Vec<_> = ids
+                .windows(2)
+                .take(limit)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            assert_eq!(*hooks.0.lock().unwrap(), expected);
+            assert_eq!(
+                result
+                    .handoff_chain
+                    .into_iter()
+                    .map(|e| (e.from_agent, e.to_agent))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(router.call_count(), limit);
+            for (index, agent) in agents.iter().enumerate() {
+                assert_eq!(agent.call_count(), usize::from(index <= limit));
+            }
+            assert_eq!(result.final_agent, ids[limit]);
+            assert_eq!(
+                result.response.content,
+                format!("reply from {}", ids[limit])
+            );
+        }
+    }
+
     // Use real registered runtimes so a misrouted reply cannot pass by only returning the right error later.
     #[tokio::test]
     async fn handoff_contract_dispatch() {
         use ai_agents_llm::mock::MockLLMProvider;
-        use std::sync::Arc;
         for (reply, destination) in [
             (
                 r#"{"action":"unknown","reason":"Do not transfer to billing"}"#,
@@ -483,24 +575,7 @@ mod tests {
             let registry = AgentRegistry::new();
             let mut providers = Vec::new();
             for id in ["intake", "billing", "outsider"] {
-                let yaml = format!("name: {id}\nsystem_prompt: participant\n");
-                let mut provider = MockLLMProvider::new(id);
-                provider.set_response(format!("reply from {id}"));
-                let provider = Arc::new(provider);
-                let agent = crate::AgentBuilder::from_yaml(&yaml)
-                    .unwrap()
-                    .llm(provider.clone())
-                    .build()
-                    .unwrap();
-                registry
-                    .register(crate::spawner::SpawnedAgent::from_runtime(
-                        id.into(),
-                        agent,
-                        crate::spec::AgentSpec::from_yaml_strict(&yaml).unwrap(),
-                    ))
-                    .await
-                    .unwrap();
-                providers.push(provider);
+                providers.push(recipient(&registry, id).await);
             }
             let mut router = MockLLMProvider::new("router");
             router.set_responses(vec![reply.into(), r#"{"action":"stay"}"#.into()], false);

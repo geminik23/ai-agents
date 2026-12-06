@@ -11,13 +11,14 @@ fixtures:
     mode: mock
     responses_by_alias:
       default:
-        - '{"tool":"handoff_conversation","arguments":{"input":"Research this market and assess the business impact.","initial_agent":"researcher","available_agents":["researcher","analyst"],"max_handoffs":2}}'
+        - '{"tool":"handoff_conversation","arguments":{"input":"Research this market and assess the business impact.","initial_agent":"researcher","available_agents":["researcher","analyst"],"max_handoffs":1}}'
         - "Researcher findings: demand is growing and the sources support further business analysis."
         - "Analyst assessment: the opportunity is viable if acquisition costs remain controlled."
         - "The research was handed to the analyst, who found a viable opportunity with a cost constraint."
       router:
         - '{"action":"analyst","confidence":0.95,"reason":"business impact needs analysis"}'
-        - '{"action":"stay","confidence":0.95,"reason":"analysis is complete"}'
+        # The analyst uses the last allowed transfer; a redundant routing call must not succeed.
+        - 'unexpected decision after the handoff limit'
 
 scenarios:
   - id: coordinator-hands-research-to-analyst

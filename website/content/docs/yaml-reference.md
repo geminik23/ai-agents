@@ -997,7 +997,7 @@ LLM-directed agent-to-agent control transfer. A router LLM evaluates each agent'
 |-------|------|---------|-------------|
 | `handoff.initial_agent` | `string` | - | Starting agent ID |
 | `handoff.available_agents` | `list` | - | Agent IDs that can receive handoffs. The evaluator must return an explicit `action` of `stay` or an exact, case-sensitive candidate ID; names in explanatory text do not select recipients. See the [decision format](@/docs/concepts.md). |
-| `handoff.max_handoffs` | `u32` | `5` | Maximum control transfers before stopping |
+| `handoff.max_handoffs` | `u32` | `5` | Maximum transfers, not agent turns. At zero the initial agent still answers. The last allowed recipient finishes (including after resume) without a further handoff decision or event. |
 | `handoff.input` | `string` | - | Jinja2 template for the input sent to the initial agent. `{{ user_input }}` is the user's message; `{{ context.<key> }}` accesses context values. When omitted, the raw user message is forwarded directly. |
 | `handoff.context_mode` | `string` | `input_only` | Parent conversation context forwarded to the initial agent: `input_only` (just the message), `summary` (LLM-summarized history), `full` (recent messages). Intra-chain handoffs still pass the previous agent's response as context. |
 
