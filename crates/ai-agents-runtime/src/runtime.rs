@@ -294,6 +294,7 @@ impl ToolApprovalBinding {
 }
 
 // A retained approval pins the reviewed implementation and generations independently of serialized receipt data.
+#[derive(Clone)]
 struct RetainedToolReview {
     backend: Option<Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>,
     tool: Arc<dyn ai_agents_core::Tool>,
@@ -7666,6 +7667,19 @@ impl RuntimeAgent {
             return Ok(record);
         }
         let reviewed_backend = resolved.tool.bind_host_operation();
+        // Capture before hooks or approval localization can yield. Runtime control version also covers live policy replacement.
+        let tool_review = || RetainedToolReview {
+            backend: reviewed_backend
+                .as_ref()
+                .map(|binding| binding.guard.clone()),
+            tool: resolved.tool.clone(),
+            tools: self.tools.clone(),
+            name: request.requested_name.clone(),
+            control: self.runtime_control.clone(),
+            control_version: approval_control_snapshot.version,
+            state: self.state_machine.clone(),
+            generation: initial_scope_snapshot.state_generation,
+        };
         // A different recovery hop runs only under its own existing scope and cannot prove the original operation.
         let observing =
             crate::autonomy::required_host_operation(&self.info.id, &request).filter(|op| {
@@ -7851,7 +7865,7 @@ impl RuntimeAgent {
                     None,
                 );
                 match self
-                    .request_bound_approval(check_result, reviewed_backend.as_ref())
+                    .request_bound_approval(check_result, Some(&tool_review()))
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -7998,7 +8012,7 @@ impl RuntimeAgent {
                 None,
             );
             match self
-                .request_bound_approval(check_result, reviewed_backend.as_ref())
+                .request_bound_approval(check_result, Some(&tool_review()))
                 .await?
             {
                 ApprovalResult::Approved => {
@@ -8119,7 +8133,7 @@ impl RuntimeAgent {
                 .await?;
             if check_result.is_required() {
                 match self
-                    .request_bound_approval(check_result, reviewed_backend.as_ref())
+                    .request_bound_approval(check_result, Some(&tool_review()))
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -8237,7 +8251,7 @@ impl RuntimeAgent {
                 .await?;
             if condition_check.is_required() {
                 match self
-                    .request_bound_approval(condition_check, reviewed_backend.as_ref())
+                    .request_bound_approval(condition_check, Some(&tool_review()))
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -16585,11 +16599,11 @@ Respond in JSON format:
         Box::pin(self.request_bound_approval(check_result, None)).await
     }
 
-    // A parked tool approval must retain the backend selected before human review, not rediscover it on resume.
+    // Tool calls supply their original live review. Non-tool interactions have separate owners and cannot mint a tool pause.
     async fn request_bound_approval(
         &self,
         check_result: HITLCheckResult,
-        backend: Option<&ai_agents_core::HostToolBinding>,
+        tool_review: Option<&RetainedToolReview>,
     ) -> Result<ApprovalResult> {
         let Some(request) = check_result.into_request() else {
             return Ok(ApprovalResult::Approved);
@@ -16615,26 +16629,10 @@ Respond in JSON format:
         if let Some(execution) = crate::autonomy::current_execution()
             && execution.pauses_approval(&self.info.id)
         {
-            let review = crate::autonomy::suspension::message_request()
-                .and_then(|call| {
-                    self.tools
-                        .resolve(&call.requested_name)
-                        .map(|resolved| (call, resolved))
-                })
-                .map(|(call, resolved)| {
-                    let snapshot = self.runtime_safety_snapshot();
-                    Arc::new(RetainedToolReview {
-                        backend: backend.map(|b| b.guard.clone()),
-                        tool: resolved.tool,
-                        tools: self.tools.clone(),
-                        name: call.requested_name,
-                        control: self.runtime_control.clone(),
-                        control_version: snapshot.version,
-                        state: self.state_machine.clone(),
-                        generation: self.state_machine.as_ref().map(|state| state.generation()),
-                    }) as Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>
-                });
-            let id = execution.park_approval(&self.info.id, &request, review)?;
+            let review = tool_review.ok_or_else(|| {
+                AgentError::Config("tool approval cannot park without its original review".into())
+            })?;
+            let id = execution.park_approval(&self.info.id, &request, Arc::new(review.clone()))?;
             return Err(AgentError::TaskSuspended(id));
         }
         self.hooks.on_approval_requested(&request).await;
@@ -24034,6 +24032,154 @@ spawner:
             ),
             (0, 0)
         );
+    }
+
+    // Hold the executor after its first lookup; changing the registry here must not publish a review of the new target.
+    #[tokio::test]
+    async fn retained_review_checks_original_tool_before_parking() {
+        use crate::autonomy::{AutonomyRunner, ScopedTaskRunStore, TaskResumeInput, TaskRunStatus};
+        struct Gate(tokio::sync::Notify, tokio::sync::Notify);
+        #[async_trait]
+        impl AgentHooks for Gate {
+            // No provider work is performed by this synchronization fixture.
+            fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
+                Some(vec![])
+            }
+            // The executor has resolved the original object but has not yet published the approval.
+            async fn on_tool_start(&self, _: &str, _: &Value) {
+                self.0.notify_one();
+                self.1.notified().await;
+            }
+        }
+        for (change, after_park) in [
+            ("none", false),
+            ("replace", false),
+            ("remove", false),
+            ("control", false),
+            ("replace", true),
+            ("remove", true),
+        ] {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let registry = ToolRegistry::new();
+            registry
+                .register_provider(Arc::new(DriftingFallbackProvider {
+                    refreshed: AtomicBool::new(false),
+                    primary_calls: calls.clone(),
+                    secondary_calls: Default::default(),
+                }))
+                .await
+                .unwrap();
+            let gate = Arc::new(Gate(Default::default(), Default::default()));
+            let marker = ai_agents_core::encode_native_tool_call_markers(
+                &[ToolCall {
+                    id: "test-call".into(),
+                    name: "primary".into(),
+                    arguments: serde_json::json!({}),
+                }],
+                None,
+            )
+            .unwrap();
+            let yaml = "name: Review\nsystem_prompt: test\ntools: [primary]\nhitl:\n  tools:\n    primary: {require_approval: true}";
+            let agent = Arc::new(
+                AgentBuilder::from_yaml(yaml)
+                    .unwrap()
+                    .llm(Arc::new(mock_with_responses(vec![&marker, "done"])))
+                    .tools(registry)
+                    .auto_configure_features()
+                    .unwrap()
+                    .hooks(gate.clone())
+                    .build()
+                    .unwrap(),
+            );
+            let store = Arc::new(
+                ScopedTaskRunStore::in_memory(agent.info().id, None, "review.v1".into()).unwrap(),
+            );
+            let config = serde_yaml::from_str(
+                r#"
+enabled: true
+max_turns: 2
+max_llm_calls: 3
+hitl: {on_approval_required: pause_run}
+completion: {response_contains: done}
+"#,
+            )
+            .unwrap();
+            let runner = AutonomyRunner::try_new(
+                agent.clone(),
+                config,
+                Default::default(),
+                store,
+                "review.v1".into(),
+            )
+            .unwrap();
+            let mut run = Box::pin(runner.run("objective", None));
+            tokio::select! { r=&mut run=>panic!("did not reach tool start: {r:?}"), _=gate.0.notified()=>{}, _=tokio::time::sleep(std::time::Duration::from_secs(5))=>panic!("missing start") }
+            let change_target = || async {
+                let original = agent.tools.get("primary").unwrap();
+                match change {
+                    "replace" => {
+                        agent
+                            .tools
+                            .refresh_provider("drifting_fallback")
+                            .await
+                            .unwrap();
+                        assert!(!Arc::ptr_eq(
+                            &original,
+                            &agent.tools.get("primary").unwrap()
+                        ));
+                    }
+                    "remove" => {
+                        assert!(agent.tools.unregister_provider("drifting_fallback"));
+                        assert!(agent.tools.get("primary").is_none());
+                    }
+                    "control" => {
+                        agent
+                            .runtime_control()
+                            .set_tool_scope(vec!["primary".into()]);
+                    }
+                    _ => {}
+                }
+            };
+            if !after_park {
+                change_target().await;
+            }
+            gate.1.notify_one();
+            let result = run.await.unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            if after_park || change == "none" {
+                assert_eq!(result.run.status, TaskRunStatus::Paused);
+                if after_park {
+                    change_target().await;
+                }
+                let done = runner
+                    .resume(
+                        &result.run.key.run_id,
+                        result.run.revision,
+                        TaskResumeInput::Approval {
+                            request_id: result.run.pending.unwrap().id,
+                            result: ApprovalResult::Approved,
+                        },
+                    )
+                    .await;
+                if after_park {
+                    assert!(!done.is_ok_and(|r| r.run.status == TaskRunStatus::Completed));
+                    assert_eq!(calls.load(Ordering::SeqCst), 0);
+                } else {
+                    assert_eq!(done.unwrap().run.status, TaskRunStatus::Completed);
+                    assert_eq!(calls.load(Ordering::SeqCst), 1);
+                }
+            } else {
+                assert!(
+                    result.run.pending.is_none(),
+                    "published stale review on {change}"
+                );
+                assert_ne!(result.run.status, TaskRunStatus::Completed);
+                assert_eq!(
+                    result.run.stop_reason.as_deref(),
+                    Some("retained_response_invalid")
+                );
+            }
+        }
     }
 
     // Contrast ordinary invocation with fixed validation, using a host implementation with no command runner.

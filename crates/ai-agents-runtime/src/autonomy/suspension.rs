@@ -940,14 +940,19 @@ impl RunExecution {
                 .is_some_and(|operation| self.has_composition_child(&operation))
     }
 
-    /// Captures a request before hooks or external interaction; no implementation slot has been admitted here.
+    /// Rejects a stale original review before publishing any deadline or receipt; resume checks the same live guard again.
     /// Both forms of the approval deadline start here, before publishing the pause.
     pub(crate) fn park_approval(
         &self,
         runtime_id: &str,
         request: &ApprovalRequest,
-        review: Option<std::sync::Arc<dyn TaskFinalAdmission>>,
+        review: std::sync::Arc<dyn TaskFinalAdmission>,
     ) -> Result<String> {
+        if let Err(error) = review.validate() {
+            // A tool error alone can return control to the model and let it claim completion without the reviewed operation.
+            self.stop("retained_response_invalid");
+            return Err(error);
+        }
         super::composition::close_composition_admission();
         let call_id = TASK_REQUEST
             .try_with(|request| request.call_id.clone())
@@ -979,7 +984,7 @@ impl RunExecution {
                     .map_err(|_| TaskRunStorageError::InvalidCheckpoint)?,
                 expires_at,
                 deadline: self.approval_deadlines.lock().get(&request.id).copied(),
-                review,
+                review: Some(review),
                 timeout_disposition: std::sync::atomic::AtomicBool::new(false),
                 applied: std::sync::atomic::AtomicBool::new(false),
             }),
