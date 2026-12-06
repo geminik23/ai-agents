@@ -297,7 +297,7 @@ async fn hierarchy_reasoning_reflection_overflow_and_localized_response_are_sepa
     providers
         .get_mut(&LLMRole::ReasoningReflectionDecision)
         .unwrap()
-        .set_response("YES");
+        .set_response("true");
     providers
         .get_mut(&LLMRole::ReasoningReflectionEvaluation)
         .unwrap()

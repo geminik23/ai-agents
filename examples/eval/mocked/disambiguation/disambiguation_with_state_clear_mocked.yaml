@@ -18,7 +18,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":false,"confidence":0.95,"ambiguity_type":null,"reasoning":"clear cancel order with order number","what_is_unclear":[],"detected_language":"en"}'
         - "1"
       default:

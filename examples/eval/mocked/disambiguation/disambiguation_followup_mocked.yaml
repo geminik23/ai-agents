@@ -4,23 +4,23 @@ settings:
   isolation: scenario
   retries: 0
 
-# Exercise one conversation through the ordinary YAML host. Only the follow-up skip uses a JSON boolean.
+# Exercise one conversation through the ordinary YAML host. The follow-up decision uses its named field; other semantic skips use a JSON boolean.
 fixtures:
   llm:
     mode: mock
     responses_by_alias:
       router:
         # First turn: not social, not a complete tool input, clear delivery request.
-        - "no"
-        - "no"
+        - "false"
+        - "false"
         - '{"is_ambiguous":false,"confidence":1.0}'
         # Second turn: not social, directly answers the Korean prompt without a question mark.
-        - "no"
+        - "false"
         - '{"answers_previous_question":true}'
         # Third turn: new topic, not a complete tool input; ordinary detection needs clarification.
-        - "no"
+        - "false"
         - '{"answers_previous_question":false}'
-        - "no"
+        - "false"
         - '{"is_ambiguous":true,"confidence":0.1,"ambiguity_type":"vague_references","what_is_unclear":["item"],"detected_language":"en"}'
         - '{"question":"Which item should be cancelled?","options":[{"id":"parcel","label":"Parcel"},{"id":"order","label":"Order"}]}'
       default:
