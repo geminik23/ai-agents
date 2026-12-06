@@ -1,4 +1,4 @@
-"""Print a recorded repository session, including the actual edits and Cargo output."""
+"""Print a recorded repository session, including the actual edits and command evidence."""
 
 import argparse
 import difflib
@@ -44,16 +44,18 @@ def report(directory):
                 ).rstrip()
             )
             print("```")
-        elif kind == "test":
+        elif kind in ("test", "command"):
             result = json.loads(event["output"])
-            print("\n### Test result\n")
+            print("\n### Test result\n" if kind == "test" and not event.get("check") else "\n### Command result\n")
             print(
                 json.dumps(
                     {
                         "argv": result.get("argv"),
                         "cwd": result.get("cwd"),
                         "exit": result.get("exit_code"),
-                        "expected_test": event["args"]["expected_test"],
+                        "expected_test": event["args"].get("expected_test"),
+                        "operator_check": event.get("check"),
+                        "verified": event.get("verified"),
                     }
                 )
             )

@@ -397,6 +397,18 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        self.execute_with_path_filter(args, ctx, &|_| true).await
+    }
+}
+
+impl GlobTool {
+    /// Run the ordinary bounded search, pruning entries the host may not inspect before descent.
+    pub async fn execute_with_path_filter(
+        &self,
+        args: Value,
+        ctx: ToolExecutionContext,
+        allow_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> ToolResult {
         let started = Instant::now();
         let input: GlobInput = match serde_json::from_value(args) {
             Ok(input) => input,
@@ -406,6 +418,9 @@ impl Tool for GlobTool {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
         let root = PathBuf::from(input.path.unwrap_or_else(|| ".".to_string()));
+        if !allow_path(&root) {
+            return ToolResult::error("disallowed discovery root");
+        }
         if let Err(reason) = ensure_safe_path(&root) {
             return ToolResult::error(reason);
         }
@@ -428,6 +443,9 @@ impl Tool for GlobTool {
                     tokio::task::yield_now().await;
                 }
                 let path = entry.path();
+                if !allow_path(&path) {
+                    continue;
+                }
                 let file_name = entry.file_name().to_string_lossy().to_string();
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
@@ -526,6 +544,18 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        self.execute_with_path_filter(args, ctx, &|_| true).await
+    }
+}
+
+impl GrepTool {
+    /// Run the ordinary bounded search, pruning entries the host may not inspect before descent.
+    pub async fn execute_with_path_filter(
+        &self,
+        args: Value,
+        ctx: ToolExecutionContext,
+        allow_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> ToolResult {
         let input: GrepInput = match serde_json::from_value(args) {
             Ok(input) => input,
             Err(error) => return ToolResult::error(format!("Invalid input: {}", error)),
@@ -534,6 +564,9 @@ impl Tool for GrepTool {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
         let root = PathBuf::from(input.path.clone().unwrap_or_else(|| ".".to_string()));
+        if !allow_path(&root) {
+            return ToolResult::error("disallowed discovery root");
+        }
         if let Err(reason) = ensure_safe_path(&root) {
             return ToolResult::error(reason);
         }
@@ -569,7 +602,7 @@ impl Tool for GrepTool {
             );
         let context = input.context.unwrap_or(0).min(20);
 
-        let files = collect_files(&root, include.as_ref()).await;
+        let files = collect_files(&root, include.as_ref(), allow_path).await;
         let mut matches = Vec::new();
         let mut files_with_matches = BTreeSet::new();
         let mut skipped_binary = 0usize;
@@ -578,6 +611,9 @@ impl Tool for GrepTool {
         let mut truncated = false;
 
         for file in files {
+            if !allow_path(&file) {
+                continue;
+            }
             let metadata = match fs::metadata(&file) {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
@@ -877,14 +913,14 @@ impl Tool for FileListTool {
                     }
                     continue;
                 }
-                if is_default_ignored_dir(&file_name) {
-                    notes.push(format!("ignored default directory: {}", file_name));
-                    continue;
-                }
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(_) => continue,
                 };
+                if metadata.is_dir() && is_default_ignored_dir(&file_name) {
+                    notes.push(format!("ignored default directory: {}", file_name));
+                    continue;
+                }
                 let relative = normalize_slashes(relative_path(&root, &path));
                 if include
                     .as_ref()
@@ -1230,7 +1266,11 @@ fn sort_list_entries(entries: &mut [FileListEntry], sort: &str) {
     }
 }
 
-async fn collect_files(root: &Path, include: Option<&GlobMatcher>) -> Vec<PathBuf> {
+async fn collect_files(
+    root: &Path,
+    include: Option<&GlobMatcher>,
+    allow_path: &(dyn Fn(&Path) -> bool + Sync),
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if root.is_file() {
         files.push(root.to_path_buf());
@@ -1249,15 +1289,18 @@ async fn collect_files(root: &Path, include: Option<&GlobMatcher>) -> Vec<PathBu
                 tokio::task::yield_now().await;
             }
             let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if is_default_ignored_dir(&file_name) {
+            if !allow_path(&path) {
                 continue;
             }
+            let file_name = entry.file_name().to_string_lossy().to_string();
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
             if metadata.is_dir() {
+                if is_default_ignored_dir(&file_name) {
+                    continue;
+                }
                 stack.push(path);
             } else if metadata.is_file() {
                 let relative = normalize_slashes(relative_path(root, &path));

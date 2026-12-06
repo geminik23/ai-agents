@@ -34,6 +34,7 @@ states: {initial: work, states: {work: {}}}
 "#;
     let state = Arc::new(State {
         root: root.into(),
+        local: None,
         watch: Default::default(),
         review: Default::default(),
         tested: Default::default(),
@@ -42,7 +43,7 @@ states: {initial: work, states: {work: {}}}
     });
     state.refresh()?;
     let mut extensions = AutonomyExtensions::builtins();
-    evidence::install(&mut extensions, state.clone(), "work")?;
+    evidence::install_checks(&mut extensions, state.clone(), ["work".to_owned()])?;
     let mut provider = MockLLMProvider::new("fixture");
     let text = |s: &str| LLMResponse::new(s, FinishReason::Stop);
     let tool = |id: &str, name: &str, arguments: Value| {
@@ -77,7 +78,7 @@ states: {initial: work, states: {work: {}}}
     ] {
         provider.add_response(response);
     }
-    let agent = AgentBuilder::from_prepared_spec(declaration(yaml, root)?)
+    let agent = AgentBuilder::from_prepared_spec(declaration(yaml, root, None)?)
         .tools(workspace_tools(&state)?)
         .hooks(state.clone())
         .llm(Arc::new(provider.clone()))

@@ -32,6 +32,7 @@ The development provider SDK supports explicit OpenAI Responses and default Anth
 | Target | Focus | Summary |
 | --- | --- | --- |
 | **1.2 development** | Generalized Autonomy Runner | YAML-configured task runs with lifecycle stages, todos, completion gates, validation loops, pause/resume, and task-run events |
+| **Development** | Repository CLI | Optional reviewed local argv and operator-owned checks for named test results and fresh artifacts on Linux; the restricted Cargo runner remains the default |
 | **Post-v1, unassigned** | Information Lifecycle | Retrieval and evidence contracts, extensible RAG, evidence access policy, and maintenance scheduling implemented in the sequence below |
 | **Post-v1, unassigned** | Python Runtime Bindings | First package scope: YAML loading and validation, chat, streaming, context, sessions, actor memory, relationships, and observability; task-run bindings follow later after the Generalized Autonomy Runner |
 

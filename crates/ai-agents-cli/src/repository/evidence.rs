@@ -77,22 +77,40 @@ impl AutonomyValidator for Evidence {
                     .get("argv")
                     .or_else(|| tool.executed_arguments.get("argv"))
                     .unwrap_or(&tool.executed_arguments["command"]);
-                let contract = (argv.to_string(), name.to_string());
+                let local = self.state.local.as_ref();
+                let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
+                if local.is_some() && check.is_none() {
+                    fact["command"] = argv.clone();
+                    fact["exit_code"] = receipt["exit_code"].clone();
+                    fact["execution_state"] = receipt["execution_state"].clone();
+                    fact["verified_on_current_files"] = json!(false);
+                    facts.push(fact);
+                    continue;
+                }
+                // Display argv may be redacted. Keep distinct operator checks distinct even then.
+                let contract = (
+                    argv.to_string(),
+                    check.map_or(name, |c| c.id.as_str()).to_owned(),
+                );
                 required.insert(contract.clone());
                 let current = eligible
                     && tool.success
                     && revision.is_some()
-                    && command::passed(&receipt, name)
+                    && check
+                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt))
                     && tested.get(&tool.call_id) == revision.as_ref();
                 if current {
-                    // The relevance judge can verify counts and case names against the same finished
-                    // Cargo receipt that satisfied the structural gate.
+                    // The relevance judge receives the finished receipt used by the selected check.
                     fact["verified_result"] =
                         json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]});
                     passed.insert(contract);
                 }
                 fact["command"] = argv.clone();
-                fact["named_test"] = json!(name);
+                if let Some(c) = check {
+                    fact["check"] = json!(c.id);
+                } else {
+                    fact["named_test"] = json!(name);
+                }
                 fact["verified_on_current_files"] = json!(current);
             } else if matches!(tool.canonical_id.as_str(), "file_edit" | "file_write") {
                 let applied = eligible && tool.success && performed(&tool.output);
@@ -159,8 +177,15 @@ impl AutonomyValidator for Evidence {
                     ));
                 }
             };
-            match missing_obligations(changed, !passed.is_empty(), i, task, &config, &mut dialogue)
-            {
+            match missing_obligations(
+                self.state.local.is_some(),
+                changed,
+                !passed.is_empty(),
+                i,
+                task,
+                &config,
+                &mut dialogue,
+            ) {
                 Ok((false, false)) => (),
                 Ok((edit, test)) => return Ok(unmet(edit, test)),
                 Err(next) => return Ok(next),
@@ -223,6 +248,14 @@ impl AutonomyValidator for Evidence {
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
         {
             metrics["required_dialogue"] = json!(selection);
+        }
+        if self.state.local.is_some()
+            && self.state.results.is_some()
+            && let ValidationDecision::Complete {
+                outcome, reason, ..
+            } = &outcome
+        {
+            self.state.record(json!({"event":"validation","outcome":outcome,"reason":reason,"objective_revision":i.scope.objective_revision}));
         }
         Ok(outcome)
     }
@@ -308,6 +341,7 @@ fn unmet(edit: bool, test: bool) -> ValidationDecision {
 // A conversational objective can finish without effects. Only resolve individual obligations
 // when they can change the decision, and pin both if the objective requires both.
 fn missing_obligations<'a>(
+    local: bool,
     changed: bool,
     tested: bool,
     input: &'a ValidationInput<'_>,
@@ -315,7 +349,7 @@ fn missing_obligations<'a>(
     config: &JudgeGate,
     dialogue: &mut PriorDialogue<'a>,
 ) -> std::result::Result<(bool, bool), ValidationDecision> {
-    let mut check = |kind: Requirement| kind.assess(input, task, config, dialogue);
+    let mut check = |kind: Requirement| kind.assess(local, input, task, config, dialogue);
     if !changed && !tested && !check(Requirement::Either)? {
         return Ok((false, false));
     }
@@ -345,12 +379,21 @@ fn missing_obligations<'a>(
 impl Requirement {
     fn assess<'a>(
         self,
+        local: bool,
         i: &'a ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
         config: &JudgeGate,
         dialogue: &mut PriorDialogue<'a>,
     ) -> std::result::Result<bool, ValidationDecision> {
         let (id, action) = match self {
+            Self::Test if local => (
+                "test_requirement",
+                "verifying a successful test or a built artifact with current host evidence",
+            ),
+            Self::Either if local => (
+                "effect_requirement",
+                "changing repository files or verifying tests or build artifacts",
+            ),
             Self::Test => ("test_requirement", "running repository tests"),
             Self::Edit => (
                 "edit_requirement",
@@ -542,10 +585,10 @@ fn observe(
     }
 }
 
-pub(super) fn install(
+pub(super) fn install_checks(
     ext: &mut AutonomyExtensions,
     state: Arc<State>,
-    check_id: &str,
+    check_ids: impl IntoIterator<Item = String>,
 ) -> ai_agents::Result<()> {
     ext.register_validator(Arc::new(Evidence {
         descriptor: AdapterDescriptor {
@@ -557,6 +600,8 @@ pub(super) fn install(
         },
         state: state.clone(),
     }))?;
-    ext.register_validation_target(check_id, "repository", state)?;
+    for id in check_ids {
+        ext.register_validation_target(&id, "repository", state.clone())?;
+    }
     Ok(())
 }

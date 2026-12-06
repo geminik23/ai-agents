@@ -58,6 +58,30 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 On Linux, start the development CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
+#### Trusted local commands (development Linux CLI)
+
+Use this only for code you trust to run as your OS user. From the workspace root, pass the same operator-owned policy file to validation and execution:
+
+```sh
+ai-agents-cli validate /path/to/repository.yaml --trusted-workspace /path/outside/project/operator.yaml
+ai-agents-cli run /path/to/repository.yaml --trusted-workspace /path/outside/project/operator.yaml
+```
+
+An empty policy (`{}`) enables individual review of arbitrary non-interactive argv, **not automatic approval**. The model must supply argv and an absolute working directory within the selected root. The subprocess starts with a cleared environment; use absolute executables or supply the needed `PATH` and other literal variables in `env`. A policy can deny exact program spellings with `deny_programs`; this is not containment of the approved process. The repository YAML may narrow the command policy with exact `allowed_commands` or `command_templates`, but cannot select trusted execution or override a denial. Changing or replacing the operator policy requires a new session. With no flag, the existing restricted Cargo mode is unchanged; it never escalates to local execution on failure.
+
+A local `command` receipt proves invocation and exit, **not** that the requested test passed or artifact was built. In the external policy, associate a trusted command at the workspace root with an outcome you can verify. For example, for a project with this pytest case and pytest installed in the specified environment:
+
+```json
+{
+  "env": {"PATH": "/opt/project-venv/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+  "checks": [{"id": "invoice-total", "argv": ["pytest", "-p", "no:cacheprovider", "-rA", "-q", "test_invoice.py::test_total"], "evidence": {"type": "stdout_line", "line": "PASSED test_invoice.py::test_total"}}]
+}
+```
+
+`checks` is not a program allowlist. Other commands still get a separate review, but do not supply these checks. Choose a trustworthy test runner and a line specific to a passing case, not a generic success banner. For a build, `fresh_file` takes an absolute `path` in a canonical output directory outside the workspace and the exact expected UTF-8 `text` (up to 65,536 bytes). The file must not already match before the command and must still match at validation. Use a fresh output location for repeat builds. Both checks require a complete, untruncated successful exit and unchanged watched source. Put generated files, build targets and caches outside the workspace; in local mode changes inside it invalidate source evidence. Keep external tools, dependencies and outputs under operator control.
+
+Local mode also supports explicit `grep`/`glob` grants, declared runtime context supplied with `--context`/`--context-file`, multiple retained task states and additional installed checks. States still require the repository receipt gate and retained approvals. Directory search with additional blocked paths is refused: search an explicitly allowed file instead. Workspace source, command arguments and output may reach the provider and reports. Do not place credentials in argv or policy examples. File tool path restrictions do not isolate an approved local process; do not use this mode for untrusted repositories or enable it just to retry a failed isolated command.
+
 ### `eval`
 
 ```sh

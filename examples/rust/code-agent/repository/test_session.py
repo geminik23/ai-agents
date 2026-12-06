@@ -239,6 +239,8 @@ class RepositorySession(unittest.TestCase):
         context=None,
         configure=None,
         unused_replies=(),
+        trusted_policy=None,
+        context_args=(),
     ):
         self.replies.extend(replies)
         begin = len(self.requests)
@@ -275,6 +277,11 @@ class RepositorySession(unittest.TestCase):
             cli = os.environ.get("AI_AGENTS_CLI_BIN")
             if cli:
                 cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace", "--results", str(directory / "results")]
+            if trusted_policy is not None:
+                self.assertTrue(cli, "trusted workspace tests require the standard CLI")
+                policy_path = directory / "operator.json"
+                policy_path.write_text(json.dumps(trusted_policy))
+                cmd.extend(["--trusted-workspace", str(policy_path), *context_args])
             drive(cmd, directory, steps + [("You > ", "/quit")], cwd=self.root if cli else None)
         if os.environ.get("REPOSITORY_TEST_RESULTS"):
             (directory / "provider-requests.json").write_text(
@@ -291,6 +298,304 @@ class RepositorySession(unittest.TestCase):
             for line in (directory / "results/events.jsonl").read_text().splitlines()
         ]
         return events, self.requests[begin:]
+
+    def test_local_workspace_python_and_document(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN") or not shutil.which("pytest"):
+            self.skipTest("requires standard CLI and pytest")
+        import sys
+
+        self.root = self.work / "python-project"
+        self.root.mkdir()
+        (self.root / "test_math.py").write_text(
+            "def test_double(): assert 2 * 4 == 8\n"
+        )
+        output = self.work / "guide.txt"
+        (self.root / "guide.src").write_text("42\n")
+        (self.root / "build").write_text(
+            "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('answer: '+Path('guide.src').read_text())\n"
+        )
+        pytest = [
+            shutil.which("pytest"),
+            "-p",
+            "no:cacheprovider",
+            "-rA",
+            "-q",
+            "test_math.py::test_double",
+        ]
+        doc = [sys.executable, "build", str(output)]
+        policy = {
+            "env": {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+            },
+            "checks": [
+                {
+                    "id": "math",
+                    "argv": pytest,
+                    "evidence": {
+                        "type": "stdout_line",
+                        "line": "PASSED test_math.py::test_double",
+                    },
+                },
+                {
+                    "id": "guide",
+                    "argv": doc,
+                    "evidence": {
+                        "type": "fresh_file",
+                        "path": str(output),
+                        "text": "answer: 42\n",
+                    },
+                },
+            ],
+        }
+
+        def cmd(argv):
+            return ("command", {"cwd": str(self.root), "argv": argv})
+
+        def config(text):
+            text = text.replace(
+                "tools: [file_read", "tools: [grep, glob, file_read"
+            ).replace(
+                "  workspace_root:", "  label: {type: runtime}\n  workspace_root:"
+            )
+            text = text.replace("    repository:\n", "    repository: &work_state\n")
+            text = text.replace(
+                "        completion: {validator_passed: work}",
+                "            - id: scope\n              adapter: builtin.evidence\n              schedule: completion\n              config: {assertion: {path: label, eq: sample}}\n        completion: {all: [{validator_passed: work}, {validator_passed: scope}]}",
+            )
+            return (
+                text.replace(
+                    "    repository: &work_state\n",
+                    "    repository:\n      transitions: [{to: review, guard: {context: {label: {eq: sample}}}}]\n",
+                ).replace("      autonomy:\n", "      autonomy: &retained\n")
+                + "\n    review:\n      autonomy: *retained\n"
+            )
+
+        events, requests = self.session(
+            [
+                "Continue in the review state.",
+                ("glob", {"path": str(self.root), "pattern": "build"}),
+                ("grep", {"path": str(self.root), "pattern": "answer:"}),
+                cmd(pytest),
+                "Verified doubling.",
+                cmd(doc),
+                "Built the guide.",
+            ],
+            [
+                ("You > ", "Move into the review state."),
+                ("[review] You > ", "Find the build script and verify doubling."),
+                ("Reply > ", "yes"),
+                ("You > ", "Build the guide and verify its contents."),
+                ("Reply > ", "yes"),
+            ],
+            trusted_policy=policy,
+            configure=config,
+            context_args=("--context", "label=sample"),
+        )
+        self.assertTrue(
+            any(
+                e.get("tool") == "grep" and e["executed"] and e["success"]
+                for e in events
+            )
+        )
+        observations = [
+            json.loads(m["content"])
+            for request in requests
+            for m in request["messages"]
+            if m["role"] == "tool"
+            and isinstance(m["content"], str)
+            and m["content"].startswith("{")
+        ]
+        self.assertTrue(any("build" in item.get("paths", []) for item in observations))
+        self.assertTrue(any("build" in item.get("files", []) for item in observations))
+        self.assertEqual(
+            [(e["check"], e["verified"]) for e in events if e["event"] == "test"],
+            [("math", True), ("guide", True)],
+        )
+        self.assertEqual(
+            [e["task"]["status"] for e in events if e["event"] == "answer"],
+            ["completed", "completed", "completed"],
+        )
+        self.assertEqual(output.read_text(), "answer: 42\n")
+        events, _ = self.session(
+            [cmd(doc), "The file was already there."],
+            [
+                ("You > ", "Verify a freshly built guide."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+            trusted_policy=policy,
+            label="stale",
+        )
+        self.assertEqual(
+            [e["verified"] for e in events if e["event"] == "test"], [False]
+        )
+
+    def test_local_workspace_unlisted_argv_requires_real_approval(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        marker = self.work / "calls"
+        argv = [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).open('a').write('x')",
+            str(marker),
+        ]
+        action = ("command", {"cwd": str(self.root), "argv": argv})
+        events, _ = self.session(
+            [action, "Executed once."],
+            [("You > ", "Run the operation once."), ("Reply > ", "yes")],
+            trusted_policy={},
+        )
+        self.assertEqual(marker.read_text(), "x")
+        self.assertEqual(
+            [e["verified"] for e in events if e["event"] == "command"], [False]
+        )
+        events, _ = self.session(
+            [action],
+            [("You > ", "Run it again."), ("Reply > ", "no")],
+            trusted_policy={},
+            label="refused",
+        )
+        self.assertFalse(any(e["event"] == "command" for e in events))
+        self.assertEqual(marker.read_text(), "x")
+        events, _ = self.session(
+            [action, "Not run."],
+            [("You > ", "Try the prohibited program.")],
+            trusted_policy={"deny_programs": [sys.executable]},
+            label="denied",
+        )
+        self.assertFalse(any(e["event"] in ("review", "command") for e in events))
+        self.assertEqual(marker.read_text(), "x")
+
+    def test_local_zero_cases_and_changed_review(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        cmd = [sys.executable, "-c", "print('0 cases')"]
+        args = {"argv": cmd, "cwd": str(self.root)}
+        policy = {
+            "checks": [
+                {
+                    "id": "named-case",
+                    "argv": cmd,
+                    "evidence": {"type": "stdout_line", "line": "selected case PASSED"},
+                }
+            ]
+        }
+        events, _ = self.session(
+            [("command", args), "Exited successfully."],
+            [
+                ("You > ", "Verify the selected test."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+            trusted_policy=policy,
+        )
+        attempt = next(e for e in events if e["event"] == "test")
+        self.assertEqual(json.loads(attempt["output"])["exit_code"], 0)
+        self.assertFalse(attempt["verified"])
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        marker = self.work / "must-not-exist"
+        args = {
+            "argv": [
+                sys.executable,
+                "-c",
+                "from pathlib import Path;import sys;Path(sys.argv[1]).touch()",
+                str(marker),
+            ],
+            "cwd": str(self.root),
+        }
+
+        def revoke():
+            (self.work / "revoked/operator.json").write_text(
+                '{"deny_programs": ["python"]}'
+            )
+            return "yes"
+
+        events, _ = self.session(
+            [("command", args), "Authorization expired."],
+            [("You > ", "Run this operation once."), ("Reply > ", revoke)],
+            trusted_policy={},
+            label="revoked",
+        )
+        self.assertFalse(marker.exists())
+        self.assertFalse(any(e["event"] == "command" for e in events))
+
+    def test_local_wrong_argv_and_policy_boundaries(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        marker = self.work / "effect"
+        script = "from pathlib import Path;import sys;Path(sys.argv[1]).touch();print('case A PASSED')"
+        intended = [sys.executable, "-c", script, str(marker), "target-a"]
+        other = [*intended[:-1], "target-b"]
+        policy = {
+            "checks": [
+                {
+                    "id": "case-in-target-a",
+                    "argv": intended,
+                    "evidence": {"type": "stdout_line", "line": "case A PASSED"},
+                }
+            ]
+        }
+        self.requirements.append(1)
+        self.test_requirements.append(1)
+        events, _ = self.session(
+            [("command", {"cwd": str(self.root), "argv": other}), "Case A passed."],
+            [
+                ("You > ", "Verify case A in target A."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "stop"),
+            ],
+            trusted_policy=policy,
+        )
+        self.assertTrue(marker.exists())
+        self.assertEqual(
+            [e["verified"] for e in events if e["event"] == "command"], [False]
+        )
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        marker.unlink()
+        for name, args, configure in [
+            ("cwd", {"cwd": str(self.work), "argv": other}, None),
+            (
+                "env",
+                {"cwd": str(self.root), "argv": other, "env": {"NOT_GRANTED": "1"}},
+                None,
+            ),
+            (
+                "narrow",
+                {"cwd": str(self.root), "argv": other},
+                lambda text: text.replace(
+                    "tool_security: {enabled: true, fail_closed: true}",
+                    "tool_security: "
+                    + json.dumps(
+                        {
+                            "enabled": True,
+                            "fail_closed": True,
+                            "tools": {
+                                "command": {"allowed_commands": [{"argv": intended}]}
+                            },
+                        }
+                    ),
+                ),
+            ),
+        ]:
+            events, _ = self.session(
+                [("command", args), "No execution."],
+                [("You > ", "Try the operation.")],
+                trusted_policy=policy,
+                label=name,
+                configure=configure,
+            )
+            self.assertFalse(
+                any(e["event"] in ("review", "command", "test") for e in events)
+            )
+            self.assertFalse(marker.exists())
 
     def test_context(self):
         (self.root / "PLAN.md").write_text("Unrelated operator notes.")
@@ -319,7 +624,11 @@ class RepositorySession(unittest.TestCase):
                 ("Reply > ", "yes"),
             ],
         )
-        write = next(t["function"] for t in requests[0]["tools"] if t["function"]["name"] == "file_write")
+        write = next(
+            t["function"]
+            for t in requests[0]["tools"]
+            if t["function"]["name"] == "file_write"
+        )
         self.assertNotIn("overwrite", write["parameters"]["properties"])
         self.assertFalse(write["parameters"]["additionalProperties"])
         history = [

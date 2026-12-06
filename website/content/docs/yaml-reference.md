@@ -1269,6 +1269,8 @@ For `file_edit` to show nearby mismatch context or existing file lines in its di
 
 `ask_user` uses a host question handler, not HITL approval. Without a handler its implementation still executes and returns a structured unavailable response, using `default` when present. After initial policy checks, missing providers for `diagnostics`, `command`, and `web_search` are rejected by runtime availability preflight before HITL or implementation invocation and recorded with `executed: false`; availability is revalidated during final pre-lock admission after approval. An unavailable `web_search` does not automatically invoke `web_fetch`; the model can fetch only a separately known URL when `web_fetch` is also granted.
 
+A [development Linux repository host](@/docs/cli.md#trusted-local-commands-development-linux-cli) may install operator-reviewed local argv execution; repository YAML cannot enable it. The following describes the default policy.
+
 `command` is not a shell. Granting the tool is not enough: the command policy must include an exact `allowed_commands` argv entry or a `command_templates` entry before the built-in can execute. `commands.allow` is legacy command-name matching and does not replace the exact argv allowlist.
 
 ### Built-in tool-specific config

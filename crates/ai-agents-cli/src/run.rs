@@ -78,6 +78,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             run_with_host_options(
                 RunOptions::from_run_args(&args),
                 args.share_workspace,
+                args.trusted_workspace,
                 args.results,
             )
             .await
@@ -86,18 +87,19 @@ pub async fn run(cli: Cli) -> Result<()> {
         CliCommand::Eval(args) => crate::eval::run_eval(args).await,
         CliCommand::Validate(args) => {
             crate::init_tracing();
-            validate_agent(&args.agent).await
+            validate_with_host(&args.agent, args.trusted_workspace).await
         }
     }
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None).await
+    run_with_host_options(options, false, None, None).await
 }
 
 async fn run_with_host_options(
     options: RunOptions,
     share_workspace: bool,
+    trusted_workspace: Option<PathBuf>,
     results: Option<PathBuf>,
 ) -> Result<()> {
     let (yaml, prepared) = read_prepared(&options.agent_path)?;
@@ -110,8 +112,8 @@ async fn run_with_host_options(
         #[cfg(target_os = "linux")]
         {
             anyhow::ensure!(
-                options.contexts.is_empty()
-                    && options.context_file.is_none()
+                (trusted_workspace.is_some()
+                    || options.contexts.is_empty() && options.context_file.is_none())
                     && options.actor.is_none(),
                 "repository host owns its workspace context and actor"
             );
@@ -119,10 +121,12 @@ async fn run_with_host_options(
                 &yaml,
                 &std::env::current_dir()?,
                 crate::repository::RepositoryOptions {
+                    context: context_values(&options)?,
                     results,
                     check_only: false,
                     plain: !is_tui,
                     share: share_workspace,
+                    trusted_workspace,
                     config: resolve_cli_config(&spec, &metadata),
                     theme: metadata.theme,
                 },
@@ -134,7 +138,7 @@ async fn run_with_host_options(
         anyhow::bail!("repository host requires Linux");
     }
     anyhow::ensure!(
-        results.is_none() && !share_workspace,
+        results.is_none() && !share_workspace && trusted_workspace.is_none(),
         "repository options require a repository host"
     );
     if !is_tui {
@@ -266,8 +270,8 @@ fn parse_context_pair(pair: &str) -> Result<(String, serde_json::Value)> {
     Ok((key.to_string(), value))
 }
 
-/// Inject context values from --context flags and --context-file into the agent.
-pub(crate) fn inject_context(agent: &RuntimeAgent, options: &RunOptions) -> Result<()> {
+fn context_values(options: &RunOptions) -> Result<Vec<(String, serde_json::Value)>> {
+    let mut values = Vec::new();
     // Load context file first (--context overrides file values).
     if let Some(ref path) = options.context_file {
         let content = std::fs::read_to_string(path)
@@ -276,9 +280,7 @@ pub(crate) fn inject_context(agent: &RuntimeAgent, options: &RunOptions) -> Resu
             .with_context(|| format!("failed to parse context file as JSON: {}", path.display()))?;
         if let serde_json::Value::Object(map) = obj {
             for (key, value) in map {
-                agent
-                    .set_context(&key, value)
-                    .with_context(|| format!("failed to set context key: {}", key))?;
+                values.push((key, value));
             }
         } else {
             anyhow::bail!("context file must contain a JSON object at the top level");
@@ -288,11 +290,19 @@ pub(crate) fn inject_context(agent: &RuntimeAgent, options: &RunOptions) -> Resu
     // Then apply --context pairs (overrides file values on conflict).
     for pair in &options.contexts {
         let (key, value) = parse_context_pair(pair)?;
-        agent
-            .set_context(&key, value)
-            .with_context(|| format!("failed to set context: {}", pair))?;
+        values.push((key, value));
     }
 
+    Ok(values)
+}
+
+/// Inject context values from --context flags and --context-file into the agent.
+pub(crate) fn inject_context(agent: &RuntimeAgent, options: &RunOptions) -> Result<()> {
+    for (key, value) in context_values(options)? {
+        agent
+            .set_context(&key, value)
+            .with_context(|| format!("failed to set context: {key}"))?;
+    }
     // Set actor_id from --actor flag.
     if let Some(ref actor_id) = options.actor {
         agent
@@ -312,15 +322,25 @@ fn repository_host(spec: &AgentSpec) -> Result<bool> {
 }
 
 pub async fn validate_agent(path: &Path) -> Result<()> {
+    validate_with_host(path, None).await
+}
+
+async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> Result<()> {
     let (yaml, prepared) = read_prepared(path)?;
     let spec = prepared.spec();
-    if repository_host(spec)? {
+    let repository = repository_host(spec)?;
+    anyhow::ensure!(
+        repository || trusted_workspace.is_none(),
+        "workspace policy requires repository host"
+    );
+    if repository {
         #[cfg(target_os = "linux")]
         crate::repository::run(
             &yaml,
             &std::env::current_dir()?,
             crate::repository::RepositoryOptions {
                 check_only: true,
+                trusted_workspace,
                 ..Default::default()
             },
         )

@@ -28,6 +28,9 @@ pub enum Command {
 
 #[derive(Debug, Clone, Parser)]
 pub struct RunArgs {
+    /// Execute individually reviewed argv with your OS privileges using an operator policy outside the repository.
+    #[arg(long, value_name = "POLICY")]
+    pub trusted_workspace: Option<PathBuf>,
     /// Confirm sharing repository input with the configured provider.
     #[arg(long)]
     pub share_workspace: bool,
@@ -252,6 +255,9 @@ pub struct EvalArgs {
 
 #[derive(Debug, Clone, Parser)]
 pub struct ValidateArgs {
+    /// Validate using an external trusted workspace policy without running commands or providers.
+    #[arg(long, value_name = "POLICY")]
+    pub trusted_workspace: Option<PathBuf>,
     /// Path to the agent YAML file
     pub agent: PathBuf,
 }

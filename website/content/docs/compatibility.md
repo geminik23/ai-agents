@@ -7,6 +7,8 @@ description = "Understand the development task support boundaries and migration 
 
 This page compares the development checkout with published **1.1.2**. The checkout still carries that manifest version; it does not mean the development additions were published in 1.1.2. The development target is 1.2; publication remains separate. The Rust minimum remains **1.88**.
 
+The development Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML. Rust callers using exhaustive literals for `RunArgs`, `ValidateArgs` or `RepositoryOptions` must initialize the new workspace inputs (or use `..Default::default()` where supported).
+
 ## Task support boundaries
 
 The 1.2 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.
