@@ -1552,42 +1552,57 @@ async fn group_chat_styles_resume_saved_conversation_positions() {
 // The saved handoff location preserves the earlier child and routing decision when the next specialist parks.
 #[tokio::test]
 async fn handoff_questions_resume_saved_chain_without_repeating_decisions() {
-    let pattern = "handoff:\n        initial_agent: worker\n        available_agents: [worker, peer]\n        max_handoffs: 2";
-    let (_, _, runner, store, _, completed, provider) = fixture_pattern(true, pattern).await;
-    let mut result = runner.run("objective", None).await.unwrap();
-    let run_id = result.run.key.run_id.clone();
-    let mut pauses = 0;
-    for _ in 0..4 {
-        if result.run.status != TaskRunStatus::Paused {
-            break;
+    for (limit, attempts) in [(1, 5), (2, 6)] {
+        let pattern = format!(
+            "handoff:\n        initial_agent: worker\n        available_agents: [worker, peer]\n        max_handoffs: {limit}"
+        );
+        let (_, _, runner, store, _, completed, provider) = fixture_pattern(true, &pattern).await;
+        let mut result = runner.run("objective", None).await.unwrap();
+        let run_id = result.run.key.run_id.clone();
+        let mut pauses = 0;
+        for _ in 0..4 {
+            if result.run.status != TaskRunStatus::Paused {
+                break;
+            }
+            pauses += 1;
+            result = runner
+                .resume(
+                    &run_id,
+                    result.run.revision,
+                    TaskResumeInput::UserAnswer {
+                        request_id: result.run.pending.unwrap().id,
+                        answer: json!({"answered":true,"selected":["yes"]}),
+                    },
+                )
+                .await
+                .unwrap();
         }
-        pauses += 1;
-        result = runner
-            .resume(
-                &run_id,
-                result.run.revision,
-                TaskResumeInput::UserAnswer {
-                    request_id: result.run.pending.unwrap().id,
-                    answer: json!({"answered":true,"selected":["yes"]}),
-                },
-            )
-            .await
-            .unwrap();
+        assert_eq!(result.run.status, TaskRunStatus::Completed);
+        assert_eq!(pauses, 2);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(completed.load(Ordering::SeqCst), 1);
+        // Each child completes after pausing; a final stay decision is needed only with remaining capacity.
+        assert_eq!(result.run.counters.llm_attempts, attempts);
+        let orchestration = &result
+            .final_response
+            .as_ref()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .unwrap()["orchestration"];
+        assert_eq!(orchestration["final_agent"], "peer");
+        assert_eq!(orchestration["result"], "peer done");
+        assert_eq!(orchestration["handoff_chain"].as_array().unwrap().len(), 1);
+        let payload: TaskCheckpointPayload =
+            serde_json::from_value(store.load(&run_id).await.unwrap().unwrap().payload).unwrap();
+        assert_eq!(payload.children.len(), 2);
+        assert!(
+            payload
+                .children
+                .iter()
+                .all(|child| child.result.is_some() && child.pending.is_none())
+        );
     }
-    assert_eq!(result.run.status, TaskRunStatus::Completed);
-    assert_eq!(pauses, 2);
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(completed.load(Ordering::SeqCst), 1);
-    assert_eq!(result.run.counters.llm_attempts, 6);
-    let payload: TaskCheckpointPayload =
-        serde_json::from_value(store.load(&run_id).await.unwrap().unwrap().payload).unwrap();
-    assert_eq!(payload.children.len(), 2);
-    assert!(
-        payload
-            .children
-            .iter()
-            .all(|child| child.result.is_some() && child.pending.is_none())
-    );
 }
 
 // SQL-backed continuation executes the same multi-leaf CAS contract, including rejection of stale responses.

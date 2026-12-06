@@ -98,6 +98,14 @@ impl LLMProvider for RestoreProvider {
             || systems.contains("restore-state-root")
         {
             "done: saved work".into()
+        } else if systems
+            .starts_with("You are evaluating whether a conversation should be handed off")
+        {
+            if messages[start].content.contains("handoff limit fixture") {
+                r#"{"action":"peer"}"#.into()
+            } else {
+                r#"{"action":"stay"}"#.into()
+            }
         } else if systems.starts_with("Analyze this conversation transcript.") {
             "yes".into()
         } else if messages.len() == 1
@@ -327,7 +335,22 @@ impl Tool for RestoreProbe {
         ToolResult::ok("effect committed")
     }
 }
+#[derive(Default)]
+struct TransferLog(parking_lot::Mutex<Vec<(String, String)>>);
+
+#[async_trait]
+impl ai_agents_hooks::AgentHooks for TransferLog {
+    // The observer records notifications only and cannot initiate model work.
+    fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
+        Some(Vec::new())
+    }
+    // Share the same external witness across original and reconstructed runtimes to detect replay.
+    async fn on_handoff(&self, from: &str, to: &str, _: &str) {
+        self.0.lock().push((from.to_owned(), to.to_owned()));
+    }
+}
 pub(super) struct RestoreHost {
+    transfer_log: Option<Arc<TransferLog>>,
     pub(super) root: AgentSpec,
     pub(super) calls: Arc<AtomicUsize>,
     pub(super) effects: Arc<AtomicUsize>,
@@ -408,6 +431,9 @@ impl RestoreHost {
             })
             .unwrap_or_default();
         let mut builder = AgentBuilder::from_spec(spec).llm_registry(self.provider_registry());
+        if let Some(log) = &self.transfer_log {
+            builder = builder.hooks(log.clone());
+        }
         if let Some(policy) = state.and_then(|state| state.get("task_iteration_policy")) {
             builder =
                 builder.task_iteration_policy(serde_json::from_value(policy.clone()).unwrap());
@@ -713,6 +739,7 @@ impl TaskRestoreHost for RestoreHost {
 // Every test has independent provider/effect state and a concrete explicit task configuration.
 pub(super) fn host() -> Arc<RestoreHost> {
     Arc::new(RestoreHost {
+        transfer_log: None,
         root: AgentSpec::from_yaml_strict(
             "name: RestoreRoot\nsystem_prompt: evidence\ntools: [ask_user, restore_probe]\n",
         )

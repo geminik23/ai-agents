@@ -4,8 +4,10 @@ use super::*;
 // Group/handoff reconstruction restores typed conversation positions, not a generic persisted DAG or a new routing decision.
 #[tokio::test]
 async fn restoration_declared_group_styles_and_handoff_preserve_saved_positions() {
+    const LIMITED: &str = "handoff:\n        initial_agent: worker\n        available_agents: [worker, peer]\n        max_handoffs: 1";
     for &sqlite in crate::autonomy::continuation_test_support::backends() {
         for (pattern, effects) in [
+            (LIMITED, 2),
             (
                 "handoff:\n        initial_agent: worker\n        available_agents: [worker, peer]\n        max_handoffs: 2",
                 1,
@@ -28,6 +30,10 @@ async fn restoration_declared_group_styles_and_handoff_preserve_saved_positions(
             ),
         ] {
             let mut host = host();
+            let transfers = Arc::new(TransferLog::default());
+            if pattern == LIMITED {
+                Arc::get_mut(&mut host).unwrap().transfer_log = Some(transfers.clone());
+            }
             Arc::get_mut(&mut host).unwrap().root=AgentSpec::from_yaml_strict(&format!("name: RestoreRoot\nsystem_prompt: root\nstates:\n  initial: work\n  states:\n    work:\n      {pattern}\n")).unwrap();
             let root = declared_source(&host, pattern).await;
             let old = Arc::downgrade(&root);
@@ -45,7 +51,19 @@ async fn restoration_declared_group_styles_and_handoff_preserve_saved_positions(
                 "restore.v1".into(),
             )
             .unwrap();
-            let source = runner.run("objective", None).await.unwrap();
+            let objective = if pattern == LIMITED {
+                "handoff limit fixture"
+            } else {
+                "objective"
+            };
+            let mut source = runner.run(objective, None).await.unwrap();
+            if pattern == LIMITED {
+                // Finish the initial worker first so the saved request belongs to the last allowed recipient.
+                assert_eq!(source.run.status, TaskRunStatus::Paused);
+                source = answer(&runner, &source.run).await.unwrap();
+                assert_eq!(*transfers.0.lock(), [("worker".into(), "peer".into())]);
+                assert_eq!(host.calls.load(Ordering::SeqCst), 4);
+            }
             assert_eq!(
                 source.run.status,
                 TaskRunStatus::Paused,
@@ -86,6 +104,26 @@ async fn restoration_declared_group_styles_and_handoff_preserve_saved_positions(
                 "{pattern}: {:?}",
                 current.run.stop_reason
             );
+            if pattern == LIMITED {
+                assert_eq!(pauses, 1);
+                assert_eq!(host.calls.load(Ordering::SeqCst), before + 1);
+                assert_eq!(*transfers.0.lock(), [("worker".into(), "peer".into())]);
+                let metadata = current
+                    .final_response
+                    .as_ref()
+                    .unwrap()
+                    .metadata
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(metadata["orchestration"]["final_agent"], "peer");
+                assert_eq!(
+                    metadata["orchestration"]["handoff_chain"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
             assert_eq!(
                 host.effects.load(Ordering::SeqCst),
                 effects,

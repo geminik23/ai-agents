@@ -81,7 +81,8 @@ async fn handoff_dispatch(
             decision: None,
             finished: false,
         });
-    if cursor.step > max_handoffs.saturating_add(1) {
+    // Do not certify or replay a cursor that already advanced past its transfer allowance.
+    if cursor.step > max_handoffs {
         return Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into());
     }
     let mut current_agent = cursor.current_agent.clone();
@@ -161,6 +162,11 @@ async fn handoff_dispatch(
             return Err(AgentError::Other(reason));
         }
 
+        // Step counts transfers, not answers. The last recipient may suspend and must finish before this check.
+        if step == max_handoffs {
+            break;
+        }
+
         // Build the list of agents we could hand off to (excluding current).
         let candidates: Vec<&str> = available_agents
             .iter()
@@ -192,7 +198,7 @@ async fn handoff_dispatch(
         if decision.action != "stay" {
             let next_agent = decision.action.clone();
 
-            if available_agents.contains(&next_agent) && registry.contains(&next_agent) {
+            if candidates.contains(&next_agent.as_str()) && registry.contains(&next_agent) {
                 info!(
                     from = %current_agent,
                     to = %next_agent,
@@ -232,13 +238,12 @@ async fn handoff_dispatch(
                 continue;
             }
 
-            debug!(
-                candidate = %next_agent,
-                "LLM suggested handoff to unknown or unavailable agent, staying"
-            );
+            return Err(AgentError::Other(
+                "Selected handoff recipient is unavailable".into(),
+            ));
         }
 
-        // No handoff needed or candidate invalid.
+        // Only an acknowledged stay decision takes this path.
         break;
     }
 
@@ -290,7 +295,7 @@ async fn checkpoint_handoff_cursor(
     Ok(())
 }
 
-/// Ask the LLM for a structured JSON handoff decision.
+/// Evaluate the route once; invalid output cannot publish a decision, emit a transfer hook or start the recipient.
 async fn evaluate_handoff(
     llm: &dyn LLMProvider,
     current_agent: &str,
@@ -305,10 +310,9 @@ async fn evaluate_handoff(
             "You are evaluating whether a conversation should be handed off to a different specialist.\n\
              Current agent: {current_agent}\n\
              Available agents: {agent_list}\n\n\
-             Respond with ONLY a JSON object in this exact format:\n\
-             {{\"action\": \"stay\" or \"<agent_id>\", \"confidence\": 0.0 to 1.0, \"reason\": \"brief explanation\"}}\n\n\
-             Set action to \"stay\" if the current agent is handling the conversation well.\n\
-             Set action to one of the available agent IDs if a handoff is needed."
+             Return one JSON object. Set action to exactly \"stay\" to keep the current agent, \
+             or copy one available agent ID exactly to transfer. You may include a confidence \
+             from 0 to 1 and a brief reason; neither selects a destination."
         )),
         ChatMessage::user(format!(
             "User message: {user_input}\n\nAgent response: {agent_response}"
@@ -322,235 +326,300 @@ async fn evaluate_handoff(
     .await
     .map_err(|e| AgentError::LLM(format!("Handoff decision failed: {}", e)))?;
 
-    let raw = response.content.trim();
-
-    // Primary path: structured JSON parse.
-    if let Some(decision) = try_parse_handoff_json(raw, candidates) {
-        return Ok(decision);
-    }
-
-    // Fallback: fuzzy text matching.
-    debug!("JSON parse failed, falling back to fuzzy parse");
-    Ok(fuzzy_parse_handoff(raw, candidates))
+    parse_handoff_decision(&response.content, candidates)
 }
 
-/// Try to parse a structured JSON handoff decision from the LLM output.
-/// Returns None if the JSON is missing or references an unknown agent.
-fn try_parse_handoff_json(raw: &str, candidates: &[&str]) -> Option<HandoffDecision> {
-    let value = extract_json_value(raw)?;
-
-    let action_raw = value.get("action")?.as_str()?;
-    let confidence = value
-        .get("confidence")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.5) as f32;
-    let reason = value
-        .get("reason")
-        .and_then(|v| v.as_str())
-        .unwrap_or("no reason provided")
-        .to_string();
-
-    let action_lower = action_raw.trim().to_lowercase();
-
-    if action_lower == "stay" {
-        return Some(HandoffDecision {
-            action: "stay".to_string(),
-            confidence,
-            reason,
-        });
-    }
-
-    // Case-insensitive match against known candidates.
-    let matched = candidates
-        .iter()
-        .find(|c| c.to_lowercase() == action_lower)?;
-
-    Some(HandoffDecision {
-        action: matched.to_string(),
-        confidence,
-        reason,
-    })
-}
-
-/// Extract a JSON value from potentially noisy LLM output.
-/// Tries raw parse, markdown code block extraction, then brace extraction.
-fn extract_json_value(raw: &str) -> Option<Value> {
-    // Try raw JSON parse first.
-    if let Ok(v) = serde_json::from_str::<Value>(raw)
-        && v.is_object()
-    {
-        return Some(v);
-    }
-
-    // Try extracting from a markdown code block.
-    if let Some(start) = raw.find("```") {
-        let after_fence = &raw[start + 3..];
-        // Skip optional language tag on the same line.
-        let body_start = after_fence.find('\n').map(|i| i + 1).unwrap_or(0);
-        let body = &after_fence[body_start..];
-        if let Some(end) = body.find("```") {
-            let block = body[..end].trim();
-            if let Ok(v) = serde_json::from_str::<Value>(block)
-                && v.is_object()
-            {
-                return Some(v);
+// Unwrap only a complete payload, never a brace or agent name found inside commentary.
+// A preamble must be separated by an explicit Decision: line and cannot itself contain objects or fences.
+fn decision_payload(raw: &str) -> Option<&str> {
+    let mut payload = raw.trim();
+    if !payload.starts_with('{') && !payload.starts_with("```") {
+        let (first, rest) = payload.split_once('\n')?;
+        payload = if first.trim() == "Decision:" {
+            rest
+        } else {
+            if first.contains(['{', '}']) || first.contains("```") {
+                return None;
             }
+            let (marker, body) = rest.trim_start().split_once('\n')?;
+            if marker.trim() != "Decision:" {
+                return None;
+            }
+            body
         }
+        .trim();
     }
-
-    // Try first '{' to last '}'.
-    let open = raw.find('{')?;
-    let close = raw.rfind('}')?;
-    if close > open {
-        let slice = &raw[open..=close];
-        if let Ok(v) = serde_json::from_str::<Value>(slice)
-            && v.is_object()
-        {
-            return Some(v);
+    if payload.starts_with("```") {
+        let (opening, remainder) = payload.split_once('\n')?;
+        if !matches!(opening.trim_end(), "```" | "```json") {
+            return None;
         }
+        let (body, closing) = remainder.rsplit_once('\n')?;
+        if closing.trim() != "```" {
+            return None;
+        }
+        payload = body.trim();
     }
-
-    None
+    payload.starts_with('{').then_some(payload)
 }
 
-/// Fuzzy fallback parser for when JSON parsing fails entirely.
-/// Matches agent names in the raw text or defaults to "stay".
-fn fuzzy_parse_handoff(raw: &str, candidates: &[&str]) -> HandoffDecision {
-    let lower = raw.to_lowercase();
-    let trimmed = lower.trim_start();
-
-    // Explicit stay signals.
-    if trimmed.starts_with("stay")
-        || trimmed.starts_with("no handoff")
-        || trimmed.starts_with("no,")
-    {
-        return HandoffDecision {
-            action: "stay".to_string(),
-            confidence: 0.5,
-            reason: "fuzzy: detected stay signal".to_string(),
-        };
+// Decode directly into named fields so duplicate actions cannot be collapsed by a JSON map.
+// Wire metadata keeps its historical defaults without weakening the separate persisted cursor format.
+fn parse_handoff_decision(raw: &str, candidates: &[&str]) -> Result<HandoffDecision> {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        action: String,
+        #[serde(default)]
+        confidence: Value,
+        #[serde(default)]
+        reason: Value,
     }
-
-    // Sort candidates longest-first to avoid substring collisions.
-    let mut sorted: Vec<&str> = candidates.to_vec();
-    sorted.sort_by_key(|candidate| std::cmp::Reverse(candidate.len()));
-
-    for candidate in &sorted {
-        if lower.contains(&candidate.to_lowercase()) {
-            return HandoffDecision {
-                action: candidate.to_string(),
-                confidence: 0.3,
-                reason: "fuzzy: matched agent name in text".to_string(),
-            };
-        }
+    let reply: Reply = decision_payload(raw)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| {
+            AgentError::ParseError(
+                "Invalid handoff decision: expected one JSON object with a single action".into(),
+            )
+        })?;
+    if reply.action != "stay" && !candidates.contains(&reply.action.as_str()) {
+        return Err(AgentError::ParseError(
+            "Invalid handoff action: expected 'stay' or an exact available agent ID".into(),
+        ));
     }
-
-    // Nothing matched, default to stay.
-    HandoffDecision {
-        action: "stay".to_string(),
-        confidence: 0.1,
-        reason: "fuzzy: no match found, defaulting to stay".to_string(),
-    }
+    Ok(HandoffDecision {
+        action: reply.action,
+        confidence: reply.confidence.as_f64().unwrap_or(0.5) as f32,
+        reason: reply
+            .reason
+            .as_str()
+            .unwrap_or("no reason provided")
+            .to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Wrapper syntax cannot turn a quoted example or a second decision into the chosen action.
     #[test]
-    fn test_try_parse_handoff_json_valid() {
-        let raw = r#"{"action": "billing_agent", "confidence": 0.9, "reason": "user asked about billing"}"#;
-        let candidates = &["billing_agent", "support_agent"];
-        let decision = try_parse_handoff_json(raw, candidates).unwrap();
-        assert_eq!(decision.action, "billing_agent");
-        assert!((decision.confidence - 0.9).abs() < 0.01);
-        assert_eq!(decision.reason, "user asked about billing");
-    }
-
-    #[test]
-    fn test_try_parse_handoff_json_markdown_block() {
-        let raw = "Here is my decision:\n```json\n{\"action\": \"stay\", \"confidence\": 0.8, \"reason\": \"handling well\"}\n```";
-        let candidates = &["billing_agent"];
-        let decision = try_parse_handoff_json(raw, candidates).unwrap();
-        assert_eq!(decision.action, "stay");
-        assert!((decision.confidence - 0.8).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_try_parse_handoff_json_with_preamble() {
-        let raw = "I think we should hand off. {\"action\": \"support_agent\", \"confidence\": 0.7, \"reason\": \"needs help\"}";
-        let candidates = &["support_agent", "billing_agent"];
-        let decision = try_parse_handoff_json(raw, candidates).unwrap();
-        assert_eq!(decision.action, "support_agent");
-        assert!((decision.confidence - 0.7).abs() < 0.01);
-    }
-
-    #[test]
-    fn test_try_parse_handoff_json_case_insensitive() {
-        let raw =
-            r#"{"action": "Billing_Agent", "confidence": 0.85, "reason": "billing question"}"#;
-        let candidates = &["billing_agent", "support_agent"];
-        let decision = try_parse_handoff_json(raw, candidates).unwrap();
-        assert_eq!(decision.action, "billing_agent");
-    }
-
-    #[test]
-    fn test_try_parse_handoff_json_unknown_agent() {
-        let raw = r#"{"action": "nonexistent_agent", "confidence": 0.9, "reason": "some reason"}"#;
-        let candidates = &["billing_agent", "support_agent"];
-        let result = try_parse_handoff_json(raw, candidates);
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_fuzzy_parse_stay() {
-        let candidates = &["billing_agent", "support_agent"];
-
-        let d1 = fuzzy_parse_handoff("Stay with current agent", candidates);
-        assert_eq!(d1.action, "stay");
-
-        let d2 = fuzzy_parse_handoff("No handoff is needed here", candidates);
-        assert_eq!(d2.action, "stay");
-
-        let d3 = fuzzy_parse_handoff("No, the agent is doing fine", candidates);
-        assert_eq!(d3.action, "stay");
-    }
-
-    #[test]
-    fn test_fuzzy_parse_agent_match() {
-        let candidates = &["billing_agent", "support_agent"];
-        let decision = fuzzy_parse_handoff(
-            "I think we should transfer to billing_agent for this",
-            candidates,
+    fn handoff_contract_envelopes_and_metadata() {
+        let candidates = &["agent", "super_agent", "Agent"];
+        for raw in [
+            r#"{"action":"super_agent","reason":"not agent; } {","confidence":0.1}"#,
+            "Decision:\r\n```\r\n{\"action\":\"super_agent\",\"reason\":\"not agent; } {\",\"confidence\":0.1}\r\n```",
+            "판단 결과\nDecision:\n```json\n{\"action\":\"super_agent\",\"reason\":\"not agent; } {\",\"confidence\":0.1}\n```",
+        ] {
+            let decision = parse_handoff_decision(raw, candidates).unwrap();
+            assert_eq!(decision.action, "super_agent");
+            assert_eq!(decision.reason, "not agent; } {");
+            assert_eq!(decision.confidence, 0.1);
+        }
+        assert_eq!(
+            parse_handoff_decision(r#"{"action":"Agent"}"#, candidates)
+                .unwrap()
+                .action,
+            "Agent"
         );
-        assert_eq!(decision.action, "billing_agent");
+        for raw in [
+            "stay",
+            "No handoff is needed",
+            "Route to super_agent please",
+            "```json\n{\"action\":\"agent\"}\n```\n```json\n{\"action\":\"stay\"}\n```",
+            r#"{"action":"agent"} {"action":"stay"}"#,
+            "{\"action\":\"agent\"}\nDecision:\n{\"action\":\"stay\"}",
+            r#"["agent"]"#,
+            r#"{"action":" agent "}"#,
+            r#"{"action":"STAY"}"#,
+            r#"{"action":null}"#,
+            r#""{\"action\":\"agent\"}""#,
+            "Example:\n```json\n{\"action\":\"agent\"}\n```",
+            r#"{"action":"agent"} is an example"#,
+            "```json\n{\"action\":\"agent\"}",
+        ] {
+            assert!(
+                matches!(
+                    parse_handoff_decision(raw, candidates),
+                    Err(AgentError::ParseError(_))
+                ),
+                "{raw}"
+            );
+        }
     }
 
-    #[test]
-    fn test_fuzzy_parse_longest_match_first() {
-        let candidates = &["agent", "super_agent"];
-        let decision = fuzzy_parse_handoff("Route to super_agent please", candidates);
-        assert_eq!(decision.action, "super_agent");
+    #[derive(Default)]
+    struct Transfers(std::sync::Mutex<Vec<(String, String)>>);
+
+    #[async_trait::async_trait]
+    impl AgentHooks for Transfers {
+        // Record actual transfer notifications, independently of any final result or evaluator text.
+        async fn on_handoff(&self, from: &str, to: &str, _: &str) {
+            self.0.lock().unwrap().push((from.into(), to.into()));
+        }
     }
 
-    #[test]
-    fn test_fuzzy_parse_no_match() {
-        let candidates = &["billing_agent", "support_agent"];
-        let decision = fuzzy_parse_handoff("Something completely unrelated", candidates);
-        assert_eq!(decision.action, "stay");
-        assert!(decision.confidence < 0.2);
+    // Give each registered agent an identifiable answer and an independent invocation counter.
+    async fn recipient(
+        registry: &AgentRegistry,
+        id: &str,
+    ) -> std::sync::Arc<ai_agents_llm::mock::MockLLMProvider> {
+        let yaml = format!("name: {id}\nsystem_prompt: participant\n");
+        let mut provider = ai_agents_llm::mock::MockLLMProvider::new(id);
+        provider.set_response(format!("reply from {id}"));
+        let provider = std::sync::Arc::new(provider);
+        let agent = crate::AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .llm(provider.clone())
+            .build()
+            .unwrap();
+        registry
+            .register(crate::spawner::SpawnedAgent::from_runtime(
+                id.into(),
+                agent,
+                crate::spec::AgentSpec::from_yaml_strict(&yaml).unwrap(),
+            ))
+            .await
+            .unwrap();
+        provider
     }
 
-    #[test]
-    fn test_extract_json_value_raw() {
-        let raw = r#"{"action": "stay", "confidence": 0.5, "reason": "ok"}"#;
-        let value = extract_json_value(raw).unwrap();
-        assert_eq!(value["action"], "stay");
+    // The last allowed recipient still answers; an extra decision cannot fail it or invent another transfer.
+    #[tokio::test]
+    async fn handoff_limit_matches_dispatch_and_final_response() {
+        let ids: Vec<String> = ["intake", "billing", "review"].map(str::to_owned).into();
+        for (limit, extra) in [
+            (1, r#"{"action":"review"}"#),
+            (0, "invalid"),
+            (1, "invalid"),
+            (2, "invalid"),
+        ] {
+            let registry = AgentRegistry::new();
+            let mut agents = Vec::new();
+            for id in &ids {
+                agents.push(recipient(&registry, id).await);
+            }
+            let mut router = ai_agents_llm::mock::MockLLMProvider::new("router");
+            let mut decisions: Vec<_> = ids
+                .iter()
+                .skip(1)
+                .take(limit)
+                .map(|id| serde_json::json!({"action":id}).to_string())
+                .collect();
+            decisions.push(extra.into());
+            router.set_responses(decisions, false);
+            let hooks = Transfers::default();
+            let result = Box::pin(handoff(
+                &registry,
+                "question",
+                &ids[0],
+                &ids,
+                limit as u32,
+                &router,
+                Some(&hooks),
+            ))
+            .await
+            .unwrap();
+            let expected: Vec<_> = ids
+                .windows(2)
+                .take(limit)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            assert_eq!(*hooks.0.lock().unwrap(), expected);
+            assert_eq!(
+                result
+                    .handoff_chain
+                    .into_iter()
+                    .map(|e| (e.from_agent, e.to_agent))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(router.call_count(), limit);
+            for (index, agent) in agents.iter().enumerate() {
+                assert_eq!(agent.call_count(), usize::from(index <= limit));
+            }
+            assert_eq!(result.final_agent, ids[limit]);
+            assert_eq!(
+                result.response.content,
+                format!("reply from {}", ids[limit])
+            );
+        }
     }
 
-    #[test]
-    fn test_extract_json_value_no_json() {
-        let raw = "This is just plain text with no JSON at all.";
-        assert!(extract_json_value(raw).is_none());
+    // Use real registered runtimes so a misrouted reply cannot pass by only returning the right error later.
+    #[tokio::test]
+    async fn handoff_contract_dispatch() {
+        use ai_agents_llm::mock::MockLLMProvider;
+        for (reply, destination) in [
+            (
+                r#"{"action":"unknown","reason":"Do not transfer to billing"}"#,
+                None,
+            ),
+            ("Do not transfer to billing", None),
+            (r#"{"action":"Billing"}"#, None),
+            (r#"{"action":"outsider"}"#, None),
+            (r#"{"action":"unregistered"}"#, None),
+            (r#"{"action":"stay","action":"billing"}"#, None),
+            (r#"{"reason":"billing"}"#, None),
+            (r#"An example: {"action":"billing"}"#, None),
+            (r#"{"action":"stay","reason":"billing"}"#, Some("intake")),
+            (r#"{"action":"billing"}"#, Some("billing")),
+            (
+                "```json\n{\"action\":\"billing\",\"reason\":\"결제 확인\"}\n```",
+                Some("billing"),
+            ),
+            (
+                "검토 결과입니다.\nDecision:\n{\"action\":\"billing\"}",
+                Some("billing"),
+            ),
+        ] {
+            let registry = AgentRegistry::new();
+            let mut providers = Vec::new();
+            for id in ["intake", "billing", "outsider"] {
+                providers.push(recipient(&registry, id).await);
+            }
+            let mut router = MockLLMProvider::new("router");
+            router.set_responses(vec![reply.into(), r#"{"action":"stay"}"#.into()], false);
+            let events = Transfers::default();
+            let result = Box::pin(handoff(
+                &registry,
+                "질문",
+                "intake",
+                &["intake".into(), "billing".into(), "unregistered".into()],
+                2,
+                &router,
+                Some(&events),
+            ))
+            .await;
+            let transferred = usize::from(destination == Some("billing"));
+            assert_eq!(
+                (
+                    providers[0].call_count(),
+                    providers[1].call_count(),
+                    providers[2].call_count(),
+                    events.0.lock().unwrap().len(),
+                    router.call_count()
+                ),
+                (1, transferred, 0, transferred, 1 + transferred),
+                "{reply}"
+            );
+            match destination {
+                None if reply == r#"{"action":"unregistered"}"# => {
+                    assert!(matches!(result, Err(AgentError::Other(_))))
+                }
+                None => assert!(matches!(result, Err(AgentError::ParseError(_))), "{reply}"),
+                Some(id) => {
+                    let result = result.unwrap();
+                    assert_eq!(result.final_agent, id);
+                    assert_eq!(result.handoff_chain.len(), transferred);
+                    assert_eq!(result.response.content, format!("reply from {id}"));
+                    if transferred == 1 {
+                        assert_eq!(
+                            *events.0.lock().unwrap(),
+                            [("intake".to_owned(), id.to_owned())]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
