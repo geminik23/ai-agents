@@ -66,6 +66,18 @@ pub trait LLMProvider: Send + Sync {
         false
     }
 
+    /// Supplies the request config for a bounded auxiliary text call on this provider.
+    /// By default the caller requests only its output limit and leaves portable sampling unspecified.
+    /// Transparent providers must forward this to the implementation that handles `complete`.
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        LLMConfig {
+            temperature: None,
+            top_p: None,
+            max_tokens: Some(max_tokens),
+            ..Default::default()
+        }
+    }
+
     /// Send messages and get a complete response.
     async fn complete(
         &self,

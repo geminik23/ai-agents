@@ -210,6 +210,16 @@ struct SleepOutput {
 
 #[async_trait]
 impl Tool for DiagnosticsTool {
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        Some(crate::footprint::bind_operation(
+            &self.provider,
+            "diagnostics",
+            "Diagnostics provider is unavailable",
+            |p| p.is_available(),
+            |slot| std::sync::Arc::new(Self::new(slot)),
+        ))
+    }
+
     fn prepare_write_footprint(
         &self,
         args: &Value,

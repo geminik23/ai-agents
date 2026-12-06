@@ -62,9 +62,6 @@ async fn fixture(
         .llm(worker.clone())
         .auto_configure_features()
         .unwrap()
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     workers
@@ -362,9 +359,6 @@ async fn root_batch(kind: &str, cancel: bool) {
             .llm(provider.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap();
         registry

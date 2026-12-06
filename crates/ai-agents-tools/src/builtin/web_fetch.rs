@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ai_agents_core::{
-    ChatMessage, DomainPolicyBinding, LLMConfig, LLMProvider, ResultLimitBinding, ResultLimitKind,
-    Tool, ToolApprovalRecord, ToolApprovalStatus, ToolCallClassification, ToolExecutionContext,
+    ChatMessage, DomainPolicyBinding, LLMProvider, ResultLimitBinding, ResultLimitKind, Tool,
+    ToolApprovalRecord, ToolApprovalStatus, ToolCallClassification, ToolExecutionContext,
     ToolOperationKind, ToolPolicyBindings, ToolResult, ToolSafetyMetadata, ToolSideEffectLevel,
 };
 
@@ -1149,11 +1149,7 @@ async fn extract_with_llm(
             prompt, content
         )),
     ];
-    let config = LLMConfig {
-        max_tokens: Some(800),
-        temperature: Some(0.0),
-        ..LLMConfig::default()
-    };
+    let config = extractor.auxiliary_config(800);
     extractor
         .complete(&messages, Some(&config))
         .await
@@ -1243,6 +1239,21 @@ mod tests {
             self.validated_addresses.write().push(addresses.to_vec());
             self.send(request).await
         }
+    }
+
+    #[tokio::test]
+    async fn host_settings_web_extraction_preserves_absent_sampling() {
+        let model = ai_agents_llm::mock::MockLLMProvider::new("extractor");
+        extract_with_llm(Arc::new(model.clone()), "question", "source")
+            .await
+            .unwrap();
+        let calls = model.call_history();
+        assert_eq!(calls.len(), 1);
+        let config = calls[0].config.as_ref().unwrap();
+        assert_eq!(
+            (config.temperature, config.top_p, config.max_tokens),
+            (None, None, Some(800))
+        );
     }
 
     struct FixtureResolver {

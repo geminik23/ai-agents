@@ -31,8 +31,35 @@ pub(crate) struct HostValidationPermit {
 }
 
 tokio::task_local! {
+    static OBSERVATION_TOOL: (String, String, Option<&'static str>);
     static HOST_VALIDATION_PERMIT: HostValidationPermit;
     static OBSERVATION_GROUP_RESPONSE: std::cell::RefCell<Option<(String, TaskGroupState, super::suspension::BatchResponse)>>;
+}
+
+// Only the validation driver or a live host permit marks a call as collecting fixed-operation evidence.
+// Match the actual agent and call; ordinary nested operations do not inherit an observation by tool name.
+pub(crate) fn required_host_operation(
+    agent: &str,
+    request: &ToolExecutionRequest,
+) -> Option<&'static str> {
+    OBSERVATION_TOOL
+        .try_with(|(a, c, op)| {
+            (a == agent && c == &request.call_id)
+                .then_some(*op)
+                .flatten()
+        })
+        .ok()
+        .flatten()
+        .or_else(|| {
+            HOST_VALIDATION_PERMIT
+                .try_with(|p| {
+                    (p.agent_id == agent && p.request.call_id == request.call_id)
+                        .then(|| super::builtins::fixed_host_operation(&p.binding.validator))
+                        .flatten()
+                })
+                .ok()
+                .flatten()
+        })
 }
 
 /// Only the retained runner installs a child response for its exact observation call; callbacks cannot reconstruct this custody from labels.
@@ -396,7 +423,11 @@ impl ValidationObservationExecutor for RuntimeObservationExecutor {
                         self.agent.invoke_tool(request).await?
                     })
                 };
-                let mut record = if let Some((group, response)) = resumed {
+                let operation = super::builtins::fixed_host_operation(&self.validator);
+                let observation_key = (self.agent.info().id.clone(), resumed_request.call_id.clone(), operation);
+                // Box the nested resume path so adding the observation scope does not enlarge controller polling frames.
+                let work = Box::pin(async {
+                    if let Some((group, response)) = resumed {
                     let future = self.agent.resume_observation_message(group, response);
                     if let Some(binding) = host_binding {
                         scope_bound(
@@ -415,16 +446,22 @@ impl ValidationObservationExecutor for RuntimeObservationExecutor {
                             },
                             future,
                         )
-                        .await?
+                        .await
                     } else {
-                        future.await?
+                        future.await
                     }
                 } else if current_execution().is_some() {
                     self.agent
                         .scope_observation_invocation(scope_task_batch(invocation))
-                        .await?
+                        .await
                 } else {
-                    invocation.await?
+                    invocation.await
+                }
+                });
+                let mut record = if operation.is_some() {
+                    OBSERVATION_TOOL.scope(observation_key, work).await?
+                } else {
+                    work.await?
                 };
                 // The returned hop retains its actual source and effective operation while the observation remains bound to its original request.
                 record

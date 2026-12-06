@@ -111,9 +111,6 @@ async fn from_yaml(
                 calls: second.clone(),
                 arguments: arguments.clone(),
             }))
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap(),
     );

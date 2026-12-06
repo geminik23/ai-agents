@@ -227,9 +227,26 @@ async fn partial_and_unavailable_diagnostics_cannot_prove_clean() {
 }
 
 // Only this explicitly installed host substitutes malformed data; it is still an actual executor invocation.
+#[derive(Debug, Clone)]
 struct MalformedDiagnostics(&'static str);
+impl ai_agents_core::autonomy::TaskFinalAdmission for MalformedDiagnostics {
+    // This explicitly installed test backend is immutable throughout the invocation.
+    fn validate(&self) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+}
 #[async_trait]
 impl Tool for MalformedDiagnostics {
+    // Opt into diagnostics observations explicitly so malformed-result validation tests still reach the executor.
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        let fixture = Arc::new(self.clone());
+        Some(ai_agents_core::HostToolBinding {
+            operation: "diagnostics",
+            tool: fixture.clone(),
+            guard: fixture,
+            unavailable: "fixture unavailable",
+        })
+    }
     fn id(&self) -> &str {
         "diagnostics"
     }

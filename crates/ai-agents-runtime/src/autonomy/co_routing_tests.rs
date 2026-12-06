@@ -24,9 +24,6 @@ async fn co_completion_gated_selector_preserves_selected_instance_and_cancellati
                 .llm(selected.clone())
                 .auto_configure_features()
                 .unwrap()
-                .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                    Arc::new(parking_lot::RwLock::new(None)),
-                )))
                 .build()
                 .unwrap(),
             yaml,
@@ -150,9 +147,6 @@ async fn aggregate_fixture(strategy: &str, policy: &str, interrupt: bool) -> Agg
                 .llm(provider)
                 .auto_configure_features()
                 .unwrap()
-                .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                    Arc::new(parking_lot::RwLock::new(None)),
-                )))
                 .build()
                 .unwrap(),
             &yaml,

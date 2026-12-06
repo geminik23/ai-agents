@@ -247,9 +247,6 @@ async fn fixture_mode(
         .llm(child.clone())
         .auto_configure_features()
         .unwrap()
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     registry
@@ -392,9 +389,6 @@ async fn fallback_acceptance_modified_target_and_signed_repause_keep_actual_deli
         .llm(provider.clone())
         .auto_configure_features()
         .unwrap()
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     f.registry
@@ -638,9 +632,6 @@ async fn fixed_host_fixture(action: &str) -> FixedHostFixture {
         .llm(child)
         .auto_configure_features()
         .unwrap()
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     registry
@@ -1663,9 +1654,6 @@ async fn fallback_acceptance_modified_original_question_fallback_timeout_never_r
                     id: "first",
                     calls: original.clone(),
                 }))
-                .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                    Arc::new(parking_lot::RwLock::new(None)),
-                )))
                 .build()
                 .unwrap(),
         );

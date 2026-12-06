@@ -149,8 +149,9 @@ mod shared_target_tests;
 mod tool_composition_tests;
 pub use authority::{HostValidationContext, RuntimeObservationExecutor, validation_judge_provider};
 pub(crate) use authority::{
-    invoke_bound, scope_message_recovery_authority, validation_arguments_valid,
-    validation_extra_grant, validation_metadata, validation_requires_approval,
+    invoke_bound, required_host_operation, scope_message_recovery_authority,
+    validation_arguments_valid, validation_extra_grant, validation_metadata,
+    validation_requires_approval,
 };
 pub use control::HostControlAction;
 pub(crate) use control::prepare_host_control;

@@ -1647,6 +1647,8 @@ memory:
 | `dedup.enabled` | bool | `true` | Deduplicate new facts against existing ones |
 | `dedup.method` | string | `exact` | `exact` = run normalized string similarity locally after extraction. `llm` = include existing facts in the extraction prompt and trust the model to skip duplicates (no local post-filter) |
 
+Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In development these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
+
 When `token_budget.allocation.facts` is set on the surrounding `memory:` block, that value is used as the effective cap for fact injection and overrides `actor_memory.injection.max_tokens`.
 
 ### `relationships` (Relationship Memory)
@@ -1686,6 +1688,7 @@ memory:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable actor-scoped relationship memory |
+| `display_name_path` | string | unset | Optional context path such as `member.label`. With a path configured, only a nonblank string there supplies a new display name. Without it, existing name lookup is unchanged. It does not select an actor or change a storage key. |
 | `model` | string | `one_sided` | Relationship semantics. `one_sided` tracks the agent's stance toward the actor. `two_sided` also tracks `perceived_actor_to_agent` and derives read-only `mutual` scores |
 | `dimensions` | list or map | `[trust, sentiment, familiarity, rapport]` | Dimensions to track. List form uses built-in definitions. Map form lets you specify `description`, `min`, `max`, and `default` |
 | `auto_update.enabled` | bool | `true` | Run relationship evaluation after successful turns |
@@ -2400,7 +2403,7 @@ hitl:
 
 ### `hitl.message_language`
 
-Controls how the framework picks which language to show the approval message in.
+Controls how the framework picks which language to show the approval message in. User language hints support a nested value such as `user: {language: ko}`. If a host also supplies a literal `user.language` key, that key takes precedence. This affects message selection, not the approval decision.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|

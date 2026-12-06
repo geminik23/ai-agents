@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Changed
+- Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
+- Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation
+- Display context: configure a relationship display-name path and use nested locale hints for approval messages without changing actor identity
+- Auxiliary calls: fact, relationship and web extraction preserve the selected model’s settings and smaller output limits instead of forcing sampling defaults
 - Reflection: require an explicit quality verdict and compare reported confidence at the configured precision without rounding it up to a pass; automatic review models return a JSON boolean
 - Disambiguation: social, complete tool request and custom checks require a JSON boolean instead of interpreting prose as permission to skip clarification
 - Follow-up disambiguation: recognize replies across languages without requiring a trailing question mark; custom skip models must return a boolean decision object for this condition

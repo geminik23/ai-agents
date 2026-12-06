@@ -349,6 +349,10 @@ pub fn managed_provider(provider: Arc<dyn LLMProvider>) -> Arc<dyn LLMProvider> 
 
 #[async_trait]
 impl LLMProvider for ManagedProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
     fn uses_choice_for_routing(&self) -> bool {
         self.inner.uses_choice_for_routing()
     }

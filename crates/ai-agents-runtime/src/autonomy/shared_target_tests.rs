@@ -217,9 +217,6 @@ fn nested_shared_fixture()
             .llm(worker.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap();
         registry
@@ -338,9 +335,6 @@ async fn shared_target_contract(active: bool, mode: &str, parent_count: usize) {
         .llm(worker_provider.clone())
         .auto_configure_features()
         .unwrap()
-        .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-            Arc::new(parking_lot::RwLock::new(None)),
-        )))
         .build()
         .unwrap();
     workers

@@ -222,14 +222,15 @@ fn question_fixture_options(args: Value, approved: bool) -> Fixture {
     let builder = if approved {
         crate::AgentBuilder::from_yaml("name: QuestionApproval\nsystem_prompt: test\ntools: [ask_user, second]\nhitl:\n  tools:\n    ask_user:\n      require_approval: true\n").unwrap().auto_configure_features().unwrap().approval_handler(Arc::new(UnexpectedApproval))
     } else {
-        crate::AgentBuilder::new().system_prompt("test")
+        crate::AgentBuilder::new()
+            .system_prompt("test")
+            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
+                Arc::new(parking_lot::RwLock::new(Some(handler.clone()))),
+            )))
     };
     let agent = Arc::new(
         builder
             .llm(provider.clone())
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(Some(handler))),
-            )))
             .tool(Arc::new(Probe {
                 id: "second",
                 calls: second.clone(),
@@ -237,6 +238,9 @@ fn question_fixture_options(args: Value, approved: bool) -> Fixture {
             .build()
             .unwrap(),
     );
+    if approved {
+        agent.set_question_handler(Some(handler));
+    }
     let store = Arc::new(
         ScopedTaskRunStore::in_memory(agent.info().id, None, "question-test.v1".into()).unwrap(),
     );

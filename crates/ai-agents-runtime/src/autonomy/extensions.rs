@@ -804,12 +804,12 @@ impl FrozenAutonomyExtensions {
         }
         for check in &bound.checks {
             if check.check.required.unwrap_or(true)
-                && check
-                    .adapter
-                    .descriptor()
-                    .tools
-                    .iter()
-                    .any(|tool| !agent.validation_operation_available(tool))
+                && check.adapter.descriptor().tools.iter().any(|tool| {
+                    !agent.validation_operation_available(
+                        tool,
+                        super::builtins::fixed_host_operation(&check.check.adapter),
+                    )
+                })
             {
                 return Err(AgentError::Config(
                     "required host operation unavailable".into(),

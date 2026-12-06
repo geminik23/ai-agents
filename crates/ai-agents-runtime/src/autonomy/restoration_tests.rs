@@ -449,9 +449,13 @@ impl RestoreHost {
                 file: self.effect_file.clone(),
             }));
         }
-        builder = builder.auto_configure_features().unwrap().tool(Arc::new(
-            ai_agents_tools::builtin::AskUserTool::new(Arc::new(parking_lot::RwLock::new(None))),
-        ));
+        builder = builder.auto_configure_features().unwrap();
+        if tools.iter().any(|tool| tool == "restore_probe") {
+            // The probe installed a custom registry before automatic setup, so it has no built-in question tool.
+            builder = builder.tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
+                Arc::new(parking_lot::RwLock::new(None)),
+            )));
+        }
         builder.prepare_routing(false).unwrap();
         builder.wrap_llm_registry_for_observability().unwrap();
         builder.prepare_routing(true).unwrap();

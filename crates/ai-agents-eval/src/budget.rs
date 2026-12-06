@@ -344,6 +344,10 @@ struct BudgetedLlmProvider {
 
 #[async_trait]
 impl LLMProvider for BudgetedLlmProvider {
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],

@@ -74,9 +74,6 @@ async fn fixture_kind(
             .llm(provider.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap();
         registry

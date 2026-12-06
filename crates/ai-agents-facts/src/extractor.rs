@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use ai_agents_core::types::{FactCategory, KeyFact};
-use ai_agents_core::{ChatMessage, LLMConfig, LLMProvider, Result, Role};
+use ai_agents_core::{ChatMessage, LLMProvider, Result, Role};
 
 use crate::config::{CategoryDefinition, FactsConfig};
 use crate::dedup::deduplicate_exact;
@@ -258,11 +258,7 @@ impl FactExtractor for LLMFactExtractor {
             timestamp: None,
         }];
 
-        let config = LLMConfig {
-            temperature: Some(0.1),
-            max_tokens: Some(2048),
-            ..Default::default()
-        };
+        let config = self.llm.auxiliary_config(2048);
 
         let response = self.llm.complete(&extraction_messages, Some(&config)).await;
 
@@ -547,6 +543,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn host_settings_facts_request_preserves_absent_sampling() {
+        let mut model = ai_agents_llm::mock::MockLLMProvider::new("facts");
+        model.set_response("[]");
+        let extractor = LLMFactExtractor::new(Arc::new(model.clone()), FactsConfig::default());
+        extractor
+            .extract(&[ChatMessage::user("a fact")], &[], None, &[])
+            .await
+            .unwrap();
+        let calls = model.call_history();
+        assert_eq!(calls.len(), 1);
+        let cfg = calls[0].config.as_ref().unwrap();
+        assert_eq!(
+            (cfg.temperature, cfg.top_p, cfg.max_tokens),
+            (None, None, Some(2048))
+        );
+    }
+
     // Minimal mock LLM for testing parse_response (no actual LLM calls).
     struct MockLLM;
 
@@ -555,7 +569,7 @@ mod tests {
         async fn complete(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            _config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<ai_agents_core::types::LLMResponse, ai_agents_core::LLMError>
         {
             Ok(ai_agents_core::types::LLMResponse::new(
@@ -567,7 +581,7 @@ mod tests {
         async fn complete_stream(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            _config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<
             Box<
                 dyn futures::Stream<

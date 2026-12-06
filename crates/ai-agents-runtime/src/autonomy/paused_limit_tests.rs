@@ -28,9 +28,6 @@ async fn fixture(sqlite: bool) -> Fixture {
             .llm(provider.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap(),
     );

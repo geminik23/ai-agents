@@ -398,9 +398,6 @@ async fn skill_acceptance_signed_child_repause_preserves_script_cursor_and_histo
             .llm(child_main.clone())
             .auto_configure_features()
             .unwrap()
-            .tool(Arc::new(ai_agents_tools::builtin::AskUserTool::new(
-                Arc::new(parking_lot::RwLock::new(None)),
-            )))
             .build()
             .unwrap();
         registry

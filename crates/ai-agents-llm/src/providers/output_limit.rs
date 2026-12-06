@@ -12,7 +12,7 @@ use crate::sdk::ollama::OUTPUT_LIMIT_OPTION;
 enum OutputField<'a> {
     Typed,
     LocalOllamaOption,
-    Extension(&'a Value),
+    Extension(&'a Value, &'static str, &'static str),
     Unavailable,
 }
 
@@ -37,14 +37,20 @@ impl ProviderType {
                 Unavailable
             }
             Self::Ollama if !matches!(ollama_local::uses_legacy(config), Ok(false)) => Unavailable,
-            Self::Ollama => native.map_or(LocalOllamaOption, Extension),
-            Self::OllamaCloud if config.max_tokens.is_none() => native.map_or(Typed, Extension),
+            Self::Ollama => native.map_or(LocalOllamaOption, |v| {
+                Extension(v, "provider_options", "/options/num_predict")
+            }),
+            Self::OllamaCloud if config.max_tokens.is_none() => native.map_or(Typed, |v| {
+                Extension(v, "provider_options", "/options/num_predict")
+            }),
             Self::Google if config.max_tokens.is_none() => body
                 .and_then(|body| {
                     body.get("generationConfig")?
                         .get(google::OUTPUT_LIMIT_FIELD)
                 })
-                .map_or(Typed, Extension),
+                .map_or(Typed, |v| {
+                    Extension(v, "extra_body", "/generationConfig/maxOutputTokens")
+                }),
             Self::OpenAI
                 if is_choice_protocol(config.extra.get("protocol").and_then(Value::as_str)) =>
             {
@@ -58,7 +64,7 @@ impl ProviderType {
                 }
                 match body.and_then(|body| body.get("max_tokens")) {
                     Some(_) if config.max_tokens.is_some() => Unavailable,
-                    Some(value) => Extension(value),
+                    Some(value) => Extension(value, "extra_body", "/max_tokens"),
                     None => Typed,
                 }
             }
@@ -77,9 +83,51 @@ impl ProviderType {
     pub fn request_output_limit(self, config: &LLMConfig) -> Option<NonZeroU32> {
         match self.output_field(config) {
             OutputField::Typed => NonZeroU32::new(config.max_tokens?),
-            OutputField::Extension(value) => NonZeroU32::new(u32::try_from(value.as_u64()?).ok()?),
+            OutputField::Extension(value, ..) => {
+                NonZeroU32::new(u32::try_from(value.as_u64()?).ok()?)
+            }
             OutputField::LocalOllamaOption | OutputField::Unavailable => None,
         }
+    }
+
+    /// Derive an auxiliary request from the selected route, narrowing its output field without replacing model options.
+    /// Invalid or conflicting explicit declarations remain visible to the adapter instead of being silently repaired.
+    pub fn auxiliary_config(self, base: &LLMConfig, ceiling: u32) -> LLMConfig {
+        let mut config = base.clone();
+        match self.output_field(base) {
+            OutputField::Extension(value, key, path) => {
+                let exceeds = value
+                    .as_u64()
+                    .is_some_and(|limit| limit > u64::from(ceiling))
+                    || (key == "provider_options" && value.as_i64().is_some_and(|v| v < 0));
+                if exceeds
+                    && let Some(field) = config.extra.get_mut(key).and_then(|v| v.pointer_mut(path))
+                {
+                    *field = json!(ceiling);
+                }
+            }
+            OutputField::LocalOllamaOption => {
+                // This route has no native output field yet. Malformed option objects still fail in the encoder.
+                if let Some(options) = config
+                    .extra
+                    .entry("provider_options".into())
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .and_then(|p| {
+                        p.entry("options")
+                            .or_insert_with(|| json!({}))
+                            .as_object_mut()
+                    })
+                {
+                    let limit = config.max_tokens.take().map_or(ceiling, |n| n.min(ceiling));
+                    options.insert(OUTPUT_LIMIT_OPTION.into(), json!(limit));
+                }
+            }
+            OutputField::Typed | OutputField::Unavailable => {
+                config.max_tokens = Some(base.max_tokens.map_or(ceiling, |n| n.min(ceiling)));
+            }
+        }
+        config
     }
 
     /// Supplies a caller-selected default when the transport's output field is omitted.
@@ -113,7 +161,7 @@ impl ProviderType {
                     })?;
                 options.insert(OUTPUT_LIMIT_OPTION.into(), json!(limit));
             }
-            OutputField::Extension(_) | OutputField::Unavailable => {}
+            OutputField::Extension(..) | OutputField::Unavailable => {}
         }
         Ok(())
     }
@@ -122,6 +170,51 @@ impl ProviderType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_settings_auxiliary_preserves_native_options_and_smaller_caps() {
+        for (preset, key, body, path) in [
+            (
+                ProviderType::Ollama,
+                "provider_options",
+                json!({"options":{"num_predict":47,"seed":7}}),
+                "/options/num_predict",
+            ),
+            (
+                ProviderType::OllamaCloud,
+                "provider_options",
+                json!({"options":{"num_predict":47}}),
+                "/options/num_predict",
+            ),
+            (
+                ProviderType::Google,
+                "extra_body",
+                json!({"generationConfig":{"maxOutputTokens":47}}),
+                "/generationConfig/maxOutputTokens",
+            ),
+            (
+                ProviderType::Groq,
+                "extra_body",
+                json!({"max_tokens":47}),
+                "/max_tokens",
+            ),
+        ] {
+            let base = LLMConfig::default().with_extra(key, body);
+            for (limit, expected) in [(30, 30), (800, 47)] {
+                let cfg = preset.auxiliary_config(&base, limit);
+                assert_eq!(cfg.extra[key].pointer(path), Some(&json!(expected)));
+                assert!(cfg.max_tokens.is_none());
+            }
+            assert_eq!(base.extra[key].pointer(path), Some(&json!(47)));
+        }
+        let cfg =
+            ProviderType::Ollama.auxiliary_config(&LLMConfig::default().with_max_tokens(41), 800);
+        assert_eq!(
+            cfg.extra["provider_options"]["options"][OUTPUT_LIMIT_OPTION],
+            41
+        );
+        assert!(cfg.max_tokens.is_none());
+    }
 
     #[test]
     fn defaults_preserve_explicit_and_unbounded_native_fields() {
