@@ -173,6 +173,15 @@ async fn fixture_pattern_gated(question: bool, pattern: &str, gated: bool) -> Gr
             &peer_marker,
             "peer done",
         ])
+    } else if pattern.contains("method: manager_decides") && pattern.contains("agent: peer") {
+        // Park during the first selection, then select both participants and end the round explicitly.
+        super::runner_tests::RecordingProvider::new(&[
+            &peer_marker,
+            "worker",
+            "peer",
+            "peer contribution",
+            r#"{"action":"end"}"#,
+        ])
     } else {
         super::runner_tests::RecordingProvider::new(&[&peer_marker, "peer done"])
     };
