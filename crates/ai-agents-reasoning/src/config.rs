@@ -93,7 +93,7 @@ pub struct ReflectionConfig {
     pub criteria: Vec<String>,
 
     #[serde(default = "default_pass_threshold")]
-    pub pass_threshold: f32,
+    pub pass_threshold: f64,
 }
 
 impl Default for ReflectionConfig {
@@ -112,7 +112,7 @@ fn default_max_retries() -> u32 {
     2
 }
 
-fn default_pass_threshold() -> f32 {
+fn default_pass_threshold() -> f64 {
     0.7
 }
 
@@ -164,8 +164,8 @@ impl ReflectionConfig {
         self
     }
 
-    pub fn with_pass_threshold(mut self, threshold: f32) -> Self {
-        self.pass_threshold = threshold.clamp(0.0, 1.0);
+    pub fn with_pass_threshold(mut self, threshold: impl Into<f64>) -> Self {
+        self.pass_threshold = threshold.into().clamp(0.0, 1.0);
         self
     }
 

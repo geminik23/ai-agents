@@ -2567,7 +2567,7 @@ Self-evaluation: the agent checks its own response against criteria and retries 
 | `enabled` | `bool` or `string` | `false` | `true`, `false`, or `"auto"` |
 | `evaluator_llm` | `string` | `null` | LLM alias for evaluation |
 | `max_retries` | `u32` | `2` | Maximum re-generation attempts |
-| `pass_threshold` | `f64` | `0.7` | Confidence threshold (0.0-1.0). The LLM must say PASS *and* report confidence at or above this value. |
+| `pass_threshold` | `f64` | `0.7` | Confidence threshold (0.0-1.0). The LLM must say PASS *and* report confidence at or above this value. The comparison uses `f64` without a tolerance: `0.99999999` is below `1.0`, and `0.9` meets `0.9`. |
 | `criteria` | `list` | `[]` | Natural-language quality criteria |
 
 In development, the auto judge returns a bare JSON boolean (`true` to evaluate, `false` to keep the response without an evaluation), not `YES`/`NO`. The evaluator returns exactly one `OVERALL: PASS` or `OVERALL: FAIL` line and one `CONFIDENCE: <number>` line in either order, with a finite score in 0..=1. Optional numbered lines such as `1. FAIL - reason` describe individual criteria; omitted criteria have no result. An individual failure does not override the overall verdict. Invalid reports are errors, not reasons to rewrite. A valid failure or below-threshold pass can trigger a rewrite; exhausting the retry limit returns the last answer without converting its evaluation to a pass.

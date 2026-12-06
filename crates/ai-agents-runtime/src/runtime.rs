@@ -9508,6 +9508,7 @@ OVERALL: PASS/FAIL"#,
     }
 
     // Overall quality is the evaluator's verdict gated by its reported confidence, not a vote across criteria.
+    // Compare and record the score at the configured precision; narrowing it first can turn a near miss into a pass.
     // Optional numbered details refer to the configured order; never synthesize evidence for omitted criteria.
     fn parse_reflection_report(
         report: &str,
@@ -9539,7 +9540,7 @@ OVERALL: PASS/FAIL"#,
                         .ok()
                         .filter(|v| (0.0..=1.0).contains(v))
                         .ok_or_else(|| invalid("expected confidence in 0..=1"))?;
-                    if confidence.replace(score as f32).is_some() {
+                    if confidence.replace(score).is_some() {
                         return Err(invalid("duplicate CONFIDENCE"));
                     }
                     continue;
@@ -29167,6 +29168,53 @@ reflection:
                 .is_none()
         );
         assert_eq!((main.call_count(), judge.call_count()), (1, 1));
+    }
+
+    // Exercise YAML deserialization and real rewrite dispatch so neither operand can round to a false tie.
+    #[tokio::test]
+    async fn reflection_threshold_preserves_reported_precision() {
+        for (threshold, score, rewrites) in [
+            ("1.0", "0.99999999", true),
+            ("1.0", "1.0", false),
+            ("0.9", "0.9", false),
+            ("0.90000001", "0.9", true),
+            ("0.99999", "0.99999", false),
+        ] {
+            let yaml = format!(
+                "name: Threshold\nsystem_prompt: Answer.\nreflection:\n  enabled: true\n  evaluator_llm: evaluator\n  max_retries: 1\n  pass_threshold: {threshold}"
+            );
+            let report = format!("OVERALL: PASS\nCONFIDENCE: {score}");
+            let judge = mock_with_responses(vec![&report, "OVERALL: PASS\nCONFIDENCE: 1.0"]);
+            let main = mock_with_responses(vec!["original", "revised"]);
+            let agent = AgentBuilder::from_yaml(&yaml)
+                .unwrap()
+                .llm_alias("default", Arc::new(main.clone()))
+                .llm_alias("evaluator", Arc::new(judge.clone()))
+                .build()
+                .unwrap();
+            let reply = agent.chat("question").await.unwrap();
+            let count = if rewrites { 2 } else { 1 };
+            assert_eq!(
+                reply.content,
+                if rewrites { "revised" } else { "original" },
+                "{score} against {threshold}"
+            );
+            assert_eq!((main.call_count(), judge.call_count()), (count, count));
+            let metadata = reply.metadata.unwrap();
+            let reflection = &metadata["reflection"];
+            assert_eq!(reflection["final_evaluation"]["passed"], true);
+            assert_eq!(reflection["history"].as_array().unwrap().len(), count - 1);
+            let initial = if rewrites {
+                &reflection["history"][0]["evaluation"]
+            } else {
+                &reflection["final_evaluation"]
+            };
+            assert_eq!(initial["passed"], !rewrites);
+            assert_eq!(
+                initial["confidence"].as_f64(),
+                Some(score.parse::<f64>().unwrap())
+            );
+        }
     }
 
     // Exhaustion returns the last answer; threshold equality passes, independently of optional criterion detail.
