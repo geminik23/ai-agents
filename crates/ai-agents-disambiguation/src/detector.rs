@@ -24,14 +24,21 @@ impl AmbiguityDetector {
         }
     }
 
-    /// Checks skip conditions when callers use one context for control and model prompts.
+    /// Direct callers supply model-visible context. For follow-ups the last supplied question takes precedence over history.
+    /// With no nonblank question in the last slot, only an adjacent role-labelled assistant utterance is eligible.
     pub async fn should_skip(
         &self,
         input: &str,
         context: &DisambiguationContext,
         skip_conditions: &[SkipCondition],
     ) -> Result<bool> {
-        self.should_skip_with_prompt_context(input, context, context, skip_conditions)
+        let followup = context
+            .previous_questions
+            .last()
+            .map(String::as_str)
+            .filter(|q| !q.trim().is_empty())
+            .or_else(|| context.adjacent_assistant_utterance());
+        self.should_skip_with_prompt_context(input, context, context, followup, skip_conditions)
             .await
     }
 
@@ -41,6 +48,7 @@ impl AmbiguityDetector {
         input: &str,
         control_context: &DisambiguationContext,
         prompt_context: &DisambiguationContext,
+        followup: Option<&str>,
         skip_conditions: &[SkipCondition],
     ) -> Result<bool> {
         for condition in skip_conditions {
@@ -66,15 +74,7 @@ impl AmbiguityDetector {
                     }
                 }
                 SkipCondition::AnsweringAgentQuestion => {
-                    // Consider only the adjacent visible turn, not an older question behind a newer message.
-                    // Direct Rust callers may supply an explicit previous question without a history; the manager clears this projection when history is disabled.
-                    let previous = match prompt_context.recent_messages.last() {
-                        Some(message) => message
-                            .strip_prefix("Assistant:")
-                            .map(|s| s.strip_prefix(' ').unwrap_or(s)),
-                        None => prompt_context.previous_questions.last().map(String::as_str),
-                    };
-                    if let Some(utterance) = previous.filter(|s| !s.trim().is_empty())
+                    if let Some(utterance) = followup
                         && self
                             .is_answering_previous_question(input, utterance)
                             .await?
@@ -551,6 +551,55 @@ mod routing_tests {
         assert_eq!(detection.call_count(), 1);
         assert_eq!(skip.call_count(), 4);
         assert_eq!(main.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn followup_sdk_selects_the_callers_last_question_before_history() {
+        let mut registry = LLMRegistry::new();
+        let mut skip = MockLLMProvider::new("skip");
+        skip.set_response(r#"{"answers_previous_question":true}"#);
+        registry.register("router", Arc::new(skip.clone()));
+        let detector = AmbiguityDetector::new(DetectionConfig::default(), Arc::new(registry));
+        for (history, question, expected) in [
+            (
+                "I want to buy",
+                Some("배송받을 도시를 알려주세요."),
+                Some("배송받을 도시를 알려주세요."),
+            ),
+            ("Assistant: old prompt", Some("새 질문"), Some("새 질문")),
+            (
+                "Assistant: 配送先を教えてください。",
+                None,
+                Some("配送先を教えてください。"),
+            ),
+            ("Assistant: 最後の発話", Some("  "), Some("最後の発話")),
+            ("I want to buy", None, None),
+        ] {
+            let mut ctx = DisambiguationContext::new().with_recent_messages(vec![history.into()]);
+            if let Some(q) = question {
+                ctx.add_previous_question("earlier question".into());
+                ctx.add_previous_question(q.into());
+            }
+            let before = skip.call_count();
+            assert_eq!(
+                detector
+                    .should_skip("부산", &ctx, &[SkipCondition::AnsweringAgentQuestion])
+                    .await
+                    .unwrap(),
+                expected.is_some()
+            );
+            assert_eq!(skip.call_count() - before, usize::from(expected.is_some()));
+            if let Some(utterance) = expected {
+                let call = skip.last_call().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        &call.messages.last().unwrap().content
+                    )
+                    .unwrap(),
+                    serde_json::json!({"assistant_utterance":utterance,"user_input":"부산"})
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -2677,7 +2677,7 @@ Conditions that bypass disambiguation entirely. No detection LLM call is made wh
 
 For `answering_agent_question`, the configured skip model receives the assistant utterance and current user input as separate JSON fields. It must return a single object such as `{"answers_previous_question":true}`. `true` bypasses ordinary ambiguity detection for this input; `false` continues to the remaining skip rules or detection and does not itself trigger a question. A malformed reply, including the old text `yes`/`no` or a quoted boolean, is a parse error, not permission to skip. This is an internal model protocol, not a required format for user replies. Other skip conditions keep their existing contracts.
 
-The check makes one model call when reached with an eligible assistant turn, including turns that do not end in `?`. No history means no memory-derived follow-up call. An active pending clarification or confirmation is handled separately, before these rules. Use the existing `disambiguation.skip` role to select a lower-cost multilingual model; an explicit `detection.llm` alias still takes precedence.
+The check makes one model call when reached with an eligible assistant turn, including turns that do not end in `?`. The manager uses only the adjacent assistant turn in the configured history window. It does not substitute older questions or host question hints when the window is empty or ends with another role. An active pending clarification or confirmation is handled separately, before these rules. Use the existing `disambiguation.skip` role to select a lower-cost multilingual model; an explicit `detection.llm` alias still takes precedence.
 
 ### State-Level Disambiguation Override
 

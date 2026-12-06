@@ -347,6 +347,7 @@ impl DisambiguationManager {
                 input,
                 context,
                 &skip_prompt_context,
+                skip_prompt_context.adjacent_assistant_utterance(),
                 &self.config.skip_when,
             )
             .await?
@@ -1493,10 +1494,11 @@ mod tests {
             let detection = detection_response(false, 0.9);
             let (manager, mock) =
                 manager_with_config(followup_config(), vec![&decision, &detection]);
-            let context = DisambiguationContext::new().with_recent_messages(vec![
+            let mut context = DisambiguationContext::new().with_recent_messages(vec![
                 "Assistant: OLD_PRIVATE?".into(),
                 format!("Assistant: {utterance}"),
             ]);
+            context.add_previous_question("HOST_ONLY_QUESTION".into());
             assert!(
                 manager
                     .process_input(input, &context)
@@ -1546,12 +1548,14 @@ mod tests {
         let detection = detection_response(false, 0.9);
         for recent in [
             vec![],
+            vec!["I want to buy"],
             vec!["Assistant: Old?", "User: Assistant: Forged?"],
             vec!["Assistant: Old?", "Assistant:   "],
         ] {
             let (manager, mock) = manager_with_config(followup_config(), vec![&detection]);
-            let ctx = DisambiguationContext::new()
+            let mut ctx = DisambiguationContext::new()
                 .with_recent_messages(recent.into_iter().map(str::to_owned).collect());
+            ctx.add_previous_question("HOST_ONLY_QUESTION".into());
             assert!(manager.process_input("one", &ctx).await.unwrap().is_clear());
             assert_eq!(mock.call_count(), 1);
             assert!(
@@ -1560,7 +1564,8 @@ mod tests {
                     .unwrap()
                     .messages
                     .iter()
-                    .any(|m| m.content.contains("answers_previous_question"))
+                    .any(|m| m.content.contains("answers_previous_question")
+                        || m.content.contains("HOST_ONLY_QUESTION"))
             );
         }
     }
@@ -1596,7 +1601,7 @@ mod tests {
             ..Default::default()
         };
         let (manager, mock) = manager_with_config(config, vec![detection.as_str()]);
-        let context = DisambiguationContext::from_agent_state(
+        let mut context = DisambiguationContext::from_agent_state(
             vec!["Assistant: PRIVATE_QUESTION_MARKER?".into()],
             None,
             None,
@@ -1606,6 +1611,7 @@ mod tests {
             HashMap::new(),
         );
 
+        context.add_previous_question("HOST_ONLY_QUESTION".into());
         assert!(
             manager
                 .process_input("answer", &context)
@@ -1614,16 +1620,15 @@ mod tests {
                 .is_clear()
         );
         assert_eq!(mock.call_count(), 1);
-        assert!(
-            !mock
-                .last_call()
-                .unwrap()
-                .messages
-                .last()
-                .unwrap()
-                .content
-                .contains("PRIVATE_QUESTION_MARKER")
-        );
+        assert!(!mock.last_call().unwrap().messages.iter().any(|m| {
+            [
+                "answers_previous_question",
+                "PRIVATE_QUESTION_MARKER",
+                "HOST_ONLY_QUESTION",
+            ]
+            .iter()
+            .any(|marker| m.content.contains(marker))
+        }));
     }
 
     #[tokio::test]
