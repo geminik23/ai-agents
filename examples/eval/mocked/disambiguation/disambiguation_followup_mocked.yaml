@@ -1,0 +1,44 @@
+name: Multilingual follow-up and topic switch
+agent: ../../../yaml/disambiguation/disambiguation_agent.yaml
+settings:
+  isolation: scenario
+  retries: 0
+
+# Exercise one conversation through the ordinary YAML host. Only the follow-up skip uses a JSON boolean.
+fixtures:
+  llm:
+    mode: mock
+    responses_by_alias:
+      router:
+        # First turn: not social, not a complete tool input, clear delivery request.
+        - "no"
+        - "no"
+        - '{"is_ambiguous":false,"confidence":1.0}'
+        # Second turn: not social, directly answers the Korean prompt without a question mark.
+        - "no"
+        - '{"answers_previous_question":true}'
+        # Third turn: new topic, not a complete tool input; ordinary detection needs clarification.
+        - "no"
+        - '{"answers_previous_question":false}'
+        - "no"
+        - '{"is_ambiguous":true,"confidence":0.1,"ambiguity_type":"vague_references","what_is_unclear":["item"],"detected_language":"en"}'
+        - '{"question":"Which item should be cancelled?","options":[{"id":"parcel","label":"Parcel"},{"id":"order","label":"Order"}]}'
+      default:
+        - "배송받을 도시를 알려주세요."
+        - "Busan selected. Now provide the street address."
+scenarios:
+  - id: delivery-answer-then-topic-switch
+    name: A direct answer bypasses detection but a new request does not
+    turns:
+      - input: Help me arrange delivery.
+        assert: {response_contains: "배송받을 도시를 알려주세요."}
+      - input: "부산으로 보내주세요"
+        assert:
+          all:
+            - no_disambiguation: true
+            - response_contains: "Busan selected"
+      - input: Cancel that instead.
+        assert:
+          all:
+            - disambiguation: triggered
+            - response_contains: "Which item"

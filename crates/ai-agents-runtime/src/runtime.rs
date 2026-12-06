@@ -28723,6 +28723,57 @@ states:
         );
     }
 
+    // The YAML skip role sees the preceding committed answer, not unrelated history or a synthetic question.
+    #[tokio::test]
+    async fn multilingual_followup_routes_only_the_semantic_check() {
+        let yaml = r#"
+name: Followup
+system_prompt: Help.
+llm: {default: default, router: {disambiguation: {skip: cheap, detection: detect}}}
+disambiguation:
+  enabled: true
+  skip_when: [{type: answering_agent_question}]
+  context: {recent_messages: 1}
+"#;
+        for streaming in [false, true] {
+            for (input, answer) in [("부산이요", true), ("How much is shipping?", false)] {
+                let first = "배송받을 도시를 알려주세요.";
+                let main = mock_with_responses(vec![first, "handled"]);
+                let skip = mock_with_response(
+                    &serde_json::json!({"answers_previous_question":answer}).to_string(),
+                );
+                let detect = mock_with_response(r#"{"is_ambiguous":false,"confidence":1.0}"#);
+                let agent = AgentBuilder::from_yaml(yaml)
+                    .unwrap()
+                    .llm_alias("default", Arc::new(main.clone()))
+                    .llm_alias("cheap", Arc::new(skip.clone()))
+                    .llm_alias("detect", Arc::new(detect.clone()))
+                    .build()
+                    .unwrap();
+                assert_eq!(agent.chat("Arrange delivery").await.unwrap().content, first);
+                assert_eq!((skip.call_count(), detect.call_count()), (0, 1));
+                let result = if streaming {
+                    collect_stream_events(&agent, input).await.2.unwrap()
+                } else {
+                    agent.chat(input).await.unwrap()
+                };
+                assert_eq!(result.content, "handled");
+                assert_eq!(
+                    (main.call_count(), skip.call_count(), detect.call_count()),
+                    (2, 1, if answer { 1 } else { 2 })
+                );
+                let request = skip.last_call().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(
+                        &request.messages.last().unwrap().content
+                    )
+                    .unwrap(),
+                    serde_json::json!({"assistant_utterance":first,"user_input":input})
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn runtime_zero_history_preserves_pending_clarification_across_turns() {
         let yaml = r#"
