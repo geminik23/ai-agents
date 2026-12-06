@@ -2670,10 +2670,14 @@ Conditions that bypass disambiguation entirely. No detection LLM call is made wh
 |------|--------|-----------|-------------|
 | `social` | - | Yes | Greetings, thanks, goodbyes |
 | `short_input` | `max_chars` | No | Messages under `max_chars` characters |
-| `answering_agent_question` | - | Yes | User replying to the agent's last question (LLM verifies the response is actually an answer) |
+| `answering_agent_question` | - | Yes | The skip model decides whether the last visible assistant turn requested information and the current input directly answers it, regardless of language or punctuation. |
 | `complete_tool_call` | - | Yes | Direct tool invocations like "What is 2+2?" |
 | `in_state` | `states` (list) | No | Skip when in specific named states |
 | `custom` | `condition` (string) | Yes | Arbitrary LLM-evaluated condition |
+
+For `answering_agent_question`, the configured skip model receives the assistant utterance and current user input as separate JSON fields. It must return a single object such as `{"answers_previous_question":true}`. `true` bypasses ordinary ambiguity detection for this input; `false` continues to the remaining skip rules or detection and does not itself trigger a question. A malformed reply, including the old text `yes`/`no` or a quoted boolean, is a parse error, not permission to skip. This is an internal model protocol, not a required format for user replies. Other skip conditions keep their existing contracts.
+
+The check makes one model call when reached with an eligible assistant turn, including turns that do not end in `?`. No history means no memory-derived follow-up call. An active pending clarification or confirmation is handled separately, before these rules. Use the existing `disambiguation.skip` role to select a lower-cost multilingual model; an explicit `detection.llm` alias still takes precedence.
 
 ### State-Level Disambiguation Override
 
