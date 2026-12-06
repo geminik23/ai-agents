@@ -232,6 +232,17 @@ async fn fixture_pattern_gated(question: bool, pattern: &str, gated: bool) -> Gr
     } else {
         registry
     };
+    // Resume tests use the actual reply contract of the configured decision source.
+    let router_replies: &[&str] = if pattern.contains("style: consensus") {
+        &["yes"]
+    } else if pattern.contains("method: llm_directed") {
+        &["worker", "peer"]
+    } else {
+        &[
+            r#"{"action":"peer","confidence":1.0,"reason":"next"}"#,
+            r#"{"action":"stay","confidence":1.0,"reason":"done"}"#,
+        ]
+    };
     let parent_yaml = format!(
         "name: GroupParent\nsystem_prompt: parent\nstates:\n  initial: active\n  states:\n    active:\n      {pattern}\n"
     );
@@ -243,10 +254,7 @@ async fn fixture_pattern_gated(question: bool, pattern: &str, gated: bool) -> Gr
             ]))
             .llm_alias(
                 "router",
-                super::runner_tests::RecordingProvider::new(&[
-                    r#"{"action":"peer","confidence":1.0,"reason":"next"}"#,
-                    r#"{"action":"stay","confidence":1.0,"reason":"done"}"#,
-                ]),
+                super::runner_tests::RecordingProvider::new(router_replies),
             )
             .auto_configure_features()
             .unwrap()
