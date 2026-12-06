@@ -57,7 +57,7 @@ pub(super) struct CargoRunner {
     pub state: Arc<State>,
 }
 
-fn unavailable(reason: impl ToString) -> CommandResponse {
+pub(super) fn unavailable(reason: impl ToString) -> CommandResponse {
     CommandResponse {
         termination: "unavailable".into(),
         execution_state: CommandExecutionState::NotStarted,
@@ -119,16 +119,20 @@ impl CommandRunner for CargoRunner {
 pub(super) fn passed(receipt: &Value, name: &str) -> bool {
     !name.is_empty()
         && !name.chars().any(char::is_whitespace)
-        && receipt["exit_code"] == 0
-        && receipt["success"] == true
-        && receipt["truncated"] == false
-        && receipt["execution_state"] == "finished"
-        && receipt["termination"] == "exited"
+        && finished(receipt)
         && receipt["stdout"].as_str().is_some_and(|stdout| {
             stdout
                 .lines()
                 .any(|line| line == format!("test {name} ... ok"))
         })
+}
+
+pub(super) fn finished(receipt: &Value) -> bool {
+    receipt["exit_code"] == 0
+        && receipt["success"] == true
+        && receipt["truncated"] == false
+        && receipt["execution_state"] == "finished"
+        && receipt["termination"] == "exited"
 }
 
 #[cfg(test)]

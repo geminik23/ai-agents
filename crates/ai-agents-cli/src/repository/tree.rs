@@ -39,12 +39,21 @@ pub(super) fn walk(
     mut directory: impl FnMut(&Path) -> std::io::Result<()>,
     mut file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    walk_inner(root, &mut directory, &mut file, false)
+}
+
+fn walk_inner(
+    root: &Path,
+    directory: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    file: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    watch_all: bool,
+) -> std::io::Result<()> {
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
         directory(&dir)?;
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
-            if !visible(path.strip_prefix(root).unwrap()) {
+            if !watch_all && !visible(path.strip_prefix(root).unwrap()) {
                 continue;
             }
             let m = fs::symlink_metadata(&path)?;
@@ -63,7 +72,7 @@ pub(super) struct Watch {
     id: String,
 }
 impl Watch {
-    pub fn new(root: &Path) -> std::io::Result<Self> {
+    pub fn for_workspace(root: &Path, watch_all: bool) -> std::io::Result<Self> {
         let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
@@ -74,13 +83,14 @@ impl Watch {
             | WatchFlags::MOVE_SELF
             | WatchFlags::DELETE_SELF
             | WatchFlags::DONT_FOLLOW;
-        walk(
+        walk_inner(
             root,
-            |dir| {
+            &mut |dir| {
                 inotify::add_watch(&fd, dir, flags)?;
                 Ok(())
             },
-            |_| Ok(()),
+            &mut |_| Ok(()),
+            watch_all,
         )?;
         let watch = Self {
             fd,

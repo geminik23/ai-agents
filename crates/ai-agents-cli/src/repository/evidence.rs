@@ -10,7 +10,14 @@ struct Evidence {
     state: Arc<State>,
 }
 
-fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
+// Stable across attempts and input revisions; eligibility still comes from each individual host receipt.
+// Keep paths and escaped argv out of the identifier the interpreter must reproduce verbatim.
+pub(super) fn restricted_check_id(cwd: &Value, argv: &Value, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(json!([cwd, argv, name]).to_string()))
+}
+
+pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
     ValidationDecision::Complete {
         outcome,
         reason: reason.into(),
@@ -56,10 +63,17 @@ impl AutonomyValidator for Evidence {
         };
         let revision = self.state.current();
         let tested = self.state.tested.lock().unwrap();
-        let mut required = BTreeSet::new();
-        let mut passed = BTreeSet::new();
+        let mut checks = BTreeMap::new();
+        if let Some(policy) = &self.state.local {
+            for c in &policy.checks {
+                checks.insert(c.id.clone(), json!({"id":c.id,"argv":c.argv}));
+            }
+        }
+        let mut has_current_pass = false;
+        let mut restricted_latest = BTreeMap::new();
         let mut changed = false;
         let mut facts = Vec::new();
+        let mut attempts = Vec::new();
         for observation in &i.evidence.tools {
             if !observation.complete || !observation.identity.eligible(i.scope, false, false) {
                 continue;
@@ -77,22 +91,80 @@ impl AutonomyValidator for Evidence {
                     .get("argv")
                     .or_else(|| tool.executed_arguments.get("argv"))
                     .unwrap_or(&tool.executed_arguments["command"]);
-                let contract = (argv.to_string(), name.to_string());
-                required.insert(contract.clone());
+                let local = self.state.local.as_ref();
+                let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
+                let attestation = tested.get(&tool.call_id).filter(|proof| {
+                    Some(&proof.revision) == revision.as_ref()
+                        && proof.operands == tool.executed_arguments
+                });
                 let current = eligible
                     && tool.success
-                    && revision.is_some()
-                    && command::passed(&receipt, name)
-                    && tested.get(&tool.call_id) == revision.as_ref();
+                    && attestation.is_some_and(|proof| {
+                        proof.passed
+                            && proof.artifact == check.and_then(local::Check::artifact_version)
+                    })
+                    && check
+                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt));
+                let check_id = if local.is_none() {
+                    // The restricted runner returns its exact normalized argv, not a shell display string.
+                    // The host attestation above still binds a pass to the actual call, reviewed operands and source.
+                    let id = restricted_check_id(&tool.executed_arguments["cwd"], argv, name);
+                    checks
+                        .entry(id.clone())
+                        .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
+                    let latest = restricted_latest
+                        .entry(id.clone())
+                        .or_insert((observation.identity.sequence, current));
+                    if latest.0 < observation.identity.sequence {
+                        *latest = (observation.identity.sequence, current);
+                    }
+                    Some(id)
+                } else {
+                    check.map(|c| c.id.clone())
+                };
+                let exit = (eligible
+                    && attestation.is_some()
+                    && receipt["execution_state"] == "finished"
+                    && receipt["termination"] == "exited")
+                    .then(|| receipt["exit_code"].as_i64())
+                    .flatten();
+                attempts.push(outcomes::Attempt {
+                    sequence: observation.identity.sequence,
+                    call: &tool.call_id,
+                    argv: if local.is_some() {
+                        tool.executed_arguments["argv"].clone()
+                    } else {
+                        argv.clone()
+                    },
+                    cwd: &tool.executed_arguments["cwd"],
+                    check: check_id,
+                    verified: current,
+                    exit,
+                });
+                if local.is_some() {
+                    fact["exit_code"] = json!(exit);
+                }
+                if local.is_some() && check.is_none() {
+                    fact["command"] = argv.clone();
+
+                    fact["execution_state"] = receipt["execution_state"].clone();
+                    fact["verified_on_current_files"] = json!(false);
+                    facts.push(fact);
+                    continue;
+                }
+
                 if current {
-                    // The relevance judge can verify counts and case names against the same finished
-                    // Cargo receipt that satisfied the structural gate.
+                    // The relevance judge receives the finished receipt used by the selected check.
                     fact["verified_result"] =
                         json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]});
-                    passed.insert(contract);
+                    has_current_pass = true;
                 }
                 fact["command"] = argv.clone();
-                fact["named_test"] = json!(name);
+                if let Some(c) = check {
+                    fact["check"] = json!(c.id);
+                } else {
+                    fact["named_test"] = json!(name);
+                }
                 fact["verified_on_current_files"] = json!(current);
             } else if matches!(tool.canonical_id.as_str(), "file_edit" | "file_write") {
                 let applied = eligible && tool.success && performed(&tool.output);
@@ -138,14 +210,53 @@ impl AutonomyValidator for Evidence {
                 "Required selection source is unavailable",
             ));
         }
-        let evaluate = || -> ai_agents::Result<ValidationDecision> {
+        let mut retained = None;
+        let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
+            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            // Preserve the restricted adapter's existing requirement to repair a failed target.
+            // Only resolve multiplicity once actual receipts could otherwise allow completion.
+            if restricted_latest.values().any(|(_, pass)| !pass) {
+                return Ok(unmet(false, true));
+            }
+            if self.state.local.is_some()
+                || !attempts.is_empty()
+                || matching_results().any(|r| r.metrics.get("command_requirements").is_some())
+            {
+                let needs = match outcomes::resolve(i, task, &checks, &self.state.root, &config) {
+                    Ok(needs) => needs,
+                    Err(next) => return Ok(next),
+                };
+                let proven = needs.matches(&checks, &mut attempts);
+                if proven.is_some() {
+                    retained = Some(json!(needs));
+                }
+                match proven {
+                    Some(true) => {
+                        if let Err(next) =
+                            needs.verify_report(&attempts, i, &answer.value.response, &config)
+                        {
+                            return Ok(next);
+                        }
+                    }
+                    Some(false) => {
+                        return Ok(decision(
+                            GateOutcome::Fail,
+                            "Requested command outcomes lack current execution evidence",
+                        ));
+                    }
+                    None => {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Requested command targets or counts could not be resolved",
+                        ));
+                    }
+                }
+            }
             let edit_due = !changed && remembered("edit_required");
-            let test_due =
-                !required.is_subset(&passed) || (passed.is_empty() && remembered("test_required"));
+            let test_due = !has_current_pass && remembered("test_required");
             if edit_due || test_due {
                 return Ok(unmet(edit_due, test_due));
             }
-            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
             // Preserve the input dependency of every assessment used by this validation attempt.
             let mut dialogue = match i.observations.get("standalone_objective") {
                 None => PriorDialogue::Unassessed,
@@ -159,8 +270,15 @@ impl AutonomyValidator for Evidence {
                     ));
                 }
             };
-            match missing_obligations(changed, !passed.is_empty(), i, task, &config, &mut dialogue)
-            {
+            match missing_obligations(
+                self.state.local.is_some(),
+                changed,
+                has_current_pass,
+                i,
+                task,
+                &config,
+                &mut dialogue,
+            ) {
                 Ok((false, false)) => (),
                 Ok((edit, test)) => return Ok(unmet(edit, test)),
                 Err(next) => return Ok(next),
@@ -205,11 +323,19 @@ impl AutonomyValidator for Evidence {
                     "Selection evidence conflicts with current request",
                 ));
             }
-            if projected.source.is_some() {
+            if matches!(request, ValidationObservationRequest::Interpret { .. })
+                || (matches!(request, ValidationObservationRequest::Judge { .. })
+                    && (projected.source.is_some() || retained.is_some()))
+            {
                 let mut reserved = obligation_metrics(false, false);
-                reserved["required_dialogue"] = json!(projected);
+                if projected.source.is_some() {
+                    reserved["required_dialogue"] = json!(projected);
+                }
+                if let Some(needs) = &retained {
+                    reserved["command_requirements"] = needs.clone();
+                }
                 if task
-                    .validate_judge_checkpoint(request, checkpoint, &reserved)
+                    .validate_model_observation_checkpoint(request, checkpoint, &reserved)
                     .is_err()
                 {
                     outcome = decision(
@@ -219,10 +345,23 @@ impl AutonomyValidator for Evidence {
                 }
             }
         }
+        if let Some(requirements) = retained
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["command_requirements"] = requirements;
+        }
         if selection.source.is_some()
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
         {
             metrics["required_dialogue"] = json!(selection);
+        }
+        if self.state.local.is_some()
+            && self.state.results.is_some()
+            && let ValidationDecision::Complete {
+                outcome, reason, ..
+            } = &outcome
+        {
+            self.state.record(json!({"event":"validation","outcome":outcome,"reason":reason,"objective_revision":i.scope.objective_revision}));
         }
         Ok(outcome)
     }
@@ -258,10 +397,14 @@ impl Selection {
     }
 
     fn observe(&mut self, request: &ValidationObservationRequest) -> ai_agents::Result<bool> {
-        if let ValidationObservationRequest::Judge { id, response, .. } = request
-            && id.starts_with("referenced_")
-        {
-            let data: Value = serde_json::from_str(response)?;
+        if request.id().starts_with("referenced_") {
+            let data: Value = match request {
+                ValidationObservationRequest::Judge { response, .. } => {
+                    serde_json::from_str(response)?
+                }
+                ValidationObservationRequest::Interpret { context, .. } => context.clone(),
+                _ => return Ok(true),
+            };
             return Ok(self.include(Self {
                 source: Some(source_identity(&data)),
                 guidance: data["current_operator_guidance"]
@@ -308,6 +451,7 @@ fn unmet(edit: bool, test: bool) -> ValidationDecision {
 // A conversational objective can finish without effects. Only resolve individual obligations
 // when they can change the decision, and pin both if the objective requires both.
 fn missing_obligations<'a>(
+    local: bool,
     changed: bool,
     tested: bool,
     input: &'a ValidationInput<'_>,
@@ -315,7 +459,7 @@ fn missing_obligations<'a>(
     config: &JudgeGate,
     dialogue: &mut PriorDialogue<'a>,
 ) -> std::result::Result<(bool, bool), ValidationDecision> {
-    let mut check = |kind: Requirement| kind.assess(input, task, config, dialogue);
+    let mut check = |kind: Requirement| kind.assess(local, input, task, config, dialogue);
     if !changed && !tested && !check(Requirement::Either)? {
         return Ok((false, false));
     }
@@ -345,12 +489,21 @@ fn missing_obligations<'a>(
 impl Requirement {
     fn assess<'a>(
         self,
+        local: bool,
         i: &'a ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
         config: &JudgeGate,
         dialogue: &mut PriorDialogue<'a>,
     ) -> std::result::Result<bool, ValidationDecision> {
         let (id, action) = match self {
+            Self::Test if local => (
+                "test_requirement",
+                "verifying a successful test or a built artifact with current host evidence",
+            ),
+            Self::Either if local => (
+                "effect_requirement",
+                "changing repository files or verifying tests or build artifacts",
+            ),
             Self::Test => ("test_requirement", "running repository tests"),
             Self::Edit => (
                 "edit_requirement",
@@ -542,10 +695,10 @@ fn observe(
     }
 }
 
-pub(super) fn install(
+pub(super) fn install_checks(
     ext: &mut AutonomyExtensions,
     state: Arc<State>,
-    check_id: &str,
+    check_ids: impl IntoIterator<Item = String>,
 ) -> ai_agents::Result<()> {
     ext.register_validator(Arc::new(Evidence {
         descriptor: AdapterDescriptor {
@@ -557,6 +710,8 @@ pub(super) fn install(
         },
         state: state.clone(),
     }))?;
-    ext.register_validation_target(check_id, "repository", state)?;
+    for id in check_ids {
+        ext.register_validation_target(&id, "repository", state.clone())?;
+    }
     Ok(())
 }

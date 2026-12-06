@@ -246,8 +246,16 @@ impl AgentBuilder {
     }
 
     /// Freezes host adapters before runtime construction without granting or exposing their observation tools.
-    pub fn autonomy_extensions(mut self, registry: crate::autonomy::AutonomyExtensions) -> Self {
-        self.autonomy_extensions = Some(registry.freeze());
+    pub fn autonomy_extensions(self, registry: crate::autonomy::AutonomyExtensions) -> Self {
+        self.frozen_autonomy_extensions(registry.freeze())
+    }
+
+    /// Install the same immutable host bindings preflighted by the caller, without reconstructing their owners.
+    pub fn frozen_autonomy_extensions(
+        mut self,
+        registry: Arc<crate::autonomy::FrozenAutonomyExtensions>,
+    ) -> Self {
+        self.autonomy_extensions = Some(registry);
         self
     }
 

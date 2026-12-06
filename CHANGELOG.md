@@ -3,11 +3,13 @@
 ## Unreleased
 
 ### Changed
+- Repository verification: repeated checks in the restricted runner require distinct passing calls on the current source
 - Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
 - Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 
 ### Added
+- Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
 - Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests
 - Task guidance: preserve required references during completion checks and accept fresh guidance after an inconclusive objective-change decision
