@@ -1,0 +1,5 @@
+[
+  {"sku":"notebook","name":"Notebook","price":"6.00","stock":18},
+  {"sku":"graph-pad","name":"Graph paper pad","price":"7.50","stock":12},
+  {"sku":"pencil","name":"Drawing pencil","price":"1.25","stock":40}
+]

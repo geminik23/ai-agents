@@ -25,7 +25,7 @@ The development task support boundaries and migration from published 1.1.2 are d
 
 ---
 
-The development checkout also includes a [reviewed order substitution example](@/docs/task-autonomy.md#reviewed-order-substitution) using local inventory, not a production shop integration.
+The development checkout includes a [conversational Order Agent](@/docs/verified-workflows.md#manage-an-order) backed by a stateful demo HTTP API.
 
 ## Up Next
 

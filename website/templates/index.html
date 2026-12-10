@@ -33,9 +33,9 @@
     <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
         <div class="container">
             <div class="home-section-intro">
-                <p class="home-eyebrow">Development checkout · Recorded runs</p>
+                <p class="home-eyebrow">Development checkout · Agent workflows</p>
                 <h2 class="section-heading" id="cases-heading">Put the pieces to work.</h2>
-                <p class="section-subtitle">The model proposes an action. Change the policy or the world around it, and the same request can end differently.</p>
+                <p class="section-subtitle">The model proposes an action. The framework enforces the selected policy. Check the repository or the shop to see what actually changed.</p>
             </div>
             <article class="workflow-run" aria-labelledby="coding-agent">
                 <header><p class="home-eyebrow">01 / Repository repair · Mock model, real edits and tests</p>
@@ -50,17 +50,16 @@
                 <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#coding-what-happens-after-a-test-fails">Reproduce both runs with the Linux CLI →</a>
             </article>
             <article class="workflow-run" aria-labelledby="order-resolution-agent">
-                <header><p class="home-eyebrow">02 / Order substitution · Mock model, real SQLite ledger</p>
+                <header><p class="home-eyebrow">02 / Customer orders · Live model · In-memory order API</p>
                     <h3 id="order-resolution-agent">Order Resolution Agent</h3>
-                    <p class="run-request">“I need both cups in one shipment by Friday for an event. Any color is fine.”</p>
+                    <p class="run-request">“What’s in stock? Order two of those. Can I change the second item?”</p>
                 </header>
-                <p>The agent proposes two white cups. Both runs approve that offer. What changes is the stock at the moment the host tries to reserve it.</p>
+                <p>Stay in the same CLI conversation to place, look up, change or cancel your order. The local demo API tracks prices, stock and order lines in memory. No database is needed. No payments or shipments are made.</p>
                 <div class="run-contrast">
-                    <div><h4>2 in stock at approval</h4><p>The reviewed order and stock still match. One transaction reserves both cups and changes the order.</p><strong>2 cups reserved · white stock 0</strong></div>
-                    <div><h4>Only 1 left at approval</h4><p>A second terminal reduced stock during review. The host refuses the stale proposal instead of partially filling it.</p><strong>0 cups reserved · order unchanged</strong></div>
+                    <div><h4>Ask about a change</h4><p>Inspect the current order or compare a replacement. A quote is not a reservation.</p><strong>No change to the order</strong></div>
+                    <div><h4>Approve a write</h4><p>Review the specific order, item and amount. The shop rejects stale terms and the adapter reads the order back after a successful write.</p><strong>Same order ID · independently checked state</strong></div>
                 </div>
-                <p>With the handoff-only policy, the host records a referral instead. Stock is unchanged and the order is still unresolved.</p>
-                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#try-the-order-in-two-terminals">Try it in two terminals without an API key →</a>
+                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#manage-an-order">Run the conversational Order Agent →</a>
             </article>
             <p class="home-case-note"><strong>Research Agent:</strong> Same source catalog, different question. <a href="{{ get_url(path='@/docs/verified-workflows.md') }}#research-change-the-question-not-the-corpus">Compare price and SMS coverage →</a></p>
             <p class="home-case-note"><a href="{{ get_url(path='@/examples/_index.md') }}">Browse all examples, including support, memory and routing →</a></p>

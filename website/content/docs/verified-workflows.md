@@ -2,24 +2,30 @@
 title = "Run the flagship examples"
 weight = 15
 template = "docs.html"
-description = "Reproduce a reviewed order, a repository repair, or a source-backed comparison. Inspect the effect separately from the model’s answer."
+description = "Reproduce a repository repair or a source-backed comparison. Inspect the effect separately from the model’s answer."
 [extra]
 learning_guide = true
 +++
 
-## A verified run: two cups, one left
+## Manage an order
 
-**Mock model · actual approval prompt and SQLite ledger · no API key required.** A customer asked for two cups in one shipment by Friday. The host proposed two white cups. While the approval was pending, a second process reduced white stock to one. The recorded run submitted `approve` to the original prompt. The host checked the proposal against current inventory and refused the reservation.
+Use the **development checkout containing `examples/rust/order-resolution/agent.yaml`**, Python 3.11+ and a configured model. The historical checkout in the next section is only for the recorded Coding and Research comparisons.
 
-These are selected fields from `inspect` on three fresh ledgers, not simulated chat text. The model responses in `sample` are scripted. The order, stock and handoff rows are read from the local database.
+```sh
+python3 examples/rust/order-resolution/shop_demo.py --session-dir target/order-session
+```
 
-| Same initial order | Decision | Order status | White stock left | Stored effect |
-|---|---|---|---:|---|
-| Stock changed during review | Approve the old offer | `open`, still blue | 1 | `reservation: null` |
-| Stock unchanged | Approve the offer | `reserved`, now white | 0 | Reservation for 2 white cups |
-| Handoff-only policy | Refer the same order | `referred`, still blue | 2 | Handoff ID; no reservation |
+The server needs only Python and stores orders in memory. In another terminal at the checkout root, prepare the MCP adapter:
 
-**Why the approval was not enough:** YAML selects the tools and review policy. The Rust host checks the reviewed order and stock versions and commits the item change and reservation together. The completion check reads the ledger and requires the current task’s acknowledged write. A reservation is not a delivery; a referral is not an order resolution.
+```sh
+python3 -m venv target/order-venv
+. target/order-venv/bin/activate
+python -m pip install -r examples/rust/order-resolution/requirements.txt
+```
+
+Set `ORDER_SESSION_FILE` to the absolute path printed by the shop and configure the model in the YAML (`OPENAI_API_KEY` for the supplied provider). Start `cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml`. Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
+
+**Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 
 ## Prepare the development checkout
 
@@ -34,45 +40,6 @@ cargo +1.97.0 update --manifest-path examples/Cargo.toml --workspace
 ```
 
 Start each command block below **at the root of this checkout**. The examples form a separate Cargo workspace; prepare its local lockfile before using `--locked`. Do not copy another user's build directory, test reports or example database. If you normally override `CARGO_TARGET_DIR`, unset it for these paths or use the corresponding binary locations.
-
-## Try the order in two terminals
-
-Complete the [checkout setup](#prepare-the-development-checkout) first. In terminal A, create a new directory for your synthetic data. Leave the approval prompt open.
-
-```sh
-cargo +1.97.0 build --manifest-path examples/Cargo.toml --locked -p example-order-resolution
-mkdir -m 700 order-lab
-examples/target/debug/example-order-resolution init order-lab/stale.sqlite
-examples/target/debug/example-order-resolution sample order-lab/stale.sqlite examples/rust/order-resolution/substitute.yaml
-```
-
-In terminal B, from the **same checkout**, change inventory and inspect it:
-
-```sh
-examples/target/debug/example-order-resolution stock order-lab/stale.sqlite white-cup 1
-examples/target/debug/example-order-resolution inspect order-lab/stale.sqlite
-```
-
-Type `approve` in terminal A, then leave the guidance answer blank to end this finite sample. Run `inspect` again in terminal B and compare it with the first row above. For the two controls use new DBs, not the one whose inventory you just changed. At the next approval type `approve` **without** changing stock. Handoff has no reservation tool grant.
-
-```sh
-order=examples/target/debug/example-order-resolution
-recipes=examples/rust/order-resolution
-"$order" init order-lab/valid.sqlite
-"$order" sample order-lab/valid.sqlite "$recipes/substitute.yaml"
-"$order" inspect order-lab/valid.sqlite
-"$order" init order-lab/refer.sqlite
-"$order" sample order-lab/refer.sqlite "$recipes/handoff.yaml"
-"$order" inspect order-lab/refer.sqlite
-```
-
-**Policy excerpt**, from [handoff.yaml](https://github.com/geminik23/ai-agents/blob/1de6775/examples/rust/order-resolution/handoff.yaml), not a standalone agent:
-
-```yaml
-tools: [order_read, order_handoff]
-```
-
-**Your own request:** `sample` cannot interpret a different goal. To use the configured provider, initialize another new DB and use `--real-llm DB YAML 'Both cups must arrive together. What can you offer?'` instead of `sample DB YAML`. This sends the objective and synthetic tool results to the provider and may cost money; the supplied recipe needs `OPENAI_API_KEY`. The [order walkthrough and full recipes](https://github.com/geminik23/ai-agents/blob/1de6775/examples/rust/order-resolution/README.md) also include a credential-free loopback check with a different goal. That check exercises the input path, not real-model understanding. The foreground process must stay alive during review.
 
 ## Coding: what happens after a test fails?
 

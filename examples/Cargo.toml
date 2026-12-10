@@ -12,7 +12,7 @@ members = [
     "rust/custom-llm",
     "rust/custom-tools",
     "rust/observability",
-    "rust/order-resolution",
+    "rust/order-resolution/tests/ledger-regression",
 ]
 
 [workspace.package]
