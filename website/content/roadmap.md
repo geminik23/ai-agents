@@ -21,31 +21,9 @@ Configured restart covers prepared safe pauses on Linux and macOS with file-back
 
 The following directions have no assigned release:
 
-- **Information lifecycle:** build shared retrieval and evidence contracts before adding RAG, evidence access policy and scheduled maintenance.
+- **Knowledge retrieval:** let agents search local documents or use an existing search service, with control over what conversation context each source receives.
 - **Python bindings:** start with YAML loading, validation, chat and streaming backed by the Rust runtime; task bindings are a later integration.
 - **Observability and realtime interfaces:** explore external trace export and typed audio interfaces without making either a prerequisite for ordinary chat.
-
-## Information Lifecycle Sequence
-
-The following four features are separate post-v1 implementation units with no assigned release, but they share one architecture and should be implemented in this order.
-
-```text
-Retrieval & Evidence Layer
-  -> defines EvidenceItem, EvidencePack, Retriever, RetrievalPlanner, query transforms, fusion/rerank hooks, evidence budgets, and ContextAssembler
-
-Knowledge Base / RAG Pipeline
-  -> implements source ingestion, parsing, chunking, contextualization, embeddings, named indexing/retrieval pipelines, KnowledgeRetriever, knowledge_search, and safe refresh
-
-Knowledge Scoping & Evidence Access Policy
-  -> applies source/provenance/persona/role/group/delegation policy to EvidenceItem values before rerank and final context injection
-
-Background Tasks & Runtime Maintenance Scheduling
-  -> schedules knowledge refresh, scope audit, memory dynamics, cache cleanup, observability export, and future autonomy-run triggers through the existing runtime maintenance contract
-```
-
-This sequence replaces the old VectorDB-first framing. Vector search is now one backend inside the Knowledge Base / RAG Pipeline, while Retrieval & Evidence is the shared foundation used by file, web, memory, knowledge, tool, and future graph/hierarchical retrievers.
-
-The Knowledge Base / RAG Pipeline may precede Evidence Access Policy only inside a trusted single-scope deployment where every caller is intentionally allowed to see the same indexed corpus. Source groups, labels, collections, and retrieval routes organize or select content; they are not access control. Multi-tenant, role-, persona-, group-, actor-, or delegation-sensitive deployments must wait for the deny-wins evidence policy and enforce it before reranking and context injection.
 
 ---
 
@@ -79,12 +57,10 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a later integration after the Generalized Autonomy Runner ships, not part of the first Python package scope. | Planned after v1.0 | Release unassigned |
 | **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned after v1.0 | Release unassigned; builds on existing observability and tracing |
 | **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned after v1.0 | Release unassigned |
-| **Retrieval & Evidence Layer** | Unified retrieval/evidence foundation: EvidenceItem, EvidencePack, Retriever trait, retrieval planning, query transforms, fusion/rerank hooks, evidence judging, token budgets, context assembly, and retrieval observability across file, web, memory, knowledge, tool, and future graph/hierarchical sources | Planned after v1.0 | Release unassigned; Information Lifecycle 1/4 |
-| **Knowledge Base / RAG Pipeline** | Extensible source ingestion, parsing, chunking, contextualization, embeddings, named indexing pipelines, named retrieval pipelines, lexical/vector/hybrid indexing, knowledge_search tool, and background-safe refresh returning structured EvidenceItem values instead of direct prompt text | Planned after v1.0 | Release unassigned; Information Lifecycle 2/4 |
-| **Knowledge Scoping & Evidence Access Policy** | Evidence-level access policy for source/provenance/persona/role/group/delegation scoping, deny-wins enforcement, strict/audit modes, violation tracing, and scope-aware retrieval/rerank/injection across knowledge, memory, tools, and agents | Planned after v1.0 | Release unassigned; Information Lifecycle 3/4 |
-| **Background Tasks & Runtime Maintenance Scheduling** | Declarative cron, interval, event, and manual triggers for skills, tools, prompts, runtime maintenance operations, knowledge refresh, scope audit, memory dynamics, cache cleanup, observability export, and future autonomy-run triggers while reusing the existing runtime maintenance queue, flush, and shutdown semantics | Planned after v1.0 | Release unassigned; Information Lifecycle 4/4 |
+| **Context-aware knowledge retrieval** | Local document search and replaceable search providers | Proposed | No release assigned; embedding search planned as an example |
+| **Background Tasks & Runtime Maintenance Scheduling** | Run scheduled reports and event-driven tasks through the existing runtime maintenance queue | Planned after v1.0 | Release unassigned |
 | **Desktop Agent Studio** | Optional desktop app for authoring, validating, running, and inspecting YAML agents | Planned optional | May be skipped, shipped as a separate product, or added as an optional workspace. Repo and license are TBD. Not a v1.0 blocker. |
-| **Episodic Memory** | Structured event records with participants, significance, and source tracking | Planned | Future memory expansion; can later use Retrieval & Evidence for semantic recall |
+| **Episodic Memory** | Structured event records with participants, significance, and source tracking | Planned | Release unassigned |
 | **Conversation Style Modifiers** | LLM-based dynamic tone, formality, and style adaptation | Planned | Should remain separate from core behavior semantics |
 | **Shared Memory** | Group-level shared memory stores with publish/subscribe | Planned | Needs Multi-Agent Orchestration |
 | **Memory Dynamics** | Salience scoring, time-based decay, and context-aware retrieval ranking | Planned | Needs evaluation strategy |

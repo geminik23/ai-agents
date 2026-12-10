@@ -74,9 +74,9 @@ Support maturity is separate from whether a component is shipped:
 | Tier | v1 meaning | Components |
 |---|---|---|
 | **Stable** | Normal v1 SemVer applies; compatibility changes are recorded in the changelog. | Builder and blocking chat, strict YAML, state/skills/process/context, built-in tool authorization, in-memory and compacting memory. |
-| **Supported** | Maintained within documented boundaries; external service quality, availability, scheduling, and operational tuning may evolve. | Streaming, evaluation and observability, provider adapters and MCP, persona, file and SQLite storage, facts and relationships, spawning and orchestration, runtime optimization. |
+| **Supported** | Maintained within documented boundaries; external service quality, availability, scheduling, and operational tuning may evolve. | Streaming, evaluation and observability, provider adapters and MCP, persona, file and SQLite storage, facts and relationships, spawning and orchestration, runtime optimization, and [task execution within its support boundaries](@/docs/compatibility.md#task-support-boundaries). |
 | **Experimental** | Explicitly opt-in; minor releases may make compatibility changes with release notes, without permitting silent data loss or safety bypass. | Redis snapshot storage and Noop storage. |
-| **Future Work** | Not shipped as a usable Rust or YAML contract. | Generalized Autonomy Runner, retrieval/evidence/RAG, generalized background scheduling, Python bindings. |
+| **Future Work** | Not shipped as a usable Rust or YAML contract. | Context-aware knowledge retrieval, generalized background scheduling, Python bindings. |
 
 ---
 
