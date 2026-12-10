@@ -19,7 +19,7 @@ Building the CLI requires Rust 1.94 or newer.
 ### From crates.io
 
 ```sh
-cargo install ai-agents-cli --version 1.2.0 --locked
+cargo install ai-agents-cli --version '~1.2' --locked
 ```
 
 ### From source

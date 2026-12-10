@@ -2,112 +2,60 @@
 
 [![Crates.io](https://img.shields.io/crates/v/ai-agents?style=flat-square&color=06b6d4)](https://crates.io/crates/ai-agents)
 [![docs.rs](https://img.shields.io/docsrs/ai-agents?style=flat-square&label=docs.rs)](https://docs.rs/ai-agents)
-[![License](https://img.shields.io/crates/l/ai-agents?style=flat-square)](https://github.com/geminik23/ai-agents)
+[![License](https://img.shields.io/crates/l/ai-agents?style=flat-square)](LICENSE-APACHE)
 [![GitHub Stars](https://img.shields.io/github/stars/geminik23/ai-agents?style=flat-square&color=f59e0b)](https://github.com/geminik23/ai-agents)
 
-**One YAML = Any Agent.**
+**One YAML = Any Agent.** Define an agent’s behavior in YAML, run it with the CLI, or embed the same definition in a Rust application with your own tools and data.
 
-A Rust framework for building AI agents from a single YAML specification. No code required for common use cases.
+> Status: **1.2**
 
-**[ai-agents.rs](https://ai-agents.rs)** - Documentation, guides, and examples
+## What can you build?
 
-- YAML-first behavior - common agent behavior is declarative, with Rust host integrations for custom extensions
-- Language-agnostic semantics - intent, extraction, validation via LLM (no regex)
-- Layered overrides - global → agent → state → skill → turn
-- Explicit safety controls - fail-closed tool grants, policy, HITL approvals, error recovery
-- Extensible - custom LLMs, tools, memory, storage, hooks
-
-> Status: **1.2.0**
-
-## Features
-
-- **Multi-LLM with fallback** - 14 provider presets (OpenAI, Anthropic, Google, Ollama, Ollama Cloud, DeepSeek, Groq, Mistral, Cohere, xAI, Phind, OpenRouter, any OpenAI-compatible and explicitly configured Messages-compatible endpoints); first-party Google GenerateContent preserves signed native tool history; named aliases (default, router); auto-fallback on failure
-- **State machine + skills** - hierarchical states, LLM-evaluated transitions, guard-based routing, entry/exit actions, reusable multi-step skills
-- **Built-in tools + MCP** - 30 canonical built-in IDs: `calculator`, `echo`, `datetime`, `json`, `random`, `file`, `glob`, `grep`, `file_read`, `file_write`, `file_edit`, `patch`, `copy_path`, `move_path`, `delete_path`, `file_list`, `file_info`, `git_status`, `git_diff`, `diagnostics`, `ask_user`, `todo`, `sleep`, `web_fetch`, `web_search`, `command`, `text`, `template`, `math`, and `http`; connect any MCP server for hundreds more
-- **Tool scoping, selection, policy, and context** - explicit top-level grants, state-level narrowing, opt-in `auto`/`required`/`specific`/`none` tool choice, policy bindings, review modes for filesystem mutation, post-approval final authorization, atomic rate admission, conservative mutation locking, read-before-write guards, command allowlists, and context-aware custom tools
-- **Input/output process pipeline** - deterministic normalization and formatting plus optional LLM-backed detection, extraction, sanitization, validation, and transformation
-- **Dynamic context** - runtime, file, HTTP, env, and callback sources with Jinja2 templates in prompts; required runtime keys are checked before each turn; host-bound instructions can refresh for supported work requests
-- **Memory stack** - CompactingMemory and token budgeting; file and Redis snapshot persistence; SQLite snapshots, session metadata/filtering/cleanup, actor facts, and relationship memory; history retention treats incomplete native-history observations as advisory data, not proof
-- **Agent persona** - structured identity, traits, goals, secrets, evolution, and reusable templates
-- **Dynamic agent spawning + multi-agent systems** - fail-closed child admission, bounded managed capacity, optional shared LLMs and namespaced storage, agent registry, actor-aware messaging, and router/pipeline/concurrent/group chat/handoff orchestration; active nested spawners are rejected in v1
-- **CLI + TUI** - interactive REPL, ratatui terminal UI, streaming with authoritative final responses, context injection, and actor/relationship inspection
-- **Reasoning, reflection & disambiguation** - chain-of-thought, ReAct, plan-and-execute, self-evaluation, ambiguity detection, and clarification
-- **Evaluation, safety, control & observability** - YAML scenario evals with assertions/judges, runtime latency optimization, speculative branch execution, error recovery with backoff, tool security, HITL approvals, and privacy-safe latency/token/cost tracing with JSON/CSV/Prometheus exports
-- **Extensible via traits** - `LLMProvider`, `Memory`, `Tool`, `ApprovalHandler`, `Summarizer`, `AgentHooks`, `ToolProvider`; custom LLM providers remain source-compatible and can opt into native tool requests through additive methods
-
-Ordinary model-callable tools are fail-closed through explicit grants. Optional tool security adds path, command, domain, approval, timeout, and result-limit enforcement. These controls are not an OS sandbox; hosts remain responsible for deployment isolation, filesystem ownership, network egress, credentials, custom integrations, and provider-internal I/O.
-
-Version 1.2 includes a direct Rust Chat Completions client with ordered text, image and audio inputs, streamed text and assembled function calls. The OpenAI preset can also select the Responses API for stateless text and native function calls. Ordinary generation leaves the output ceiling to the provider unless configured. Anthropic Messages requires an explicit positive ceiling and supports text streaming and signed tool replay. Explicit Messages settings provide native thinking options. OpenAI Decisions supports typed single-choice classification in Rust and opt-in selection in `route_to_agent`. Local Ollama uses native chat and text streaming with explicit daemon options. Ollama Cloud adds native chat, text streaming, and single-tool turns. OpenRouter uses its own Chat integration for existing YAML and can resume native tool calls with reasoning history on a pinned route. Rust applications can also list models from OpenAI, Anthropic, and Ollama Cloud without creating an agent. See the [provider guide](https://ai-agents.rs/docs/providers/) for framework integration.
-
-Try the [repository Coding Agent](examples/README.md#work-in-a-repository) to discuss a change, review edits and run relevant tests in one YAML-configured session with the Linux CLI. Keep the restricted offline Cargo runner or explicitly select [trusted local workspace commands](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli) with individual review and project-specific checks.
-
-For recorded Coding and Research comparisons, see [Run the flagship examples](website/content/docs/verified-workflows.md).
-
-Use the [Order Resolution Agent](examples/rust/order-resolution/README.md) to place an order, look it up, replace a line and cancel it in one conversation. Each write requires review and is checked against a fresh read of the demo HTTP API.
-
-## Feature Status
-
-ai-agents.rs 1.2 includes YAML and Rust agent construction, blocking and streaming chat, tools, state machines, skills, memory, storage, evaluation, observability, spawning, orchestration, and the CLI/TUI.
-
-Redis storage is experimental and currently supports snapshots only. Noop storage does not persist data.
-
-Retrieval/RAG, generalized background scheduling and Python bindings remain unavailable.
-
-Version 1.2 provides task execution for research, support, reports, code, operations, world-state and tool-free analysis. Explicit Rust/CLI tasks and enabled YAML state/skill tasks use the same controller, with per-run settings, verified completion gates, retained questions and approvals, composition, task events, CLI/TUI hosting and shared application/evaluation integrations. Ordinary chat remains unchanged when autonomy is omitted or disabled. Task profiles have no implicit cumulative count/time budget; explicit limits and host ceilings remain effective, and evaluation budgets are separate.
-
-Configured safe-pause reconstruction is supported on Linux and macOS using file-backed SQLite, an explicit restoration work timeout, OS time evidence and fresh review. The CLI supplies this host for declarative tasks; Rust component factories preserve application-specific state. Arbitrary in-flight stack restoration, automatic abandoned-owner takeover and exactly-once external effects remain unsupported.
-
-These additions are not part of published 1.1.2. Existing public Rust structs, enum matches and mutation return types also have migration requirements. See [Support and compatibility](https://ai-agents.rs/docs/compatibility/) for the supported paths, host prerequisites and migration details.
-
-See [Concepts](https://ai-agents.rs/docs/concepts/) for architecture details and [Providers](https://ai-agents.rs/docs/providers/) for per-provider setup.
-
-## Install
-
-Building the 1.2.0 libraries or CLI requires Rust 1.94 or newer. Version 1.1.2 retains its Rust 1.88 minimum.
-
-```toml
-[dependencies]
-ai-agents = "1.2.0"
-```
+| Example | What you can try | How you check the result |
+| --- | --- | --- |
+| [Coding Agent](examples/README.md#work-in-a-repository) | Ask for a repository change, review the edit and run relevant tests in the Linux CLI. | Inspect the diff and the test results for the changed source. |
+| [Order Resolution Agent](examples/rust/order-resolution/README.md) | Place, look up, amend and cancel an order in a conversation backed by a demo HTTP API. No database installation is needed. | Review each write, then compare the order returned by a fresh API read with the change you approved. |
 
 ## Quick Start
 
-### From CLI (no Rust code needed)
+Install the CLI with Rust **1.94 or newer**:
+
+```sh
+cargo install ai-agents-cli --version '~1.2' --locked
+```
+
+For the example below, set `OPENAI_API_KEY` in your environment. Chat sends your messages to OpenAI and may incur charges. To use a local model instead, follow the [Ollama quick start](https://ai-agents.rs/docs/getting-started/#start-with-a-local-model).
 
 Create `agent.yaml`:
 
 ```yaml
-# agent.yaml
 name: MyAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
   model: gpt-5.4-nano
-
-# For any OpenAI-compatible server:
-# llm:
-#   provider: openai-compatible
-#   model: qwen3:8b
-#   base_url: http://localhost:11434/v1
-
-# Fixed framework fields are strict; provider-specific extra params are allowed inside llm configs.
-# Example for OpenAI reasoning-capable models:
-# llms:
-#   default:
-#     provider: openai
-#     model: gpt-5.4-mini
-#     reasoning_effort: low
-# llm:
-#   default: default
 ```
 
-Run it:
+From the directory containing `agent.yaml`, check the definition, then start a conversation:
 
 ```sh
-cargo run -p ai-agents-cli -- run agent.yaml
+ai-agents-cli validate agent.yaml
+ai-agents-cli run agent.yaml
 ```
 
-### From YAML + Rust
+Type a question at the prompt to see the model’s reply. No tools or task profile are needed for ordinary chat.
+
+### Use the same YAML from Rust
+
+Add these dependencies to your application’s `Cargo.toml`:
+
+```toml
+[dependencies]
+ai-agents = "1.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```
+
+In `src/main.rs`, load the same `agent.yaml`. Run `cargo run` from the directory containing that file with the same provider configuration:
 
 ```rust
 use ai_agents::{Agent, AgentBuilder};
@@ -127,84 +75,28 @@ async fn main() -> ai_agents::Result<()> {
 }
 ```
 
-This is the same builder chain used by the CLI. `auto_configure_mcp()` and `auto_configure_spawner()` are safe to keep in the chain even when the YAML does not use MCP tools or a `spawner:` section.
+Prefer to build entirely in Rust? See the [Rust API guide](https://ai-agents.rs/docs/rust-api/).
 
-### From Rust API
+## Features
 
-```rust
-use ai_agents::{AgentBuilder, UnifiedLLMProvider, ProviderType};
-use std::sync::Arc;
+- **Define behavior in YAML.** Add states, reusable skills, memory and multi-agent routing as needed. Models interpret natural language; the runtime validates structure and enforces tool permissions and configured limits.
+- **Connect models and tools.** Choose [hosted or local providers](https://ai-agents.rs/docs/providers/), use built-in tools, connect MCP servers, or register a Rust implementation for your own service.
+- **Verify work beyond chat.** [Task profiles](https://ai-agents.rs/docs/task-autonomy/) can pause for a question or approval and check completion against evidence from the host. [Scenario evals](https://ai-agents.rs/docs/evaluation/) let you test those workflows separately.
 
-#[tokio::main]
-async fn main() -> ai_agents::Result<()> {
-    let llm = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-5.4-nano")?;
-
-    let agent = AgentBuilder::new()
-        .system_prompt("You are a helpful assistant.")
-        .llm(Arc::new(llm))
-        .build()?;
-
-    let response = agent.chat("Hello!").await?;
-    println!("{}", response.content);
-    Ok(())
-}
-```
-
-See the [examples/](examples/) directory for more.
-
-## CLI
-
-```sh
-# Install from crates.io
-cargo install ai-agents-cli --version 1.2.0 --locked
-
-# Or run from the source checkout
-cargo run -p ai-agents-cli -- run agent.yaml
-```
-
-```sh
-ai-agents-cli run agent.yaml                          # interactive REPL
-ai-agents-cli run agent.yaml --stream --show-tools     # stream tokens, show tool calls
-ai-agents-cli run agent.yaml --show-state --show-timing # show state transitions and timing
-ai-agents-cli validate agent.yaml                      # check YAML without starting
-ai-agents-cli eval --agent agent.yaml --scenarios eval/suite.yaml --output eval_results/
-```
-
-Use `eval` to run YAML or JSONL scenario suites with strict fail-closed assertions, exact replay, synchronized record fixtures, optional LLM judge checks, retries, strict default redaction, JSON/Markdown/JUnit outputs, and observability reports when enabled. Real and record modes require explicit `--real-llm` or `--record` authorization.
-
-`ai-agents-cli task run agent.yaml "objective"` starts an explicit task; `run agent.yaml` also services automatic state/skill tasks in the interactive TUI, or in the plain REPL with `--plain`. Configured restart preserves prepared pauses and still requires current bindings, clock evidence and separate restoration review. See the [CLI Guide](https://ai-agents.rs/docs/cli/) for task commands and limitations, REPL controls, evaluation options, metadata configuration, and full reference.
-
-## Roadmap
-
-See the [full roadmap](https://ai-agents.rs/roadmap/) for what's shipped, what's next, and the complete feature catalog.
+Model-callable tools require explicit grants. Tool policy and human review are not an OS sandbox: the host remains responsible for filesystem and network isolation, credentials and custom integrations. For platform limits, configured restart prerequisites and migration from 1.1.2, see [Support and compatibility](https://ai-agents.rs/docs/compatibility/).
 
 ## Documentation
 
-| Resource | Description |
-|----------|-------------|
-| [Getting Started](https://ai-agents.rs/docs/getting-started/) | Install and run your first agent in under a minute |
-| [YAML Reference](https://ai-agents.rs/docs/yaml-reference/) | Complete spec for agent definition files |
-| [Built-in Tools](https://ai-agents.rs/docs/built-in-tools/) | Inputs, outputs, policy, and host requirements for all built-ins |
-| [CLI Guide](https://ai-agents.rs/docs/cli/) | All commands, flags, and REPL features |
-| [Task hosting and evaluation](https://ai-agents.rs/docs/task-autonomy/) | Development YAML profiles, domain integration, typed control and the same eval host |
-| [Support and compatibility](https://ai-agents.rs/docs/compatibility/) | Support boundaries and migration from 1.1.2 |
-| [Rust API](https://ai-agents.rs/docs/rust-api/) | Embedding agents in your Rust application |
-| [Providers](https://ai-agents.rs/docs/providers/) | Setup for the provider presets |
-| [Concepts](https://ai-agents.rs/docs/concepts/) | Architecture, lifecycle, and core ideas |
-| [Examples](https://ai-agents.rs/examples/) | YAML and Rust examples for every feature |
-| [Developer MCP checks](xtask/tests/mcp/README.md) | Explicit YAML integration against a local Rust MCP server |
-| [API Docs](https://docs.rs/ai-agents) | Auto-generated Rust API reference |
+[Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)
 
-## Key Dependencies
+<details>
+<summary>Built-in tool catalog</summary>
 
-| Crate | Role |
-|-------|------|
-| [llm](https://crates.io/crates/llm) | Unified backend used for providers other than the normal first-party Google path |
-| [rmcp](https://crates.io/crates/rmcp) | Official Rust SDK for Model Context Protocol (MCP) |
-| [tokio](https://crates.io/crates/tokio) | Async runtime |
-| [minijinja](https://crates.io/crates/minijinja) | Jinja2-compatible template engine for system prompts and spawner templates |
-| [sqlx](https://crates.io/crates/sqlx) | SQLite storage backend (optional, `sqlite` feature) |
-| [redis](https://crates.io/crates/redis) | Redis storage backend (optional, `redis-storage` feature) |
+30 canonical built-in IDs: `calculator`, `echo`, `datetime`, `json`, `random`, `file`, `glob`, `grep`, `file_read`, `file_write`, `file_edit`, `patch`, `copy_path`, `move_path`, `delete_path`, `file_list`, `file_info`, `git_status`, `git_diff`, `diagnostics`, `ask_user`, `todo`, `sleep`, `web_fetch`, `web_search`, `command`, `text`, `template`, `math`, and `http`.
+
+See [Built-in tools](https://ai-agents.rs/docs/built-in-tools/) for inputs, outputs and host requirements.
+
+</details>
 
 ## Independence Notice
 

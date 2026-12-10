@@ -5,7 +5,7 @@ template = "docs.html"
 description = "Understand the 1.2 task support boundaries and migration from the published 1.1.2 Rust, YAML, CLI and report contracts."
 +++
 
-This page describes **1.2.0** and migration from **1.1.2**. Building the libraries or CLI requires **Rust 1.94 or newer**, including builds without SQLite. Published 1.1.2 retains its Rust 1.88 minimum. Running a prebuilt CLI does not require installing Rust.
+This page describes **1.2** and migration from **1.1.2**. Building the libraries or CLI requires **Rust 1.94 or newer**, including builds without SQLite. Published 1.1.2 retains its Rust 1.88 minimum. Running a prebuilt CLI does not require installing Rust.
 
 The 1.2 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency. When migrating an existing application, refresh its own lockfile, not just the framework lockfile. If Cargo keeps the previous native library locked, update SQLx and libsqlite3-sys together and check the resolved version. For example, migrating the previous workspace lock also required unlocking futures-core: `cargo update -p sqlx -p libsqlite3-sys -p futures-core`. If another SQLite crate in your application requires an incompatible libsqlite3-sys version, update that dependency as well: Cargo must resolve one native SQLite library.
 

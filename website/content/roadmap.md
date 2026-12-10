@@ -4,9 +4,9 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-**Current release: v1.2.0.** Use the same task controller from YAML, Rust or the CLI. Explore the supported workflows below, or skip to [future directions](#up-next).
+**Current release series: v1.2.** Use the same task controller from YAML, Rust or the CLI. Explore the supported workflows below, or skip to [future directions](#up-next).
 
-## Highlights of v1.2.0
+## Highlights of v1.2
 
 | What you can do | Where to start |
 | --- | --- |

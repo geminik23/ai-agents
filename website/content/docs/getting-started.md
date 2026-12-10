@@ -9,7 +9,7 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Prerequisites
 
-- **Rust 1.94+ for 1.2.0** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.94+ for 1.2** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
@@ -20,7 +20,7 @@ Install the CLI, embed the library, or [build from source](#option-3-from-source
 ### Option 1: CLI only (fastest)
 
 ```sh
-cargo install ai-agents-cli --version 1.2.0 --locked
+cargo install ai-agents-cli --version '~1.2' --locked
 ```
 
 ### Option 2: As a library
@@ -29,7 +29,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.2.0"
+ai-agents = "1.2"
 ```
 
 ### Option 3: From source

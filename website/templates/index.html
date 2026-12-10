@@ -24,7 +24,7 @@
                 </div>
             </div>
             {% include "partials/agent-demo.html" %}
-            <div class="hero-install-bar"><div><span>Install the CLI</span><code>cargo install ai-agents-cli --version {{ config.extra.version }} --locked</code></div><p>Rust 1.94+ · <a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider</a></p></div>
+            <div class="hero-install-bar"><div><span>Install the CLI</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div><p>Rust 1.94+ · <a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider</a></p></div>
         </div>
     </section>
 

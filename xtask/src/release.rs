@@ -770,12 +770,14 @@ mod tests {
     #[test]
     fn wrong_package_version_is_rejected() {
         let mut metadata = valid_metadata();
-        metadata.packages[0].version = "0.0.0".to_string();
+        let mut wrong_patch = semver::Version::parse(RELEASE_VERSION).unwrap();
+        wrong_patch.patch += 1;
+        metadata.packages[0].version = wrong_patch.to_string();
         let rejections = identity_rejections(&metadata, "", "same-lock", &RELEASE_ORDER);
         assert!(
             rejections
                 .iter()
-                .any(|reason| reason.contains("has version '0.0.0'"))
+                .any(|reason| reason.contains(&format!("has version '{wrong_patch}'")))
         );
     }
 
