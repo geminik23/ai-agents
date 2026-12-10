@@ -57,7 +57,7 @@
                 <p>Stay in the same CLI conversation to place, look up, change or cancel your order. The local demo API tracks prices, stock and order lines in memory. No database is needed. No payments or shipments are made.</p>
                 <div class="run-contrast">
                     <div><h4>Ask about a change</h4><p>Inspect the current order or compare a replacement. A quote is not a reservation.</p><strong>No change to the order</strong></div>
-                    <div><h4>Approve a write</h4><p>Review the specific order, item and amount. The shop rejects stale terms and the adapter reads the order back after a successful write.</p><strong>Same order ID · independently checked state</strong></div>
+                    <div><h4>Approve a write</h4><p>Review the specific order, item and amount. If the offer is still valid, the agent reads back the changed order. If the offer is stale, nothing is applied and the agent checks the latest shop data instead.</p><strong>Same order ID · independently checked state</strong></div>
                 </div>
                 <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#manage-an-order">Run the conversational Order Agent →</a>
             </article>

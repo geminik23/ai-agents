@@ -27,6 +27,8 @@ Set `ORDER_SESSION_FILE` to the absolute path printed by the shop and configure 
 
 **Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 
+**If stock changes during approval:** the shop rejects the old proposal without applying it. The adapter then reads the current stock and, for an existing order, its current state. The previous quantity and price are not a new offer. If the refresh fails, the agent can report the rejection but not a current availability figure. To exercise this case separately with the real model, run `python examples/rust/order-resolution/tests/live_conversation.py --openai --stale-review` in the adapter environment (paid API call).
+
 ## Prepare the development checkout
 
 The examples below use [this development source tree](https://github.com/geminik23/ai-agents/tree/1de67759999a2574fb312fc2040f5793c5e8b59a), not the published CLI. For the smaller, published YAML conversation, use [Getting Started](@/docs/getting-started.md#your-first-agent-cli) instead. The commands here assume a Linux shell, Git, rustup, Rust 1.97.0 and default Cargo target directories. The Coding exercise also needs Python 3 and working bubblewrap. The initial checkout, toolchain and dependency downloads can need network access; the mock runs do not need a model service.

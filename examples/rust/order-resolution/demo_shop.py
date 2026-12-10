@@ -13,6 +13,14 @@ def positive(value):
     return value
 
 
+class InvalidatedReview(ValueError):
+    """The shop declined this exact review before changing the order or stock."""
+
+    def __init__(self, proposal, reason):
+        super().__init__(reason)
+        self.outcome = {"state": "not_applied", "proposal": proposal, "reason": reason}
+
+
 class Shop:
     def __init__(self, catalog):
         self.stock = {}
@@ -142,6 +150,16 @@ class Shop:
             proposal=proposal, state="no committed receipt yet"
         )
 
+    def current_context(self, user, proposal):
+        # Resolve IDs from the customer's stored proposal, but never reuse its old values.
+        p = self.proposals[user, proposal]
+        return {
+            "stock": [self.stock[key] for key in p["versions"]],
+            "order": self.order(user, p["order_id"])
+            if p["order_id"] is not None
+            else None,
+        }
+
     def apply(self, user, offer):
         p = self.proposals[user, offer["proposal"]]
         if offer != p["offer"]:
@@ -149,14 +167,12 @@ class Shop:
         if p["receipt"] is not None:
             return p["receipt"]
         old = self.order(user, p["order_id"]) if p["order_id"] is not None else None
-        if (
-            monotonic() >= p["expires"]
-            or (old and old["version"] != p["revision"])
-            or any(self.stock[k]["version"] != v for k, v in p["versions"].items())
+        if monotonic() >= p["expires"]:
+            raise InvalidatedReview(offer["proposal"], "review_expired")
+        if (old and old["version"] != p["revision"]) or any(
+            self.stock[k]["version"] != v for k, v in p["versions"].items()
         ):
-            raise ValueError(
-                "Conditions changed or proposal expired; obtain a new review"
-            )
+            raise InvalidatedReview(offer["proposal"], "conditions_changed")
         order_id = old["id"] if old else next(self.order_ids)
         lines = deepcopy(p["lines"])
         for line in lines:

@@ -36,7 +36,7 @@ def server_for(role, call):
 
         @mcp.tool()
         def prepare_order(items: list[Item]) -> dict:
-            """Prepare a new order without placing it. Each entry in items must have stock (integer stock ID from catalog) and quantity (integer units)."""
+            """Prepare a quote without placing an order. Pass params.items as a JSON array, even for one item. Each object has two integer fields: stock (the catalog's stock ID, not the SKU or available quantity) and quantity (units requested)."""
             return call(
                 "POST",
                 "/proposals",
@@ -92,6 +92,16 @@ def server_for(role, call):
                 except (OSError, HTTPException, json.JSONDecodeError):
                     # A lost reply may hide a committed order. Only read; never resend the mutation.
                     receipt = call("GET", f"/receipts/{proposal}")
+                else:
+                    if receipt.get("state") == "not_applied" and receipt.get(
+                        "proposal"
+                    ) == str(proposal):
+                        # A failed refresh must not turn a known rejection into an uncertain write.
+                        try:
+                            current = call("GET", f"/proposals/{proposal}/context")
+                        except (OSError, HTTPException, ValueError):
+                            current = None
+                        return {**receipt, "current": current}
                 if receipt.get("proposal") != str(proposal) or "order" not in receipt:
                     raise HTTPException("No matching committed receipt yet")
                 actual = call("GET", f"/orders/{int(receipt['order']['id'])}")
@@ -136,7 +146,14 @@ def from_session(role):
                 raise HTTPException("Uncertain service response")
             if resp.status != 200:
                 if resp.status == 409:
-                    raise ValueError(json.loads(raw)["error"])
+                    conflict = json.loads(raw)
+                    if (
+                        method == "POST"
+                        and path == "/apply"
+                        and conflict.get("state") == "not_applied"
+                    ):
+                        return conflict
+                    raise ValueError(conflict.get("error", "Shop declined the request"))
                 raise ValueError(
                     f"Shop returned HTTP {resp.status}; verify status before any new write"
                 )

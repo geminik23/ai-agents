@@ -104,7 +104,21 @@ class Shop(IsolatedShop):
         self.assertEqual(self.api(path), order)
         self.assertEqual(apply(p), receipt)
         self.assertEqual(self.api("/receipts/" + p["proposal"]), receipt)
-        self.api("/apply", {"offer": stale}, status=409)
+        conflict = self.api("/apply", {"offer": stale}, status=409)
+        self.assertEqual(
+            conflict,
+            {
+                "state": "not_applied",
+                "reason": "conditions_changed",
+                "proposal": stale["proposal"],
+            },
+        )
+        context_path = f"/proposals/{stale['proposal']}/context"
+        context = self.api(context_path)
+        self.assertIsNone(context["order"])
+        self.assertEqual(context["stock"], [self.api("/catalog")[0]])
+        self.assertEqual(context["stock"][0]["available"], stocks[0]["available"] - 2)
+        self.api(context_path, customer=self.other, status=404)
         self.assertEqual(len(self.api("/orders")), 2)
         self.assertEqual(self.api("/orders", customer=self.other), [])
         self.api(path, customer=self.other, status=404)
@@ -119,7 +133,13 @@ class Shop(IsolatedShop):
         self.assertEqual(changed["lines"][0], order["lines"][1])
         self.assertEqual(changed["lines"][1]["stock"], b)
         self.assertEqual(changed["lines"][1]["quantity"], 2)
-        self.api("/apply", {"offer": cancel}, status=409)
+        self.assertEqual(
+            self.api("/apply", {"offer": cancel}, status=409)["reason"],
+            "conditions_changed",
+        )
+        self.assertEqual(
+            self.api(f"/proposals/{cancel['proposal']}/context")["order"], changed
+        )
         final = apply(propose("cancel", order_id=order["id"]))["order"]
         self.assertEqual(final, self.api(path))
         self.assertEqual(final["state"], "Cancelled")

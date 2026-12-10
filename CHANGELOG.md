@@ -21,7 +21,7 @@
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 
 ### Added
-- Order agent: place, inspect, amend and cancel test-shop orders with separate approvals in a standard CLI conversation
+- Order agent: place, inspect, amend and cancel test-shop orders with separate approvals and refreshed shop data when a review becomes stale
 - Homepage walkthroughs: compare repository repair policies, and verify which sources answered a research question
 - Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes

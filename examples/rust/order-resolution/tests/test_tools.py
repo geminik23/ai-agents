@@ -21,6 +21,43 @@ class Tools(unittest.IsolatedAsyncioTestCase):
             "apply_reviewed_offer", {t.name for t in await reader.list_tools()}
         )
 
+    async def test_invalidated_review_refreshes_without_retry(self):
+        proposal = str(uuid4())
+        for available in (True, False):
+            calls = []
+            current = {"stock": [{"stock": 7, "available": 3}], "order": None}
+
+            def call(method, path, *args):
+                calls.append((method, path))
+                if method == "POST":
+                    return {
+                        "state": "not_applied",
+                        "reason": "review_expired",
+                        "proposal": proposal,
+                    }
+                if not available:
+                    raise TimeoutError()
+                return current
+
+            tool = orders.server_for("commit", call)
+            content = await tool.call_tool(
+                "apply_reviewed_offer",
+                {"proposal": proposal, "review": "previous review"},
+            )
+            result = json.loads(content[0].text)
+            self.assertEqual(
+                result,
+                {
+                    "state": "not_applied",
+                    "reason": "review_expired",
+                    "proposal": proposal,
+                    "current": current if available else None,
+                },
+            )
+            self.assertEqual(
+                calls, [("POST", "/apply"), ("GET", f"/proposals/{proposal}/context")]
+            )
+
     async def test_lost_response_never_reposts(self):
         proposal = str(uuid4())
         order = {"id": 5, "state": "Cancelled"}

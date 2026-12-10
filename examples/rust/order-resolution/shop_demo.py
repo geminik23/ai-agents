@@ -5,7 +5,7 @@ import json
 import secrets
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from demo_shop import Shop
+from demo_shop import InvalidatedReview, Shop
 
 
 def handler(shop, tokens):
@@ -35,6 +35,13 @@ def handler(shop, tokens):
                         value = shop.order(
                             user, int(self.path.removeprefix("/orders/"))
                         )
+                    elif self.path.startswith("/proposals/") and self.path.endswith(
+                        "/context"
+                    ):
+                        proposal = self.path.removeprefix("/proposals/").removesuffix(
+                            "/context"
+                        )
+                        value = shop.current_context(user, proposal)
                     elif self.path.startswith("/receipts/"):
                         value = shop.receipt(user, self.path.removeprefix("/receipts/"))
                     else:
@@ -53,6 +60,8 @@ def handler(shop, tokens):
                     else:
                         raise KeyError("route")
                 return self.respond(200, value)
+            except InvalidatedReview as exc:
+                return self.respond(409, exc.outcome)
             except KeyError:
                 return self.respond(404, {"error": "Not found"})
             except (ValueError, TypeError) as exc:
