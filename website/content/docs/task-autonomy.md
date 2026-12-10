@@ -52,6 +52,10 @@ Changing a profile, stage order or completion policy normally requires YAML chan
 
 No profile universally requires tools, todos, filesystem access or SQLite. A requested capability must actually be installed. Registration, model-call source labels and approval do not bypass scope, policy, resource admission or current implementation bindings.
 
+### Reviewed order substitution
+
+In the development checkout, `examples/rust/order-resolution/README.md` walks through a synthetic order using a companion Rust host. Run `sample` with `substitute.yaml`, change stock from a second terminal while review is pending, then approve: the stale offer cannot reserve stock. On a fresh order, `handoff.yaml` records a referral without granting the reservation tool. The validator compares an authorized ledger read with the acknowledged effect from the current objective. The standard CLI does not install this shop, and a persisted order ledger does not restore a paused task.
+
 ### Code Agent workspace modes
 
 The development `yaml/code-agent/agent.yaml` and `rust/code-agent` host provide a scripted offline task against a reviewed sample project. For your own workspace, choose the smallest scope:

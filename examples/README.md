@@ -653,6 +653,10 @@ The standard development CLI owns the `repository.yaml` host; the example binary
 
 Rust examples are for embedding and extension scenarios.
 
+### Resolve an order under changing inventory
+
+Use the companion `example-order-resolution` binary with `examples/rust/order-resolution/substitute.yaml` or `handoff.yaml`. Follow the two-window walkthrough in `examples/rust/order-resolution/README.md` from the checkout. A second connection can reduce available stock during review; approval of the stale proposal leaves no reservation. The handoff policy instead records a referral without changing stock. The no-key sample uses actual local transactions, not a live model.
+
 ### `rust/code-agent/`
 
 #### Work in a repository
