@@ -1,0 +1,1016 @@
+// Run user-selected repository tasks on the shared F33 frontend and guarded workspace tools.
+use crate::{CliRepl, CliTaskObserver};
+use ai_agents::AgentBuilder;
+use ai_agents::autonomy::{AutonomyExtensions, HostRevisionSource};
+use ai_agents::context::ContextSource;
+use ai_agents::spec::PreparedAgentSpec;
+use ai_agents::tools::{
+    CommandRequest, CommandResponse, CommandRunner, CommandTool, FileListTool,
+    ProcessCommandRunner, ToolExecutionContext, ToolRegistry, WorkspaceGuard, WorkspaceScope,
+};
+use async_trait::async_trait;
+use serde_json::json;
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+use ai_agents::autonomy::{
+    AdapterDescriptor, AutonomyValidator, GateOutcome, ValidationDecision, ValidationInput,
+};
+use ai_agents::tools::{
+    Tool, ToolCallClassification, ToolPolicyBindings, ToolResult, ToolSafetyMetadata,
+};
+use ai_agents::{TaskHostInteraction, TaskHostPrompt, TaskRunResult, TaskStreamOperation};
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::sync::Mutex;
+#[path = "repository/command.rs"]
+mod command;
+#[path = "repository/evidence.rs"]
+mod evidence;
+#[path = "repository/local.rs"]
+mod local;
+mod outcomes;
+#[path = "repository/tree.rs"]
+mod tree;
+use tree::Watch;
+struct Review {
+    id: String,
+    tool: String,
+    args: Value,
+    token: Option<String>,
+}
+
+// The foreground owns a single review at a time. The transcript is evidence, never a grant.
+struct CommandProof {
+    revision: String,
+    passed: bool,
+    artifact: Option<(u64, u64, i64, i64)>,
+    operands: Value,
+}
+
+struct State {
+    local: Option<local::Policy>,
+    root: PathBuf,
+    watch: Mutex<Option<Watch>>,
+    review: Mutex<Option<Review>>,
+    results: Option<PathBuf>,
+    // Only the installed workspace tool can attest to the source revision and proof at execution.
+    tested: Mutex<BTreeMap<String, CommandProof>>,
+    // After a failed test the controller must see that failure before any further effects.
+    awaiting_validation: Mutex<bool>,
+}
+impl State {
+    fn current(&self) -> Option<String> {
+        if self.local.as_ref().is_some_and(|p| !p.is_current()) {
+            return None;
+        }
+        self.watch
+            .lock()
+            .unwrap()
+            .as_ref()?
+            .current()
+            .map(str::to_owned)
+    }
+    fn refresh(&self) -> std::io::Result<String> {
+        if self.local.as_ref().is_some_and(|p| !p.is_current()) {
+            return Err(std::io::Error::other(
+                "operator policy changed; start a new session",
+            ));
+        }
+        let mut watch = self.watch.lock().unwrap();
+        if let Some(version) = watch.as_ref().and_then(Watch::current) {
+            return Ok(version.into());
+        }
+        *watch = Some(Watch::for_workspace(&self.root, self.local.is_some())?);
+        watch
+            .as_ref()
+            .and_then(Watch::current)
+            .map(str::to_owned)
+            .ok_or_else(|| std::io::Error::other("repository changed during sampling"))
+    }
+    fn event(&self, entry: Value) -> std::io::Result<()> {
+        if let Some(dir) = &self.results {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("events.jsonl"))?;
+            let mut bytes = serde_json::to_vec(&entry)?;
+            bytes.push(b'\n');
+            file.write_all(&bytes)?;
+        }
+        Ok(())
+    }
+    fn record(&self, event: Value) {
+        if let Err(error) = self.event(event) {
+            eprintln!("Result recording failed: {error}");
+        }
+    }
+    // Report only visible guidance/review interactions selected for private local recording.
+    fn record_interaction(&self, i: &TaskHostInteraction, details: impl FnOnce() -> Value) {
+        if self.results.is_none() || i.restoration_review.as_ref().is_some_and(|r| !r.approved) {
+            return;
+        }
+        let kind = match i.prompt {
+            TaskHostPrompt::Question(_) => "question",
+            TaskHostPrompt::ObjectiveReview { .. } => "objective_review",
+            _ => return,
+        };
+        let mut entry = details();
+        entry["run"] = json!(i.key.run_id);
+        entry["request_id"] = json!(i.request_id);
+        entry["prompt_revision"] = json!(i.revision);
+        entry["kind"] = json!(kind);
+        self.record(entry);
+    }
+    fn exact_review(&self, id: &str, args: &Value) -> bool {
+        let mut review = self.review.lock().unwrap();
+        let Some(r) = review.take() else { return false };
+        r.tool == id && r.args == *args && r.token.is_some() && r.token == self.current()
+    }
+}
+impl HostRevisionSource for State {
+    fn revision(&self) -> ai_agents::Result<String> {
+        let version = self.current().ok_or_else(|| {
+            ai_agents::AgentError::Config(
+                "repository changed; review the current inputs in a new task".into(),
+            )
+        })?;
+        // Gate freshness includes external outputs without treating the build's own writes as source edits.
+        if let Some(policy) = &self.local {
+            use sha2::{Digest, Sha256};
+            let artifacts: Vec<_> = policy
+                .checks
+                .iter()
+                .map(local::Check::artifact_version)
+                .collect();
+            return Ok(format!(
+                "{:x}",
+                Sha256::digest(json!([version, artifacts]).to_string())
+            ));
+        }
+        Ok(version)
+    }
+}
+
+#[async_trait]
+impl ai_agents::AgentHooks for State {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents::LLMProvider>>> {
+        Some(vec![])
+    }
+
+    // A finalized turn hands control back to F33. It decides whether a new turn is possible.
+    async fn on_response(&self, _: &ai_agents::AgentResponse) {
+        *self.awaiting_validation.lock().unwrap() = false;
+    }
+
+    async fn on_tool_execution_record(&self, tool: &ai_agents::tools::ToolExecutionRecord) {
+        self.record(json!({"event":"tool","call":tool.call_id,"tool":tool.canonical_id,"path":tool.executed_arguments.get("path"),
+            "approval":tool.approval,"executed":tool.executed,"success":tool.success}));
+    }
+}
+
+#[async_trait]
+impl CliTaskObserver for State {
+    async fn before_task(&self) -> std::result::Result<(), String> {
+        Err("Use an ordinary conversation turn for this repository session".into())
+    }
+
+    fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
+        self.refresh().map_err(|e| e.to_string())?;
+        self.record(json!({"event":"request","input":input}));
+        self.tested.lock().unwrap().clear();
+        *self.awaiting_validation.lock().unwrap() = false;
+        self.review.lock().unwrap().take();
+        Ok(())
+    }
+
+    fn answered_input(&self, primary: &ai_agents::AgentResponse, resumed: Option<&TaskRunResult>) {
+        let answer = match resumed {
+            Some(task) => task.final_response.as_ref().map(|r| r.content.as_str()),
+            None => Some(primary.content.as_str()),
+        };
+        let task = resumed.map(|r| json!({"run_id":r.run.key.run_id,"status":r.run.status,"revision":r.run.revision,"objective_revision":r.run.objective_revision,"objective":r.run.objective}))
+            .or_else(|| primary.metadata.as_ref()?.get("task_run").cloned());
+        self.record(json!({"event":"answer","text":answer,"task":task}));
+    }
+
+    async fn after_task(&self, _: Option<&TaskRunResult>) -> Option<String> {
+        None
+    }
+
+    fn presenting(&self, i: &TaskHostInteraction) {
+        self.record_interaction(i, || {
+            let prompt = match &i.prompt {
+                TaskHostPrompt::Question(question) => json!(question),
+                TaskHostPrompt::ObjectiveReview{objective} => json!(objective),
+                _ => unreachable!("filtered interaction"),
+            };
+            json!({"event":"interaction","prompt":prompt,"objective_revision":i.objective_revision,"expires_at":i.controller_expires_at})
+        });
+
+        if let TaskHostPrompt::Approval { trigger, .. } = &i.prompt {
+            let mut review = self.review.lock().unwrap();
+            if review.as_ref().is_some_and(|r| r.id == i.request_id) {
+                return;
+            }
+            let token = self.current();
+            *review = Some(Review {
+                id: i.request_id.clone(),
+                tool: trigger["name"].as_str().unwrap_or("").into(),
+                args: trigger["args"].clone(),
+                token,
+            });
+            let proposal = json!({"event":"review","run":i.key.run_id,"request":i.request_id,
+                "revision":i.revision,"proposal":trigger});
+            if let Err(error) = self.event(proposal) {
+                eprintln!("Unable to record proposal: {error}");
+                *review = None;
+            }
+        }
+    }
+
+    fn submitting_reply(&self, i: &TaskHostInteraction, operation: &TaskStreamOperation) {
+        use ai_agents::autonomy::TaskResumeInput;
+        self.record_interaction(i, || {
+            let (decision, answer) = match operation {
+                TaskStreamOperation::ConfirmObjective { .. } => ("confirm", Value::Null),
+                TaskStreamOperation::Resume {
+                    input: TaskResumeInput::UserAnswer { answer, .. },
+                    ..
+                } => {
+                    if matches!(i.prompt, TaskHostPrompt::ObjectiveReview { .. }) {
+                        ("reject", Value::Null)
+                    } else {
+                        ("answer", answer.clone())
+                    }
+                }
+                TaskStreamOperation::Cancel { .. } => ("cancel", Value::Null),
+                TaskStreamOperation::Stop { .. } => ("stop", Value::Null),
+                _ => ("other", Value::Null),
+            };
+            json!({"event":"reply","decision":decision,"answer":answer})
+        });
+    }
+
+    fn stale_reply(&self, run_id: &str, revision: u64, request_id: &str) {
+        if self.results.is_some() {
+            self.record(
+                json!({"event":"reply_not_submitted","outcome":"stale_request","run":run_id,
+                "prompt_revision":revision,"request_id":request_id}),
+            );
+        }
+    }
+
+    fn reply_result(
+        &self,
+        i: &TaskHostInteraction,
+        result: std::result::Result<&TaskRunResult, &anyhow::Error>,
+    ) {
+        use ai_agents::{TaskRunStorageError, error::AgentError};
+        self.record_interaction(i, || match result {
+            Ok(result) => {
+                let mut entry = json!({"event":"reply_result","outcome":"acknowledged","objective":result.run.objective,
+                    "objective_revision":result.run.objective_revision,"revision":result.run.revision,"status":result.run.status});
+                if let TaskHostPrompt::ObjectiveReview {objective} = &i.prompt {
+                    entry["proposal_applied"] = json!(result.run.key == i.key
+                        && i.objective_revision.checked_add(1) == Some(result.run.objective_revision)
+                        && result.run.objective == *objective);
+                }
+                entry
+            }
+            Err(error) => {
+                let outcome = match error.downcast_ref::<AgentError>() {
+                    Some(AgentError::HITLTimeout | AgentError::TaskRunStorage(TaskRunStorageError::AdmissionExpired)) => "expired",
+                    Some(AgentError::TaskRunStorage(TaskRunStorageError::Conflict)) => "conflict",
+                    Some(AgentError::TaskRunStorage(TaskRunStorageError::NotResumable)) => "not_resumable",
+                    _ => "unconfirmed",
+                };
+                json!({"event":"reply_result","outcome":outcome})
+            }
+        });
+    }
+}
+enum RepositoryImplementation {
+    Tool(Arc<dyn Tool>),
+    Grep(ai_agents::tools::GrepTool),
+    Glob(ai_agents::tools::GlobTool),
+}
+
+impl std::ops::Deref for RepositoryImplementation {
+    type Target = dyn Tool;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Tool(tool) => tool.as_ref(),
+            Self::Grep(tool) => tool,
+            Self::Glob(tool) => tool,
+        }
+    }
+}
+
+struct RepositoryTool {
+    inner: RepositoryImplementation,
+    state: Arc<State>,
+}
+#[async_trait]
+impl Tool for RepositoryTool {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn description(&self) -> &str {
+        if self.id() == "file_list" {
+            "List visible entries of one repository directory using its absolute path. List child directories individually."
+        } else if self.id() == "file_write" {
+            "Create a new UTF-8 file. To change an existing file, read its current contents and use file_edit."
+        } else if self.id() == "command"
+            && let Some(local) = &self.state.local
+        {
+            &local.description
+        } else if self.id() == "command" {
+            "Run approved Cargo tests using argv and the absolute repository cwd. Use cargo test --locked --offline, optionally --test TARGET and a case filter. Name a test that must pass in expected_test. Choose the target and case from the current repository."
+        } else {
+            self.inner.description()
+        }
+    }
+    fn input_schema(&self) -> Value {
+        let mut schema = self.inner.input_schema();
+        if self.id() == "file_list" {
+            // The host never traverses links or lists hidden trees on behalf of the model.
+            if let Some(properties) = schema["properties"].as_object_mut() {
+                properties.remove("recursive");
+                properties.remove("include_hidden");
+            }
+            schema["additionalProperties"] = json!(false);
+        }
+        if self.id() == "file_write" {
+            if let Some(properties) = schema["properties"].as_object_mut() {
+                properties.remove("overwrite");
+                if let Some(path) = properties.get_mut("path") {
+                    path["description"] = json!("Absolute path of the new file.");
+                }
+            }
+            schema["additionalProperties"] = json!(false);
+        }
+        if self.id() == "command" && self.state.local.is_some() {
+            let props = schema["properties"].as_object_mut().unwrap();
+            props.remove("command");
+            props.remove("env");
+            schema["required"] = json!(["argv", "cwd"]);
+            schema["additionalProperties"] = json!(false);
+        } else if self.id() == "command" {
+            schema["properties"]["expected_test"] = json!({"type":"string","minLength":1,"description":"Exact Rust harness test name that must pass for this request, including its module prefix if present."});
+            let required = schema
+                .as_object_mut()
+                .unwrap()
+                .entry("required")
+                .or_insert_with(|| json!([]));
+            required
+                .as_array_mut()
+                .unwrap()
+                .push(json!("expected_test"));
+        }
+        schema
+    }
+    fn policy_bindings(&self) -> ToolPolicyBindings {
+        self.inner.policy_bindings()
+    }
+    fn safety_metadata(&self) -> ToolSafetyMetadata {
+        self.inner.safety_metadata()
+    }
+    fn classify_call(&self, args: &Value) -> ToolCallClassification {
+        self.inner.classify_call(args)
+    }
+    fn declared_write_footprint(
+        &self,
+        args: &Value,
+        ctx: &ToolExecutionContext,
+        max: usize,
+    ) -> ai_agents::Result<Option<ai_agents::autonomy::ToolWriteFootprint>> {
+        self.inner.declared_write_footprint(args, ctx, max)
+    }
+    fn prepare_write_footprint(
+        &self,
+        args: &Value,
+        ctx: &ToolExecutionContext,
+        max: usize,
+    ) -> ai_agents::Result<Option<ai_agents::autonomy::ToolWriteAdmission>> {
+        self.inner.prepare_write_footprint(args, ctx, max)
+    }
+    async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        let id = self.id();
+        let path = args["path"].as_str().map(Path::new);
+        if path.is_some_and(|p| !tree::accessible(&self.state.root, p)) {
+            return ToolResult::error("Path is outside the visible repository");
+        }
+        if id == "file_list" && (args["include_hidden"] == true || args["recursive"] == true) {
+            return ToolResult::error("List one visible directory at a time");
+        }
+        if matches!(
+            &self.inner,
+            RepositoryImplementation::Grep(_) | RepositoryImplementation::Glob(_)
+        ) {
+            let Some(path) = path else {
+                return ToolResult::error("absolute search path required");
+            };
+            // Per-entry checks keep the same visible tree and path restrictions for every descendant.
+            let version = self.state.current();
+            if version.is_none() {
+                return ToolResult::error("workspace changed before discovery");
+            }
+            if path.is_dir()
+                && ctx.policy_snapshot["blocked_paths"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+            {
+                return ToolResult::error("use explicit file paths when subpaths are blocked");
+            }
+            let visible = |p: &Path| tree::accessible(&self.state.root, p);
+            let result = match &self.inner {
+                RepositoryImplementation::Glob(tool) => {
+                    tool.execute_with_path_filter(args, ctx, &visible).await
+                }
+                RepositoryImplementation::Grep(tool) => {
+                    tool.execute_with_path_filter(args, ctx, &visible).await
+                }
+                _ => unreachable!("selected discovery tool"),
+            };
+            return if self.state.current() == version {
+                result
+            } else {
+                ToolResult::error("workspace changed during discovery")
+            };
+        }
+        if id == "command"
+            && self.state.local.is_some()
+            && (args.get("command").is_some()
+                || args.get("env").is_some()
+                || args["argv"].as_array().is_none_or(Vec::is_empty)
+                || args["cwd"].as_str().is_none())
+        {
+            return ToolResult::error(
+                "local execution requires argv and absolute cwd; environment belongs to the operator",
+            );
+        }
+        let mutation = matches!(id, "file_edit" | "file_write");
+        if (mutation || id == "command") && *self.state.awaiting_validation.lock().unwrap() {
+            return ToolResult::error(
+                "Return the failed test to the task controller before further work",
+            );
+        }
+        if (mutation || id == "command") && !self.state.exact_review(id, &args) {
+            return ToolResult::error(
+                "Reviewed operands or repository revision changed; request fresh approval",
+            );
+        }
+        let before = if mutation && self.state.results.is_some() {
+            path.and_then(|p| fs::read_to_string(p).ok())
+        } else {
+            None
+        };
+        let call = ctx.call_id.clone();
+        let mut operands = args.clone();
+        if id == "command" {
+            operands.as_object_mut().unwrap().remove("expected_test");
+        }
+        let version = self.state.current();
+        let check = self
+            .state
+            .local
+            .as_ref()
+            .and_then(|p| p.check(&args, &self.state.root));
+        let fresh = check.is_some_and(local::Check::ready);
+        let result = self.inner.execute(operands, ctx).await;
+        if mutation && performed(&result.output) && result.success {
+            let path = path.expect("guarded mutation returned a receipt without a path");
+            self.state.refresh().ok();
+            if self.state.results.is_some() {
+                let after = fs::read_to_string(path).ok();
+                self.state.record(json!({"event":"mutation","call":call,"path":path.strip_prefix(&self.state.root).ok(),"before":before,"after":after}));
+            }
+        } else if id == "command" {
+            let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
+            let named_test = args["expected_test"].as_str().unwrap_or_default();
+            let artifact = check.and_then(local::Check::artifact_version);
+            let passed = result.success
+                && if self.state.local.is_some() {
+                    fresh && check.is_some_and(|c| c.matches(&receipt))
+                } else {
+                    command::passed(&receipt, named_test)
+                };
+            if !passed
+                && (self.state.local.is_none() || check.is_some() || !command::finished(&receipt))
+            {
+                *self.state.awaiting_validation.lock().unwrap() = true;
+            }
+            if self.state.current() == version
+                && let Some(ref revision) = version
+            {
+                self.state.tested.lock().unwrap().insert(
+                    call.clone(),
+                    CommandProof {
+                        revision: revision.clone(),
+                        passed,
+                        artifact,
+                        operands: args.clone(),
+                    },
+                );
+            }
+            self.state.record(json!({"event":if self.state.local.is_none() || check.is_some(){"test"}else{"command"},"check":check.map(|c|&c.id),"verified":passed && version.is_some() && self.state.current()==version,"call":call,"args":args,"success":receipt["success"],"output":result.output}));
+        }
+        result
+    }
+}
+
+fn performed(output: &str) -> bool {
+    serde_json::from_str::<Value>(output).is_ok_and(|v| v["mutation_performed"] == true)
+}
+
+fn declaration(
+    yaml: &str,
+    root: &Path,
+    local: Option<&local::Policy>,
+) -> Result<PreparedAgentSpec> {
+    let raw: Value = serde_yaml::from_str(yaml)?;
+    // Only this host's tools can participate in a conversation. Do not silently ignore external grants.
+    let tools = raw["tools"]
+        .as_array()
+        .ok_or("expected repository tool grants")?;
+    for tool in tools {
+        if !matches!(
+            tool.as_str(),
+            Some("file_read" | "file_edit" | "file_write" | "file_list" | "command")
+        ) && !(local.is_some() && matches!(tool.as_str(), Some("grep" | "glob")))
+        {
+            return Err("unsupported repository tool".into());
+        }
+    }
+    let fields = raw.as_object().ok_or("expected repository declaration")?;
+    if fields.keys().any(|k| {
+        !(local.is_some() && k == "llms")
+            && !matches!(
+                k.as_str(),
+                "name"
+                    | "version"
+                    | "description"
+                    | "metadata"
+                    | "llm"
+                    | "system_prompt"
+                    | "tools"
+                    | "context"
+                    | "tool_security"
+                    | "autonomy"
+                    | "states"
+                    | "max_iterations"
+                    | "max_context_tokens"
+            )
+    }) {
+        return Err("unsupported repository host setting".into());
+    }
+    let security = &raw["tool_security"];
+    if security["enabled"] != true
+        || security["fail_closed"] != true
+        || raw["context"]["workspace_root"] != json!({"type":"runtime","required":true})
+        || !raw["context"].as_object().is_some_and(|c| {
+            c.len() == 1 || local.is_some() && c.values().all(|v| v["type"] == "runtime")
+        })
+    {
+        return Err("repository requires host-owned paths and fail-closed tool security".into());
+    }
+    if let Some(policies) = security["tools"].as_object() {
+        for (tool, policy) in policies {
+            if local.is_some()
+                && tool == "command"
+                && (policy.get("allowed_commands").is_some()
+                    || policy.get("command_templates").is_some())
+                && !["allowed_commands", "command_templates"]
+                    .iter()
+                    .any(|k| policy[*k].as_array().is_some_and(|a| !a.is_empty()))
+            {
+                return Err("an explicit workspace command list must not be empty; omit the command grant to disable execution".into());
+            }
+
+            if !tools.contains(&Value::String(tool.clone()))
+                || policy.as_object().is_none_or(|p| {
+                    p.keys().any(|k| {
+                        k != "blocked_paths"
+                            && !(local.is_some()
+                                && tool == "command"
+                                && matches!(k.as_str(), "allowed_commands" | "command_templates"))
+                    })
+                })
+            {
+                return Err(
+                    "repository tool policies support additional blocked paths on granted tools"
+                        .into(),
+                );
+            }
+        }
+    }
+    let states = &raw["states"];
+    let name = states["initial"].as_str().ok_or("missing initial state")?;
+    if states["states"]
+        .as_object()
+        .is_none_or(|s| s.is_empty() || (local.is_none() && s.len() != 1))
+        || states["states"].get(name).is_none()
+        || states["states"].as_object().is_none_or(|ss| {
+            ss.values().any(|v| {
+                v.as_object().is_none_or(|s| {
+                    s.keys().any(|k| {
+                        !matches!(k.as_str(), "autonomy" | "tools")
+                            && !(local.is_some() && matches!(k.as_str(), "prompt" | "transitions"))
+                    })
+                })
+            })
+        })
+    {
+        return Err("repository requires one retained conversation state".into());
+    }
+    if !raw["llm"].is_object() {
+        return Err("expected a direct provider configuration".into());
+    }
+    let (mut spec, policy) = PreparedAgentSpec::from_yaml_strict(yaml)?.into_parts();
+    let root = root.to_str().ok_or("UTF-8 workspace required")?;
+    let Some(ContextSource::Runtime { default, .. }) = spec.context.get_mut("workspace_root")
+    else {
+        return Err("missing root context".into());
+    };
+    *default = Some(json!(root));
+    for (id, config) in [
+        (
+            "grep",
+            json!({"read_paths":[root],"allow_without_confirmation":true}),
+        ),
+        (
+            "glob",
+            json!({"read_paths":[root],"allow_without_confirmation":true}),
+        ),
+        (
+            "file_list",
+            json!({"read_paths":[root],"allow_without_confirmation":true}),
+        ),
+        (
+            "file_read",
+            json!({"read_paths":[root],"allow_without_confirmation":true}),
+        ),
+        (
+            "file_edit",
+            json!({"read_paths":[root],"write_paths":[root],"require_read_before_write":true,"require_confirmation":true}),
+        ),
+        (
+            "file_write",
+            json!({"write_paths":[root],"overwrite_existing":false,"create_parent_dirs":true,"require_confirmation":true}),
+        ),
+        (
+            "command",
+            if let Some(policy) = local {
+                json!({"commands":{"deny":policy.deny_programs},"working_dirs":[root],"require_confirmation":true})
+            } else {
+                json!({"allowed_commands":command::commands().iter().map(|a|json!({"argv":a})).collect::<Vec<_>>(),"command_templates":command::templates(),"working_dirs":[root],"deny_shell":true,"deny_interactive":true,"env_passthrough":[],"require_confirmation":true})
+            },
+        ),
+    ] {
+        if matches!(id, "grep" | "glob") && !tools.contains(&json!(id)) {
+            continue;
+        }
+        let mut effective: ai_agents::tool_security::ToolPolicyConfig =
+            serde_json::from_value(config)?;
+        if let Some(extra) = spec.tool_security.tools.remove(id) {
+            if local.is_some() && id == "command" {
+                effective.allowed_commands = extra.allowed_commands;
+                effective.command_templates = extra.command_templates;
+            }
+            effective.blocked_paths = extra
+                .blocked_paths
+                .into_iter()
+                .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
+                .collect();
+        }
+        spec.tool_security.tools.insert(id.into(), effective);
+    }
+    spec.hitl = Some(Default::default());
+    spec.observability.export.write_report = false;
+    spec.validate()?;
+    Ok(PreparedAgentSpec::new(spec, policy))
+}
+
+fn requires_receipt(gate: &ai_agents::autonomy::CompletionGate, id: &str) -> bool {
+    use ai_agents::autonomy::CompletionGate;
+    match gate {
+        CompletionGate::ValidatorPassed(check) => check == id,
+        CompletionGate::All(children) => children.iter().any(|g| requires_receipt(g, id)),
+        _ => false,
+    }
+}
+
+fn installed_toolchain() -> Result<PathBuf> {
+    let toolchain = std::process::Command::new("rustup")
+        .args(["which", "rustc"])
+        .output()?;
+    if !toolchain.status.success() {
+        return Err("rustup which rustc failed".into());
+    }
+    let rustc = fs::canonicalize(String::from_utf8(toolchain.stdout)?.trim())?;
+    Ok(rustc
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("missing installed Rust toolchain")?
+        .to_owned())
+}
+
+/// Frontend choices do not grant access beyond the workspace selected by the operator.
+#[derive(Default)]
+pub struct RepositoryOptions {
+    pub context: Vec<(String, Value)>,
+    pub trusted_workspace: Option<PathBuf>,
+    pub results: Option<PathBuf>,
+    pub check_only: bool,
+    pub plain: bool,
+    pub share: bool,
+    pub config: crate::CliReplConfig,
+    pub theme: Option<String>,
+}
+
+/// Bind the verified local workspace once for the selected CLI frontend.
+pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Result<()> {
+    let RepositoryOptions {
+        context,
+        results,
+        check_only,
+        plain,
+        share,
+        config,
+        trusted_workspace,
+        theme,
+    } = options;
+    let root = fs::canonicalize(workspace)?;
+    if !root.is_dir() || root.parent().is_none() {
+        return Err("choose a repository below filesystem root".into());
+    }
+    let local = trusted_workspace
+        .as_deref()
+        .map(|p| local::Policy::load(p, &root))
+        .transpose()?;
+    if local.is_some() && !check_only {
+        println!(
+            "TRUSTED LOCAL workspace {root:?}: approved processes run with your OS privileges, not isolated. Commands and outputs can reach the provider. Review each argv and cwd before approving."
+        );
+    }
+    let prepared = declaration(yaml, &root, local.as_ref())?;
+    for (key, _) in &context {
+        if local.is_none()
+            || matches!(
+                key.split('.').next(),
+                Some("workspace_root" | "actor" | "actor_id" | "task" | "agent" | "state")
+            )
+            || !matches!(
+                prepared.spec().context.get(key),
+                Some(ContextSource::Runtime { .. })
+            )
+        {
+            return Err(
+                format!("context {key} is not an available workspace runtime input").into(),
+            );
+        }
+    }
+    if !check_only && !share {
+        println!(
+            "Share visible repository files and test output from {root:?} with the configured model? [yes/no]"
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            return Err("workspace sharing declined".into());
+        }
+    }
+    if !check_only && let Some(dir) = &results {
+        let parent = dir
+            .parent()
+            .ok_or("missing result parent")?
+            .canonicalize()?;
+        if parent.starts_with(&root) {
+            return Err("results must be outside the workspace".into());
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    let state = Arc::new(State {
+        local,
+        root: root.clone(),
+        watch: Mutex::default(),
+        review: Mutex::default(),
+        results,
+        tested: Mutex::default(),
+        awaiting_validation: Mutex::default(),
+    });
+    let mut extensions = AutonomyExtensions::builtins();
+    let spec = prepared.spec();
+    let states = spec.states.as_ref().ok_or("missing conversation state")?;
+    let mut profiles = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    let mut command_enabled = false;
+    for (state_name, st) in &states.states {
+        let resolved = ai_agents::autonomy::resolve_profile(
+            &spec.autonomy,
+            ai_agents::autonomy::AutonomyScope::State,
+            None,
+            st.autonomy.as_ref(),
+            None,
+            Some("configuration check"),
+            &Default::default(),
+        )?;
+        use ai_agents::autonomy::{AutonomyMode, InteractionAction};
+        let checks = resolved
+            .settings
+            .validation
+            .as_ref()
+            .and_then(|v| v.checks.as_deref())
+            .unwrap_or_default();
+        let receipts: Vec<_> = checks
+            .iter()
+            .filter(|c| c.adapter == "repository.receipts")
+            .collect();
+        if !resolved.enabled
+            || resolved.mode != AutonomyMode::StateUntilExit
+            || resolved.settings.hitl.as_ref().is_none_or(|h| {
+                h.on_approval_required != Some(InteractionAction::PauseRun)
+                    || h.on_user_question != Some(InteractionAction::PauseRun)
+            })
+            || receipts.len() != 1
+            || (state.local.is_none() && checks.len() != 1)
+            || receipts[0].required == Some(false)
+            || !resolved
+                .settings
+                .completion
+                .as_ref()
+                .is_some_and(|g| requires_receipt(g, &receipts[0].id))
+        {
+            return Err(
+                "repository requires retained approvals and a required receipt validation".into(),
+            );
+        }
+        for check in checks {
+            if state.local.is_some()
+                && check.adapter == "builtin.command"
+                && check.required.unwrap_or(true)
+            {
+                return Err(format!("state {state_name}, check {}: builtin.command supplies a command string; trusted workspace execution requires reviewed argv. Use an operator argv check instead", check.id).into());
+            }
+            if matches!(
+                check.adapter.as_str(),
+                "repository.receipts" | "builtin.judge"
+            ) && let Some(alias) = check.config.as_ref().and_then(|v| v["llm"].as_str())
+                && !(spec.llms.contains_key(alias)
+                    || spec.llms.is_empty() && spec.llm.as_config().is_some() && alias == "default")
+            {
+                return Err(format!(
+                    "state {state_name}, check {}: unknown judge alias {alias}",
+                    check.id
+                )
+                .into());
+            }
+        }
+        ids.insert(receipts[0].id.clone());
+        let tools: std::collections::BTreeSet<String> = spec
+            .tools
+            .iter()
+            .flatten()
+            .filter(|t| {
+                st.tools
+                    .as_ref()
+                    .is_none_or(|ts| ts.iter().any(|s| s.id() == t.name()))
+            })
+            .map(|t| t.name().to_owned())
+            .collect();
+        command_enabled |= tools.contains("command");
+        profiles.push((resolved, tools));
+    }
+    evidence::install_checks(&mut extensions, state.clone(), ids)?;
+    let frozen = extensions.freeze();
+    for (resolved, tools) in profiles {
+        frozen.bind(
+            &resolved.settings,
+            &ai_agents::autonomy::ValidationCapabilities {
+                tools: tools.into_iter().collect(),
+                judge: true,
+                host_revisions: true,
+                ..Default::default()
+            },
+        )?;
+    }
+    if check_only {
+        println!("Configuration ready for {root:?}");
+        return Ok(());
+    }
+    state.refresh()?;
+    let cargo = (command_enabled && state.local.is_none())
+        .then(installed_toolchain)
+        .transpose()?;
+    let registry = workspace_tools(&state)?;
+    if state.local.is_none() {
+        println!(
+            "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output."
+        );
+    }
+    let (mut io, ui) = if plain {
+        (crate::session::FrontendSession::terminal(false, true), None)
+    } else {
+        let (session, input, output) = crate::session::FrontendSession::embedded();
+        (session, Some((input, output)))
+    };
+    io.task_observer = Some(state.clone());
+    let security =
+        ai_agents::tool_security::ToolSecurityEngine::try_new(spec.tool_security.clone())?;
+    let security = if state.local.is_some() {
+        security.with_reviewed_workspace_argv()
+    } else {
+        security
+    };
+    let agent = AgentBuilder::from_prepared_spec(prepared)
+        .tools(registry)
+        .hooks(state.clone())
+        .auto_configure_llms()?
+        .auto_configure_features()?
+        .tool_security(security)
+        .frozen_autonomy_extensions(frozen)
+        .approval_handler(io.bridge())
+        .task_interaction_delivery(true)
+        .build_task_host()
+        .await?;
+    if command_enabled && state.local.is_some() {
+        agent.set_command_runner(Arc::new(local::LocalRunner(state.clone())));
+    }
+    if let Some(cargo) = cargo {
+        agent.set_command_runner(Arc::new(command::CargoRunner {
+            root: root.clone(),
+            toolchain: cargo,
+            state: state.clone(),
+        }));
+    }
+
+    for (key, value) in context {
+        agent.set_context(&key, value)?;
+    }
+    agent.set_question_handler(Some(io.bridge()));
+    match ui {
+        Some((input, output)) => {
+            crate::tui::run_prepared(agent, config, theme, io, input, output).await?
+        }
+        None => {
+            CliRepl::new(agent)
+                .with_config(config)
+                .task_observer(state)
+                .run_with_io(io)
+                .await?
+        }
+    }
+    Ok(())
+}
+
+fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
+    let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
+    let mut base = ToolRegistry::new();
+    guard.install(&mut base)?;
+    base.register(Arc::new(FileListTool::new()))?;
+    let mut registry = ToolRegistry::new();
+    for id in [
+        "grep",
+        "glob",
+        "file_read",
+        "file_list",
+        "file_edit",
+        "file_write",
+        "command",
+    ] {
+        let inner = match id {
+            "grep" if state.local.is_some() => {
+                RepositoryImplementation::Grep(ai_agents::tools::GrepTool::new())
+            }
+            "glob" if state.local.is_some() => {
+                RepositoryImplementation::Glob(ai_agents::tools::GlobTool::new())
+            }
+            "grep" | "glob" => continue,
+            "command" => RepositoryImplementation::Tool(Arc::new(CommandTool::new(
+                registry.command_runner_slot(),
+            ))),
+            _ => RepositoryImplementation::Tool(base.get(id).ok_or("workspace tool missing")?),
+        };
+        registry.register(Arc::new(RepositoryTool {
+            inner,
+            state: state.clone(),
+        }))?;
+    }
+    Ok(registry)
+}
+
+#[cfg(test)]
+#[path = "repository/mixed_tests.rs"]
+mod mixed_tests;

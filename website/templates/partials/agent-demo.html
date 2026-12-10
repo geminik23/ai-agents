@@ -14,7 +14,7 @@
             <p class="agent-definition-note">Change the name and instructions. That's your agent.</p>
         </div>
         <div class="agent-conversation">
-            <div class="agent-panel-heading"><span class="agent-stage">02 / Converse</span><span>Example conversation</span></div>
+            <div class="agent-panel-heading"><span class="agent-stage">02 / Converse</span><span>Recorded · mock model</span></div>
             {% for exchange in conversations.agents %}{% if exchange.id == agent.id %}
             <div class="agent-chat-message agent-chat-user"><span class="agent-chat-speaker">You</span><p>{{ exchange.input }}</p></div>
             <div class="agent-chat-message agent-chat-reply"><span class="agent-chat-speaker"><span class="agent-avatar" aria-hidden="true">↳</span>{{ agent.name }}</span><p>{{ exchange.response }}</p></div>

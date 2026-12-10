@@ -174,7 +174,7 @@ async fn main() -> Result<()> {
         .hint("Ambiguous: 'あれをお願いします'     (Japanese: vague)")
         .hint("Clear:     'What is 42 * 17?'     (direct tool call)")
         .hint("Skipped:   'Hello!'               (social)")
-        .hint("Skipped:   'Yes'                  (answering_agent_question)")
+        .hint("Follow-up: reply '부산이요' after the agent asks for a city")
         .hint("Abandon:   'forget it'            (cancel pending clarification)")
         .hint("Switch:    new topic mid-clarification (processed fresh)")
         .hint("Start with YAML examples if this is your first time")

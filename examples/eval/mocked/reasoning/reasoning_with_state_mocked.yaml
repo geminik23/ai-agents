@@ -3,7 +3,7 @@ agent: ../../../yaml/reasoning/reasoning_with_state.yaml
 
 # Mocked reasoning eval suite.
 # Verifies per-state reasoning overrides: greeting has no reasoning, analysis has CoT.
-# Single LLM (no llms block), so transition evaluator shares the default provider.
+# One provider handles generation, state transitions, and the analysis state's reflection review.
 #
 # Usage:
 #   cargo run -p ai-agents-cli -- eval \
@@ -13,6 +13,11 @@ settings:
   timeout_per_turn_ms: 5000
   retries: 0
   isolation: scenario
+
+observability:
+  enabled: true
+  aggregation:
+    dimensions: [purpose]
 
 fixtures:
   llm:
@@ -25,6 +30,12 @@ fixtures:
       - "Greeting stale response."
       - "1"
       - "<thinking>Python is great for prototyping while Rust offers memory safety. Trade-offs include speed vs development time.</thinking>Python is great for rapid prototyping, while Rust offers memory safety and performance."
+      # Review the regenerated answer in analysis, not the discarded greeting reply.
+      - |-
+          OVERALL: PASS
+          CONFIDENCE: 0.9
+      # The next transition check stays in analysis; it must not reuse the review as a decision.
+      - "0"
 
 scenarios:
   - id: per-state-reasoning-activates-cot
@@ -46,3 +57,13 @@ scenarios:
             - state_history_contains: analysis
             - response_contains: "Python"
             - response_contains: "Rust"
+            - response_not_contains: "Greeting stale response."
+            - llm_request:
+                system_contains: "Think through this step by step before answering:"
+                user_contains: "Compare Python and Rust for web backends."
+                count: 1
+            - observability:
+                purpose_counts:
+                  reflection_evaluation:
+                    path: count
+                    eq: 1

@@ -9,7 +9,7 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Prerequisites
 
-- **Rust 1.88 or newer** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.88+ for published 1.1.2; Rust 1.94+ for the development checkout** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
@@ -231,6 +231,7 @@ Swap the `llm` block in your YAML to switch providers. Everything else stays the
 llm:
   provider: anthropic
   model: claude-haiku-4-5-20251001
+  max_tokens: 8192
 ```
 
 ```sh

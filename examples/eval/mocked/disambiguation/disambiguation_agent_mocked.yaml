@@ -18,8 +18,8 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
-        - "no"
+        - "false"
+        - "false"
         - '{"is_ambiguous":true,"confidence":0.3,"ambiguity_type":"vague_references","reasoning":"unclear reference","what_is_unclear":["target"],"detected_language":"en"}'
         - '{"question":"What would you like me to send?","options":[{"id":"report","label":"The report","description":"Send the current report"},{"id":"email","label":"An email","description":"Send an email"}]}'
 

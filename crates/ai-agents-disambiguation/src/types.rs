@@ -266,6 +266,13 @@ impl DisambiguationContext {
         Self::default()
     }
 
+    // Never look behind an intervening turn or infer a role from unlabelled host history.
+    pub(crate) fn adjacent_assistant_utterance(&self) -> Option<&str> {
+        let body = self.recent_messages.last()?.strip_prefix("Assistant:")?;
+        let body = body.strip_prefix(' ').unwrap_or(body);
+        (!body.trim().is_empty()).then_some(body)
+    }
+
     pub fn with_recent_messages(mut self, messages: Vec<String>) -> Self {
         self.recent_messages = messages;
         self

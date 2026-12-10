@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 
 const RELEASE_VERSION: &str = "1.1.2";
 const RELEASE_LICENSE: &str = "Apache-2.0";
-const RELEASE_RUST_VERSION: &str = "1.88";
+const RELEASE_RUST_VERSION: &str = "1.94";
 const INTERNAL_REQUIREMENT: &str = "^1.1.2";
-const RELEASE_RECORD_SCHEMA_VERSION: u32 = 1;
+const RELEASE_RECORD_SCHEMA_VERSION: u32 = 2;
 
 const RELEASE_ORDER: [&str; 23] = [
     "ai-agents-core",
@@ -85,8 +85,8 @@ struct CargoDependency {
 
 #[derive(Debug, Clone, Serialize)]
 struct ToolVersions {
-    rustc_1_88_0: String,
-    cargo_1_88_0: String,
+    rustc_msrv: String,
+    cargo_msrv: String,
     rustc_1_97_0: String,
     cargo_1_97_0: String,
 }
@@ -248,8 +248,8 @@ pub fn run_release_preflight(root: &Path) -> Result<ReleasePreflightOutcome> {
 
 fn collect_tool_versions(root: &Path) -> Result<ToolVersions> {
     Ok(ToolVersions {
-        rustc_1_88_0: command_line(root, "rustc", &["+1.88.0", "--version"])?,
-        cargo_1_88_0: command_line(root, "cargo", &["+1.88.0", "--version"])?,
+        rustc_msrv: command_line(root, "rustc", &["+1.94.0", "--version"])?,
+        cargo_msrv: command_line(root, "cargo", &["+1.94.0", "--version"])?,
         rustc_1_97_0: command_line(root, "rustc", &["+1.97.0", "--version"])?,
         cargo_1_97_0: command_line(root, "cargo", &["+1.97.0", "--version"])?,
     })
@@ -267,17 +267,17 @@ fn validate_identity(input: &IdentityInput<'_>) -> Vec<String> {
         rejections.push("Cargo.lock changed while collecting release identity".to_string());
     }
     validate_tool_version(
-        "rustc +1.88.0",
-        &input.tool_versions.rustc_1_88_0,
+        "rustc +1.94.0",
+        &input.tool_versions.rustc_msrv,
         "rustc",
-        "1.88.0",
+        "1.94.0",
         &mut rejections,
     );
     validate_tool_version(
-        "cargo +1.88.0",
-        &input.tool_versions.cargo_1_88_0,
+        "cargo +1.94.0",
+        &input.tool_versions.cargo_msrv,
         "cargo",
-        "1.88.0",
+        "1.94.0",
         &mut rejections,
     );
     validate_tool_version(
@@ -676,8 +676,8 @@ mod tests {
 
     fn valid_tool_versions() -> ToolVersions {
         ToolVersions {
-            rustc_1_88_0: "rustc 1.88.0 (test 2025-01-01)".to_string(),
-            cargo_1_88_0: "cargo 1.88.0 (test 2025-01-01)".to_string(),
+            rustc_msrv: "rustc 1.94.0 (test 2025-01-01)".to_string(),
+            cargo_msrv: "cargo 1.94.0 (test 2025-01-01)".to_string(),
             rustc_1_97_0: "rustc 1.97.0 (test 2026-01-01)".to_string(),
             cargo_1_97_0: "cargo 1.97.0 (test 2026-01-01)".to_string(),
         }

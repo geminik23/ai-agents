@@ -9,7 +9,7 @@ agent: ../../../yaml/disambiguation/disambiguation_basic.yaml
 #     --scenarios examples/eval/mocked/disambiguation/disambiguation_basic_social_mocked.yaml \
 #     --output target/eval/mocked/disambiguation/disambiguation_basic_social_mocked
 #
-# Flow: social check (yes) -> skip -> normal response
+# Flow: social check (true) -> skip -> normal response
 settings:
   timeout_per_turn_ms: 5000
   retries: 0
@@ -20,7 +20,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "yes"
+        - "true"
       default:
         - "Hello! How can I help you today?"
 

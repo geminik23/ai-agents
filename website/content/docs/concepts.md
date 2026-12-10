@@ -14,6 +14,14 @@ The ai-agents framework connects YAML agent definitions to a Rust runtime. This 
 
 ---
 
+## Development task execution and events
+
+The development Rust task runner supervises objectives using the existing runtime, shared resource ledger and eligible completion evidence. It is not a separate coding-agent engine: tools, todos and local files are optional. Its explicit event streams describe execution, validation, progress, human decisions and acknowledged results through that same controller. A turn response is not task completion, a pending event is not approval authority, and dropping a stream is not cleanup acknowledgement. Default-safe display events are separate from exact host results and recovery data. Development YAML state and selected-skill declarations can now promote an ordinary input into that same controller. State scope takes precedence before skill dispatch; work already inside a task inherits its actual owner, ledger and completion contract. State exit is not success and script exhaustion is not completion. Development task commands, the plain REPL and task-aware TUI consume the same controller through a foreground host session. The TUI separates screen visibility, operation ownership and request identity; typed task evaluation consumes the same controller and exact observations, including independent child decisions while an ordinary parent is pending. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation) for fixture, report and lifetime boundaries. See the [development task CLI](@/docs/cli.md#development-task-cli) for supported commands and process-lifetime limits. See [task event streams](@/docs/rust-api.md#task-event-streams-development-only) for the development-only lifetime and privacy contract.
+
+Automatic entry begins when a configured state handles input or a semantic router selects an autonomous skill, not when the agent is constructed or a state is merely restored. Prepared input, clarification context, selected definitions and completed effects are retained. Embedded hosts keep the controller alive, read exact pending data through trusted APIs and explicitly resume or stop the same run. In ordinary compositions, a paused automatic child is awaited in the original caller rather than aggregated as a successful response; this does not serialize that ordinary call stack for restart. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only).
+
+Follow [the task hosting and evaluation walkthrough](@/docs/task-autonomy.md) to connect a real domain integration to both an application and its eval suite. It distinguishes workflow movement, model claims, actual effects, eligible evidence and acknowledged task completion.
+
 ## Architecture
 
 
@@ -21,7 +29,7 @@ The dependency layers flow in one direction:
 
 1. **Core** (`ai-agents-core`) - shared dependency-light types, error types, and trait definitions used across the workspace.
 2. **Feature crates** - each layer builds on core: `ai-agents-llm`, `ai-agents-memory`, `ai-agents-tools`, `ai-agents-state`, `ai-agents-skills`, `ai-agents-context`, `ai-agents-process`, `ai-agents-reasoning`, `ai-agents-recovery`, `ai-agents-hitl`, `ai-agents-hooks`, `ai-agents-disambiguation`, `ai-agents-storage`, `ai-agents-template`, `ai-agents-persona`, `ai-agents-facts`, `ai-agents-relationships`, `ai-agents-observability`, and `ai-agents-eval`.
-3. **Runtime** (`ai-agents-runtime`) - wires every feature crate together into a running agent loop. Also contains the dynamic agent spawner module.
+3. **Runtime** (`ai-agents-runtime`) - wires execution feature crates into the agent loop and task controller, and owns dynamic spawning. Evaluation is a consumer of runtime, not a reverse runtime dependency.
 4. **Facade** (`ai-agents`) - provides a reviewed, curated user-facing surface for normal embedding and host integration.
 5. **CLI** (`ai-agents-cli`) - a binary crate providing the `ai-agents-cli` command.
 
@@ -51,7 +59,7 @@ layers:
     - ai-agents-facts
     - ai-agents-relationships
     - ai-agents-observability
-    - ai-agents-eval
+  evaluation: ai-agents-eval   # consumes the runtime; it does not own another task executor
   core: ai-agents-core         # shared traits and types
 ```
 
@@ -321,7 +329,7 @@ process:
 
 Memory controls what the agent remembers across turns. **In-memory** mode keeps a rolling window of recent messages - simple and fast. **Compacting** mode adds auto-summarization: when recent messages reach a threshold, an eligible older prefix is compressed while the requested recent tail stays verbatim. If `max_recent_messages` would leave no useful batch at the threshold, the protected tail is clamped so compression still makes configured batch progress. Compression and other memory mutations are serialized, and snapshots preserve summary accounting.
 
-Token budgeting makes sure memory fits within LLM context limits. You set a total token budget and allocate integer token counts to summaries, recent messages, facts, and relationships. If the budget overflows, the framework either truncates the oldest content or re-summarizes, depending on your chosen strategy.
+Token budgeting allocates estimated token counts to summaries, recent messages, facts, and relationships. Depending on the selected strategy, overflow may truncate older content, re-summarize, or fail. In the development tree, active native batches and older incomplete signed exchanges are protected instead of being silently evicted. Compacted incomplete observations survive later summary merges and allocation as advisory, untrusted data; they do not prove that an external effect did or did not happen. These protections can exceed a soft allocation, and a request that cannot fit the runtime's final estimated hard limit fails. General conversational summaries remain lossy.
 
 Memory is stored in-process during a session. For persistence across sessions, pair memory with a storage backend. File and Redis implement snapshot save/load/list/delete only. SQLite also implements generic session metadata, filtering, expiry cleanup, actor facts, actor relationships, and atomic actor-data deletion. Unsupported operations return a typed capability error rather than an empty result or successful no-op. Redis has backend-native key TTL, but that does not provide the generic metadata or expiry-cleanup capabilities.
 
@@ -351,7 +359,7 @@ memory:
 
 Context provides dynamic data that gets injected into the agent's system prompt at render time. The system prompt is a Jinja2 template, and context values are its variables.
 
-Sources include: **runtime** (passed in by the caller), **builtin** (datetime, session info, agent metadata), **env**, **file**, optional feature-gated **HTTP** JSON sources, and **callback** providers registered by the host. `per_turn` sources resolve during initial setup and again in the first turn's refresh, then once before every later turn. `once` and `per_session` currently resolve during first runtime initialization; `reset()` preserves context, and restoring a session does not automatically invoke a per-session refresh. A fresh runtime can initialize over restored non-runtime values. An already initialized runtime preserves restored `once` and `per_session` values, while the next turn refreshes `per_turn` values. Use explicit refresh or runtime reconstruction when the host needs a new context session boundary.
+Sources include: **runtime** (passed in by the caller), **builtin** (datetime, session info, agent metadata), **env**, **file**, optional feature-gated **HTTP** JSON sources, and **callback** providers registered by the host. Development-only **instructions** sources use a separate host binding and supported work-request preparation rather than the ordinary context refresh lifecycle. `per_turn` sources resolve during initial setup and again in the first turn's refresh, then once before every later turn. `once` and `per_session` currently resolve during first runtime initialization; `reset()` preserves context, and restoring a session does not automatically invoke a per-session refresh. A fresh runtime can initialize over restored non-runtime values. An already initialized runtime preserves restored `once` and `per_session` values, while the next turn refreshes `per_turn` values. Use explicit refresh or runtime reconstruction when the host needs a new context session boundary.
 
 Context values are available in the system prompt template, in state prompts, and in process pipeline stages. The state machine can also write to context via `on_enter` actions and `extract` blocks. For `type: runtime`, `required: true` checks that the top-level key exists at the start of each turn; a configured `default` counts as present. The example below therefore remains runnable without host injection. Omit `default` to reject a missing key, but use host validation if nested fields or fresh per-turn values must be guaranteed.
 
@@ -405,8 +413,7 @@ llm:
 
 For thinking models, prefer native thinking (`llm.reasoning: true`) over `mode: cot`. A future version will wire `mode: cot` to native thinking when the model supports it, with prompt injection as fallback.
 
-When reasoning is active (cot, react, plan_and_execute, or auto), the iteration loop is capped at the lower of the agent-level `max_iterations` and `reasoning.max_iterations`.
-This keeps the reasoning-specific cap as a tighter limit inside the agent's overall safety cap.
+For ordinary chat, active reasoning uses the lower of agent-level `max_iterations` and `reasoning.max_iterations`, including their existing defaults. Source-aware autonomous task loops apply only limits explicitly declared for the relevant root or replacement reasoning configuration; omitted defaults do not become hidden task caps. A typed specification whose source presence was lost remains conservative unless the host explicitly supplies a task iteration policy. Planning, reflection, context and other structural limits remain separate.
 
 For `plan_and_execute` mode, a plan-level reflection loop retries failed plans.
 When `planning.reflection.enabled` is true and a step fails, the runtime checks `on_step_failure` to decide whether to replan, abort, or skip.
@@ -660,11 +667,27 @@ Concurrent states use `aggregation.vote` to control how individual agent respons
 
 After each orchestration call the runtime stores the full structured result in `context.orchestration`. Subsequent states can reference the data in prompt templates and guard conditions. The object includes a `type` field (`delegate`, `concurrent`, `group_chat`, `pipeline`, or `handoff`) plus type-specific data such as per-agent responses, the full group chat transcript, pipeline stage outputs, handoff chain events, round counts, and timing. Backward-compatible flat keys (`delegation.<id>.last_response`, `concurrent.result`, `group_chat.conclusion`, `pipeline.result`, `handoff.result`) are also set. The same structure is attached to `response.metadata["orchestration"]` for CLI and hook consumers.
 
-For group chat brainstorm and consensus styles, `response.content` contains the full formatted transcript (`[Round N] speaker: message`) rather than only the last speaker's final line. Debate and maker-checker styles are unaffected because they already produce a synthesized conclusion or final draft. Users on the `InMemoryStore` backend should be aware that long transcripts consume a ring-buffer slot; `CompactingMemory` handles overflow via summarization. For the maker-checker style, `on_max_iterations` controls what happens when the review loop hits its limit: `accept_last` uses the final draft as-is, `escalate` forwards to a human or parent agent, and `fail` returns an error.
+For group chat brainstorm and consensus styles, `response.content` contains the full formatted transcript (`[Round N] speaker: message`) rather than only the last speaker's final line. Debate and maker-checker styles are unaffected because they already produce a synthesized conclusion or final draft. Users on the `InMemoryStore` backend should be aware that long transcripts consume a ring-buffer slot; `CompactingMemory` handles overflow via summarization. For the maker-checker style, `on_max_iterations` controls what happens when the review loop hits its limit: `accept_last` uses the final draft as-is, `escalate` returns the draft with termination reason `escalated` for the caller to handle, and `fail` returns an error.
+
+A maker-checker reviewer approves a draft only by returning `APPROVED` alone (ignoring surrounding whitespace and ASCII letter case). Any other reply remains feedback, including “Not approved”. Returning the last draft at the iteration limit is not reviewer approval: the termination reason is `max_iterations`, not `accepted`.
 
 Group chat supports three turn-order methods via `manager.method`. `round_robin` (default) cycles through all participants in declaration order. `random` shuffles each round. `llm_directed` uses the router LLM to pick one speaker at a time after seeing the latest message, capping at `participants.len()` speakers per round for consistent stall detection. `llm_directed` requires a router LLM; the builder returns a config error if none is configured. When `manager.agent` is set to a registry agent id, that agent takes over termination decisions and speaker selection instead of the built-in logic, allowing fully custom orchestration within the group chat loop.
 
-Handoff decisions use structured JSON. The evaluator LLM returns `{"action": "agent_id_or_stay", "confidence": 0.0-1.0, "reason": "..."}`. The runtime parses JSON first (handling markdown code blocks and preamble text), then falls back to fuzzy text matching if JSON extraction fails. This makes handoff robust to variations in LLM output formatting.
+For `llm_directed`, both the speaker model and a configured facilitator must reply with one declared participant ID, spelled exactly as configured. Surrounding whitespace is ignored. With participants `dev` and `devops`, `devops` selects only `devops`; `I choose devops` is an error, not a reason to invoke `dev` or the first participant. A consensus check accepts only `yes` or `no` (trimmed, ASCII case-insensitive). `no` leaves the ordinary round limits in effect. A malformed answer is not a negative vote: the group returns an error without retrying the check or starting another round.
+
+When using `manager_decides` with a registered `manager.agent`, that agent is the conversation facilitator, not a human approver. Its termination reply must be a single JSON object, for example `{"action":"continue","reason":"아직 합의하지 않았습니다"}` or `{"action":"end"}`. Only one exact `continue` or `end` action is accepted; explanation text never controls the loop. Custom managers that previously returned prose, Markdown fences or an embedded JSON example must return the object directly. Invalid output returns an error without a retry or another participant turn. Without a manager agent, the existing stall and round limits still apply.
+
+For handoff, return one decision object such as `{"action":"billing","reason":"請求についての質問"}`. Only `action` selects the destination: `stay` keeps the current agent, and a transfer requires the exact, case-sensitive ID of an available recipient. `reason` and `confidence` are optional metadata, not routing signals. A missing, duplicate or invalid action is an error, not an implicit `stay`; the runtime does not retry the decision or call a recipient on its basis.
+
+The transfer limit counts handoffs, not replies. With `max_handoffs: 1`, A may hand off to B. B still returns its own answer, but the runtime does not ask the evaluator where to go next or emit another transfer event. With a limit of zero, only A answers and the handoff evaluator is never called.
+
+Return the object directly or in a single Markdown fence (unlabelled or `json`). To include a one-line preamble, put `Decision:` on a separate line before the object or fence, as below. Keep other objects and fences out of the preamble. Previously a name in prose, an inline example, or a differently capitalized ID could select a recipient. Migrate such responses to an explicit object instead of relying on extraction from arbitrary text.
+
+```text
+검토 결과입니다.
+Decision:
+{"action":"billing"}
+```
 
 When `auto_spawn` is configured, the builder validates that every agent referenced by an orchestration state (`delegate`, `concurrent`, `group_chat`, `pipeline`, `handoff`) was successfully spawned. Missing agents produce a clear build-time error listing each unresolved reference, the state that needs it, and the orchestration pattern involved.
 

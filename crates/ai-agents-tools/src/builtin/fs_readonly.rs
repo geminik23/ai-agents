@@ -355,6 +355,16 @@ struct FileInfoOutput {
 
 #[async_trait]
 impl Tool for GlobTool {
+    fn declared_write_footprint(
+        &self,
+        _args: &Value,
+        _ctx: &ToolExecutionContext,
+        _max_targets: usize,
+    ) -> ai_agents_core::Result<Option<ai_agents_core::autonomy::ToolWriteFootprint>> {
+        Ok(Some(ai_agents_core::autonomy::ToolWriteFootprint::empty(
+            "builtin.glob.v1",
+        )))
+    }
     fn id(&self) -> &str {
         "glob"
     }
@@ -387,6 +397,18 @@ impl Tool for GlobTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        self.execute_with_path_filter(args, ctx, &|_| true).await
+    }
+}
+
+impl GlobTool {
+    /// Run the ordinary bounded search, pruning entries the host may not inspect before descent.
+    pub async fn execute_with_path_filter(
+        &self,
+        args: Value,
+        ctx: ToolExecutionContext,
+        allow_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> ToolResult {
         let started = Instant::now();
         let input: GlobInput = match serde_json::from_value(args) {
             Ok(input) => input,
@@ -396,6 +418,9 @@ impl Tool for GlobTool {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
         let root = PathBuf::from(input.path.unwrap_or_else(|| ".".to_string()));
+        if !allow_path(&root) {
+            return ToolResult::error("disallowed discovery root");
+        }
         if let Err(reason) = ensure_safe_path(&root) {
             return ToolResult::error(reason);
         }
@@ -418,13 +443,16 @@ impl Tool for GlobTool {
                     tokio::task::yield_now().await;
                 }
                 let path = entry.path();
+                if !allow_path(&path) {
+                    continue;
+                }
                 let file_name = entry.file_name().to_string_lossy().to_string();
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(_) => continue,
                 };
                 let is_dir = metadata.is_dir();
-                if is_dir && is_default_ignored_dir(&file_name) {
+                if file_name == ".git" || is_dir && is_default_ignored_dir(&file_name) {
                     continue;
                 }
                 if is_dir {
@@ -473,6 +501,16 @@ impl Tool for GlobTool {
 
 #[async_trait]
 impl Tool for GrepTool {
+    fn declared_write_footprint(
+        &self,
+        _args: &Value,
+        _ctx: &ToolExecutionContext,
+        _max_targets: usize,
+    ) -> ai_agents_core::Result<Option<ai_agents_core::autonomy::ToolWriteFootprint>> {
+        Ok(Some(ai_agents_core::autonomy::ToolWriteFootprint::empty(
+            "builtin.grep.v1",
+        )))
+    }
     fn id(&self) -> &str {
         "grep"
     }
@@ -506,6 +544,18 @@ impl Tool for GrepTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        self.execute_with_path_filter(args, ctx, &|_| true).await
+    }
+}
+
+impl GrepTool {
+    /// Run the ordinary bounded search, pruning entries the host may not inspect before descent.
+    pub async fn execute_with_path_filter(
+        &self,
+        args: Value,
+        ctx: ToolExecutionContext,
+        allow_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> ToolResult {
         let input: GrepInput = match serde_json::from_value(args) {
             Ok(input) => input,
             Err(error) => return ToolResult::error(format!("Invalid input: {}", error)),
@@ -514,6 +564,9 @@ impl Tool for GrepTool {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
         let root = PathBuf::from(input.path.clone().unwrap_or_else(|| ".".to_string()));
+        if !allow_path(&root) {
+            return ToolResult::error("disallowed discovery root");
+        }
         if let Err(reason) = ensure_safe_path(&root) {
             return ToolResult::error(reason);
         }
@@ -549,7 +602,7 @@ impl Tool for GrepTool {
             );
         let context = input.context.unwrap_or(0).min(20);
 
-        let files = collect_files(&root, include.as_ref()).await;
+        let files = collect_files(&root, include.as_ref(), allow_path).await;
         let mut matches = Vec::new();
         let mut files_with_matches = BTreeSet::new();
         let mut skipped_binary = 0usize;
@@ -558,6 +611,9 @@ impl Tool for GrepTool {
         let mut truncated = false;
 
         for file in files {
+            if !allow_path(&file) {
+                continue;
+            }
             let metadata = match fs::metadata(&file) {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
@@ -652,6 +708,16 @@ impl Tool for GrepTool {
 
 #[async_trait]
 impl Tool for FileReadTool {
+    fn declared_write_footprint(
+        &self,
+        _args: &Value,
+        _ctx: &ToolExecutionContext,
+        _max_targets: usize,
+    ) -> ai_agents_core::Result<Option<ai_agents_core::autonomy::ToolWriteFootprint>> {
+        Ok(Some(ai_agents_core::autonomy::ToolWriteFootprint::empty(
+            "builtin.file_read.v1",
+        )))
+    }
     fn id(&self) -> &str {
         "file_read"
     }
@@ -759,6 +825,16 @@ impl Tool for FileReadTool {
 
 #[async_trait]
 impl Tool for FileListTool {
+    fn declared_write_footprint(
+        &self,
+        _args: &Value,
+        _ctx: &ToolExecutionContext,
+        _max_targets: usize,
+    ) -> ai_agents_core::Result<Option<ai_agents_core::autonomy::ToolWriteFootprint>> {
+        Ok(Some(ai_agents_core::autonomy::ToolWriteFootprint::empty(
+            "builtin.file_list.v1",
+        )))
+    }
     fn id(&self) -> &str {
         "file_list"
     }
@@ -831,20 +907,20 @@ impl Tool for FileListTool {
                 }
                 let path = entry.path();
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                if !input.include_hidden && file_name.starts_with('.') {
+                if file_name == ".git" || !input.include_hidden && file_name.starts_with('.') {
                     if file_name == ".git" {
                         notes.push("blocked .git directory".to_string());
                     }
-                    continue;
-                }
-                if is_default_ignored_dir(&file_name) {
-                    notes.push(format!("ignored default directory: {}", file_name));
                     continue;
                 }
                 let metadata = match fs::symlink_metadata(&path) {
                     Ok(metadata) => metadata,
                     Err(_) => continue,
                 };
+                if metadata.is_dir() && is_default_ignored_dir(&file_name) {
+                    notes.push(format!("ignored default directory: {}", file_name));
+                    continue;
+                }
                 let relative = normalize_slashes(relative_path(&root, &path));
                 if include
                     .as_ref()
@@ -868,6 +944,9 @@ impl Tool for FileListTool {
                             policy = Some("symlink_escape".to_string());
                             follow_for_recurse = false;
                             notes.push(format!("blocked symlink escape: {}", relative));
+                        }
+                        Ok(target) if ignored_link_target(&canonical_root, &target, &file_name) => {
+                            continue;
                         }
                         Ok(target) if target.is_dir() => {
                             kind = "symlink_dir".to_string();
@@ -922,6 +1001,16 @@ impl Tool for FileListTool {
 
 #[async_trait]
 impl Tool for FileInfoTool {
+    fn declared_write_footprint(
+        &self,
+        _args: &Value,
+        _ctx: &ToolExecutionContext,
+        _max_targets: usize,
+    ) -> ai_agents_core::Result<Option<ai_agents_core::autonomy::ToolWriteFootprint>> {
+        Ok(Some(ai_agents_core::autonomy::ToolWriteFootprint::empty(
+            "builtin.file_info.v1",
+        )))
+    }
     fn id(&self) -> &str {
         "file_info"
     }
@@ -1103,6 +1192,24 @@ fn ensure_no_blocked_components(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Directory aliases cannot reintroduce excluded trees, but an ordinary file may be named build.
+fn ignored_link_target(root: &Path, target: &Path, link_name: &str) -> bool {
+    let Ok(relative) = target.strip_prefix(root) else {
+        return true;
+    };
+    let is_dir = target.is_dir();
+    let directories = if is_dir {
+        relative
+    } else {
+        relative.parent().unwrap_or(Path::new(""))
+    };
+    ensure_no_blocked_components(relative).is_err()
+        || is_dir && is_default_ignored_dir(link_name)
+        || directories
+            .iter()
+            .any(|part| is_default_ignored_dir(&part.to_string_lossy()))
+}
+
 fn is_default_ignored_dir(name: &str) -> bool {
     DEFAULT_IGNORED_DIRS.iter().any(|ignored| ignored == &name)
 }
@@ -1180,7 +1287,11 @@ fn sort_list_entries(entries: &mut [FileListEntry], sort: &str) {
     }
 }
 
-async fn collect_files(root: &Path, include: Option<&GlobMatcher>) -> Vec<PathBuf> {
+async fn collect_files(
+    root: &Path,
+    include: Option<&GlobMatcher>,
+    allow_path: &(dyn Fn(&Path) -> bool + Sync),
+) -> Vec<PathBuf> {
     let mut files = Vec::new();
     if root.is_file() {
         files.push(root.to_path_buf());
@@ -1199,15 +1310,21 @@ async fn collect_files(root: &Path, include: Option<&GlobMatcher>) -> Vec<PathBu
                 tokio::task::yield_now().await;
             }
             let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if is_default_ignored_dir(&file_name) {
+            if !allow_path(&path) {
                 continue;
             }
-            let metadata = match entry.metadata() {
+            let file_name = entry.file_name().to_string_lossy().to_string();
+            if file_name == ".git" {
+                continue;
+            }
+            let metadata = match entry.file_type() {
                 Ok(metadata) => metadata,
                 Err(_) => continue,
             };
             if metadata.is_dir() {
+                if is_default_ignored_dir(&file_name) {
+                    continue;
+                }
                 stack.push(path);
             } else if metadata.is_file() {
                 let relative = normalize_slashes(relative_path(root, &path));
@@ -1467,6 +1584,53 @@ mod tests {
         for result in [glob, grep, file_list] {
             assert!(!result.success);
             assert!(result.output.contains("max_results must be greater than 0"));
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_separates_protected_paths_from_generated_directories() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::create_dir(root.join("nested/.git")).unwrap();
+        fs::create_dir(root.join("nested/build")).unwrap();
+        for path in ["build", ".git", "nested/build/generated", "nested/.git/raw"] {
+            fs::write(root.join(path), "needle").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("nested/build"), root.join("generated-link")).unwrap();
+        let ctx = ai_agents_core::ToolExecutionContext::test("test");
+        let glob = GlobTool::new()
+            .execute(serde_json::json!({"path":root,"pattern":"**"}), ctx.clone())
+            .await;
+        let grep = GrepTool::new()
+            .execute(
+                serde_json::json!({"path":root,"pattern":"needle"}),
+                ctx.clone(),
+            )
+            .await;
+        let list = FileListTool::new()
+            .execute(
+                serde_json::json!({"path":root,"include_hidden":true,"recursive":true}),
+                ctx,
+            )
+            .await;
+        for (result, field) in [(glob, "paths"), (grep, "files"), (list, "entries")] {
+            assert!(result.success, "{}", result.output);
+            let data = value(&result.output);
+            let paths: Vec<_> = data[field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().or_else(|| v["path"].as_str()).unwrap())
+                .collect();
+            assert!(paths.contains(&"build"), "{paths:?}");
+            assert!(
+                paths.iter().all(|p| !p.contains(".git")
+                    && !p.starts_with("nested/build")
+                    && !p.starts_with("generated-link/")),
+                "{paths:?}"
+            );
         }
     }
 

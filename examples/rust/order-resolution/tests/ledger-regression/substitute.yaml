@@ -1,0 +1,21 @@
+name: ResolveOrder
+description: Review a single-shipment substitution against current inventory.
+# Run with the companion order-resolution host; the standard CLI does not own the ledger.
+# Flow: inspect -> propose -> review -> conditional reservation -> independent ledger check.
+system_prompt: |
+  Work on the synthetic order shown by order_read. Today is Thursday 2026-12-10 in this sample. Each catalog arrival is for a single shipment of the whole quantity. Understand the customer's request in their language; do not change quantity, waive preferences, or promise actual delivery. Ask with ask_user if constraints or the next step are unclear.
+  Read before choosing a suitable SKU. Use order_propose with the requested latest arrival, then copy its exact result into order_reserve for review. Only a committed reservation changes the order. If stock changed or the offer is rejected, inspect again and obtain a new review for any new offer. Do not keep submitting a stale offer.
+llm: {provider: openai, model: gpt-5.4-mini, tool_choice: auto}
+tools: [order_read, order_propose, order_reserve, ask_user]
+hitl:
+  on_timeout: reject
+  tools:
+    order_reserve:
+      require_approval: true
+      approval_message: 'Reserve {{ quantity }} of {{ sku }} for {{ order }} in one shipment arriving {{ arrival }} (latest {{ latest }}), proposal {{ proposal }}?'
+autonomy:
+  enabled: true
+  hitl: {on_approval_required: pause_run, on_user_question: pause_run}
+  validation:
+    checks: [{id: result, adapter: order.outcome, schedule: completion, config: {outcome: reservation}}]
+  completion: {validator_passed: result}

@@ -1,0 +1,27 @@
+# The fixture replaces only model responses. Approval and the SQLite-backed tools run normally.
+name: Reviewed single shipment
+agent: ../substitute.yaml
+settings: {retries: 0, timeout_per_turn_ms: 10000}
+fixtures:
+  llm:
+    mode: mock
+    responses:
+      - '{"tool":"order_read","arguments":{}}'
+      - '{"tool":"order_propose","arguments":{"sku":"white-cup","latest":"2026-12-11"}}'
+      - '{"tool":"order_reserve","arguments":{"proposal":1,"order":"order-1","sku":"white-cup","quantity":2,"arrival":"2026-12-11","latest":"2026-12-11"}}'
+      - The substitution has been reserved.
+scenarios:
+  - id: book-the-reviewed-shipment
+    steps:
+      - !task
+        operation: {action: run, objective: 'Both cups must arrive together this Friday; either colour is fine.'}
+        assert:
+          all:
+            - task: {status: paused, pending_kind: approval}
+            - tool_not_called: order_reserve
+      - !task
+        operation: {action: resume, response: {kind: approval, decision: {status: approved}}}
+        assert:
+          all:
+            - task: {status: completed, same_run: true, checks: [{id: result, outcome: pass}]}
+            - tool_called: {id: order_reserve, count: 1, executed: true, success: true}

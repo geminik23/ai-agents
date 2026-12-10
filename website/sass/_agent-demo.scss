@@ -7,7 +7,7 @@
 .hero-agents .hero-heading { margin-bottom: 0; font-size: clamp(2.8rem, 5vw, 4.25rem); }
 .hero-agents .hero-message { min-width: 0; }
 .home-page .hero-agents .hero-subtitle { margin-bottom: 0.6rem; font-size: clamp(1.2rem, 2vw, 1.5rem); color: var(--text-heading); }
-.home-page .hero-agents .hero-description { margin: 0 0 1.1rem; max-width: none; font-size: 0.95rem; }
+.home-page .hero-agents .hero-badges img { line-height: 20px; font-size: 0.75rem; }
 .agent-showcase { border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-surface); overflow: hidden; box-shadow: var(--shadow-soft); min-width: 0; }
 .agent-showcase-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 1rem; padding: 0.75rem 1.5rem; border-bottom: 1px solid var(--border); }
 .agent-showcase-heading > span { color: var(--text-muted); font-size: 0.8rem; }

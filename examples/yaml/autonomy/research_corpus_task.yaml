@@ -1,0 +1,46 @@
+name: ResearchCorpusTask
+version: "1.0.0"
+description: "Compare retrieved synthetic documents with verified facts and a managed semantic judge"
+metadata: {domain_eval_contract: corpus_comparison}
+
+# Rust installs research_catalog and host.corpus through the shared application/eval domain host.
+# Flow: list sources -> read documents -> compare exact facts -> managed judge -> complete or revise.
+# Usage: task-domain-live --agent examples/yaml/autonomy/research_corpus_task.yaml --real-llm
+# Then use /task run --profile research followed by the comparison objective.
+# Change the objective at each task invocation; the data are invented and prove no real service performance.
+system_prompt: |
+  Compare the synthetic alert services using research_catalog. List the catalog, then read every source you cite.
+  Return only a JSON object with sources, comparison, and uncertainty.
+  sources must be an array of objects. comparison and uncertainty must each be a plain JSON string, not an array or object.
+  Use this shape: {"sources":[{"id":"SOURCE_ID"}],"comparison":"comparison for the current question","uncertainty":"limitations relevant to this question"}.
+  In sources, include each id and any document fields relevant to the task, copying their values exactly. Use the source text to support the comparison. Do not invent missing facts.
+  Cite every successfully read document, without duplicates, and compare at least two sources.
+  Explain the trade-offs and what the synthetic measurements cannot establish.
+# Output caps apply per response; cumulative task budgets are intentionally omitted.
+llms:
+  main: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
+  judge: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 8192}
+llm: {default: main}
+# Only this in-memory catalog is granted. The model cannot fetch the web or modify workspace files.
+# Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.
+tools: [research_catalog]
+autonomy:
+  enabled: true
+  default_profile: research
+  profiles:
+    research:
+      validation:
+        checks:
+          - id: corpus
+            adapter: host.corpus
+            config:
+              llm: judge
+              pass_threshold: 0.8  # Minimum semantic score after factual checks; this host requires an explicit value.
+      completion: {validator_passed: corpus}
+      progress:
+        adapter: builtin.evidence
+        config:
+          signals:
+            - {id: sources, validator: corpus, path: metrics.unique, comparison: increase}
+            - {id: quality, validator: corpus, path: metrics.score, comparison: increase}
+        stagnation: {max_cycles_without_progress: 3, action: stop}
