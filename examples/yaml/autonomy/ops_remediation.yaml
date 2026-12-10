@@ -1,6 +1,7 @@
 name: OperationsTask
 version: "1.0.0"
 description: "Required remediation, verification and review with truthful escalation"
+metadata: {domain_eval_contract: incident_review}
 
 # Rust installs health/incident adapters; the fixture host has no network, shell or production-service access.
 # Flow: remediate -> verify health or actual escalation -> required review -> completion.

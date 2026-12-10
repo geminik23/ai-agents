@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Changed
+- Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
+- Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
 - Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
 - Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation
 - Display context: configure a relationship display-name path and use nested locale hints for approval messages without changing actor identity

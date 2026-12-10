@@ -94,7 +94,7 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
     let scratch = AttemptFixtureContext::create(None).unwrap();
     for case in ["tool-free", "research", "support", "operations"] {
         let path = mocked(case, &scratch.workspace, replies(case));
-        task_live::preflight_suite(&path).unwrap();
+        let contract = task_live::preflight_suite(&path).unwrap();
         let mut result = run(&path, &scratch.workspace.join(case)).await;
         assert_eq!(
             result.passed,
@@ -106,7 +106,7 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
                 .map(|s| &s.status)
                 .collect::<Vec<_>>()
         );
-        let acceptance = task_live_acceptance::evaluate(&result);
+        let acceptance = task_live_acceptance::evaluate(contract, &result);
         assert!(acceptance.passed, "{case}: {acceptance:?}");
         if case == "support" {
             assert!(
@@ -137,10 +137,192 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
         for turn in &mut result.scenarios[0].attempts[0].turns {
             turn.evidence.task = None;
         }
-        assert!(!task_live_acceptance::evaluate(&result).passed);
+        assert!(!task_live_acceptance::evaluate(contract, &result).passed);
     }
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
+#[tokio::test]
+async fn contract_active_questions_reach_their_own_judge() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let a = "Compare prices for a 40 USD budget.";
+    let b = "가격과 무관하게 SMS 지원과 알려지지 않은 추가 비용을 비교해 주세요.";
+    let good = json!({"sources":[{"id":"alerts-b"},{"id":"alerts-c"}],"comparison":"Cedar supports SMS; Birch lists email and webhooks.","uncertainty":"The extra SMS fee is unspecified."});
+    let mut bad = good.clone();
+    bad["comparison"] = json!("Cedar SMS costs exactly 5 USD extra.");
+    let mut queue = replies("research");
+    queue["main"].as_array_mut().unwrap().extend([
+        json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#),
+        json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-c"}}"#),
+        json!(bad.to_string()),
+        json!(good.to_string()),
+    ]);
+    // The mock supplies the quality decisions. Inspect the actual request and the resulting retry, not multilingual model accuracy.
+    queue["judge"].as_array_mut().unwrap().extend([
+        json!(r#"{"overall_score":0.1}"#),
+        json!(r#"{"overall_score":0.9}"#),
+    ]);
+    let path = mocked("research", &scratch.workspace, queue);
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    // A legacy fixed question remains usable by standalone drivers but must never override an active objective.
+    let mut recipe: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(suite["agent"].as_str().unwrap()).unwrap())
+            .unwrap();
+    recipe["autonomy"]["profiles"]["research"]["validation"]["checks"][0]["config"]["question"] =
+        "Standalone fixed question".into();
+    let recipe_path = scratch.workspace.join("custom-recipe.yaml");
+    std::fs::write(&recipe_path, serde_yaml::to_string(&recipe).unwrap()).unwrap();
+    suite["agent"] = "custom-recipe.yaml".into();
+    let steps = suite["scenarios"][0]["steps"].as_sequence_mut().unwrap();
+    steps[0]["operation"]["objective"] = a.into();
+    let mut next = steps[0].clone();
+    next["operation"]["objective"] = b.into();
+    steps.push(next);
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
+    let turns = &result.scenarios[0].attempts[0].turns;
+    assert_eq!(turns.len(), 2);
+    for (i, objective, ids, expected) in [
+        (0, a, ["alerts-a", "alerts-b"], 1),
+        (1, b, ["alerts-b", "alerts-c"], 2),
+    ] {
+        let requests = &turns[i].evidence.llm_requests;
+        assert!(requests.iter().any(|r| {
+            r.messages.iter().any(|m| m.content.contains(objective))
+                && !r
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("retrieved_sources"))
+        }));
+        let payloads: Vec<_> = requests
+            .iter()
+            .flat_map(|r| &r.messages)
+            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+            .filter(|v| v.get("criteria").is_some() && v.get("response").is_some())
+            .collect();
+        assert_eq!(payloads.len(), expected);
+        for payload in &payloads {
+            assert_eq!(payload["objective"], objective);
+            assert!(
+                !payload["criteria"]
+                    .to_string()
+                    .contains("budget/capacity/latency")
+            );
+            let data: serde_json::Value =
+                serde_json::from_str(payload["response"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                data["retrieved_sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|d| d["id"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                ids
+            );
+        }
+        if i == 1 {
+            for (request, candidate) in payloads.iter().zip([&bad, &good]) {
+                let data: serde_json::Value =
+                    serde_json::from_str(request["response"].as_str().unwrap()).unwrap();
+                assert_eq!(&data["candidate"], candidate);
+            }
+            let task = turns[i].evidence.task.as_ref().unwrap();
+            assert!(
+                task.inspection
+                    .evidence
+                    .validations
+                    .iter()
+                    .any(|v| v.check_id == "corpus" && v.outcome == ai_agents::GateOutcome::Fail)
+            );
+        }
+    }
+    assert!(
+        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+    );
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[tokio::test]
+async fn parallel_research_scenarios_keep_separate_judge_objectives() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let path = mocked("research", &scratch.workspace, replies("research"));
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    suite["settings"]["parallel"] = true.into();
+    suite["settings"]["max_concurrent"] = 2.into();
+    let questions = [
+        "Compare the available capacity.",
+        "Compare delivery delays.",
+    ];
+    let scenarios = suite["scenarios"].as_sequence_mut().unwrap();
+    scenarios[0]["steps"][0]["operation"]["objective"] = questions[0].into();
+    let mut second = scenarios[0].clone();
+    second["id"] = "separate-run".into();
+    second["steps"][0]["operation"]["objective"] = questions[1].into();
+    scenarios.push(second);
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    assert_eq!(result.passed, 2);
+    for (scenario, q) in result.scenarios.iter().zip(questions) {
+        let goals: Vec<_> = scenario.attempts[0].turns[0]
+            .evidence
+            .llm_requests
+            .iter()
+            .flat_map(|r| &r.messages)
+            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+            .filter(|v| v.get("criteria").is_some() && v.get("response").is_some())
+            .map(|v| v["objective"].clone())
+            .collect();
+        assert_eq!(goals, [json!(q)]);
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[test]
+fn contract_binary_preserves_support_checks_after_rename() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let path = mocked("support", &scratch.workspace, replies("support"));
+    let source = std::fs::read_to_string(&path).unwrap();
+    let mut baseline = None;
+    for id in ["live-support", "ticket-picked-by-user"] {
+        std::fs::write(
+            &path,
+            source.replace("id: live-support", &format!("id: {id}")),
+        )
+        .unwrap();
+        let output = scratch.workspace.join(id);
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_task-domain-evals"))
+            .env_clear()
+            .arg(&path)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(output.join("acceptance.json")).expect("required detailed acceptance"),
+        )
+        .unwrap();
+        assert!(
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "support_exact_retained_run" && c["passed"] == true)
+        );
+        if let Some(expected) = &baseline {
+            assert_eq!(expected, &report);
+        } else {
+            baseline = Some(report);
+        }
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
 #[tokio::test]
 async fn corpus_rejects_unread_or_incorrect_facts_before_managed_judge() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
@@ -218,11 +400,25 @@ fn binary_dry_and_unauthorized_modes_do_not_need_provider_credentials() {
 #[test]
 fn binary_returns_failure_when_suite_passes_but_detailed_contract_fails() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
-    let path = mocked("research", &scratch.workspace, replies("research"));
-    let content = std::fs::read_to_string(&path)
+    let path = mocked("support", &scratch.workspace, replies("support"));
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    // Suite assertions only check successful resolution. The retained-ticket contract also requires a real pause.
+    suite["scenarios"][0]["id"] = "renamed-ticket".into();
+    suite["fixtures"]["llm"]["responses_by_alias"]["default"] = serde_yaml::to_value(json!([
+        r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,
+        "resolved"
+    ]))
+    .unwrap();
+    suite["scenarios"][0]["turns"] = serde_yaml::to_value(
+        json!([{"input":"Resolve the ticket", "assert":{"response_contains":"resolved"}}]),
+    )
+    .unwrap();
+    suite["scenarios"][0]
+        .as_mapping_mut()
         .unwrap()
-        .replace("id: live-research", "id: live-operations");
-    std::fs::write(&path, content).unwrap();
+        .remove("steps");
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
     let output = scratch.workspace.join("report");
     let execution = std::process::Command::new(env!("CARGO_BIN_EXE_task-domain-evals"))
         .env_clear()
@@ -237,6 +433,13 @@ fn binary_returns_failure_when_suite_passes_but_detailed_contract_fails() {
         serde_json::from_slice(&std::fs::read(output.join("acceptance.json")).unwrap()).unwrap();
     assert_eq!(suite["passed"], 1);
     assert_eq!(acceptance["passed"], false);
+    assert!(
+        acceptance["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "support_exact_retained_run" && c["passed"] == false)
+    );
     assert!(
         !serde_json::to_string(&acceptance)
             .unwrap()
@@ -261,6 +464,30 @@ fn pure_preflight_rejects_unknown_adapter_and_judge_alias() {
         let spec = ai_agents::spec::AgentSpec::from_yaml_strict(&invalid).unwrap();
         assert!(task_live::preflight(&spec).is_err());
     }
+}
+
+#[test]
+fn domain_preflight_rejects_missing_or_unknown_detailed_contract() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let path = mocked("support", &scratch.workspace, replies("support"));
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let source = std::fs::read_to_string(suite["agent"].as_str().unwrap()).unwrap();
+    let agent = scratch.workspace.join("agent.yaml");
+    suite["agent"] = "agent.yaml".into();
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    for declaration in ["", "metadata: {domain_eval_contract: invalid}"] {
+        std::fs::write(
+            &agent,
+            source.replace(
+                "metadata: {domain_eval_contract: retained_ticket}",
+                declaration,
+            ),
+        )
+        .unwrap();
+        assert!(task_live::preflight_suite(&path).is_err());
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
 #[cfg(unix)]
@@ -345,7 +572,9 @@ async fn noninteractive_question_default_cannot_pass_retained_confirmation_contr
     );
     let result = run(&path, &scratch.workspace.join("report")).await;
     assert_eq!(result.failed, 1);
-    assert!(!task_live_acceptance::evaluate(&result).passed);
+    assert!(
+        !task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+    );
     // The built-in deliberately permits defaults; this scenario requires an actual retained human answer instead.
     assert_eq!(
         result.scenarios[0].attempts[0].turns[0]
@@ -393,7 +622,9 @@ async fn separate_tasks_in_one_host_use_only_their_own_corpus_receipts() {
         tasks[0].evidence.task.as_ref().unwrap().inspection.run.key,
         tasks[1].evidence.task.as_ref().unwrap().inspection.run.key
     );
-    assert!(task_live_acceptance::evaluate(&result).passed);
+    assert!(
+        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+    );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
@@ -432,7 +663,9 @@ async fn operations_review_rejects_a_report_that_disagrees_with_the_incident() {
             .iter()
             .any(|v| v.outcome == ai_agents::autonomy::GateOutcome::Pass)
     );
-    assert!(task_live_acceptance::evaluate(&result).passed);
+    assert!(
+        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+    );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
@@ -722,9 +955,21 @@ async fn corpus_does_not_credit_truncated_or_foreign_run_read_evidence() {
             })
             .unwrap()
     };
+    let ValidationDecision::NeedObservations { requests, .. } = evaluate(&inspection.evidence)
+    else {
+        panic!("standalone evaluation must request its configured comparison")
+    };
+    assert!(
+        matches!(&requests[..], [ValidationObservationRequest::Judge {objective,..}] if objective == "Compare sources")
+    );
+    let mut altered = inspection.evidence.clone();
+    altered.tools[0].identity.objective_revision += 1;
     assert!(matches!(
-        evaluate(&inspection.evidence),
-        ValidationDecision::NeedObservations { .. }
+        evaluate(&altered),
+        ValidationDecision::Complete {
+            outcome: GateOutcome::Fail,
+            ..
+        }
     ));
     let mut altered = inspection.evidence.clone();
     altered.tools[0].value.output_truncated = true;
