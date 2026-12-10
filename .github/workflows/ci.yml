@@ -20,7 +20,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
-  MSRV: "1.88.0"
+  MSRV: "1.94.0"
   RELEASE_RUST: "1.97.0"
 
 jobs:
@@ -31,20 +31,20 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install Rust 1.88
+      - name: Install minimum supported Rust
         run: rustup toolchain install "$MSRV" --profile minimal
       - name: Check default features
-        run: cargo +1.88.0 check --workspace --all-targets --locked
+        run: cargo +"$MSRV" check --workspace --all-targets --locked
       - name: Check all features
-        run: cargo +1.88.0 check --workspace --all-targets --all-features --locked
+        run: cargo +"$MSRV" check --workspace --all-targets --all-features --locked
       - name: Test default features
         env:
           AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK: "1"
-        run: cargo +1.88.0 test --workspace --locked
+        run: cargo +"$MSRV" test --workspace --locked
       - name: Test all features
         env:
           AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK: "1"
-        run: cargo +1.88.0 test --workspace --all-features --locked
+        run: cargo +"$MSRV" test --workspace --all-features --locked
 
   quality:
     name: Formatting, Clippy, and rustdoc
@@ -250,11 +250,12 @@ jobs:
         run: >-
           "$RUNNER_TEMP/gitleaks/gitleaks" git --redact --verbose
           --log-opts="--all --full-history" .
-      - name: Audit root lockfile advisories
+      - name: Audit root and examples lockfiles
         if: ${{ !cancelled() }}
-        # Temporary SQLite exception until released SQLx supports a fixed libsqlite3-sys.
-        # https://rustsec.org/advisories/RUSTSEC-2026-0459.html
-        run: cargo audit --file Cargo.lock --ignore RUSTSEC-2026-0459
+        run: |
+          cargo audit --file Cargo.lock
+          cargo generate-lockfile --manifest-path examples/Cargo.toml
+          cargo audit --file examples/Cargo.lock
       - name: Write and inspect locked dependency metadata
         if: ${{ !cancelled() }}
         run: |

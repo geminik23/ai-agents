@@ -63,7 +63,7 @@ See [Concepts](https://ai-agents.rs/docs/concepts/) for architecture details and
 
 ## Install
 
-The published crates and CLI require Rust 1.88 or newer.
+Building published 1.1.2 requires Rust 1.88 or newer. Building the development checkout (v1.2 target), including the CLI, requires Rust 1.94 or newer.
 
 ```toml
 [dependencies]

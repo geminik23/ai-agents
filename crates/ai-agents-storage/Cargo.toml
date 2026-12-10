@@ -22,7 +22,11 @@ chrono = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 
+# SQLx also accepts older bundled SQLite releases; constrain the native library for downstream locks.
+libsqlite3-sys = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
+# Pool cleanup needs the backend TransactionManager, not just a new Transaction guard.
+sqlx-core = { workspace = true, optional = true }
 redis = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -31,4 +35,5 @@ tempfile = "3"
 [features]
 default = []
 sqlite = ["sqlx"]
+sqlx = ["dep:sqlx", "dep:sqlx-core", "dep:libsqlite3-sys"]
 redis-storage = ["redis"]
