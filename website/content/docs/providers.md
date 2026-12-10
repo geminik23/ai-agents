@@ -5,7 +5,7 @@ template = "docs.html"
 description = "Setup guide for all supported LLM providers."
 +++
 
-The development checkout offers 14 provider presets - from cloud APIs like OpenAI and Anthropic to local servers like Ollama and any OpenAI-compatible endpoint. This page covers setup for each one with copy-paste-ready YAML snippets.
+Version 1.2 offers 14 provider presets - from cloud APIs like OpenAI and Anthropic to local servers like Ollama and any OpenAI-compatible endpoint. This page covers setup for each one with copy-paste-ready YAML snippets.
 
 ---
 
@@ -32,7 +32,7 @@ The development checkout offers 14 provider presets - from cloud APIs like OpenA
 
 The default Anthropic preset accepts the official Messages endpoint. For a custom Messages server, select `anthropic-compatible` and supply its API base explicitly. The upstream DeepSeek, xAI and Phind clients use fixed service endpoints for chat.
 
-## Provider support in 1.2 development
+## Provider support in 1.2 {#provider-support-in-1-2-development}
 
 Use the YAML preset for framework chat, tool approval and task execution. Rust applications that manage their own requests and history can call the clients in `ai_agents_llm::sdk` directly. Existing Rust callers can also request a raw `Box<dyn llm::LLMProvider>` from `UnifiedLLMProvider::build_llm()`. In the table, **upstream** means the external `llm` crate. Twelve presets can construct a raw client with their default protocol and compatible settings. The operations on that object depend on its backend. This table describes the development checkout for 1.2. Published 1.1.2 has its own API surface.
 
@@ -57,9 +57,9 @@ Model discovery is a separate operation. The SDK provides catalogs for OpenAI, A
 
 For tasks, use the protocol-specific limits for [native tool choice](@/docs/providers.md#tool-choice-support) and [cost admission](@/docs/providers.md#declared-priced-task-capabilities-development-only). The framework owns approval, tool execution and checkpoint recovery. For example, Google's adapter preserves signed parts on the follow-up tool request. CLI tests for Messages-compatible, Ollama Cloud and pinned-route OpenRouter additionally resume a file-backed SQLite task in a new process against a local HTTP fixture. The official OpenRouter gateway was also tested with `anthropic/claude-haiku-4.5` pinned to Anthropic for a streaming tool call and a follow-up request carrying the reasoning history and tool result. [Configured restart requirements](@/docs/compatibility.md#features-and-environments)
 
-## First-party Chat Completions (development)
+## First-party Chat Completions {#first-party-chat-completions-development}
 
-The development checkout sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
+Version 1.2 sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
 
 ```yaml
 llm:
@@ -84,7 +84,7 @@ The SDK reads text as it arrives. A successful stream requires a finish reason a
 
 Rust applications can also send ordered text, image URL or image bytes, and WAV/MP3 audio bytes through the [direct Chat SDK](@/docs/rust-api.md#direct-chat-completions-sdk-development). Media support depends on the chosen server/model. The framework's YAML/CLI message input remains text-based.
 
-## OpenAI Responses (development)
+## OpenAI Responses {#openai-responses-development}
 
 Select the Responses endpoint explicitly for text or native functions on the OpenAI preset. The base URL includes the API prefix. Existing Chat configurations retain their selected endpoint.
 
@@ -103,11 +103,11 @@ The direct SDK returns ordered output items, including private encrypted reasoni
 
 Text deltas are provisional. Function calls become available only on verified completion. Incomplete, failed or disconnected streams surface errors. Shared task accounting settles only complete matching final usage after consumption. Reasoning tokens are included in total output tokens. A declared pricing contract for Responses must name the actual endpoint ending in `/responses`. Reasoning-mode overrides are outside the audited hard-priced class. [Direct Rust API](@/docs/rust-api.md#direct-responses-sdk-development)
 
-## SDK model catalogs (development)
+## SDK model catalogs {#sdk-model-catalogs-development}
 
 The [direct Rust SDK](@/docs/rust-api.md#direct-model-catalog-sdk-development) lists models from the official OpenAI, Anthropic, and Ollama Cloud endpoints. Applications can use the reported IDs and metadata in a configuration interface or an inventory tool. YAML uses the explicitly configured model and runs independently of catalog availability.
 
-## OpenAI Decisions (development)
+## OpenAI Decisions {#openai-decisions-development}
 
 Use a choice-only preset for the orchestration routing role alongside a separate generation preset. This excerpt assumes `primary` is declared under `llms` for the main agent.
 
@@ -128,7 +128,7 @@ Grant `route_to_agent` through the normal orchestration and tool configuration. 
 
 With `base_url` omitted, the OpenAI preset sends a single text classification question to `https://api.openai.com/v1/decisions`. It accepts a configured model, timeout, credential and API base URL. A custom origin requires an explicit credential. Generation settings, native tool requests, streaming and declared-priced task calls are unsupported for this preset. A scenario can declare an unused Decisions alias without its API key. If routing needs a model decision, the eval returns an unsupported-operation error before sending a request or using a text fixture. Use the [direct Rust SDK](@/docs/rust-api.md#direct-decisions-sdk-development) to classify text independently of an agent.
 
-## Declared-priced task capabilities (development only)
+## Declared-priced task capabilities {#declared-priced-task-capabilities-development-only}
 
 Ordinary provider support is not hard-priced task support. The development standalone Rust task runner can use an immutable host-audited `DeclaredPricing` contract installed before provider handles are captured. The same object can be declared as `llm.declared_pricing` or on a named `llms` entry; it is optional and is not forwarded as provider JSON. It does not activate YAML task entry or change the published 1.1.2 task contract.
 
@@ -221,7 +221,7 @@ llm:
 ```
 
 
-### First-party Messages (development)
+### First-party Messages {#first-party-messages-development}
 
 The default Anthropic preset uses the native Messages SDK and the official API with `x-api-key` and `anthropic-version: 2023-06-01`. The default temperature is 0.7. Messages requires a positive `max_tokens` for the selected model, including when `protocol` is omitted. An omitted `top_p` stays absent. An alternate `base_url` requires the `anthropic-compatible` preset. With `resilient: true`, the framework validates the effective thinking budget and tool choice before dispatch. Its retry policy applies to attempts at the official endpoint. The SDK, resilient transport and raw Rust client all refuse to follow HTTP redirects.
 
@@ -285,7 +285,7 @@ The first-party path reports thinking tokens as completion usage and rejects an 
 
 ---
 
-## Ollama Cloud (development)
+## Ollama Cloud {#ollama-cloud-development}
 
 Set `OLLAMA_API_KEY` and explicitly select a model available on your Ollama account.
 
@@ -325,7 +325,7 @@ llm:
   base_url: "http://192.168.1.100:11434"
 ```
 
-In the development checkout, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
+In 1.2, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
 
 ### Migrating local Ollama options
 
@@ -470,7 +470,7 @@ llm:
 
 ## OpenRouter
 
-The development checkout uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
+Version 1.2 uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
 
 OpenRouter acts as a gateway to many providers through a single API key. Use the full `provider/model` string as the model name:
 

@@ -9,7 +9,7 @@ learning_guide = true
 
 # From an objective to verified work
 
-This guide covers the **development checkout**, not the published 1.1.2 API. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
+This guide covers version **1.2**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
 
 ```text
 YAML objective / strategy / gates / policies

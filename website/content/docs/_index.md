@@ -33,7 +33,7 @@ path = "docs/getting-started.md"
 anchor = "start-with-a-mocked-evaluation"
 [[extra.starts]]
 title = "Build, host and evaluate a task"
-label = "Development checkout"
+label = "Task execution"
 description = "Connect YAML objectives, actual domain evidence, typed human decisions and the same evaluation host."
 path = "docs/task-autonomy.md"
 anchor = "from-an-objective-to-verified-work"

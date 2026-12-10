@@ -4,9 +4,9 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-**Published: 1.1.2. In the source checkout: 1.2.0.** The task runner and representative workflows have completed development integration. Final package validation and publication are separate; 1.2.0 is not listed under What's Shipped yet.
+**Current release: v1.2.0.** Use the same task controller from YAML, Rust or the CLI. Explore the supported workflows below, or skip to [future directions](#up-next).
 
-## In the 1.2.0 checkout
+## Highlights of v1.2.0
 
 | What you can do | Where to start |
 | --- | --- |
@@ -75,7 +75,7 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **Built-in Tool Expansion** | Safe discovery, repository inspection, diagnostics, interactive questions, session todos, bounded waits, web retrieval primitives, context-aware tool policy, file write/edit, patch review, and controlled validation commands | ✅ Done | rc.16 |
 | **Stable Foundation Release** | Dynamic spawning, orchestration, persona, actor memory, relationship memory, CLI/TUI, runtime optimization, built-in tools, and release hardening | ✅ Done | v1.0.0 |
 | **Hierarchical LLM Routing** | Typed auxiliary role defaults and local aliases across execution, orchestration, memory, spawning, web extraction, and evaluation | ✅ Done | v1.1.0; one-time documented Rust source-compatibility exception |
-| **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, optional todos, completion gates, validation loops, retained pause/resume, composition and task events | 1.2.0 candidate | [Support boundaries](@/docs/compatibility.md#task-support-boundaries); integrated, not yet published |
+| **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, optional todos, completion gates, validation loops, retained pause/resume, composition and task events | ✅ Done | v1.2.0; [support boundaries](@/docs/compatibility.md#task-support-boundaries) |
 | **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a later integration after the Generalized Autonomy Runner ships, not part of the first Python package scope. | Planned after v1.0 | Release unassigned |
 | **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned after v1.0 | Release unassigned; builds on existing observability and tracing |
 | **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned after v1.0 | Release unassigned |
@@ -128,5 +128,6 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **v1.0.0** | Stable foundation - frozen public contracts, Rust 1.88 MSRV, strict validation, focused safety hardening, release checks, and synchronized documentation |
 | **v1.1.0** | Hierarchical LLM Routing - auxiliary role aliases with local overrides, validated bindings, child snapshots, and documented Rust API migration |
 | **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
+| **v1.2.0** | Generalized task execution, native provider integrations, and verified coding and order workflows. Building from source requires Rust 1.94. |
 
 ---

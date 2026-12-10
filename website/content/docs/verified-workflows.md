@@ -9,7 +9,7 @@ learning_guide = true
 
 ## Manage an order
 
-Use the **development checkout containing `examples/rust/order-resolution/agent.yaml`**, Python 3.11+ and a configured model. The historical checkout in the next section is only for the recorded Coding and Research comparisons.
+Use the **source checkout containing `examples/rust/order-resolution/agent.yaml`**, Python 3.11+ and a configured model. The historical checkout in the next section is only for the recorded Coding and Research comparisons.
 
 ```sh
 python3 examples/rust/order-resolution/shop_demo.py --session-dir target/order-session
@@ -31,7 +31,7 @@ Set `ORDER_SESSION_FILE` to the absolute path printed by the shop and configure 
 
 ## Prepare the development checkout
 
-The examples below use [this development source tree](https://github.com/geminik23/ai-agents/tree/1de67759999a2574fb312fc2040f5793c5e8b59a), not the published CLI. For the smaller, published YAML conversation, use [Getting Started](@/docs/getting-started.md#your-first-agent-cli) instead. The commands here assume a Linux shell, Git, rustup, Rust 1.97.0 and default Cargo target directories. The Coding exercise also needs Python 3 and working bubblewrap. The initial checkout, toolchain and dependency downloads can need network access; the mock runs do not need a model service.
+The recorded examples below use [this source revision](https://github.com/geminik23/ai-agents/tree/1de67759999a2574fb312fc2040f5793c5e8b59a) for reproducibility. For a first YAML conversation with the installed CLI, use [Getting Started](@/docs/getting-started.md#your-first-agent-cli) instead. The commands here assume a Linux shell, Git, rustup, Rust 1.97.0 and default Cargo target directories. The Coding exercise also needs Python 3 and working bubblewrap. The initial checkout, toolchain and dependency downloads can need network access; the mock runs do not need a model service.
 
 ```sh
 git clone https://github.com/geminik23/ai-agents.git ai-agents-lab

@@ -28,9 +28,9 @@ agent.yaml
 
 ---
 
-## Development task evaluation foundation
+## Task evaluation foundation {#development-task-evaluation-foundation}
 
-The development checkout supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
+Version 1.2 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
 
 Run the current no-key task suites from the repository root:
 
@@ -133,7 +133,7 @@ Rust `EvalHost::configure` installs domain tools/adapters before construction fr
 
 Sequential steps support returned foreground pauses and task-owned coordinating composition; typed foreground interactions service independent child questions while their ordinary parent is pending. Neither mechanism restores arbitrary parent call stacks or certifies production restart environments. Mocked LLMs alone do not isolate tools or storage, and eval host code remains trusted integration code, not an OS sandbox.
 
-### Development report and Rust migration
+### Report and Rust migration {#development-report-and-rust-migration}
 
 Development reports now use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
@@ -143,7 +143,7 @@ Schema 3 adds `Scenario.interactions` and `TurnResult.interactions`; initialize 
 
 Affected earlier Rust literals include `Assertion.task`, `TurnEvidence.task`, `TurnResult.task`, `TurnObservabilityEvidence.events`, and `FixturesConfig.files`; use constructors/defaults where available. `ScenarioStep` adds `Task`, `ToolExecutionSource` adds `Task`, and observation `EventType` adds `TaskLifecycle`; update exhaustive matches. Controller validation records use the `task` source label. Model-requested tools still use `llm` even while admitted inside a task; task ownership does not rewrite invocation origin. Existing JSONL compatibility rows remain chat-only: explicit `task` or `steps` fields now reject instead of being ignored, while unrelated legacy compatibility fields remain tolerated. YAML remains strict. See [task inspection and eval hosts](@/docs/rust-api.md#task-evaluation-inspection-development-only).
 
-## Development choice routing in evals
+## Choice routing in evals {#development-choice-routing-in-evals}
 
 The scenario registry keeps a declared choice-only alias available for role lookup in mock, replay, record and real modes. Other aliases run with their configured fixtures and scenario budgets. A route with one valid candidate can select locally. A multi-candidate route bound to Decisions returns a tool error before any HTTP request, text fixture consumption or child dispatch. [Provider configuration](@/docs/providers.md#openai-decisions-development)
 
@@ -1212,7 +1212,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-The development checkout emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See the development migration notes above before changing report consumers.
+Version 1.2 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See the development migration notes above before changing report consumers.
 
 ---
 

@@ -9,18 +9,17 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Prerequisites
 
-- **Rust 1.88+ for published 1.1.2; Rust 1.94+ for the development checkout** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.94+ for 1.2.0** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
 ## Installation
 
-To try 1.2.0 before publication, use [the source checkout](#option-3-from-source). The registry examples below apply after publication.
+Install the CLI, embed the library, or [build from source](#option-3-from-source).
 
 ### Option 1: CLI only (fastest)
 
 ```sh
-# After 1.2.0 is published
 cargo install ai-agents-cli --version 1.2.0 --locked
 ```
 
@@ -36,7 +35,7 @@ ai-agents = "1.2.0"
 ### Option 3: From source
 
 ```sh
-git clone --branch release/v1.2 https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 cargo build --release --locked -p ai-agents-cli
 ```
