@@ -21,7 +21,8 @@
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 
 ### Added
-- Order resolution example: review a proposed substitution against changing SQLite inventory or select a handoff-only policy without reserving stock
+- Order agent: place, inspect, amend and cancel test-shop orders with separate approvals and refreshed shop data when a review becomes stale
+- Homepage walkthroughs: compare repository repair policies, and verify which sources answered a research question
 - Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
 - Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests

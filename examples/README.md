@@ -653,9 +653,9 @@ The standard development CLI owns the `repository.yaml` host; the example binary
 
 Rust examples are for embedding and extension scenarios.
 
-### Resolve an order under changing inventory
+### Place, change and cancel an order
 
-Use the companion `example-order-resolution` binary with `examples/rust/order-resolution/substitute.yaml` or `handoff.yaml`. Follow the two-window walkthrough in `examples/rust/order-resolution/README.md` from the checkout. A second connection can reduce available stock during review; approval of the stale proposal leaves no reservation. The handoff policy instead records a referral without changing stock. The no-key sample uses actual local transactions, not a live model.
+Start the database-free demo HTTP API using `examples/rust/order-resolution/README.md`, then run `ai-agents-cli run examples/rust/order-resolution/agent.yaml` from the checkout root. Ask about current stock, place an order, change one item and cancel the same order. Each write has its own approval. The model does not choose the authenticated customer or decide whether a reservation succeeded.
 
 ### `rust/code-agent/`
 

@@ -1,51 +1,37 @@
-# Resolve an order while stock is changing
+# Order Resolution Agent
 
-Can an approval reserve two white cups after another buyer has left only one? Try it with two terminal windows on the same local machine. The model responses in `sample` are recorded fixtures; the approval, tool calls, SQLite transactions and completion checks are real. No key or network is needed to run the built sample. This is one synthetic order, not a shop, payment system or shipment tracker.
+Open a regular CLI conversation with a real model and a local, in-memory demo order API. Ask about products, place a new order, read it back, replace a specific line without changing its quantity, and cancel the order. There is no scripted user mode. Each commit requires a separate human approval. A question, quote or rejection does not change the order.
 
-## Run the stale-approval case
+## Start the shop
 
-From the development repository root, prepare the [examples workspace lockfile](../../README.md#validate-the-rust-examples-workspace) if needed. Build with Rust 1.97.0. Use a new database path in a directory you own; `init` refuses to replace a file. Both windows must use the same path. The commands below assume the default Cargo target directory for the examples workspace.
-
-```sh
-cargo +1.97.0 build --manifest-path examples/Cargo.toml -p example-order-resolution --locked
-examples/target/debug/example-order-resolution init /tmp/shop-stale.sqlite
-examples/target/debug/example-order-resolution sample /tmp/shop-stale.sqlite examples/rust/order-resolution/substitute.yaml
-```
-
-The synthetic date is Thursday, December 10, 2026. The customer needs both cups together by Friday and accepts another colour. The order is for two blue cups, but only one blue cup is available. The proposed shipment contains two white cups. Leave the approval prompt open. In the second terminal:
+From the checkout root, start the dummy API with Python 3.11+. It uses only the standard library; no database, migrations, Docker, model key or package installation is needed for this terminal.
 
 ```sh
-examples/target/debug/example-order-resolution stock /tmp/shop-stale.sqlite white-cup 1
-examples/target/debug/example-order-resolution inspect /tmp/shop-stale.sqlite
+python3 examples/rust/order-resolution/shop_demo.py --session-dir target/order-session
 ```
 
-Type `approve` in the first terminal. At the guidance prompt, leave the answer blank to end this finite sample. Inspect again: `reservation` is `null`, the order SKU is still `blue-cup`, and the white stock is **1**, not 0 or 2. Approval reviewed a particular proposal; it did not freeze inventory. Reverting the stock count also does not restore the old proposal's validity. `stock` is an operator command, not a model tool.
+The API binds to loopback and starts with the inventory in `catalog.json`. Use `--catalog FILE` to choose another catalog. Customers can order any available item; the server generates order IDs and keeps the resulting orders, stock and receipts in memory. Restarting the server resets everything. Ctrl-C stops it. No real payments, refunds, shipments or delivery promises are made.
 
-## Compare policies on fresh databases
+## Talk to the agent
 
-| Try | What to do | What to verify with `inspect` |
-|---|---|---|
-| Valid substitution | `init` a new DB, run `sample DB examples/rust/order-resolution/substitute.yaml`, and type `approve` without changing stock. | `status: reserved`, `sku: white-cup`, reservation quantity 2 and white stock 0. Reserved does not mean shipped. |
-| No approval | Start the same substitution on a new DB and type `reject` or `cancel`. | No reservation, order still open, white stock still 2. Rejection does not count as successful task completion. |
-| Human handoff | `init` another DB and run `sample DB examples/rust/order-resolution/handoff.yaml`. | `status: referred`, a stored `handoff.id`, original order items and stock unchanged. Handoff complete; order unresolved. |
-
-The two policies share the host and initial data, but grant different tools and select different completion checks. The handoff policy cannot reserve stock. The finite offline replay is for the published sample on a new DB; it does not interpret other requests. No real order, key or customer data belongs in these databases.
-
-## Try your own request
-
-With a fresh DB, explicitly select `--real-llm` instead of `sample`. This sends your objective and synthetic tool results to the **provider configured in your selected YAML**, and may incur charges. The supplied recipes use OpenAI and require `OPENAI_API_KEY`. For a local compatible server, use its documented base URL and declare `function_calling: true` only if the actual server supports native functions. Do not put credentials in YAML. To test a different preference, make two blue cups available, then ask for blue only:
+Open a second terminal at the checkout root. Install the MCP SDK in a virtual environment for the CLI adapter. Configure the real model selected in `agent.yaml` (`OPENAI_API_KEY` for the supplied OpenAI provider, or select a local tool-capable provider). Hosted models receive the conversation and synthetic product and order details and may incur charges. Do not paste credentials or session file contents into chat.
 
 ```sh
-examples/target/debug/example-order-resolution init /tmp/shop-blue.sqlite
-examples/target/debug/example-order-resolution stock /tmp/shop-blue.sqlite blue-cup 2
-examples/target/debug/example-order-resolution --real-llm /tmp/shop-blue.sqlite examples/rust/order-resolution/substitute.yaml 'Both cups must be blue and arrive in one shipment by Friday.'
+python3 -m venv target/order-venv
+. target/order-venv/bin/activate
+python -m pip install -r examples/rust/order-resolution/requirements.txt
+export ORDER_SESSION_FILE="$PWD/target/order-session/customer.json"
+cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml
 ```
 
-The live model chooses a candidate or asks for clarification; no English or Korean keyword selects a colour. Inspect the proposal before approving. The fixture supports whole-order single shipments and catalog arrival dates, not split deliveries or carrier guarantees. Changing the SKU or deadline requires a new proposal and review. The ordered quantity cannot be overridden by editing an approval. Use a new process per objective. The ledger persists, but exiting the foreground host does **not** restore its pending task. If execution was interrupted, inspect the ledger; do not assume rollback or automatically rebook.
+Try “What products can I order?”, then pick two items and ask to place an order. Ask “What did I just order?”, “Replace the second item with the other notebook, keeping the quantity”, and “Cancel that order”. Use the names returned by your shop. An ambiguous reference should prompt a question. Check the service-issued ID and the price and quantity shown in each review. Rejecting a replacement leaves the existing order open. Cancelling an accepted order is a different operation with a new review.
 
-## Where to change behavior
+`shop` exposes catalog, customer reads, proposals and operation receipts. It cannot apply a proposal. The separately reviewed `order_commit` tool sends the exact server-issued proposal and displayed terms to `/apply`, then makes a separate GET of the same order. Proposals expire after 15 minutes. The single-process server checks the reviewed order and stock versions before applying a proposal, and handles one request at a time. Retrying the same applied proposal returns the original receipt rather than allocating twice. On a lost response, look up the proposal receipt; do not create a second order to find out. A new session must use its own trusted customer configuration. The local service and session files are trusted: the API itself is not a substitute for CLI approval if invoked directly outside the agent.
 
-- [Substitute](substitute.yaml) and [handoff](handoff.yaml): instructions, allowed tools, approval policy and completion check. Neither is a standalone stock-CLI agent: it needs the companion host.
-- [Ledger](src/ledger.rs): order/stock versions, immutable offers, and atomic reservation. A new proposal in the same task supersedes its previous one. The order and SKU versions, not a global counter, determine staleness.
-- [Host installer and validator](src/lib.rs): the completion check requests a managed ledger read and matches its outcome against this task's acknowledged write. Neither the model's claim nor an approval alone proves an effect.
-- [Tests](tests/): `cargo +1.97.0 test --manifest-path examples/Cargo.toml -p example-order-resolution --locked` exercises the real eval host, terminal processes and transaction races. `python3 examples/rust/order-resolution/tests/local_provider.py examples/target/debug/example-order-resolution` checks free input and native function requests against a scripted loopback server, not model quality.
+If a reviewed proposal expires or the shop changes during approval, the adapter receives a rejection and reads the current stock and order scoped to that proposal. It does not automatically prepare or apply a replacement. If the current state cannot be read, the rejection is still known; the old terms are not presented as current facts.
+
+## Verify
+
+With the environment active, `python examples/rust/order-resolution/tests/test_shop.py -v` starts a new in-memory API and checks its HTTP responses and state. The previous SQLite concurrency and rollback regressions remain under `tests/ledger-regression/`; they are not user examples and are never a fallback if a provider or shop connection fails.
+
+To exercise order authorization through the real CLI, MCP and service with only the model replaced, run `python -m unittest discover -s examples/rust/order-resolution/tests -p "test_*.py" -v` from the root. For a separate real-model check with an already installed tool-capable Ollama model, run `python examples/rust/order-resolution/tests/live_conversation.py --ollama MODEL`. That check uses a fresh shop, the local model endpoint only, and tests the same order across all turns. To explicitly test the shipped OpenAI configuration, use `--openai` instead of `--ollama MODEL`. This sends synthetic conversation and order data to OpenAI and may incur charges. Add `--stale-review` to exercise a competing customer's purchase during approval and inspect the resulting explanation instead of running the normal order lifecycle.

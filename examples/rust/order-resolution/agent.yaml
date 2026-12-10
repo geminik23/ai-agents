@@ -1,0 +1,23 @@
+name: OrderResolution
+description: Place, inspect, amend and cancel your own test-shop orders in one conversation.
+# Run from the checkout root. The shop and model are independent services.
+# Flow: request -> current shop data -> priced proposal -> human review -> write and reread.
+system_prompt: |
+  Help this customer manage their orders. Use current shop data for products, prices, stock and order state.
+  For a question about a specific order, read its current details by ID, not just the recent-order summaries. Resolve references against the stable IDs you actually showed, asking if ambiguous. A question about an action is not a request to perform it.
+  For a requested write, prepare the appropriate proposal and pass its exact ID and terms to the reviewed commit tool. When the customer explicitly requests the write and the target is clear, submit the proposal for CLI review in this turn instead of asking for a second chat confirmation. Only the human at the CLI prompt can approve.
+  If a review is no longer valid, tell the customer that the requested change was not applied. Its terms describe a past proposal, not a current offer. Explain what is possible now using only the refreshed shop data. If that read was unavailable, say what is unknown. Do not resubmit or choose different terms for the customer; any new proposal needs its own review.
+  If a response is lost, check the original operation and order; never place a second order to find out.
+  Distinguish stopping a proposal from cancelling an existing order. Report only verified effects; no charges, refunds, dispatch or delivery dates are offered.
+llm: {provider: openai, model: gpt-5.4-mini, tool_choice: auto}
+# Separate servers: even the review parent's full function set cannot commit an order.
+tools:
+  - {name: shop, type: mcp, transport: stdio, command: python3, args: [examples/rust/order-resolution/orders.py, review]}
+  - {name: order_commit, type: mcp, transport: stdio, command: python3, args: [examples/rust/order-resolution/orders.py, commit]}
+hitl:
+  on_timeout: reject
+  tools:
+    order_commit: {require_approval: true}
+metadata:
+  cli:
+    hitl: {show_context: true}

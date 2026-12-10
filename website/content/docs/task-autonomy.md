@@ -54,7 +54,7 @@ No profile universally requires tools, todos, filesystem access or SQLite. A req
 
 ### Reviewed order substitution
 
-In the development checkout, `examples/rust/order-resolution/README.md` walks through a synthetic order using a companion Rust host. Run `sample` with `substitute.yaml`, change stock from a second terminal while review is pending, then approve: the stale offer cannot reserve stock. On a fresh order, `handoff.yaml` records a referral without granting the reservation tool. The validator compares an authorized ledger read with the acknowledged effect from the current objective. The standard CLI does not install this shop, and a persisted order ledger does not restore a paused task.
+The developer regression fixture at `examples/rust/order-resolution/tests/ledger-regression/` compares the current task’s acknowledged write with a fresh SQLite ledger read. Its scripted inputs exercise stale approvals and rollback, not a conversational commerce integration.
 
 ### Code Agent workspace modes
 
