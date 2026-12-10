@@ -1,6 +1,7 @@
 name: ResearchTask
 version: "1.0.0"
 description: "Validate distinct source and citation evidence without files or todos"
+metadata: {domain_eval_contract: suite_only}
 
 # Development task profile. Rust installs host.records and host.record_progress; YAML selects their meaning.
 # Run its no-key suite with the task-domain-evals host example; a profile name alone does not install host authority.
@@ -9,7 +10,7 @@ description: "Validate distinct source and citation evidence without files or to
 # Customize min_unique and the judge criteria first; source identity belongs to your installed adapter, not a core research heuristic.
 # Application and eval share task_domain::install_domain in the Rust host examples.
 system_prompt: |
-  Research the objective with the installed source catalog and compare the evidence.
+  Use the domain tool to record the source IDs supplied for this example. Recording an ID does not retrieve the document.
   Return a JSON answer containing a sources array of the actual source identities. State uncertainty.
 llms:
   main: {provider: openai, model: gpt-5.4-mini}

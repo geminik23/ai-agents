@@ -2,10 +2,11 @@
 // Flow: strict declarations -> registered adapter validation -> explicit live authorization -> providers.
 // This checks local contracts, not credentials, endpoint access or executable runtime capability.
 use crate::task_domain;
+use crate::task_live_acceptance::Contract;
 use ai_agents::autonomy::*;
 use ai_agents::spec::{AgentSpec, PreparedAgentSpec};
 use ai_agents::{AgentError, Result};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Validates every declared task profile and state against the same immutable adapter factory used at runtime.
 pub fn preflight(spec: &AgentSpec) -> Result<()> {
@@ -88,14 +89,15 @@ fn preflight_with_ceilings(spec: &AgentSpec, ceilings: &AutonomyHostCeilings) ->
 }
 
 /// Reuses strict eval validation before reading the selected agent; no runner or provider is built.
-pub fn preflight_suite(path: &Path) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn preflight_suite(path: &Path) -> std::result::Result<Contract, Box<dyn std::error::Error>> {
     ai_agents_eval::EvalRunner::validate_file(path, None)?;
     let value: serde_yaml::Value = serde_yaml::from_str(&std::fs::read_to_string(path)?)?;
     let agent = value["agent"].as_str().ok_or("suite requires agent")?;
     let agent = path.parent().unwrap_or(Path::new(".")).join(agent);
     let spec = AgentSpec::from_yaml_strict(&std::fs::read_to_string(&agent)?)?;
     preflight_eval(&spec)?;
-    Ok(agent)
+    let contract = spec.metadata.as_ref().and_then(|m| m.get("domain_eval_contract")).ok_or("task-domain-evals requires metadata.domain_eval_contract; use suite_only for suite assertions alone")?;
+    Ok(serde_json::from_value(contract.clone())?)
 }
 
 /// Preserves YAML omission of task iteration limits instead of making deserialized defaults explicit.

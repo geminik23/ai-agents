@@ -1,6 +1,7 @@
 name: SupportTask
 version: "1.0.0"
 description: "State-owned support work completed by host ticket evidence"
+metadata: {domain_eval_contract: retained_ticket}
 
 # Rust installs the ticket integration; the offline example uses isolated records, never a real customer system.
 # Flow: user input -> support task -> clarification/approval if needed -> verified resolution or escalation.

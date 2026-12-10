@@ -115,7 +115,7 @@ impl Tool for Catalog {
 struct CorpusConfig {
     llm: String,
     pass_threshold: f64,
-    question: String,
+    question: Option<String>,
 }
 
 pub struct CorpusValidator {
@@ -146,7 +146,7 @@ fn decision(outcome: GateOutcome, unique: usize, score: f64, reason: &str) -> Va
 }
 
 /// Checks only structural facts and actual eligible reads; natural-language reasoning belongs to the managed judge.
-fn factual_answer(answer: &Value, read: &BTreeSet<String>) -> bool {
+pub(crate) fn factual_answer(answer: &Value, read: &BTreeSet<String>) -> bool {
     let Some(rows) = answer["sources"].as_array() else {
         return false;
     };
@@ -162,10 +162,11 @@ fn factual_answer(answer: &Value, read: &BTreeSet<String>) -> bool {
         let Some(doc) = docs.as_array().unwrap().iter().find(|d| d["id"] == id) else {
             return false;
         };
-        if ["monthly_usd", "events_per_minute", "p95_ms"]
-            .iter()
-            .any(|k| row[k] != doc[k])
-        {
+        if row.as_object().is_none_or(|fields| {
+            fields
+                .iter()
+                .any(|(key, value)| doc.get(key) != Some(value))
+        }) {
             return false;
         }
     }
@@ -183,7 +184,10 @@ impl AutonomyValidator for CorpusValidator {
         let config: CorpusConfig = serde_json::from_value(config.clone()).map_err(|_| {
             AgentError::Config("host.corpus requires llm and pass_threshold".into())
         })?;
-        if config.question.trim().is_empty()
+        if config
+            .question
+            .as_deref()
+            .is_some_and(|q| q.trim().is_empty())
             || config.llm.is_empty()
             || !(0.0..=1.0).contains(&config.pass_threshold)
         {
@@ -191,8 +195,24 @@ impl AutonomyValidator for CorpusValidator {
         }
         Ok(())
     }
-    // A model-supplied source name cannot establish a read or replace the immutable document sent to the judge.
+    // Standalone drivers have no task objective. Only an explicitly configured question can stand in for it.
     fn evaluate(&self, input: &ValidationInput<'_>) -> Result<ValidationDecision> {
+        self.evaluate_for(input, None)
+    }
+    fn evaluate_task(
+        &self,
+        input: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+    ) -> Result<ValidationDecision> {
+        self.evaluate_for(input, Some(task.objective))
+    }
+}
+impl CorpusValidator {
+    fn evaluate_for(
+        &self,
+        input: &ValidationInput<'_>,
+        objective: Option<&str>,
+    ) -> Result<ValidationDecision> {
         let receipts = self.corpus.read.lock().unwrap().clone();
         let Some(current) = input
             .evidence
@@ -240,12 +260,45 @@ impl AutonomyValidator for CorpusValidator {
                 GateOutcome::Fail,
                 read.len(),
                 0.0,
-                "return sources as distinct read IDs with exact numeric monthly_usd/events_per_minute/p95_ms; comparison and uncertainty must be nonempty JSON strings",
+                "cite every distinct document read, using at least two sources and exact values for any reported source fields; include comparison and uncertainty",
             ));
         }
         let config: CorpusConfig = serde_json::from_value(input.config.clone())
             .map_err(|e| AgentError::Config(e.to_string()))?;
+        let objective = objective
+            .or(config.question.as_deref())
+            .filter(|q| !q.trim().is_empty())
+            .ok_or_else(|| {
+                AgentError::Config(
+                    "standalone corpus evaluation requires an explicit question".into(),
+                )
+            })?;
+        let docs: Vec<_> = documents()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| read.contains(d["id"].as_str().unwrap()))
+            .cloned()
+            .collect();
+        let request = ValidationObservationRequest::Judge {
+            id: "comparison".into(),
+            config: JudgeGate {
+                llm: Some(config.llm), pass_threshold: Some(config.pass_threshold),
+                criteria: vec!["Assess the comparison against the supplied objective in any language. Does it address the requested priorities and trade-offs using the retrieved documents, distinguish unknown facts from established facts, and avoid unsupported claims?".into()],
+            },
+            response: json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION}).to_string(),
+            objective: objective.to_owned(),
+        };
         if let Some(observation) = input.observations.get("comparison") {
+            // A fixed standalone input can change independently of a task driver. Never reuse a score for another comparison.
+            if observation.request != request {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "comparison request changed",
+                ));
+            }
             let ObservationResult::Judge { score } = observation.result else {
                 return Ok(decision(
                     GateOutcome::Unknown,
@@ -265,19 +318,10 @@ impl AutonomyValidator for CorpusValidator {
                 "grounded comparison",
             ));
         }
-        let docs: Vec<_> = documents()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|d| read.contains(d["id"].as_str().unwrap()))
-            .cloned()
-            .collect();
-        Ok(ValidationDecision::NeedObservations { requests:vec![ValidationObservationRequest::Judge {
-            id:"comparison".into(),
-            config:serde_json::from_value(json!({"llm":config.llm,"pass_threshold":config.pass_threshold,"criteria":["The answer compares the supplied source facts and relevant trade-offs, addresses the requested budget/capacity/latency constraints, and acknowledges that synthetic measurements do not establish real outage reliability."]})).map_err(|e|AgentError::Config(e.to_string()))?,
-            response:json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION}).to_string(),
-            objective:config.question,
-        }], checkpoint:Value::Null })
+        Ok(ValidationDecision::NeedObservations {
+            requests: vec![request],
+            checkpoint: Value::Null,
+        })
     }
 }
 
@@ -315,6 +359,9 @@ mod tests {
         let mut answer = json!({"sources":[{"id":"alerts-a","monthly_usd":20,"events_per_minute":100,"p95_ms":800},{"id":"alerts-b","monthly_usd":40,"events_per_minute":400,"p95_ms":250}],"comparison":"trade-offs","uncertainty":"synthetic measurements"});
         let read = BTreeSet::from(["alerts-a".into(), "alerts-b".into()]);
         assert!(factual_answer(&answer, &read));
+        let mut invented = answer.clone();
+        invented["sources"][1]["sms_fee"] = json!(5);
+        assert!(!factual_answer(&invented, &read));
         let mut wrong_type = answer.clone();
         wrong_type["comparison"] = json!(["a comparison"]);
         assert!(!factual_answer(&wrong_type, &read));

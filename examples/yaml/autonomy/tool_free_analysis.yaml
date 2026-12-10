@@ -1,6 +1,7 @@
 name: ToolFreeAnalysis
 version: "1.0.0"
 description: "Tool-free iterative analysis with semantic validation"
+metadata: {domain_eval_contract: tool_free}
 
 # No tools, todo store or filesystem are required. Mocked judge scores exercise the protocol, not factual answer quality.
 # Flow: draft -> semantic check -> revise or stop at the configured completion or stagnation policy.

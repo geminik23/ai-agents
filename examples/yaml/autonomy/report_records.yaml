@@ -1,6 +1,7 @@
 name: ArtifactTask
 version: "1.0.0"
 description: "Report generation with separate artifact existence and content checks"
+metadata: {domain_eval_contract: suite_only}
 
 # Rust supplies the domain record and artifact projection; report://current is a non-filesystem artifact reference.
 # Flow: produce report -> observe actual stored record -> validate schema/content -> complete.

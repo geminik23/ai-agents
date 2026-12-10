@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [suite, output] = args.as_slice() else {
         return Err("usage: task-domain-evals SUITE OUTPUT [--real-llm]".into());
     };
-    task_live::preflight_suite(std::path::Path::new(suite))?;
+    let contract = task_live::preflight_suite(std::path::Path::new(suite))?;
     let runner = EvalRunner::from_file(
         suite,
         EvalRunnerOptions {
@@ -74,30 +74,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_host(Arc::new(DomainHost));
     let result = runner.run().await?;
     ai_agents_eval::write_outputs(&result, std::path::Path::new(output), true)?;
-    let acceptance = result
-        .scenarios
-        .iter()
-        .any(|s| s.id.starts_with("live-"))
-        .then(|| task_live_acceptance::evaluate(&result));
-    if let Some(acceptance) = &acceptance {
-        std::fs::write(
-            std::path::Path::new(output).join("acceptance.json"),
-            serde_json::to_vec_pretty(acceptance)?,
-        )?;
-        println!(
-            "detailed task acceptance: {}",
-            if acceptance.passed {
-                "passed"
-            } else {
-                "failed"
-            }
-        );
-    }
+    let acceptance = task_live_acceptance::evaluate(contract, &result);
+    std::fs::write(
+        std::path::Path::new(output).join("acceptance.json"),
+        serde_json::to_vec_pretty(&acceptance)?,
+    )?;
+    println!(
+        "task acceptance ({contract:?}): {}",
+        if acceptance.passed {
+            "passed"
+        } else {
+            "failed"
+        }
+    );
     println!(
         "{} passed / {} total; {} failed, {} skipped",
         result.passed, result.total, result.failed, result.skipped
     );
-    if result.failed > 0 || result.skipped > 0 || acceptance.is_some_and(|a| !a.passed) {
+    if !acceptance.passed {
         return Err("domain task evaluation failed; inspect redacted reports".into());
     }
     Ok(())

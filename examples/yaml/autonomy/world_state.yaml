@@ -1,6 +1,7 @@
 name: WorldTask
 version: "1.0.0"
 description: "World-state completion from a version-bound host predicate"
+metadata: {domain_eval_contract: suite_only}
 
 # Rust binds the world adapter to actual host state. Natural-language location claims are not world-state evidence.
 # Flow: admitted action -> host world revision changes -> predicate observation -> completion.

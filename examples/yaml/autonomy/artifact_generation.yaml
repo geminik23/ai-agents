@@ -1,6 +1,7 @@
 name: FileArtifactTask
 version: "1.0.0"
 description: "Produce a file artifact and validate its actual content"
+metadata: {domain_eval_contract: suite_only}
 
 # The no-key eval supplies eval.workspace and the Rust host.file_report adapter; normal hosts must bind an authorized output path.
 # Flow: candidate report -> scoped file write -> authorized existence/content observations -> repair or completion.
