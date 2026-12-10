@@ -41,6 +41,8 @@ The development checkout includes a direct Rust Chat Completions client with ord
 
 Try the [repository Coding Agent](examples/README.md#work-in-a-repository) to discuss a change, review edits and run relevant tests in one YAML-configured session with the development Linux CLI. Keep the restricted offline Cargo runner or explicitly select [trusted local workspace commands](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli) with individual review and project-specific checks.
 
+For a no-key comparison across the three development hosts, see [Run the flagship examples](website/content/docs/verified-workflows.md).
+
 Try the [Order Resolution Agent](examples/rust/order-resolution/README.md) to change inventory in a second terminal while approval is pending, then inspect which shipment was actually reserved or handed off.
 
 ## Feature Status

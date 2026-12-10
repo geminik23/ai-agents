@@ -34,6 +34,12 @@ The `build.sh` script syncs `examples/README.md` into the site content before ru
 
 > **Note:** Run from the project root or from inside `website/`. The script > resolves paths relative to itself.
 
+### Check the homepage walkthroughs locally
+
+From the repository root run `sh website/build.sh serve` and open `http://127.0.0.1:1111/`. Follow **See Coding & Order agents** to `/#coding-and-order` on the same page, or scroll past the conversation and growth demos. Both recorded comparisons are visible without opening the guide. Use the links under each run for commands and the smaller Research link for the question comparison. These development paths are distinct from the published CLI installation. At a narrow width check both links, then use the arrow keys on the original demo tabs and verify the YAML download still corresponds to the selected tab.
+
+The editable instructions and selected ledger fields are in `content/docs/verified-workflows.md`. When a recipe or its host changes, replay the documented commands on a fresh checkout before updating those fields. A successful Zola build checks links and the existing demo records, not whether a new order was reserved.
+
 ## Deployment
 
 Push to `main` and Cloudflare Pages (or your CI) runs `./website/build.sh build`.

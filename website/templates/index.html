@@ -15,14 +15,57 @@
             </div>
             <div class="hero-intro">
                 <div class="hero-copy"><h1 class="hero-heading" id="hero-heading">One YAML =<br />Any Agent.</h1></div>
-                <div class="hero-message"><p class="hero-subtitle">Define behavior in YAML. Control how tools run. Test what your agent does.</p><p class="hero-description">Start with a conversation and grow into stateful workflows, reusable skills, and collaborating agents - on the same Rust runtime.</p><div class="hero-actions"><a href="{{ get_url(path='@/docs/getting-started.md') }}" class="btn btn-primary">Get Started <span aria-hidden="true">→</span></a><a href="{{ get_url(path='@/examples/_index.md') }}" class="btn btn-outline">Explore Examples</a></div></div>
+                <div class="hero-message">
+                    <p class="hero-subtitle">Define behavior in YAML. Run it with the CLI, or connect your own tools and data in Rust.</p>
+                    <div class="hero-actions">
+                        <a href="{{ get_url(path='@/docs/getting-started.md') }}#your-first-agent-cli" class="btn btn-primary">Build your first agent <span aria-hidden="true">→</span></a>
+                        <a href="#coding-and-order" class="btn btn-outline">See Coding &amp; Order agents <span aria-hidden="true">↓</span></a>
+                    </div>
+                </div>
             </div>
             {% include "partials/agent-demo.html" %}
-            <div class="hero-install-bar"><div><span>Install the CLI</span><code>cargo install ai-agents-cli</code></div><p>Rust 1.88+ · <a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider</a></p></div>
+            <div class="hero-install-bar"><div><span>Published CLI</span><code>cargo install ai-agents-cli</code></div><p>Rust 1.88+ · <a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider</a></p></div>
         </div>
     </section>
 
     {% include "partials/agent-growth.html" %}
+
+    <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
+        <div class="container">
+            <div class="home-section-intro">
+                <p class="home-eyebrow">Development checkout · Recorded runs</p>
+                <h2 class="section-heading" id="cases-heading">Put the pieces to work.</h2>
+                <p class="section-subtitle">The model proposes an action. Change the policy or the world around it, and the same request can end differently.</p>
+            </div>
+            <article class="workflow-run" aria-labelledby="coding-agent">
+                <header><p class="home-eyebrow">01 / Repository repair · Mock model, real edits and tests</p>
+                    <h3 id="coding-agent">Coding Agent</h3>
+                    <p class="run-request">“Check the regression and repair the failure.”</p>
+                </header>
+                <p>The first test fails. Keep the repository and request the same; change just <code>premature_finish.action</code> in YAML.</p>
+                <div class="run-contrast">
+                    <div><h4><code>action: ask_user</code></h4><p>The agent asks how to proceed. The operator stops at the prompt.</p><strong>0 edits after the failed check</strong></div>
+                    <div><h4><code>action: continue</code></h4><p>The agent reads the file, requests approval to edit, then requests approval to rerun the test.</p><strong>1 edit · new test passed</strong></div>
+                </div>
+                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#coding-what-happens-after-a-test-fails">Reproduce both runs with the Linux CLI →</a>
+            </article>
+            <article class="workflow-run" aria-labelledby="order-resolution-agent">
+                <header><p class="home-eyebrow">02 / Order substitution · Mock model, real SQLite ledger</p>
+                    <h3 id="order-resolution-agent">Order Resolution Agent</h3>
+                    <p class="run-request">“I need both cups in one shipment by Friday for an event. Any color is fine.”</p>
+                </header>
+                <p>The agent proposes two white cups. Both runs approve that offer. What changes is the stock at the moment the host tries to reserve it.</p>
+                <div class="run-contrast">
+                    <div><h4>2 in stock at approval</h4><p>The reviewed order and stock still match. One transaction reserves both cups and changes the order.</p><strong>2 cups reserved · white stock 0</strong></div>
+                    <div><h4>Only 1 left at approval</h4><p>A second terminal reduced stock during review. The host refuses the stale proposal instead of partially filling it.</p><strong>0 cups reserved · order unchanged</strong></div>
+                </div>
+                <p>With the handoff-only policy, the host records a referral instead. Stock is unchanged and the order is still unresolved.</p>
+                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#try-the-order-in-two-terminals">Try it in two terminals without an API key →</a>
+            </article>
+            <p class="home-case-note"><strong>Research Agent:</strong> Same source catalog, different question. <a href="{{ get_url(path='@/docs/verified-workflows.md') }}#research-change-the-question-not-the-corpus">Compare price and SMS coverage →</a></p>
+            <p class="home-case-note"><a href="{{ get_url(path='@/examples/_index.md') }}">Browse all examples, including support, memory and routing →</a></p>
+        </div>
+    </section>
 
     <section class="home-values home-section" aria-labelledby="values-heading">
         <div class="container">
@@ -32,18 +75,6 @@
                 <div class="home-value"><span class="home-number" aria-hidden="true">02</span><h3>Control execution</h3><p>Grant tools explicitly, narrow their scope, and configure policies and human approvals for your workflow.</p><a class="home-text-link" href="{{ get_url(path='@/docs/concepts.md') }}#safety">Execution and safety <span aria-hidden="true">→</span></a></div>
                 <div class="home-value"><span class="home-number" aria-hidden="true">03</span><h3>Check the result</h3><p>Use deterministic mocked evaluations for regressions, execution records for tool evidence, and observability for latency and cost.</p><a class="home-text-link" href="{{ get_url(path='@/docs/evaluation.md') }}">Evaluation guide <span aria-hidden="true">→</span></a></div>
             </div>
-        </div>
-    </section>
-
-    <section class="home-cases home-section" aria-labelledby="cases-heading">
-        <div class="container">
-            <div class="home-section-intro"><p class="home-eyebrow">Patterns to start from</p><h2 class="section-heading" id="cases-heading">One runtime. Different workflows.</h2><p class="section-subtitle">Explore runnable examples and adapt their behavior to your application.</p></div>
-            <div class="home-case-grid">
-                <article class="home-case"><p class="home-case-kind">Stateful support</p><h3>Guide a conversation</h3><p>Route requests through support branches, gather details in nested states, and escalate when needed.</p><p class="home-case-flow">Greeting → support branch → resolution</p><a class="home-text-link" href="{{ get_url(path='@/examples/recipe-support-states.md') }}">Build a state workflow <span aria-hidden="true">↗</span></a><a class="home-case-doc" href="{{ get_url(path='@/docs/concepts.md') }}#state-machine">How states work</a></article>
-                <article class="home-case"><p class="home-case-kind">Conversation memory</p><h3>Build on what was said</h3><p>Keep recent messages available so the next answer can use the context of your conversation.</p><p class="home-case-flow">First turn → retained history → follow-up</p><a class="home-text-link" href="{{ get_url(path='@/examples/recipe-conversation-memory.md') }}">Try conversation memory <span aria-hidden="true">→</span></a><a class="home-case-doc" href="{{ get_url(path='@/docs/memory-and-identity.md') }}">Choose what to remember</a></article>
-                <article class="home-case"><p class="home-case-kind">Multi-agent routing</p><h3>Delegate to a specialist</h3><p>Start billing and technical agents from YAML, then delegate customer messages through routing states.</p><p class="home-case-flow">Triage → specialist agent → response</p><a class="home-text-link" href="{{ get_url(path='@/examples/recipe-delegate-support.md') }}">Connect specialist agents <span aria-hidden="true">↗</span></a><a class="home-case-doc" href="{{ get_url(path='@/docs/concepts.md') }}#multi-agent-orchestration">Explore orchestration</a></article>
-            </div>
-            <p class="home-case-note">Start from a complete YAML example, then adapt its prompts and behavior to your application.</p>
         </div>
     </section>
 

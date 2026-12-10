@@ -21,6 +21,7 @@
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 
 ### Added
+- Homepage walkthroughs: reproduce a stale order approval, compare repository repair policies, and verify which sources answered a research question
 - Order resolution example: review a proposed substitution against changing SQLite inventory or select a handoff-only policy without reserving stock
 - Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
