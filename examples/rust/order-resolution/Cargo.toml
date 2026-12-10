@@ -1,0 +1,23 @@
+[package]
+name = "example-order-resolution"
+version = "0.0.0"
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+ai-agents.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+schemars.workspace = true
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+chrono = "0.4"
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ai-agents-eval.workspace = true
+tempfile = "3"

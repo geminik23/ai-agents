@@ -9,6 +9,8 @@ Evaluation suites are organized by run mode first, then by example category. Thi
 
 Category folders mirror `examples/yaml/` where practical. The runner discovers matching suite files, so this document does not maintain a separate category tree.
 
+The development order example has a separate application-owned suite in `examples/rust/order-resolution/tests/substitution.yaml`. Run `cargo +1.97.0 test --manifest-path examples/Cargo.toml -p example-order-resolution --locked` from the repository root. Its EvalRunner uses the application installer and an isolated SQLite ledger; it is not part of the generic mocked suite registry.
+
 ## Safe default
 
 Use mocked suites for default local and CI checks:
