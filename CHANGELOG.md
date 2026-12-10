@@ -1,26 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-- Minimum Rust version: building the development libraries and CLI requires Rust 1.94 or newer
-- SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
-- Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
-- Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
-- Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
-- Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation
-- Display context: configure a relationship display-name path and use nested locale hints for approval messages without changing actor identity
-- Auxiliary calls: fact, relationship and web extraction preserve the selected model’s settings and smaller output limits instead of forcing sampling defaults
-- Reflection: require an explicit quality verdict and compare reported confidence at the configured precision without rounding it up to a pass; automatic review models return a JSON boolean
-- Disambiguation: social, complete tool request and custom checks require a JSON boolean instead of interpreting prose as permission to skip clarification
-- Follow-up disambiguation: recognize replies across languages without requiring a trailing question mark; custom skip models must return a boolean decision object for this condition
-- Handoff routing: require an explicit stay or exact recipient ID instead of guessing from prose, and return the last recipient’s answer without another routing call when the transfer limit is reached
-- Group decisions: directed speaker selection requires an exact participant ID, and malformed consensus replies no longer end or extend the conversation
-- Group chat: reviewers approve only with a standalone approval marker, and invalid termination replies from a configured manager now return an error instead of guessing whether to continue
-- Repository verification: repeated checks in the restricted runner require distinct passing calls on the current source
-- Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
-- Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
-- Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
+## 1.2.0 (unreleased)
 
 ### Added
 - Order agent: place, inspect, amend and cancel test-shop orders with separate approvals and refreshed shop data when a review becomes stale
@@ -82,6 +62,24 @@
 - Task validation: development-only tri-state checks, tool/fallback/child observation continuation and external signals preserve post-turn controller progress; fixed host permits and single logical journal charges survive re-pause, without adding a second executor or inferring completion from unavailable evidence
 
 ### Changed
+- Minimum Rust version: building the development libraries and CLI requires Rust 1.94 or newer
+- SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
+- Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
+- Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
+- Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
+- Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation
+- Display context: configure a relationship display-name path and use nested locale hints for approval messages without changing actor identity
+- Auxiliary calls: fact, relationship and web extraction preserve the selected model’s settings and smaller output limits instead of forcing sampling defaults
+- Reflection: require an explicit quality verdict and compare reported confidence at the configured precision without rounding it up to a pass; automatic review models return a JSON boolean
+- Disambiguation: social, complete tool request and custom checks require a JSON boolean instead of interpreting prose as permission to skip clarification
+- Follow-up disambiguation: recognize replies across languages without requiring a trailing question mark; custom skip models must return a boolean decision object for this condition
+- Handoff routing: require an explicit stay or exact recipient ID instead of guessing from prose, and return the last recipient’s answer without another routing call when the transfer limit is reached
+- Group decisions: directed speaker selection requires an exact participant ID, and malformed consensus replies no longer end or extend the conversation
+- Group chat: reviewers approve only with a standalone approval marker, and invalid termination replies from a configured manager now return an error instead of guessing whether to continue
+- Repository verification: repeated checks in the restricted runner require distinct passing calls on the current source
+- Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
+- Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
+- Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
 - Model output limits: Rust agent declarations use `Option<u32>` for `max_tokens` to preserve Responses omission and existing Chat limits
 - OpenAI Chat: preserve omitted sampling options, validate documented model and effort restrictions, and keep the compatible-server temperature default. Rust agent specifications use `Option<f32>` for `temperature`.
 - Rust command compatibility: command response literals include a defaulted execution state; legacy exited observations remain compatible while ambiguous interruptions retain recovery protection

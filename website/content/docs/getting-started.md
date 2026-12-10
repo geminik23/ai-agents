@@ -15,12 +15,13 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Installation
 
-Pick whichever option fits your workflow.
+To try 1.2.0 before publication, use [the source checkout](#option-3-from-source). The registry examples below apply after publication.
 
 ### Option 1: CLI only (fastest)
 
 ```sh
-cargo install ai-agents-cli --version 1.1.2
+# After 1.2.0 is published
+cargo install ai-agents-cli --version 1.2.0 --locked
 ```
 
 ### Option 2: As a library
@@ -29,15 +30,15 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.1.2"
+ai-agents = "1.2.0"
 ```
 
 ### Option 3: From source
 
 ```sh
-git clone https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.2 https://github.com/geminik23/ai-agents.git
 cd ai-agents
-cargo build --release
+cargo build --release --locked -p ai-agents-cli
 ```
 
 The binary lands in `target/release/ai-agents-cli`.

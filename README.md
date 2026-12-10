@@ -17,7 +17,7 @@ A Rust framework for building AI agents from a single YAML specification. No cod
 - Explicit safety controls - fail-closed tool grants, policy, HITL approvals, error recovery
 - Extensible - custom LLMs, tools, memory, storage, hooks
 
-> Status: **1.1.2**
+> Status: **1.2.0** in the source checkout; **1.1.2** on crates.io.
 
 ## Features
 
@@ -57,17 +57,17 @@ The development checkout provides task execution for research, support, reports,
 
 Configured safe-pause reconstruction is supported on Linux and macOS using file-backed SQLite, an explicit restoration work timeout, OS time evidence and fresh review. The CLI supplies this host for declarative tasks; Rust component factories preserve application-specific state. Arbitrary in-flight stack restoration, automatic abandoned-owner takeover and exactly-once external effects remain unsupported. Final integration and release are separate from these development contracts.
 
-These additions are not part of published 1.1.2. Existing public Rust structs, enum matches and mutation return types also have migration requirements. See [Support and compatibility](https://ai-agents.rs/docs/compatibility/) for the supported development paths, host prerequisites and migration details; the development target is 1.2.
+These additions are not part of published 1.1.2. Existing public Rust structs, enum matches and mutation return types also have migration requirements. See [Support and compatibility](https://ai-agents.rs/docs/compatibility/) for the supported development paths, host prerequisites and migration details; this checkout targets 1.2.0.
 
 See [Concepts](https://ai-agents.rs/docs/concepts/) for architecture details and [Providers](https://ai-agents.rs/docs/providers/) for per-provider setup.
 
 ## Install
 
-Building published 1.1.2 requires Rust 1.88 or newer. Building the development checkout (v1.2 target), including the CLI, requires Rust 1.94 or newer.
+Building published 1.1.2 requires Rust 1.88 or newer. Building the 1.2.0 checkout, including the CLI, requires Rust 1.94 or newer. Until publication, use the checkout for 1.2 features. After publication, use:
 
 ```toml
 [dependencies]
-ai-agents = "1.1.2"
+ai-agents = "1.2.0"
 ```
 
 ## Quick Start
@@ -155,10 +155,10 @@ See the [examples/](examples/) directory for more.
 ## CLI
 
 ```sh
-# Install from crates.io
-cargo install ai-agents-cli --version 1.1.2
+# After 1.2.0 is published on crates.io
+cargo install ai-agents-cli --version 1.2.0 --locked
 
-# Or run directly from source
+# Run now from the release/v1.2 checkout
 cargo run -p ai-agents-cli -- run agent.yaml
 ```
 

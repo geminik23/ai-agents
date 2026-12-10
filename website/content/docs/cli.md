@@ -14,18 +14,21 @@ The `ai-agents-cli` crate runs YAML-defined agents on the ai-agents Rust runtime
 
 ## Installation
 
-### From crates.io (recommended)
+To use 1.2.0 now, build from source as shown below.
+
+### From crates.io after publication
 
 ```sh
-cargo install ai-agents-cli --version 1.1.2
+# After 1.2.0 is published
+cargo install ai-agents-cli --version 1.2.0 --locked
 ```
 
 ### From source
 
 ```sh
-git clone https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.2 https://github.com/geminik23/ai-agents.git
 cd ai-agents
-cargo build --release
+cargo build --release --locked -p ai-agents-cli
 # binary: target/release/ai-agents-cli
 ```
 
