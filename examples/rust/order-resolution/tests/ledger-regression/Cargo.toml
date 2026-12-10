@@ -13,7 +13,7 @@ futures.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 schemars.workspace = true
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 chrono = "0.4"
 tokio.workspace = true
 uuid.workspace = true

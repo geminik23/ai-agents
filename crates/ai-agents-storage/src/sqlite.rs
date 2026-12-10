@@ -153,7 +153,8 @@ impl SqliteStorage {
     async fn rollback_cancelled_initialization(
         connection: &mut sqlx::SqliteConnection,
     ) -> std::result::Result<bool, sqlx::Error> {
-        use sqlx::{TransactionManager, sqlite::SqliteTransactionManager};
+        use sqlx::sqlite::SqliteTransactionManager;
+        use sqlx_core::transaction::TransactionManager;
         while SqliteTransactionManager::get_transaction_depth(connection) > 0 {
             SqliteTransactionManager::rollback(connection).await?;
         }
@@ -454,7 +455,7 @@ impl SqliteStorage {
     }
 
     pub async fn search_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionInfo>> {
-        let mut sql = String::from(
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             r#"
             SELECT DISTINCT s.session_id, s.agent_id, s.created_at, s.updated_at,
                    s.message_count, s.current_state, s.metadata
@@ -464,29 +465,32 @@ impl SqliteStorage {
             "#,
         );
 
-        if query.agent_id.is_some() {
-            sql.push_str(" AND s.agent_id = ?");
+        if let Some(value) = &query.agent_id {
+            sql.push(" AND s.agent_id = ").push_bind(value);
         }
-        if query.state.is_some() {
-            sql.push_str(" AND s.current_state = ?");
+        if let Some(value) = &query.state {
+            sql.push(" AND s.current_state = ").push_bind(value);
         }
-        if query.tag.is_some() {
-            sql.push_str(" AND t.tag = ?");
+        if let Some(value) = &query.tag {
+            sql.push(" AND t.tag = ").push_bind(value);
         }
-        if query.user_id.is_some() {
-            sql.push_str(" AND json_extract(s.metadata, '$.user_id') = ?");
+        if let Some(value) = &query.user_id {
+            sql.push(" AND json_extract(s.metadata, '$.user_id') = ")
+                .push_bind(value);
         }
-        if query.created_after.is_some() {
-            sql.push_str(" AND s.created_at >= ?");
+        if let Some(value) = &query.created_after {
+            sql.push(" AND s.created_at >= ")
+                .push_bind(value.to_rfc3339());
         }
-        if query.created_before.is_some() {
-            sql.push_str(" AND s.created_at <= ?");
+        if let Some(value) = &query.created_before {
+            sql.push(" AND s.created_at <= ")
+                .push_bind(value.to_rfc3339());
         }
-        if query.updated_after.is_some() {
-            sql.push_str(" AND s.updated_at >= ?");
+        if let Some(value) = &query.updated_after {
+            sql.push(" AND s.updated_at >= ")
+                .push_bind(value.to_rfc3339());
         }
-
-        sql.push_str(match query.order_by {
+        sql.push(match query.order_by {
             SessionOrderBy::UpdatedAtDesc => " ORDER BY s.updated_at DESC",
             SessionOrderBy::UpdatedAtAsc => " ORDER BY s.updated_at ASC",
             SessionOrderBy::CreatedAtDesc => " ORDER BY s.created_at DESC",
@@ -494,48 +498,14 @@ impl SqliteStorage {
             SessionOrderBy::MessageCountDesc => " ORDER BY s.message_count DESC",
         });
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+        if query.limit.is_some() || query.offset.is_some() {
+            sql.push(" LIMIT ")
+                .push_bind(query.limit.map_or(-1, i64::from));
         }
         if let Some(offset) = query.offset {
-            sql.push_str(&format!(" OFFSET {}", offset));
+            sql.push(" OFFSET ").push_bind(i64::from(offset));
         }
-
-        let mut q = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-            ),
-        >(&sql);
-
-        if let Some(ref agent_id) = query.agent_id {
-            q = q.bind(agent_id);
-        }
-        if let Some(ref state) = query.state {
-            q = q.bind(state);
-        }
-        if let Some(ref tag) = query.tag {
-            q = q.bind(tag);
-        }
-        if let Some(ref user_id) = query.user_id {
-            q = q.bind(user_id);
-        }
-        if let Some(ref created_after) = query.created_after {
-            q = q.bind(created_after.to_rfc3339());
-        }
-        if let Some(ref created_before) = query.created_before {
-            q = q.bind(created_before.to_rfc3339());
-        }
-        if let Some(ref updated_after) = query.updated_after {
-            q = q.bind(updated_after.to_rfc3339());
-        }
-
+        let q = sql.build_query_as::<SessionInfoRow>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -829,48 +799,43 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn list_sessions_filtered(&self, filter: &SessionFilter) -> Result<Vec<SessionSummary>> {
-        let mut sql = String::from(
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT session_id, agent_id, created_at, updated_at, message_count, metadata FROM sessions WHERE 1=1",
         );
-        let mut binds: Vec<String> = vec![];
 
         if let Some(ref agent_id) = filter.agent_id {
-            sql.push_str(" AND agent_id = ?");
-            binds.push(agent_id.clone());
+            sql.push(" AND agent_id = ").push_bind(agent_id);
         }
         if let Some(ref actor_id) = filter.actor_id {
-            sql.push_str(" AND json_extract(metadata, '$.actor_id') = ?");
-            binds.push(actor_id.clone());
+            sql.push(" AND json_extract(metadata, '$.actor_id') = ")
+                .push_bind(actor_id);
         }
         if let Some(ref tags) = filter.tags {
             for tag in tags {
-                sql.push_str(
-                    " AND session_id IN (SELECT session_id FROM session_tags WHERE tag = ?)",
-                );
-                binds.push(tag.clone());
+                sql.push(" AND session_id IN (SELECT session_id FROM session_tags WHERE tag = ")
+                    .push_bind(tag)
+                    .push(")");
             }
         }
         if let Some(ref after) = filter.created_after {
-            sql.push_str(" AND created_at >= ?");
-            binds.push(after.to_rfc3339());
+            sql.push(" AND created_at >= ")
+                .push_bind(after.to_rfc3339());
         }
         if let Some(ref before) = filter.created_before {
-            sql.push_str(" AND created_at <= ?");
-            binds.push(before.to_rfc3339());
+            sql.push(" AND created_at <= ")
+                .push_bind(before.to_rfc3339());
         }
 
-        sql.push_str(" ORDER BY updated_at DESC");
+        sql.push(" ORDER BY updated_at DESC");
 
         if let Some(limit) = filter.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push(" LIMIT ")
+                .push_bind(i64::try_from(limit).map_err(|_| {
+                    AgentError::Persistence("session limit exceeds SQLite integer range".into())
+                })?);
         }
 
-        let mut q =
-            sqlx::query_as::<_, (String, String, String, String, i64, Option<String>)>(&sql);
-        for b in &binds {
-            q = q.bind(b);
-        }
-
+        let q = sql.build_query_as::<(String, String, String, String, i64, Option<String>)>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -1037,52 +1002,45 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn query_facts(&self, agent_id: &str, filter: &FactFilter) -> Result<Vec<KeyFact>> {
-        let mut sql = String::from(
-            "SELECT id, actor_id, category, content, confidence, salience, extracted_at, last_accessed, source_message_id, source_language FROM actor_facts WHERE agent_id = ?",
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, actor_id, category, content, confidence, salience, extracted_at, last_accessed, source_message_id, source_language FROM actor_facts WHERE agent_id = ",
         );
-        let mut str_binds: Vec<String> = vec![agent_id.to_string()];
+        sql.push_bind(agent_id);
 
         if let Some(ref actor_id) = filter.actor_id {
-            sql.push_str(" AND actor_id = ?");
-            str_binds.push(actor_id.clone());
+            sql.push(" AND actor_id = ").push_bind(actor_id);
         }
         if let Some(ref category) = filter.category {
-            sql.push_str(" AND category = ?");
-            str_binds.push(category.to_string());
+            sql.push(" AND category = ").push_bind(category.to_string());
         }
         if let Some(min_conf) = filter.min_confidence {
-            sql.push_str(&format!(" AND confidence >= {}", min_conf));
+            sql.push(" AND confidence >= ").push_bind(min_conf);
         }
         if let Some(min_sal) = filter.min_salience {
-            sql.push_str(&format!(" AND salience >= {}", min_sal));
+            sql.push(" AND salience >= ").push_bind(min_sal);
         }
 
-        sql.push_str(" ORDER BY (salience * confidence) DESC");
+        sql.push(" ORDER BY (salience * confidence) DESC");
 
         if let Some(limit) = filter.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push(" LIMIT ")
+                .push_bind(i64::try_from(limit).map_err(|_| {
+                    AgentError::Persistence("fact limit exceeds SQLite integer range".into())
+                })?);
         }
 
-        let mut q = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                String,
-                f64,
-                f64,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(&sql);
-        // query_facts selects 10 columns including actor_id
-        for b in &str_binds {
-            q = q.bind(b);
-        }
-
+        let q = sql.build_query_as::<(
+            String,
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -1425,6 +1383,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn linked_sqlite_contains_wal_fix() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        let components: Vec<u32> = version.split('.').map(|n| n.parse().unwrap()).collect();
+        println!("linked SQLite {version}");
+        assert!(
+            components.as_slice() >= [3, 54, 0].as_slice(),
+            "unpatched SQLite {version}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_sqlite_crud() {
         let storage = SqliteStorage::in_memory().await.unwrap();
         let snapshot = create_test_snapshot().await;
@@ -1707,6 +1680,79 @@ mod tests {
 
         let results = storage.search_sessions(&query).await.unwrap();
         assert_eq!(results.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bound_filters_keep_scope_order_and_pagination() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let mut snapshot = create_test_snapshot().await;
+        let agent = "reader's agent";
+        snapshot.agent_id = agent.into();
+        let tag = "reader's tag";
+        let meta = SqliteMetadata {
+            tags: vec![tag.into()],
+            user_id: Some("owner".into()),
+            ..Default::default()
+        };
+        for session in ["first", "second"] {
+            storage
+                .save_with_metadata(session, &snapshot, &meta)
+                .await
+                .unwrap();
+        }
+        snapshot.agent_id = "other".into();
+        storage
+            .save_with_metadata("foreign", &snapshot, &meta)
+            .await
+            .unwrap();
+        let matches = storage
+            .search_sessions(&SessionQuery {
+                agent_id: Some(agent.into()),
+                tag: Some(tag.into()),
+                user_id: Some("owner".into()),
+                order_by: SessionOrderBy::CreatedAtAsc,
+                offset: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].agent_id, agent);
+        let summaries = storage
+            .list_sessions_filtered(&SessionFilter {
+                agent_id: Some(agent.into()),
+                tags: Some(vec![tag.into()]),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].agent_id, agent);
+
+        let fact = create_test_fact("actor", "selected");
+        storage
+            .save_facts(agent, "actor", std::slice::from_ref(&fact))
+            .await
+            .unwrap();
+        let mut filter = FactFilter {
+            actor_id: Some("actor".into()),
+            category: Some(fact.category),
+            min_confidence: Some(0.85),
+            min_salience: Some(0.75),
+            limit: Some(1),
+        };
+        let facts = storage.query_facts(agent, &filter).await.unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].content, "selected");
+        filter.min_confidence = Some(0.95);
+        assert!(
+            storage
+                .query_facts(agent, &filter)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

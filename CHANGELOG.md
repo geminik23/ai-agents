@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Changed
+- Minimum Rust version: building the development libraries and CLI requires Rust 1.94 or newer
+- SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
 - Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
 - Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
 - Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation

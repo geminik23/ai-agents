@@ -1,6 +1,7 @@
 use super::SqliteStorage;
-use sqlx::{TransactionManager, sqlite::SqliteTransactionManager};
-use std::{borrow::Cow, time::Duration};
+use sqlx::sqlite::SqliteTransactionManager;
+use sqlx_core::transaction::TransactionManager;
+use std::time::Duration;
 
 // Simulates the acknowledged custom-BEGIN cancellation window before SQLx constructs its rollback-owning Transaction.
 #[tokio::test]
@@ -17,9 +18,12 @@ async fn cancelled_sqlite_initialization_rolls_back_before_connection_reuse() {
             .execute(&mut *connection)
             .await
             .unwrap();
-        SqliteTransactionManager::begin(&mut connection, Some(Cow::Borrowed("BEGIN IMMEDIATE")))
-            .await
-            .unwrap();
+        SqliteTransactionManager::begin(
+            &mut connection,
+            Some(sqlx::SqlStr::from_static("BEGIN IMMEDIATE")),
+        )
+        .await
+        .unwrap();
         for _ in 1..depth {
             SqliteTransactionManager::begin(&mut connection, None)
                 .await
@@ -48,10 +52,12 @@ async fn cancelled_sqlite_initialization_rolls_back_before_connection_reuse() {
             .await
             .unwrap();
         assert_eq!(rows, 0, "backend cleanup must roll back uncommitted data");
-        let transaction: sqlx::Transaction<'_, sqlx::Sqlite> =
-            sqlx::Transaction::begin(&mut *reused, Some(Cow::Borrowed("BEGIN IMMEDIATE")))
-                .await
-                .unwrap();
+        let transaction: sqlx::Transaction<'_, sqlx::Sqlite> = sqlx::Transaction::begin(
+            &mut *reused,
+            Some(sqlx::SqlStr::from_static("BEGIN IMMEDIATE")),
+        )
+        .await
+        .unwrap();
         transaction.rollback().await.unwrap();
         drop(reused);
         drop(held);
