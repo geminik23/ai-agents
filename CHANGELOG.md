@@ -62,7 +62,7 @@
 - Task validation: development-only tri-state checks, tool/fallback/child observation continuation and external signals preserve post-turn controller progress; fixed host permits and single logical journal charges survive re-pause, without adding a second executor or inferring completion from unavailable evidence
 
 ### Changed
-- Minimum Rust version: building the development libraries and CLI requires Rust 1.94 or newer
+- Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/compatibility/
 - SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
 - Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
 - Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report

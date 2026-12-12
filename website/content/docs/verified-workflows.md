@@ -61,7 +61,9 @@ Expect **one passing test with two policy cases**. With `ask_user` the failed ch
 premature_finish: {action: ask_user, on_unavailable: stop}
 ```
 
-**Your own request:** save the absolute paths to `target/debug/ai-agents-cli` and `examples/yaml/code-agent/repository.yaml`. From a **trusted project directory**, run that binary with `run /absolute/path/to/repository.yaml`. Ask “Compare two fixes first; don’t edit yet,” then choose one and ask for its tests. Review the proposed actions. This is not a forced read-only permission mode. Interactive model use may share source and test output and incur charges. See the [sample project, provider setup and private session report instructions](https://github.com/geminik23/ai-agents/blob/1de6775/examples/README.md#work-in-a-repository). Change `ask_user` to `continue` in a copy of the YAML to request rework rather than guidance; this does not waive approvals.
+**Before a live run:** interactive model use may share source and test output and incur charges. The example has no explicit cumulative turn or model-call limit. Without host ceilings those counts are unbounded. In a copy of the repository YAML, set `max_turns: 4` and `max_llm_calls: 24` beside `mode` under `states.states.repository.autonomy` before changing `premature_finish.action` from `ask_user` to `continue`. These are [example limits, not a spending cap](@/docs/configure-autonomy-task.md#set-limits-before-a-live-run). That change requests another work turn, not approval for an edit or command.
+
+**Your own request:** save the absolute paths to `target/debug/ai-agents-cli` and your bounded YAML copy. From a **trusted project directory**, run that binary with `run /absolute/path/to/repository.yaml`. Ask “Compare two fixes first; don’t edit yet,” then choose one and ask for its tests. Review the proposed actions. This is not a forced read-only permission mode. See the [sample project, provider setup and private session report instructions](https://github.com/geminik23/ai-agents/blob/1de6775/examples/README.md#work-in-a-repository) for setup commands, consent flags and support limits.
 
 ## Research: change the question, not the corpus
 

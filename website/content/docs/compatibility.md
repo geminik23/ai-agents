@@ -43,6 +43,8 @@ Existing YAML can keep its provider ID. OpenAI and OpenAI-compatible Chat apply 
 
 ## Rust migration from 1.1.2
 
+Cargo requirements such as `ai-agents = "1.1"` allow 1.2 when resolving dependencies. Check the versions selected in your application’s `Cargo.lock` and compile your existing code before deploying an update.
+
 Version 1.2 contains source-breaking changes to existing public types. Optional YAML fields and serde defaults do not preserve exhaustive Rust literals or matches. Using the crate facade also does not hide changes to the types it re-exports. The 1.2 migration includes the changes below; the version label does not make existing exhaustive Rust usage source-compatible.
 
 For struct construction, prefer existing constructors or `..Default::default()` where the type supports them. Existing exhaustive literals need the following additions. Exhaustive destructuring also needs the added fields or `..` where ignoring them is appropriate.

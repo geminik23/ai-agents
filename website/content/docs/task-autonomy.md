@@ -9,6 +9,8 @@ learning_guide = true
 
 # From an objective to verified work
 
+**New to tasks?** Start with [Your first autonomous task](@/docs/configure-autonomy-task.md) to try an interactive CLI task that requires both a question and a graded answer. This guide shows how to connect your own checks, handle pauses and evaluate the result.
+
 This guide covers version **1.2**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
 
 ```text
@@ -93,13 +95,23 @@ The module deliberately has **no eval dependency**. It owns its named adapter re
 
 ## 3. Run a real domain round trip offline
 
-From the repository root:
+Use a [1.2 source checkout](@/docs/getting-started.md#option-3-from-source) and rustup. From the repository root, prepare the separate examples workspace. Its `examples/Cargo.lock` is not checked in. On a fresh checkout, install the examples toolchain, create the lock and build the host while online. These steps may download dependencies but do not call a model.
 
 ```sh
-cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked --offline
+rustup toolchain install 1.97.0 --profile minimal
+cargo +1.97.0 update --manifest-path examples/Cargo.toml --workspace
+cargo +1.97.0 build --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked
 ```
 
-This executable loads `support_resolution.yaml`, installs that same domain module, then uses a finite offline provider. It records a ticket source reference before asking the actual typed question, retains the same installation across the answer, and completes only after the actual ticket validator passes. It checks that the original reference survived, each domain operation ran once, limits stayed unchanged and model usage accumulated, then prints a bounded safe display. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
+If you already have a compatible examples lock, keep it and skip the update. Now run the support task offline from the same directory:
+
+```sh
+cargo +1.97.0 run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked --offline
+```
+
+Look for `summary.status` set to `completed` and `counters.llm_attempts` set to `4` in the final JSON. The host checks that the same run paused after two attempts and finished after four. It also verifies that the original ticket reference survived, each domain operation ran once and the limits stayed unchanged.
+
+The example loads `support_resolution.yaml`, installs the domain module and uses a finite offline provider. It supplies the answer to a typed question and completes only after the ticket validator passes. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
 
 For a normal application, configure providers/features first, install your domain before final construction, declare whether you can service responses, and retain the runtime/runner across pauses. `build_task_host().await` prepares configured task-capable storage; it does not start an objective or install production restart support.
 

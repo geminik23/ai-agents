@@ -68,6 +68,8 @@ After a confirmed purchase, the right next step is to wait for the customer. Aft
 
 The number of tool calls won’t tell you whether you need an autonomous task. Ask a simpler question: when the agent finishes its turn, has it finished the work?
 
+Upgrading a Rust application from 1.1.x? Check the [migration guide](@/docs/compatibility.md#rust-migration-from-1-1-2) for source-breaking changes and the new Rust 1.94 minimum.
+
 If you want to try it:
 
 - [Reproduce the two Coding Agent runs](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails) - compare the edit and test records under `ask_user` and `continue` in the Linux CLI.

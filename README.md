@@ -8,6 +8,8 @@
 **One YAML = Any Agent.** Define an agent’s behavior in YAML, run it with the CLI, or embed the same definition in a Rust application with your own tools and data.
 
 > Status: **1.2**
+>
+> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have source-breaking changes, including optional model settings. Read the [migration guide](https://ai-agents.rs/docs/compatibility/#rust-migration-from-1-1-2) before updating your lockfile.
 
 ## What can you build?
 
