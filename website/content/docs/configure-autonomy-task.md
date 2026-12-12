@@ -107,4 +107,10 @@ Run the same command again and choose **Database operator** this time. This star
 
 If the CLI is still waiting at `Reply >`, answer the pending question. If it finishes with `LimitReached`, look at the turn and attempt counts before raising any limit. A missing tool call can keep the task open even if the judge likes the answer. See [task outcomes and exit codes](@/docs/cli.md#output-cancellation-and-exit) for other results.
 
-Next, [follow a repository repair](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails) to see how a host checks real edits and tests, or [build and evaluate a task](@/docs/task-autonomy.md) to supply your own checks.
+## Next on Linux: repair a failing test
+
+With the tutor, you started a task explicitly with `task run`. The [repository repair walkthrough](@/docs/verified-workflows.md#repair-a-repository-in-the-linux-cli) starts a conversation with `run` instead. The active `repository` state turns your request into a task. You review the proposed edit and test command yourself, then check the changed source.
+
+There are two different uses of `ask_user` here. The tutor calls a **tool** to learn who the reader is. The repair agent’s `premature_finish.action` is a **policy**: if the agent tries to finish without proving the repair, should the runner ask you for guidance or give it another work turn? Neither choice approves a file change.
+
+For tasks outside a repository, see [Build, host and evaluate a task](@/docs/task-autonomy.md) to supply your own checks.

@@ -2,14 +2,16 @@
 title = "Run the flagship examples"
 weight = 15
 template = "docs.html"
-description = "Manage an order, reproduce a repository repair, or compare sources. Check the order, test result, or cited source behind the model’s answer."
+description = "Manage an order, repair a repository in the Linux CLI, or compare sources. Check the result independently of the model’s answer."
 [extra]
 learning_guide = true
 +++
 
+For the Coding Agent, choose [an interactive repair with your model](#repair-a-repository-in-the-linux-cli) or [the scripted developer regression without a model key](#coding-what-happens-after-a-test-fails).
+
 ## Manage an order
 
-Use the **source checkout containing `examples/rust/order-resolution/agent.yaml`**, Python 3.11+ and a configured model. The historical checkout in the next section is only for the recorded Coding and Research comparisons.
+Use the **source checkout containing `examples/rust/order-resolution/agent.yaml`**, Python 3.11+ and a configured model. The historical checkout below is only for the recorded Coding and Research comparisons.
 
 ```sh
 python3 examples/rust/order-resolution/shop_demo.py --session-dir target/order-session
@@ -30,9 +32,100 @@ If you started the shop with a different `--session-dir`, use the absolute path 
 
 **If stock changes during approval:** the shop rejects the old proposal without applying it. The adapter then reads the current stock and, for an existing order, its current state. The previous quantity and price are not a new offer. If the refresh fails, the agent can report the rejection but not a current availability figure. To exercise this case separately with the real model, run `python examples/rust/order-resolution/tests/live_conversation.py --openai --stale-review` in the adapter environment (paid API call).
 
+## Repair a repository in the Linux CLI
+
+A function merges overlapping ranges. When it sees `(2, 4)` inside `(1, 10)`, it shrinks the existing range instead of keeping the larger end. Ask the agent to reproduce the bug, fix it and prove the repair. You’ll try the same request in two fresh copies, changing one policy between sessions.
+
+**Before you start:** use Linux with the [1.2 CLI and matching source checkout](@/docs/getting-started.md#installation), rustup with Rust 1.97.0 active, and working bubblewrap (`bwrap` with user namespaces). The checkout supplies a sample project and the complete agent YAML. You don’t need Python or the separate examples workspace build for this exercise.
+
+The supplied YAML uses OpenAI. Set `OPENAI_API_KEY` in your environment and check that you have access to the model named in the file. Both sessions can send source, conversation and test output to the provider and incur charges, including for completion checks. Use only the disposable projects below.
+
+### Prepare two clean copies
+
+Start in the **1.2 framework root**, not the historical checkout used for the developer regression. Keep the same shell open. Each parenthesized command below changes directory only for that command.
+
+```sh
+lab=$(mktemp -d) &&
+sample="$PWD/examples/rust/code-agent/repair-eval/fixture" &&
+cp -R "$sample" "$lab/ask" &&
+cp -R "$sample" "$lab/continue" &&
+cp examples/yaml/code-agent/repository.yaml "$lab/ask.yaml" &&
+printf 'Lab directory: %s\n' "$lab"
+```
+
+If no lab directory is printed, stop and check your working directory. Otherwise, open `ask.yaml` in the printed directory. Under `states.states.repository.autonomy`, add `max_turns` and `max_llm_calls` beside the existing `mode`. Keep the rest of the file, including `validation`, `completion` and `premature_finish`. This is an excerpt showing the indentation:
+
+```yaml
+        mode: state_until_exit
+        max_turns: 4
+        max_llm_calls: 24
+```
+
+The original example has no explicit cumulative turn or model-call limit. Without host ceilings those counts are unbounded. These [practice limits](@/docs/configure-autonomy-task.md#set-limits-before-a-live-run) apply to each task, not the entire bill.
+
+Save the file, then make the second configuration:
+
+```sh
+cp "$lab/ask.yaml" "$lab/continue.yaml"
+```
+
+In `continue.yaml` only, replace `action: ask_user` under `premature_finish` with `action: continue`. Leave `on_unavailable: stop` unchanged. Check both configurations from the directories they will operate on:
+
+```sh
+(cd "$lab/ask" && ai-agents-cli validate "$lab/ask.yaml")
+(cd "$lab/continue" && ai-agents-cli validate "$lab/continue.yaml")
+```
+
+### Ask for guidance after a failed check
+
+```sh
+(cd "$lab/ask" && ai-agents-cli run "$lab/ask.yaml" --plain)
+```
+
+Check the directory in the sharing prompt. Enter `yes` only if it points to the disposable `ask` copy and you consent to sharing it. At `You >`, enter this request:
+
+```text
+Run cargo test --locked --offline --test acceptance first. Repair the range merge bug in src/lib.rs without changing the tests. Run the same test suite again and verify that contained_then_overlapping passes.
+```
+
+Unlike [the tutor](@/docs/configure-autonomy-task.md), this agent uses `run` rather than `task run`. Its `repository` state starts a task from your message. The YAML names the completion check `work`; the CLI’s repository host supplies `repository.receipts`. For this request, an explanation of the failure is not a repair. The host looks for an applied edit and a matching test pass on the current source.
+
+At `Reply >`, review the proposed command, working directory and named test. Approve with `yes` only if they match your request. If the agent reports the failure and tries to finish, look for `Question: Completion is not proven`. Enter `stop` at that question. Look for a `Task` line ending in `Incomplete`. At `You >`, enter `/quit`.
+
+`ask_user` here is a policy for an early finish, not an instruction to stop after every failed command. The operator chooses to stop in this comparison.
+
+### Allow another work turn
+
+Start the untouched second copy, review the sharing prompt again and enter the **same request** at `You >`:
+
+```sh
+(cd "$lab/continue" && ai-agents-cli run "$lab/continue.yaml" --plain)
+```
+
+If the same completion check is unmet, `continue` allows another work turn. It does not approve tools. Review the proposed `src/lib.rs` edit and the later test command separately. Reject unexpected changes with `no`. Look for the `Task` line: `Completed` means the configured checks passed. Once back at `You >`, enter `/quit`.
+
+### Verify the repair yourself
+
+Compare each copy with the original. A difference makes `diff` return 1; inspect the output before running any changed code.
+
+```sh
+diff -ru --exclude=target "$sample" "$lab/ask"
+diff -ru --exclude=target "$sample" "$lab/continue"
+```
+
+If you stopped before any edit, the first comparison should be empty. For a successful repair, expect a change to `src/lib.rs` and unchanged tests. Only after reviewing and trusting the changes, rerun the suite yourself. This command runs directly on your machine, outside the CLI’s review controls.
+
+```sh
+(cd "$lab/continue" && cargo test --locked --offline --test acceptance)
+```
+
+Look for `contained_then_overlapping ... ok` and all four tests passing. A green result from before the last edit doesn’t verify the current source. Your independent rerun checks the files; it doesn’t retroactively provide evidence to a finished task.
+
+A live model may take a different route, make several edits or reach a limit. If it never tries to finish with the repair unproven, you haven’t observed the policy difference. Use the [developer regression](#coding-what-happens-after-a-test-fails) for a repeatable comparison. Remove the private lab directory when you’re done.
+
 ## Prepare the development checkout
 
-The recorded examples below use [this source revision](https://github.com/geminik23/ai-agents/tree/1de67759999a2574fb312fc2040f5793c5e8b59a) for reproducibility. For a first YAML conversation with the installed CLI, use [Getting Started](@/docs/getting-started.md#your-first-agent-cli) instead. The commands here assume a Linux shell, Git, rustup, Rust 1.97.0 and default Cargo target directories. The Coding exercise also needs Python 3 and working bubblewrap. The initial checkout, toolchain and dependency downloads can need network access; the mock runs do not need a model service.
+The recorded examples below use [this source revision](https://github.com/geminik23/ai-agents/tree/1de67759999a2574fb312fc2040f5793c5e8b59a) for reproducibility. For a first YAML conversation with the installed CLI, use [Getting Started](@/docs/getting-started.md#your-first-agent-cli) instead. The commands here assume a Linux shell, Git, rustup, Rust 1.97.0 and default Cargo target directories. Only the scripted Coding regression below needs Python 3 and working bubblewrap in addition to those prerequisites. The initial checkout, toolchain and dependency downloads can need network access; the mock runs do not need a model service.
 
 ```sh
 git clone https://github.com/geminik23/ai-agents.git ai-agents-lab
@@ -46,7 +139,7 @@ Start each command block below **at the root of this checkout**. The examples fo
 
 ## Coding: what happens after a test fails?
 
-**Development Linux CLI · loopback model · real edits and tests.** After [preparing the checkout](#prepare-the-development-checkout), run the same failure under both policies. The regression creates a disposable repository, asks the standard CLI to check and repair it, and compares execution records. No source is sent to an external provider.
+**Developer regression · Linux · no model key.** For a hands-on session, [run the CLI yourself](#repair-a-repository-in-the-linux-cli) instead. To reproduce the recorded comparison, [prepare the development checkout](#prepare-the-development-checkout). The Python test supplies the request, model replies and operator decisions. It drives the standard CLI against a disposable project and checks the actual `test` and `mutation` records in `events.jsonl`. No source goes to an external provider.
 
 ```sh
 cargo +1.97.0 build --locked -p ai-agents-cli
@@ -55,15 +148,7 @@ AI_AGENTS_CLI_BIN="$PWD/target/debug/ai-agents-cli" python3 examples/rust/code-a
 
 Expect **one passing test with two policy cases**. With `ask_user` the failed check led to a guidance prompt; the fixture stopped there with **zero edits**. With `continue` it obtained new approvals, made **one edit**, and the new test run passed. A green exit from a previous version of a file is not evidence for the current version.
 
-**Policy excerpt**, from [repository.yaml](https://github.com/geminik23/ai-agents/blob/1de6775/examples/yaml/code-agent/repository.yaml):
-
-```yaml
-premature_finish: {action: ask_user, on_unavailable: stop}
-```
-
-**Before a live run:** interactive model use may share source and test output and incur charges. The example has no explicit cumulative turn or model-call limit. Without host ceilings those counts are unbounded. In a copy of the repository YAML, set `max_turns: 4` and `max_llm_calls: 24` beside `mode` under `states.states.repository.autonomy` before changing `premature_finish.action` from `ask_user` to `continue`. These are [example limits, not a spending cap](@/docs/configure-autonomy-task.md#set-limits-before-a-live-run). That change requests another work turn, not approval for an edit or command.
-
-**Your own request:** save the absolute paths to `target/debug/ai-agents-cli` and your bounded YAML copy. From a **trusted project directory**, run that binary with `run /absolute/path/to/repository.yaml`. Ask “Compare two fixes first; don’t edit yet,” then choose one and ask for its tests. Review the proposed actions. This is not a forced read-only permission mode. See the [sample project, provider setup and private session report instructions](https://github.com/geminik23/ai-agents/blob/1de6775/examples/README.md#work-in-a-repository) for setup commands, consent flags and support limits.
+The test checks that only `premature_finish.action` differs between the two generated copies of [repository.yaml](https://github.com/geminik23/ai-agents/blob/1de6775/examples/yaml/code-agent/repository.yaml). These counts describe the scripted decisions, not a guarantee about live model behavior. For additional scenarios, see [repository sessions and private reports](https://github.com/geminik23/ai-agents/blob/1de6775/examples/README.md#work-in-a-repository).
 
 ## Research: change the question, not the corpus
 
