@@ -8,43 +8,117 @@ use std::sync::{
 };
 
 tokio::task_local! { static OBSERVATION_MUTATIONS: Arc<AtomicU64>; }
-tokio::task_local! { static CAPACITY_WITNESS: Arc<CapacityWitness>; }
+tokio::task_local! { static OBSERVATION_WITNESS: Arc<ObservationWitness>; }
 
-/// A live admission witness distinguishes a pure resource refusal from an observation that already admitted any work.
+/// Only the managed call and the decoder inside the same observation can establish a failed response.
 #[derive(Default)]
-pub(crate) struct CapacityWitness {
-    admitted: AtomicU64,
-    denied: parking_lot::Mutex<Option<String>>,
+pub(crate) struct ObservationWitness {
+    state: parking_lot::Mutex<ObservationState>,
 }
 
-impl CapacityWitness {
+#[derive(Default)]
+enum ObservationState {
+    #[default]
+    Pending,
+    Denied(String),
+    Admitted(String),
+    Acknowledged(String),
+    Invalid(String),
+    Multiple,
+}
+
+impl ObservationWitness {
+    // A nested or retried invocation needs independent evidence; never infer its outcome from the last response.
+    pub(crate) fn invalid_response(&self) -> Option<String> {
+        match &*self.state.lock() {
+            ObservationState::Invalid(id) => Some(id.clone()),
+            _ => None,
+        }
+    }
     /// Certification is restriction-only and requires zero acknowledged admissions in this observation; any admitted parent also excludes nested effects.
     pub(crate) fn noninvocation(&self) -> Option<String> {
-        if self.admitted.load(Ordering::Acquire) != 0 {
-            return None;
+        match &*self.state.lock() {
+            ObservationState::Denied(reason) => Some(reason.clone()),
+            _ => None,
         }
-        self.denied.lock().clone()
     }
+}
+
+// A returned provider error may settle its cost too, but cannot attest to a model response.
+pub(super) fn response_acknowledged(id: &str) {
+    let _ = OBSERVATION_WITNESS.try_with(|witness| {
+        let mut state = witness.state.lock();
+        if matches!(&*state, ObservationState::Admitted(admitted) if admitted == id) {
+            *state = ObservationState::Acknowledged(id.to_owned());
+        }
+    });
+}
+
+// Only local decoding after a successful provider return can mark this observation invalid.
+pub(super) fn invalid_model_response(message: &str) -> ai_agents_core::AgentError {
+    let _ = OBSERVATION_WITNESS.try_with(|witness| {
+        let mut state = witness.state.lock();
+        if let ObservationState::Acknowledged(id) = &*state {
+            *state = ObservationState::Invalid(id.clone());
+        }
+    });
+    ai_agents_core::AgentError::Config(message.into())
 }
 
 /// Only the shared ledger records a capacity refusal, before dispatch and without a reservation write.
 pub(crate) fn capacity_denied(reason: &str) {
-    let _ = CAPACITY_WITNESS.try_with(|witness| *witness.denied.lock() = Some(reason.into()));
+    let _ = OBSERVATION_WITNESS.try_with(|witness| {
+        let mut state = witness.state.lock();
+        if matches!(
+            *state,
+            ObservationState::Pending | ObservationState::Denied(_)
+        ) {
+            *state = ObservationState::Denied(reason.into());
+        }
+    });
 }
 
 /// Any acknowledged admission poisons non-invocation certification, even when later settled or refunded.
-pub(crate) fn capacity_admitted() {
-    let _ = CAPACITY_WITNESS.try_with(|witness| {
-        witness.admitted.fetch_add(1, Ordering::AcqRel);
+pub(crate) fn capacity_admitted(id: &str) {
+    let _ = OBSERVATION_WITNESS.try_with(|witness| {
+        let mut state = witness.state.lock();
+        *state = match *state {
+            ObservationState::Pending | ObservationState::Denied(_) => {
+                ObservationState::Admitted(id.to_owned())
+            }
+            _ => ObservationState::Multiple,
+        };
     });
 }
 
 /// The witness is live request-local state; it cannot be decoded from a journal or supplied as execution authority.
-pub(crate) async fn scope_capacity_witness<F: std::future::Future>(
-    witness: Arc<CapacityWitness>,
+pub(crate) async fn scope_observation_witness<F: std::future::Future>(
+    witness: Arc<ObservationWitness>,
     future: F,
 ) -> F::Output {
-    CAPACITY_WITNESS.scope(witness, future).await
+    OBSERVATION_WITNESS.scope(witness, future).await
+}
+
+// A receipt for a different call or a second admission cannot discharge the enclosing observation.
+#[cfg(test)]
+#[tokio::test]
+async fn validation_settlement_witness_requires_one_matching_receipt() {
+    let witness = Arc::new(ObservationWitness::default());
+    scope_observation_witness(witness.clone(), async {
+        capacity_admitted("first");
+        response_acknowledged("other");
+        let _ = invalid_model_response("bad reply");
+        assert!(witness.invalid_response().is_none());
+        response_acknowledged("first");
+        assert!(witness.invalid_response().is_none());
+        capacity_admitted("second");
+        response_acknowledged("second");
+        let _ = invalid_model_response("bad reply");
+        capacity_denied("llm_capacity");
+        assert!(witness.invalid_response().is_none());
+        assert!(witness.noninvocation().is_none());
+    })
+    .await;
 }
 
 /// Rechecks continuing restrictions after dispatch without reopening admission-only gates or undoing acknowledged effects.

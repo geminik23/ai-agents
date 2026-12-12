@@ -116,6 +116,7 @@
 - Rust configuration compatibility: typed autonomy fields, validation driver bounds and objective-bound todo identities require affected struct literals to be updated; these development additions are not the published stable API
 
 ### Fixed
+- Task validation: distinguish invalid model replies from low scores and uncertain calls without repeating completed work
 - Task CLI: let settled foreground operations exit when storage inspection takes longer than the display refresh interval
 - CLI REPL: keep foreground session state out of caller poll frames to prevent stack exhaustion in nested task validation
 - Task restoration clock: report the kernel call error or synchronization state and maximum error when configured restart rejects OS time evidence

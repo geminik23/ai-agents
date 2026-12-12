@@ -146,6 +146,36 @@ fn priced_fixture_storage(
     (provider, runner, store)
 }
 
+// A decoded failure is not a refund, even when the judge supplied no usable score.
+#[tokio::test]
+async fn validation_settlement_keeps_priced_attempts() {
+    for &sqlite in super::continuation_test_support::backends() {
+        let (provider, base, _) = priced_fixture(Some(200_000), false);
+        let agent = base.runtime().clone();
+        let store =
+            super::continuation_test_support::store(agent.info().id, "priced-v1", sqlite).await;
+        let mut config = super::runner_tests::config(2);
+        config.defaults.max_cost_usd = Some(UsdAmount::parse("1.00").unwrap());
+        config.defaults.completion =
+            Some(serde_yaml::from_str("judge: {criteria: [correct]}").unwrap());
+        let host = AutonomyHostCeilings {
+            max_cost_usd: Some(UsdAmount::parse("1.00").unwrap()),
+            ..Default::default()
+        };
+        let runner =
+            AutonomyRunner::try_new(agent, config, host, store, "priced-v1".into()).unwrap();
+        let result = runner.run("objective", None).await.unwrap();
+        assert_eq!(result.run.status, TaskRunStatus::Failed);
+        assert_eq!(
+            result.run.stop_reason.as_deref(),
+            Some("validation_invalid_result")
+        );
+        assert_eq!(result.run.counters.llm_attempts, 2);
+        assert_eq!(result.run.counters.charged_micro_usd, 400_000);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[tokio::test]
 async fn priced_matching_usage_releases_unused_bound_and_persists_identity() {
     let (provider, runner, store) = priced_fixture(Some(200_000), false);

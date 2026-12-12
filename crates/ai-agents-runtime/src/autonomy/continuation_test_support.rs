@@ -106,7 +106,11 @@ impl TaskRunStore for ReceiptStore {
                 matches!(mutation, TaskRunMutation::Claim { .. })
             } else if let TaskRunMutation::Checkpoint { payload, .. } = mutation {
                 let payload: TaskCheckpointPayload = serde_json::from_value(payload.clone())?;
-                if let Some(step) = binding
+                if binding["failed_observation"] == true {
+                    payload.adapters.iter().any(|adapter| {
+                        adapter.state["_task_validation_driver"]["failed_observation"].is_string()
+                    })
+                } else if let Some(step) = binding
                     .get("skill_step")
                     .and_then(serde_json::Value::as_u64)
                 {
@@ -220,6 +224,11 @@ impl TaskRunStore for ReceiptStore {
             }
             if self.mode == "drop" {
                 std::future::pending::<()>().await;
+            }
+            if self.mode == "wrong_owner" {
+                let mut receipt = saved;
+                receipt.owner_token = None;
+                return Ok(receipt);
             }
             if self.mode == "lost" {
                 return Err(AgentError::Persistence("lost continuation receipt".into()));

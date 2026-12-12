@@ -292,6 +292,11 @@ pub struct ValidationDriverState {
     pub requests: BTreeMap<String, ValidationObservationRequest>,
     pub completed: BTreeMap<String, CompletedObservation>,
     pub in_flight: Option<String>,
+    // Terminal audit data is never a completed observation or a resumable cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed_observation: Option<String>,
+    #[serde(skip)]
+    failed_response: Option<String>,
     #[serde(default)]
     pub parked: Option<Box<ValidationObservationPause>>,
     pub pending_batch: Vec<String>,
@@ -492,6 +497,8 @@ impl ValidationDriverState {
             requests: BTreeMap::new(),
             completed: BTreeMap::new(),
             in_flight: None,
+            failed_observation: None,
+            failed_response: None,
             capacity_reason: None,
             capacity_not_invoked: None,
             parked: None,
@@ -786,7 +793,8 @@ impl ValidationDriverState {
                 "validation binding/timeout changed".into(),
             ));
         }
-        if self.version != 1
+        if self.failed_observation.is_some()
+            || self.version != 1
             || self.check_id != binding.check.id
             || self.adapter != binding.check.adapter
             || self.contract_version != binding.check.contract_version.unwrap_or(1)
@@ -1055,12 +1063,26 @@ impl ValidationDriverState {
         context.extensions.observation_admission(&identities)
     }
 
-    // Finishes a persisted observation batch under the original proof and clocks; in-flight work is never automatically replayed.
+    // Only the live successor carries the provider receipt; decoding audit data cannot recreate it.
+    pub(super) fn failed_model_observation(&self) -> Result<Option<(&str, &str)>> {
+        match (
+            self.failed_observation.as_deref(),
+            self.failed_response.as_deref(),
+        ) {
+            (None, None) => Ok(None),
+            (Some(id), Some(receipt)) => Ok(Some((id, receipt))),
+            _ => Err(TaskRunStorageError::InvalidCheckpoint.into()),
+        }
+    }
+
+    // Finishes a persisted observation batch under the original proof and clocks.
+    // A confirmed decoder error consumes its own slot without fabricating evidence or executing the tail.
     async fn execute_pending(
         &mut self,
         binding: &BoundValidationCheck,
         context: &ValidationDriveContext<'_>,
         bounds: Option<ai_agents_llm::InvocationBounds>,
+        owned_task: bool,
     ) -> Result<bool> {
         while let Some(id) = self.pending_batch.first().cloned() {
             self.check_live(context, bounds)?;
@@ -1094,12 +1116,12 @@ impl ValidationDriverState {
             };
 
             let guard = self.observation_admission(context, &publication)?;
-            let witness = std::sync::Arc::new(super::invocation::CapacityWitness::default());
+            let witness = std::sync::Arc::new(super::invocation::ObservationWitness::default());
             let mut future = Box::pin(ai_agents_llm::scope_invocation_evidence(
                 vec![guard],
                 ai_agents_llm::scope_invocation_bounds(
                     bounds,
-                    super::invocation::scope_capacity_witness(
+                    super::invocation::scope_observation_witness(
                         witness.clone(),
                         context.executor.execute(&request, &self.identity),
                     ),
@@ -1130,6 +1152,30 @@ impl ValidationDriverState {
                     return Ok(true);
                 }
                 Err(error) => {
+                    if owned_task
+                        && let Some(response) = witness.invalid_response()
+                        && matches!(
+                            request,
+                            ValidationObservationRequest::Judge { .. }
+                                | ValidationObservationRequest::Interpret { .. }
+                        )
+                        && let Some(execution) = super::current_execution()
+                        && !execution.has_storage_failure()
+                    {
+                        self.check_live(context, bounds)?;
+                        let current = self.capture_publication(context)?;
+                        self.check_input_dependencies(context, &current)?;
+                        if current.mutation_generation != before.mutation_generation {
+                            return Err(error);
+                        }
+                        self.failed_observation = self.in_flight.take();
+                        self.failed_response = Some(response);
+                        self.pending_batch.remove(0);
+                        self.check_size()?;
+                        context.journal.checkpoint(self).await?;
+                        execution.stop("validation_invalid_result");
+                        return Err(error);
+                    }
                     let capacity = witness.noninvocation().filter(|_| {
                         super::current_execution()
                             .is_some_and(|execution| !execution.has_storage_failure())
@@ -1186,6 +1232,34 @@ impl ValidationDriverState {
 
     /// Refuses stale attempt rewinds and preserves every acknowledged request/result before a journal can admit another effect.
     pub(crate) fn validate_journal_successor(&self, old: &Self) -> Result<()> {
+        if old.failed_observation.is_some() {
+            return Err(AgentError::Config(
+                "failed observation cannot resume".into(),
+            ));
+        }
+        // Require the exact dispatched predecessor, including every earlier result and remaining request.
+        if let Some(id) = &self.failed_observation {
+            if self.failed_response.is_none()
+                || old.in_flight.as_ref() != Some(id)
+                || old.pending_batch.first() != Some(id)
+                || !matches!(
+                    old.requests.get(id),
+                    Some(
+                        ValidationObservationRequest::Judge { .. }
+                            | ValidationObservationRequest::Interpret { .. }
+                    )
+                )
+            {
+                return Err(TaskRunStorageError::InvalidCheckpoint.into());
+            }
+            let mut expected = old.clone();
+            expected.failed_observation = expected.in_flight.take();
+            expected.pending_batch.remove(0);
+            if serde_json::to_value(expected)? != serde_json::to_value(self)? {
+                return Err(TaskRunStorageError::InvalidCheckpoint.into());
+            }
+            return Ok(());
+        }
         if self.identity.attempt != old.identity.attempt {
             if old.in_flight.is_some()
                 || old.wait.is_some()
@@ -1295,6 +1369,7 @@ impl ValidationDriverState {
     /// Callback and publication admission recheck original clocks and host targets after each awaited acknowledgement.
     /// Result events use the exact acknowledged result rather than normalized collection order, and delivery does not refresh its original lifetime.
     /// A drive freezes its optional UTC projection before any wait and intersects inherited live bounds, so journal delays cannot renew observation time.
+    /// Only controller drives use the paired runtime executor and owned journal for failure settlement.
     pub(crate) async fn drive_with_task(
         &mut self,
         binding: &BoundValidationCheck,
@@ -1394,7 +1469,10 @@ impl ValidationDriverState {
                 ));
             }
             if !self.pending_batch.is_empty() {
-                if self.execute_pending(binding, context, bounds).await? {
+                if self
+                    .execute_pending(binding, context, bounds, task.is_some())
+                    .await?
+                {
                     return Ok(ValidationDriverOutcome::Suspended);
                 }
                 continue;

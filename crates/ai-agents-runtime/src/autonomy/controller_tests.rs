@@ -22,8 +22,30 @@ impl AutonomyValidator for Validator {
     fn validate_config(&self, _: &Value) -> ai_agents_core::Result<()> {
         Ok(())
     }
+    // A model batch exercises the same host callback boundary as tool and external observations.
     fn evaluate(&self, input: &ValidationInput<'_>) -> ai_agents_core::Result<ValidationDecision> {
         self.callbacks.fetch_add(1, Ordering::SeqCst);
+        if (self.mode == "interpret"
+            || (self.mode == "external_interpret"
+                && input.previous.get("external_signal").is_some()))
+            && input.observations.is_empty()
+        {
+            return Ok(ValidationDecision::NeedObservations {
+                requests: ["first", "requirements", "last"]
+                    .into_iter()
+                    .map(|id| ValidationObservationRequest::Interpret {
+                        id: id.into(),
+                        config: serde_json::from_value(
+                            json!({"criteria":["extract requirements"]}),
+                        )
+                        .unwrap(),
+                        context: json!({}),
+                        objective: "compare".into(),
+                    })
+                    .collect(),
+                checkpoint: json!({}),
+            });
+        }
         if self.mode == "mutating_external" && input.observations.is_empty() {
             return Ok(ValidationDecision::NeedObservations {
                 requests: vec![ValidationObservationRequest::Tool {
@@ -203,10 +225,56 @@ pub(super) fn fixture(mode: &'static str) -> Fixture {
     fixture_configured(mode, |_| {})
 }
 
+// Only a JSON object crosses the adapter boundary; its domain fields belong to the adapter.
+#[tokio::test]
+async fn validation_settlement_interpretation_shape() {
+    for reply in ["{}", "[]", "not JSON"] {
+        let f = fixture_replies("interpret", |_| {}, &["done", "{}", reply, "{}"]);
+        let result = f.runner.run("compare", None).await.unwrap();
+        let calls = if reply == "{}" { 4 } else { 3 };
+        assert_eq!(result.run.counters.llm_attempts, calls);
+        assert_eq!(f.provider.calls.load(Ordering::SeqCst), calls as usize);
+        if reply == "{}" {
+            assert_eq!(f.callbacks.load(Ordering::SeqCst), 2);
+            assert_eq!(result.run.status, TaskRunStatus::Completed);
+        } else {
+            assert_eq!(f.callbacks.load(Ordering::SeqCst), 1);
+            let saved = f.store.load(&result.run.key.run_id).await.unwrap().unwrap();
+            let driver = saved.payload["adapters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|a| a["state"].get("_task_validation_driver"))
+                .unwrap();
+            assert_eq!(driver["completed"].as_object().unwrap().len(), 1);
+            assert_eq!(driver["completed"]["first"]["result"]["json"], "{}");
+            assert_eq!(driver["failed_observation"], "requirements");
+            assert_eq!(driver["pending_batch"], json!(["last"]));
+            let decoded: ValidationDriverState = serde_json::from_value(driver.clone()).unwrap();
+            assert!(decoded.failed_model_observation().is_err());
+            assert!(decoded.validate_journal_successor(&decoded).is_err());
+            assert_eq!(result.run.status, TaskRunStatus::Failed);
+            assert_eq!(
+                result.run.stop_reason.as_deref(),
+                Some("validation_invalid_result")
+            );
+        }
+    }
+}
+
 // Host evidence fixtures install frozen bindings before any runtime consumer captures the registry.
 pub(super) fn fixture_configured(
     mode: &'static str,
     configure: impl FnOnce(&mut AutonomyExtensions),
+) -> Fixture {
+    fixture_replies(mode, configure, &["done", "ordinary"])
+}
+
+// Leave model routing and journal ownership in the production runner.
+fn fixture_replies(
+    mode: &'static str,
+    configure: impl FnOnce(&mut AutonomyExtensions),
+    replies: &[&str],
 ) -> Fixture {
     let calls = Arc::new(AtomicUsize::new(0));
     let callbacks = Arc::new(AtomicUsize::new(0));
@@ -215,6 +283,7 @@ pub(super) fn fixture_configured(
         .register_validator(Arc::new(Validator {
             descriptor: AdapterDescriptor {
                 id: "host.observation".into(),
+                needs_judge: mode.ends_with("interpret"),
                 contract_version: 1,
                 tools: if mode == "mutating_external" {
                     vec!["mutate".into()]
@@ -265,7 +334,7 @@ pub(super) fn fixture_configured(
             .unwrap();
     }
     configure(&mut extensions);
-    let provider = super::runner_tests::RecordingProvider::new(&["done", "ordinary"]);
+    let provider = super::runner_tests::RecordingProvider::new(replies);
     let yaml = "name: Observation\nsystem_prompt: test\ntools: [probe, ask_user, mutate, fail_probe]\nerror_recovery:\n  tools:\n    fail_probe:\n      max_retries: 0\n      on_failure:\n        action: fallback\n        fallback_tool: probe\nhitl:\n  tools:\n    probe:\n      require_approval: true\n";
     let yaml = if mode == "fallback_question" {
         yaml.replace("fallback_tool: probe", "fallback_tool: ask_user")
@@ -293,7 +362,7 @@ pub(super) fn fixture_configured(
     let store = Arc::new(
         ScopedTaskRunStore::in_memory(agent.info().id, None, "controller.v1".into()).unwrap(),
     );
-    let mut config = super::runner_tests::config(1);
+    let mut config = super::runner_tests::config(if mode.ends_with("interpret") { 4 } else { 1 });
     config.defaults.max_tool_calls = Some(ai_agents_core::autonomy::AutonomyLimit::Finite(
         if mode == "batch" || mode.starts_with("fallback") {
             2

@@ -4,7 +4,7 @@ mod control_tests;
 use super::*;
 use crate::autonomy::restoration_test_support::{FreshRuntime, RebuildHost, restore};
 
-// Required validation is still required after restoration; neither a saved final text nor the separate restore approval satisfies it.
+// Restoration cannot replay the work turn or turn an invalid post-review observation into an accepted result.
 #[tokio::test]
 async fn restoration_controller_observations_external_repause_and_tool_free_wait() {
     for &sqlite in crate::autonomy::continuation_test_support::backends() {
@@ -14,6 +14,7 @@ async fn restoration_controller_observations_external_repause_and_tool_free_wait
             "question",
             "external_repeat",
             "external_tool_free",
+            "external_interpret",
             "fallback_question",
         ] {
             let mut f = fixture(mode);
@@ -125,6 +126,18 @@ async fn restoration_controller_observations_external_repause_and_tool_free_wait
                     .resume(&current.run.key.run_id, current.run.revision, input)
                     .await
                     .unwrap();
+            }
+            if mode == "external_interpret" {
+                assert_eq!(current.run.status, TaskRunStatus::Failed);
+                assert_eq!(
+                    current.run.stop_reason.as_deref(),
+                    Some("validation_invalid_result")
+                );
+                assert_eq!(current.run.counters.turns, 1);
+                assert_eq!(current.run.counters.llm_attempts, 2);
+                assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(witnesses.lock()[0].2.calls.load(Ordering::SeqCst), 1);
+                continue;
             }
             assert_eq!(
                 current.run.status,

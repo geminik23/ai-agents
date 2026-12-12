@@ -70,6 +70,7 @@ pub(crate) fn observation_reservation_id(
 #[async_trait]
 impl ValidationJournal for TaskValidationJournal {
     /// Checkpoint failure stops before dispatch, while a saved in-flight record remains crash-uncertain.
+    /// A failed decoder retires only its logical reservation in the same owned write as its non-resumable cursor.
     /// Journal writes and owned reads share the exact serialization guard; only the requested successor receipt grants publication authority.
     async fn checkpoint(&self, state: &ValidationDriverState) -> Result<()> {
         let _serial = self.serial.lock().await;
@@ -109,6 +110,44 @@ impl ValidationJournal for TaskValidationJournal {
             })?,
             state: serde_json::json!({"_task_validation_driver":state}),
         };
+        if let Some((id, response)) = state.failed_model_observation()? {
+            let run = execution
+                .as_ref()
+                .ok_or(TaskRunStorageError::InvalidCheckpoint)?;
+            run.check(&payload)?;
+            if current.cancel_requested
+                || run.has_storage_failure()
+                || !payload.reservations.iter().any(|r| {
+                    r.id == response
+                        && r.state == TaskEffectState::Completed
+                        && r.result
+                            .as_ref()
+                            .and_then(|v| v.get("response"))
+                            .is_some_and(serde_json::Value::is_object)
+                })
+                || !payload.adapters.iter().any(|a| {
+                    a.id == state.check_id && a.state.get("_task_validation_driver").is_some()
+                })
+            {
+                return Err(TaskRunStorageError::InvalidCheckpoint.into());
+            }
+            let key = observation_reservation_id(state, id)?;
+            let reservation = payload
+                .reservations
+                .iter_mut()
+                .find(|r| r.id == key)
+                .ok_or(TaskRunStorageError::InvalidCheckpoint)?;
+            if reservation.state != TaskEffectState::Dispatched
+                || reservation.result.is_some()
+                || reservation.reserved_micro_usd != 0
+                || reservation.charged_micro_usd != 0
+                || !reservation.write_targets.is_empty()
+            {
+                return Err(TaskRunStorageError::InvalidCheckpoint.into());
+            }
+            reservation.state = TaskEffectState::Completed;
+            reservation.result = Some(serde_json::json!({"error":"validation_invalid_result"}));
+        }
         if let Some(existing) = payload.adapters.iter_mut().find(|a| a.id == state.check_id) {
             if existing.adapter != checkpoint.adapter
                 || existing.contract_version != checkpoint.contract_version

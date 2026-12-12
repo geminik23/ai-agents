@@ -177,6 +177,8 @@ Ordinary composing parents can wait for independently hosted child tasks. Their 
 
 `--json` emits bounded default-redacted task events followed, on normal delivery, by a safe result record containing run ID, revision, status and counters. Exact local questions and necessary review fields go to stderr, not JSON exports; they may contain sensitive data and should not be captured as diagnostics. Raw checkpoints, native history and owner tokens are not exported. Plain output includes the final response and actual task status. Missing measurements remain unavailable rather than zero or Pass.
 
+If a task fails because a confirmed model reply could not be used for validation, plain output says `Reason: Validation returned an invalid result.` The final JSON record for this failure includes `"stop_reason":"validation_invalid_result"` without the raw reply. A low but valid score follows the task’s configured completion policy instead. If the effect is uncertain, inspect the run before taking further action; do not retry based on exit code `1` alone.
+
 | Exit code for `task run` / `task resume` | Meaning |
 | --- | --- |
 | `0` | Completed |
