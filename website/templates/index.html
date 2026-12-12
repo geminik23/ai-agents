@@ -47,7 +47,10 @@
                     <div><h4><code>action: ask_user</code></h4><p>The agent asks how to proceed. The operator stops at the prompt.</p><strong>0 edits after the failed check</strong></div>
                     <div><h4><code>action: continue</code></h4><p>The agent reads the file, requests approval to edit, then requests approval to rerun the test.</p><strong>1 edit · new test passed</strong></div>
                 </div>
-                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#coding-what-happens-after-a-test-fails">Reproduce both runs with the Linux CLI →</a>
+                <div class="repair-links">
+                    <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#repair-a-repository-in-the-linux-cli">Try the Linux CLI with your model →</a>
+                    <a href="{{ get_url(path='@/docs/verified-workflows.md') }}#coding-what-happens-after-a-test-fails">Run the scripted test (no API key)</a>
+                </div>
             </article>
             <article class="workflow-run" aria-labelledby="order-resolution-agent">
                 <header><p class="home-eyebrow">02 / Customer orders · Live model · In-memory order API</p>

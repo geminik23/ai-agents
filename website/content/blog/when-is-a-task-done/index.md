@@ -40,7 +40,7 @@ With `ask_user`, the CLI asked for guidance after the failed test. The operator 
 
 With `continue`, the agent proposed a fix. The operator approved the edit and separately approved another test run. One edit was applied, and the test passed.
 
-The model replies were scripted to make the comparison reproducible. The edits and test runs were real.
+The model replies were scripted so you can [reproduce both runs without a model key](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails). The edits and test runs were real.
 
 <figure style="max-width: 876px; margin: 1.5rem auto">
   <picture>
@@ -72,6 +72,7 @@ Upgrading a Rust application from 1.1.x? Check the [migration guide](@/docs/comp
 
 If you want to try it:
 
-- [Reproduce the two Coding Agent runs](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails) - compare the edit and test records under `ask_user` and `continue` in the Linux CLI.
+- [Run your first autonomous task](@/docs/configure-autonomy-task.md) - choose an audience and check the tutor’s explanation using the CLI and OpenAI.
+- [Repair a repository with your model](@/docs/verified-workflows.md#repair-a-repository-in-the-linux-cli) - review each proposed change and check the result yourself on Linux.
 - [Follow a task across a pause](@/docs/task-autonomy.md#3-run-a-real-domain-round-trip-offline) - run the offline support example to see how a pending question and its answer belong to the same task.
 - [Manage an order in conversation](@/docs/verified-workflows.md#manage-an-order) - place an order in the demo shop, change it, and ask the agent to read it back.

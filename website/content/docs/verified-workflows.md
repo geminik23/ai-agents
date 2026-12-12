@@ -102,7 +102,7 @@ Start the untouched second copy, review the sharing prompt again and enter the *
 (cd "$lab/continue" && ai-agents-cli run "$lab/continue.yaml" --plain)
 ```
 
-If the same completion check is unmet, `continue` allows another work turn. It does not approve tools. Review the proposed `src/lib.rs` edit and the later test command separately. Reject unexpected changes with `no`. Look for the `Task` line: `Completed` means the configured checks passed. Once back at `You >`, enter `/quit`.
+If the same completion check is unmet, `continue` allows another work turn. It does not [approve tools](@/docs/control-execution.md#understand-the-execution-boundary). Review the proposed `src/lib.rs` edit and the later test command separately. Reject unexpected changes with `no`. Look for the `Task` line: `Completed` means the configured checks passed. Once back at `You >`, enter `/quit`.
 
 ### Verify the repair yourself
 

@@ -2,7 +2,7 @@
 title = "Build, host and evaluate a task"
 weight = 14
 template = "docs.html"
-description = "Configure a development task, install domain evidence, service typed decisions and evaluate the same host contract."
+description = "Connect a task to your own checks in Rust, handle questions and approvals, and evaluate the same host."
 [extra]
 learning_guide = true
 +++
@@ -13,21 +13,15 @@ learning_guide = true
 
 This guide covers version **1.2**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
 
-```text
-YAML objective / strategy / gates / policies
-                 +
-Rust providers / tools / domain bindings / ceilings
-                 |
-          configured task runner
-                 |
-       actual work and observations
-                 |
-  continue / review / question / replan / stop
-                 |
-     acknowledged result or retained pause
-                 |
-        assertions and safe reports
-```
+<figure class="docs-flow">
+  <picture>
+    <source media="(max-width: 659px)" srcset="/img/diagrams/autonomy-runner-narrow.svg" width="320" height="576">
+    <img src="/img/diagrams/autonomy-runner.svg" width="660" height="464" alt="A YAML profile and Rust host configure a task. The runner checks evidence and limits, then continues, replans, waits for a reply or ends the run. A reply resumes the same task with usage preserved.">
+  </picture>
+  <figcaption>The dashed arrows show two ways to keep working. Continuing starts another turn. A reply can resume a paused turn. Both keep the task’s accumulated usage.</figcaption>
+</figure>
+
+The diagram shows a completion decision. A question or [tool review](@/docs/control-execution.md#understand-the-execution-boundary) can also interrupt a turn before it produces a reply. In the [offline support example](#3-run-a-real-domain-round-trip-offline), the host answers a pending question without repeating the ticket lookup. [Restarting in a new process](#configured-process-restart) requires a separately prepared pause.
 
 Explicit task/skill invocations can supply a partial profile through Rust `*_with_overrides` methods or CLI `task run --overrides FILE`. It follows named/scoped settings, preserves required reviews and host ceilings, and remains bound to the same run through continuation and supported reconstruction. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only) and [CLI usage](@/docs/cli.md#development-task-cli).
 

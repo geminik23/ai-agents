@@ -22,6 +22,13 @@
 .docs-body code { font-family: var(--font-mono); }
 .docs-body table { max-width: 100%; }
 .docs-body blockquote { font-style: normal; }
+.docs-flow { max-width: 660px; margin: 1.75rem auto; }
+.docs-body .docs-flow img { display: block; width: 100%; height: auto; margin: 0 auto; }
+.docs-flow figcaption { margin-top: 0.75rem; color: var(--text-muted); font-size: 0.9375rem; line-height: 1.55; }
+// Below the two-sidebar layout the narrowest article is 90% of the viewport.
+@media (max-width: 659px) {
+  .docs-body .docs-flow img { max-width: 380px; }
+}
 .docs-toc-nav { font-size: 0.8rem; line-height: 1.45; }
 .docs-toc-list, .docs-toc-list ul { list-style: none; padding: 0; margin: 0; }
 .docs-toc-list > li { margin-bottom: 0.5rem; }

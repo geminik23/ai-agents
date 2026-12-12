@@ -40,11 +40,11 @@ anchor = "should-the-agent-keep-working"
 [[extra.starts]]
 title = "Build, host and evaluate a task"
 label = "Task execution"
-description = "Connect YAML objectives, actual domain evidence, typed human decisions and the same evaluation host."
+description = "Connect your own checks in Rust, handle a pause and evaluate the same task host."
 path = "docs/task-autonomy.md"
 anchor = "from-an-objective-to-verified-work"
 +++
 
-Start with the smallest agent your task needs. Add behavior, execution controls, memory, and collaboration as the application grows. The guides below connect each decision to runnable examples and the full reference.
+Start with a conversation or [see how the runtime fits together](@/docs/concepts.md#architecture). For a hands-on example, [repair a repository with your model on Linux](@/docs/verified-workflows.md#repair-a-repository-in-the-linux-cli). To check the two repair policies without a provider key, [reproduce the scripted comparison](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails).
 
 **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Check the [Rust migration guide](@/docs/compatibility.md#rust-migration-from-1-1-2) for source-breaking changes before updating dependencies.

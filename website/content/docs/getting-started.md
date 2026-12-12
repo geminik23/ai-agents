@@ -284,6 +284,7 @@ metadata:
 
 ## Next Steps
 
+- **[Runtime architecture](@/docs/concepts.md#architecture)** - see where CLI, Rust and evaluation share the same runtime
 - **[Build Agent Behavior](@/docs/build-behavior.md)** - choose states, skills, context, and processing steps
 - **[Control Execution](@/docs/control-execution.md)** - grant tools explicitly and add approval
 - **[Test and Observe](@/docs/test-and-observe.md)** - verify the behavior you build
