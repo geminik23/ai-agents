@@ -2012,6 +2012,7 @@ impl AutonomyRunner {
     /// Required stage review and final completion recheck frozen host sources after storage waits; run CAS is not an external-target transaction.
     /// Future erasure isolates retained validation data from nested model-message polling stacks.
     /// Per-schedule prefixes and selected replans resume after committed work without repeating progress or decision accounting.
+    /// Settle acknowledged invalid observations here so controller reentry never treats them as an interrupted interaction.
     #[allow(clippy::too_many_arguments)]
     fn execute<'a>(
         &'a self,
@@ -2517,7 +2518,7 @@ impl AutonomyRunner {
                             continue;
                         }
                         let driver = continuation.as_mut().and_then(|saved| saved.driver.take());
-                        if let Some(driver) = self
+                        let validation = self
                             .validate(
                                 check,
                                 &mut scope,
@@ -2528,8 +2529,18 @@ impl AutonomyRunner {
                                 &journal,
                                 driver,
                             )
-                            .await?
-                        {
+                            .await;
+                        // Only the owned journal ACK sets this stop. Never classify a provider error by its text.
+                        let pending = match validation {
+                            Err(error)
+                                if execution.stop_reason().as_deref()
+                                    == Some("validation_invalid_result") =>
+                            {
+                                return self.finish_execution_error(execution, Err(error)).await;
+                            }
+                            other => other?,
+                        };
+                        if let Some(driver) = pending {
                             let capacity_reason = driver.capacity_reason.clone();
                             *execution.controller.lock() = Some(Box::new(ControllerContinuation {
                                 scope: scope.clone(),
@@ -3337,11 +3348,12 @@ mod feedback_tests {
     use crate::autonomy::evaluation_tests::{identity, record, scope};
     use serde_json::json;
 
-    // Error normalization cannot erase dispatched or uncertain effects, or turn a storage error into an acknowledged terminal result.
+    // Even a confirmed validation failure cannot override another outstanding effect or a storage error.
     #[tokio::test]
     async fn execution_error_settlement_preserves_recovery_and_storage_custody() {
         for mode in [
             "dispatched",
+            "validation_invalid_result",
             "uncertain",
             "storage",
             "persistence",
@@ -3362,6 +3374,9 @@ mod feedback_tests {
             )
             .unwrap();
             let effect = execution.admit(Some("effect")).await.unwrap();
+            if mode == "validation_invalid_result" {
+                execution.stop(mode);
+            }
             if mode == "uncertain" {
                 execution
                     .settle(&effect, json!({"partial":true}), true)
@@ -3385,8 +3400,13 @@ mod feedback_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(mode, "dispatched" | "uncertain") {
-                assert_eq!(result.unwrap().run.status, TaskRunStatus::RecoveryRequired);
+            if matches!(
+                mode,
+                "dispatched" | "uncertain" | "validation_invalid_result"
+            ) {
+                let run = result.unwrap().run;
+                assert_eq!(run.status, TaskRunStatus::RecoveryRequired);
+                assert_eq!(run.stop_reason.as_deref(), Some("uncertain_effect"));
                 assert_eq!(saved.status, TaskRunStatus::RecoveryRequired);
             } else {
                 let error = result.unwrap_err();

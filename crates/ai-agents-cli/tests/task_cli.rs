@@ -378,6 +378,18 @@ impl Fixture {
         observe: impl Fn(&Value) + Send + 'static,
         response_body: impl Fn(&Value, usize, &str) -> Option<(&'static str, String)> + Send + 'static,
     ) -> Self {
+        Self::serve_http(replies, observe, move |body, index, reply| {
+            response_body(body, index, reply).map(|(kind, data)| ("200 OK", kind, data))
+        })
+    }
+
+    fn serve_http(
+        replies: &[&str],
+        observe: impl Fn(&Value) + Send + 'static,
+        response_body: impl Fn(&Value, usize, &str) -> Option<(&'static str, &'static str, String)>
+        + Send
+        + 'static,
+    ) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "task-cli-{}-{}",
             std::process::id(),
@@ -427,11 +439,11 @@ impl Fixture {
                 while held.load(Ordering::Acquire) && !stopped.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(2));
                 }
-                let Some((kind, response)) = response_body(&body, index, &reply) else {
+                let Some((status, kind, response)) = response_body(&body, index, &reply) else {
                     continue;
                 };
                 let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
                     response.len()
                 );
                 let _ = socket.write_all(response.as_bytes());
@@ -2681,6 +2693,156 @@ fn task_subprocess_explicit_invalid_approval_is_a_response_error_not_a_write_fai
     assert_exit(&out, 0);
     assert_eq!(step, 2);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn task_subprocess_validation_settlement_plain() {
+    let f = Fixture::new(&["draft", "private-invalid-score"]);
+    let agent = f.agent("tools: []\nautonomy:\n  enabled: true\n  max_turns: 2\n  completion: {judge: {criteria: [correct]}}");
+    let output = f.run(
+        &[
+            "task",
+            "run",
+            agent.to_str().unwrap(),
+            "compare",
+            "--non-interactive",
+        ],
+        "",
+    );
+    assert_exit(&output, 1);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Failed\nReason: Validation returned an invalid result."));
+    assert!(!text.contains("private-invalid-score"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn task_subprocess_validation_settlement() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut mismatches = Vec::new();
+    for sqlite in [false, true] {
+        for (case, reply, expected) in [
+            ("pass", r#"{"overall_score":0.91}"#, "completed"),
+            ("low", r#"{"overall_score":0.2}"#, "incomplete"),
+            ("json", "private-invalid-score", "failed"),
+            ("range", r#"{"overall_score":1.5}"#, "failed"),
+            ("oversize", &"x".repeat(16_385), "failed"),
+            ("reject", "", "recovery_required"),
+            ("disconnect", "", "recovery_required"),
+        ] {
+            let f = Fixture::serve_http(
+                &["draft", reply],
+                |_| {},
+                move |_, index, content| {
+                    if index > 0 {
+                        match case {
+                            "reject" => {
+                                return Some((
+                                    "400 Bad Request",
+                                    "application/json",
+                                    r#"{"error":{"message":"rejected"}}"#.into(),
+                                ));
+                            }
+                            "disconnect" => return None,
+                            _ => (),
+                        }
+                    }
+                    Some(("200 OK", "application/json", json!({"id":"fixture","choices":[{"index":0,"message":{"role":"assistant","content":content},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}).to_string()))
+                },
+            );
+            let db = f.dir.join("judge.sqlite");
+            let storage = if sqlite {
+                format!("storage: {{type: sqlite, path: '{}'}}", db.display())
+            } else {
+                String::new()
+            };
+            let agent = f.agent(&format!("tools: []\nautonomy:\n  enabled: true\n  max_turns: 2\n  max_llm_calls: 6\n  validation:\n    checks: [{{id: quality, adapter: builtin.judge, config: {{criteria: [relevant], pass_threshold: 0.8}}}}]\n  completion: {{validator_passed: quality}}\n  premature_finish: {{action: summarize_and_stop}}\n{storage}"));
+            let out = f.run(
+                &[
+                    "task",
+                    "run",
+                    agent.to_str().unwrap(),
+                    "Give an example.",
+                    "--json",
+                    "--non-interactive",
+                ],
+                "",
+            );
+            assert_exit(&out, i32::from(expected != "completed"));
+            assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            assert!(!stdout.contains("private-invalid-score"));
+            let rows: Vec<Value> = stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let result = rows.last().unwrap();
+            let count = |kind: &str| rows.iter().filter(|r| r["kind"] == kind).count();
+            assert_eq!(count("validation_started"), 1);
+            assert_eq!(
+                count("validation_completed"),
+                usize::from(matches!(case, "pass" | "low"))
+            );
+            assert_eq!(result["counters"]["llm_attempts"], 2);
+            if result["status"] != expected {
+                mismatches.push((sqlite, case, result["status"].clone()));
+                continue;
+            }
+            if expected == "failed" {
+                assert_eq!(result["stop_reason"], "validation_invalid_result");
+            }
+            if sqlite {
+                use ai_agents::persistence::{AgentStorage, SqliteStorage};
+                let payload = runtime.block_on(async {
+                    let store = SqliteStorage::new(db.to_str().unwrap()).await.unwrap();
+                    store
+                        .load_task_run(&ai_agents::autonomy::TaskRunKey {
+                            agent_id: "Fixture".into(),
+                            run_id: result["run_id"].as_str().unwrap().into(),
+                        })
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .payload
+                });
+                let reservations = payload["reservations"].as_array().unwrap();
+                let logical = reservations
+                    .iter()
+                    .find(|r| r["id"].as_str().unwrap().starts_with("validation:"))
+                    .unwrap();
+                let driver = payload["adapters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find_map(|a| a["state"].get("_task_validation_driver"))
+                    .unwrap();
+                let uncertain = expected == "recovery_required";
+                assert_eq!(
+                    logical["state"],
+                    if uncertain { "dispatched" } else { "completed" }
+                );
+                assert_eq!(driver["in_flight"].is_string(), uncertain);
+                assert_eq!(
+                    reservations
+                        .iter()
+                        .filter(|r| r["id"] != logical["id"] && r["state"] == "completed")
+                        .count(),
+                    2
+                );
+                if expected == "failed" {
+                    assert_eq!(logical["result"]["error"], "validation_invalid_result");
+                    assert_eq!(driver["failed_observation"], "observe");
+                    assert_eq!(payload["stop_reason"], "validation_invalid_result");
+                    assert!(driver["result"].is_null());
+                    assert!(driver["completed"].as_object().unwrap().is_empty());
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
 #[test]

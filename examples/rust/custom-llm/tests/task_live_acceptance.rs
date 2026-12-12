@@ -142,6 +142,107 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 #[tokio::test]
+async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
+    use ai_agents::llm::*;
+    use std::{collections::VecDeque, sync::Mutex};
+    struct Queue(Mutex<VecDeque<String>>);
+    #[async_trait]
+    impl LLMProvider for Queue {
+        async fn complete(
+            &self,
+            _: &[ChatMessage],
+            _: Option<&LLMConfig>,
+        ) -> Result<LLMResponse, LLMError> {
+            Ok(LLMResponse::new(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("unexpected replay"),
+                FinishReason::Stop,
+            ))
+        }
+        async fn complete_stream(
+            &self,
+            _: &[ChatMessage],
+            _: Option<&LLMConfig>,
+        ) -> Result<
+            Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>,
+            LLMError,
+        > {
+            panic!("unexpected stream")
+        }
+        fn provider_name(&self) -> &str {
+            "offline-validation"
+        }
+        fn supports(&self, _: LLMFeature) -> bool {
+            false
+        }
+    }
+    for case in ["research", "tool-free"] {
+        let mut queue = replies(case);
+        queue["judge"] = json!(["invalid score"]);
+        let mut registry = LLMRegistry::new();
+        for alias in ["main", "judge"] {
+            registry.register(
+                alias,
+                Arc::new(Queue(Mutex::new(
+                    serde_json::from_value(queue[alias].take()).unwrap(),
+                ))),
+            );
+        }
+        registry.set_default("main");
+        let yaml = std::fs::read_to_string(
+            root().join(format!("examples/yaml/autonomy/{}.yaml", filename(case))),
+        )
+        .unwrap();
+        let builder = AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .llm_registry(registry)
+            .auto_configure_features()
+            .unwrap();
+        let agent = task_domain::install_domain(builder)
+            .unwrap()
+            .build_task_host()
+            .await
+            .unwrap();
+        let run = agent
+            .run_task("Compare prices for a 40 USD budget.", None)
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(
+            run.counters.tool_attempts,
+            if case == "research" { 2 } else { 0 }
+        );
+        assert_eq!(
+            run.counters.llm_attempts,
+            if case == "research" { 4 } else { 2 }
+        );
+        let reads: Vec<_> = run
+            .evidence
+            .tool_calls
+            .iter()
+            .filter(|entry| {
+                entry.record.canonical_id == "research_catalog"
+                    && entry.record.executed
+                    && entry.record.success
+                    && entry.record.executed_arguments["op"] == "read"
+            })
+            .map(|entry| entry.record.executed_arguments["id"].as_str().unwrap())
+            .collect();
+        if case == "research" {
+            assert_eq!(reads, ["alerts-a", "alerts-b"]);
+        }
+        assert_eq!(run.status, ai_agents::TaskRunStatus::Failed);
+        assert_eq!(
+            run.stop_reason.as_deref(),
+            Some("validation_invalid_result")
+        );
+    }
+}
+
+#[tokio::test]
 async fn contract_active_questions_reach_their_own_judge() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
     let a = "Compare prices for a 40 USD budget.";

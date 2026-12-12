@@ -938,7 +938,7 @@ impl RunExecution {
             Ok(())
         })
         .await?;
-        super::invocation::capacity_admitted();
+        super::invocation::capacity_admitted(&id);
         // Reload under serialization so a sibling settlement cannot turn an owned revision into a spurious conflict.
         let admission_check = {
             let _serial = self.serial.lock().await;
@@ -1384,16 +1384,22 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     fn requires_priced_llm(&self) -> bool {
         self.limits.max_micro_usd.is_some()
     }
-    /// Matching settlement shares the same conditional revision and serialization as all invocation evidence.
+    /// Only a response with an acknowledged ledger write can support a subsequent decoder failure.
+    /// A returned transport error still consumes its original allowance without proving receipt.
     async fn settle_priced_llm(
         &self,
         id: &str,
         result: Value,
         settlement: Option<ProviderCostSettlement>,
     ) -> std::result::Result<(), LLMError> {
+        let received = result.get("response").is_some_and(Value::is_object);
         self.settle_with_cost(id, result, false, settlement)
             .await
-            .map_err(|error| LLMError::Other(error.to_string()))
+            .map_err(|error| LLMError::Other(error.to_string()))?;
+        if received {
+            super::invocation::response_acknowledged(id);
+        }
+        Ok(())
     }
     /// Store failure is an execution failure, never a model success that bypasses the journal.
     async fn settle_llm(&self, id: &str, result: Value) -> std::result::Result<(), LLMError> {
