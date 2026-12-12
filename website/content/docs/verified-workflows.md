@@ -2,7 +2,7 @@
 title = "Run the flagship examples"
 weight = 15
 template = "docs.html"
-description = "Reproduce a repository repair or a source-backed comparison. Inspect the effect separately from the model’s answer."
+description = "Manage an order, reproduce a repository repair, or compare sources. Check the order, test result, or cited source behind the model’s answer."
 [extra]
 learning_guide = true
 +++
@@ -21,9 +21,10 @@ The server needs only Python and stores orders in memory. In another terminal at
 python3 -m venv target/order-venv
 . target/order-venv/bin/activate
 python -m pip install -r examples/rust/order-resolution/requirements.txt
+export ORDER_SESSION_FILE="$PWD/target/order-session/customer.json"
 ```
 
-Set `ORDER_SESSION_FILE` to the absolute path printed by the shop and configure the model in the YAML (`OPENAI_API_KEY` for the supplied provider). Start `cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml`. Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
+If you started the shop with a different `--session-dir`, use the absolute path it printed for `ORDER_SESSION_FILE`. Configure the model in the YAML (`OPENAI_API_KEY` for the supplied provider). Start `cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml`. Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
 
 **Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 

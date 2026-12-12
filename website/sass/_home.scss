@@ -107,6 +107,11 @@
   .workflow-run .run-request { margin: 0.8rem 0; color: var(--text-heading); font-size: 1.05rem; }
   .run-contrast { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1rem 0; }
   .run-contrast > div { display: flex; flex-direction: column; padding: 1rem; background: var(--bg-surface); border-inline-start: 3px solid var(--border-strong); }
+  [data-theme="light"] & {
+    .home-cases { background: var(--bg); }
+    .workflow-run { background: var(--bg-surface); }
+    .run-contrast > div { background: transparent; border-inline-start: 2px solid var(--border); }
+  }
   .run-contrast h4 { margin: 0; font-size: 1rem; }
   .run-contrast p { margin: 0.5rem 0 0.75rem; }
   .run-contrast strong { margin-top: auto; color: var(--accent-text); }

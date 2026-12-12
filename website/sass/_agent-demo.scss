@@ -45,6 +45,15 @@
 .agent-demo-about { padding: 0.6rem 1.5rem; border-top: 1px solid var(--border); font-size: 0.7rem; color: var(--text-muted); }
 .agent-demo-about summary { cursor: pointer; }
 .agent-demo-about p { margin: 0.5rem 0; }
+[data-theme="light"] .agent-showcase {
+  .agent-definition, .agent-run-strip { background: transparent; }
+  .agent-definition .code-block { background: var(--code-bg); border-radius: 6px; }
+  .agent-definition .code-block code { padding-inline: 0.85rem; }
+  .agent-definition .code-copy-button { top: 0.35rem; right: 0.45rem; }
+  .agent-definition-personality, .agent-chat-speaker { color: var(--text-heading); }
+  .agent-chat-user { background: transparent; border-color: transparent; border-inline-start: 2px solid var(--border-strong); border-radius: 0; }
+  .agent-preset-tabs button[aria-selected="true"] { color: var(--text-heading); background: var(--bg-surface-2); border-color: var(--border-strong); font-weight: 650; }
+}
 .hero-install-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 2rem; margin-top: 1.5rem; }
 .hero-install-bar > div { display: flex; flex-wrap: wrap; align-items: center; gap: 0.65rem 1rem; min-width: 0; }
 .hero-install-bar span, .hero-install-bar p { font-size: 0.75rem; color: var(--text-muted); margin: 0; }

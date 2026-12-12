@@ -72,6 +72,9 @@ ai-agents-cli run agent.yaml
 
 You're now in a REPL session. Type a message and press Enter. The agent responds using the model you configured. Type `/quit` to exit.
 
+- [Manage an order in conversation](@/docs/verified-workflows.md#manage-an-order): use a configured model and a local demo shop to place an order, change it, and read it back.
+- [Follow a repository repair across turns](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails): compare what the Linux CLI does after a test fails. The walkthrough uses a scripted model but performs real edits and test runs.
+
 ---
 
 ## Your First Agent (Rust)
