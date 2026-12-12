@@ -26,7 +26,13 @@ python -m pip install -r examples/rust/order-resolution/requirements.txt
 export ORDER_SESSION_FILE="$PWD/target/order-session/customer.json"
 ```
 
-If you started the shop with a different `--session-dir`, use the absolute path it printed for `ORDER_SESSION_FILE`. Configure the model in the YAML (`OPENAI_API_KEY` for the supplied provider). Start `cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml`. Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
+If you started the shop with a different `--session-dir`, use the absolute path it printed for `ORDER_SESSION_FILE`. Keep that session file private. Set `OPENAI_API_KEY` for the supplied model. The conversation and synthetic order details go to OpenAI and can incur charges. With the virtual environment still active, run:
+
+```sh
+cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml --plain
+```
+
+Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
 
 **Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 
@@ -85,14 +91,14 @@ In `continue.yaml` only, replace `action: ask_user` under `premature_finish` wit
 Check the directory in the sharing prompt. Enter `yes` only if it points to the disposable `ask` copy and you consent to sharing it. At `You >`, enter this request:
 
 ```text
-Run cargo test --locked --offline --test acceptance first. Repair the range merge bug in src/lib.rs without changing the tests. Run the same test suite again and verify that contained_then_overlapping passes.
+Repair the failing acceptance suite by editing only src/lib.rs. The completion criterion is a passing cargo test --locked --offline --test acceptance on the fixed source (expected test: contained_then_overlapping). Use the full suite, not a filter. First reproduce the bug with that command. After the first failure, return a short failure report immediately, without other tools in that turn. When asked to continue, read the file, apply the fix and verify it.
 ```
 
 Unlike [the tutor](@/docs/configure-autonomy-task.md), this agent uses `run` rather than `task run`. Its `repository` state starts a task from your message. The YAML names the completion check `work`; the CLI’s repository host supplies `repository.receipts`. For this request, an explanation of the failure is not a repair. The host looks for an applied edit and a matching test pass on the current source.
 
 At `Reply >`, review the proposed command, working directory and named test. Approve with `yes` only if they match your request. If the agent reports the failure and tries to finish, look for `Question: Completion is not proven`. Enter `stop` at that question. Look for a `Task` line ending in `Incomplete`. At `You >`, enter `/quit`.
 
-`ask_user` here is a policy for an early finish, not an instruction to stop after every failed command. The operator chooses to stop in this comparison.
+The request asks for a failure report first so you can observe the decision at the end of that turn. `ask_user` applies when the agent tries to finish early, not on every failed command. An edit approval prompt is **not** the guidance question. If an edit appears first, you can enter `stop` there, but that does not demonstrate the guidance policy.
 
 ### Allow another work turn
 
@@ -121,7 +127,7 @@ If you stopped before any edit, the first comparison should be empty. For a succ
 
 Look for `contained_then_overlapping ... ok` and all four tests passing. A green result from before the last edit doesn’t verify the current source. Your independent rerun checks the files; it doesn’t retroactively provide evidence to a finished task.
 
-A live model may take a different route, make several edits or reach a limit. If it never tries to finish with the repair unproven, you haven’t observed the policy difference. Use the [developer regression](#coding-what-happens-after-a-test-fails) for a repeatable comparison. Remove the private lab directory when you’re done.
+Check the `Task` status separately from the test output. A live run can reach `LimitReached` even after a test passes if the completion check still hasn’t accepted the result. An approved edit can also fail to change the file. If the model never tries to finish with the repair unproven, you haven’t observed the policy difference. Use the [developer regression](#coding-what-happens-after-a-test-fails) for a repeatable comparison. Remove the private lab directory when you’re done.
 
 ## Prepare the development checkout
 
@@ -174,4 +180,28 @@ See the [corpus recipe](https://github.com/geminik23/ai-agents/blob/1de6775/exam
 cargo +1.97.0 run --locked --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-live -- --agent examples/yaml/autonomy/research_corpus_task.yaml --dry-config-check
 ```
 
-That command does **not** run the research task. To opt in to provider calls and their cost, configure the recipe's credentials, replace `--dry-config-check` with `--real-llm`, and enter `/task run --profile research Compare prices for a 40 USD budget.` Then try `/task run --profile research Which services offer SMS, and what fees remain unknown?` Check which sources were actually read for each objective. This example searches its local corpus, not the web.
+The check does **not** construct a provider or run a task. For a live comparison, set `OPENAI_API_KEY`. The model and judge receive the question and synthetic catalog data. Both can incur charges. The application adds no cumulative spending limit. The only search tool reads the local catalog, not the web.
+
+### Compare two questions in fresh sessions
+
+From the same checkout root, start the interactive host:
+
+```sh
+cargo +1.97.0 run --locked --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-live -- --agent examples/yaml/autonomy/research_corpus_task.yaml --real-llm
+```
+
+At `You >`, enter:
+
+```text
+/task run --profile research Compare prices for a 40 USD budget.
+```
+
+Check the `Task` line and the answer. Aster costs $20 per month, Birch $40 and Cedar $70. When the prompt returns, enter `/quit`. **Start the same host again** and enter the second question:
+
+```text
+/task run --profile research Which services offer SMS, and what fees remain unknown?
+```
+
+Look for Cedar and an **unspecified** extra SMS fee. Check the cited source IDs and the task status, then enter `/quit`.
+
+Each task must establish its own reads. In a shared conversation the model may answer from earlier context without calling the catalog again. Those earlier reads don’t count. `Incomplete` with `no_progress` and zero tool attempts means the new task didn’t collect fresh evidence. A normal REPL exit doesn’t mean the task succeeded. If you see `RecoveryRequired`, stop and inspect the run before attempting more work.

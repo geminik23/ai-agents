@@ -77,12 +77,11 @@ In the same terminal, supply the objective after the filename:
 ai-agents-cli task run agent.yaml "Explain database checkpoints"
 ```
 
-Watch for `Question:` and `Reply >` among the task events. For example, the CLI might show:
+Wait for `Reply >` among the task events. The CLI can display the question as an ordinary tool prompt or as a task prompt labeled `Question:`. For example:
 
 ```text
-Question: Who is the reader?
-Options: ["Beginner", "Database operator"]; multi-select: false; free text: true
-Enter option numbers, free text, or an exact JSON answer
+[ordinary question] Who is the reader? Choose one: Beginner, Database operator.
+Options: ["Beginner", "Database operator"]
 Reply >
 ```
 
