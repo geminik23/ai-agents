@@ -265,6 +265,7 @@ class RepositorySession(unittest.TestCase):
         unused_replies=(),
         trusted_policy=None,
         context_args=(),
+        record=True,
     ):
         self.replies.extend(replies)
         begin = len(self.requests)
@@ -291,8 +292,6 @@ class RepositorySession(unittest.TestCase):
             "--agent",
             str(directory / "agent.yaml"),
             "--share-workspace",
-            "--results",
-            str(directory / "results"),
         ]
         # A loopback server accepts a synthetic credential only.
         from unittest.mock import patch
@@ -300,7 +299,9 @@ class RepositorySession(unittest.TestCase):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-test"}):
             cli = os.environ.get("AI_AGENTS_CLI_BIN")
             if cli:
-                cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace", "--results", str(directory / "results")]
+                cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace"]
+            if record:
+                cmd.extend(["--results", str(directory / "results")])
             if trusted_policy is not None:
                 self.assertTrue(cli, "trusted workspace tests require the standard CLI")
                 policy_path = directory / "operator.json"
@@ -317,11 +318,79 @@ class RepositorySession(unittest.TestCase):
             )
         self.assertEqual(self.replies, list(unused_replies))
         self.replies.clear()
+        if not record:
+            self.assertFalse((directory / "results").exists())
+            return [], self.requests[begin:]
         events = [
             json.loads(line)
             for line in (directory / "results/events.jsonl").read_text().splitlines()
         ]
         return events, self.requests[begin:]
+
+    def test_repair_completion_evidence(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        original = self.lib.read_text()
+        objective = "Reproduce the failure, repair the source and verify the repair."
+        replies = [self.command, "Failed.", self.read, self.edit, self.command, "Verified."]
+        steps = [("You > ", objective)] + [("Reply > ", "yes")] * 3
+
+        def bounded(spec):
+            return spec.replace("        mode: state_until_exit", "        mode: state_until_exit\n        max_turns: 2\n        max_llm_calls: 24")
+
+        for count, score, status, code in [
+            (1, 1.0, "completed", "satisfied"),
+            (2, None, "limit_reached", "insufficient_attempts"),
+            (1, 0.1, "limit_reached", "insufficient_relevance"),
+        ]:
+            with self.subTest(code=code):
+                self.outcomes[objective] = lambda ctx: [
+                    {"kind": "check", "id": ctx["checks"][0]["id"], "count": count}
+                ]
+                for record in [False, True]:
+                    self.lib.write_text(original)
+                    if score is not None:
+                        self.judgments.append(score)
+                    label = f"{code}-{record}"
+                    events, requests = self.session(
+                        replies, steps, action="continue", label=label, configure=bounded, record=record
+                    )
+                    self.assertEqual(self.lib.read_text(), original.replace("last.1 = end;", "last.1 = last.1.max(end);"))
+                    self.assertEqual(len(requests), 7 + int(score is not None))
+                    self.assertEqual(len(judge_inputs(requests)), int(score is not None))
+                    self.assertFalse(self.judgments)
+                    transcript = (self.work / label / "terminal.txt").read_text()
+                    self.assertIn(": " + ("Completed" if count == 1 and score == 1.0 else "LimitReached"), transcript)
+                    if not record:
+                        continue
+                    task = events[-1]["task"]
+                    self.assertEqual(task["status"], status)
+                    tests = [e for e in events if e["event"] == "test"]
+                    self.assertEqual([json.loads(e["output"])["exit_code"] for e in tests], [101, 0])
+                    self.assertEqual([e["verified"] for e in tests], [False, True])
+                    self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+                    decisions = [e for e in events if e["event"] == "validation"]
+                    self.assertEqual(len(decisions), 2)
+                    first, last = decisions
+                    self.assertEqual(first["reason_code"], "latest_failed")
+                    self.assertNotIn("required", first["targets"][0])
+                    self.assertEqual(last["run"], task["run_id"])
+                    self.assertEqual(last["objective_revision"], task["objective_revision"])
+                    self.assertGreater(last["cycle"], first["cycle"])
+                    self.assertEqual(last["check_id"], "work")
+                    self.assertEqual(last["reason_code"], code)
+                    self.assertEqual(last["stage"], "requirements" if count == 2 else "relevance")
+                    self.assertEqual(last["retryable"], status != "completed")
+                    if score is None:
+                        self.assertNotIn("relevance", last)
+                    else:
+                        self.assertEqual(last["relevance"], {"score": score, "threshold": 0.8})
+                    self.assertEqual(last["targets"][0]["kind"], "check")
+                    self.assertEqual(last["targets"][0]["required"], count)
+                    self.assertEqual(last["targets"][0]["verified"], 1)
+                    self.assertEqual(last["targets"][0]["id"], first["targets"][0]["id"])
+                    for private in [str(self.root), objective, "contained_then_overlapping", "last.1", "offline-test"]:
+                        self.assertNotIn(private, json.dumps(decisions))
 
     def test_restricted_repeated_named_check(self):
         objective = "Run cargo test --locked --offline --test acceptance twice and require contained_then_overlapping to pass both times."
@@ -654,6 +723,57 @@ class RepositorySession(unittest.TestCase):
                     guide.exists(), build in commands and label != "removed-guide"
                 )
                 self.assertEqual(events[-1]["task"]["status"] == "completed", completed)
+                decisions = [e for e in events if e["event"] == "validation"]
+                final = decisions[-1]
+                expected = {
+                    "repeat": "latest_failed",
+                    "repeat-missing": "insufficient_attempts",
+                    "missing-guide": "missing_execution",
+                    "guide-only": "missing_execution",
+                    "removed-guide": "stale_artifact",
+                    "no-exit": "missing_execution",
+                    "unknown-check": "unresolved",
+                    "duplicate-fields": "unresolved",
+                    "wrong-report": "exit_report_mismatch",
+                }
+                self.assertEqual(final["reason_code"], "satisfied" if completed else expected[label])
+                if label == "both":
+                    self.assertEqual([(t["id"], t["verified"]) for t in final["targets"]], [("check", 1), ("guide", 1)])
+                if label in ("duplicate-fields", "unknown-check"):
+                    self.assertIsNone(final["retryable"])
+                    self.assertNotIn("relevance", final)
+                if label in ("report", "wrong-report"):
+                    self.assertEqual(final["targets"][0]["kind"], "exit")
+                    self.assertTrue(final["targets"][0]["report_required"])
+                    self.assertFalse(final["targets"][0]["success_required"])
+                    self.assertEqual(final["targets"][0]["verified"], 1)
+                    self.assertNotIn("/bin/false", json.dumps(final))
+
+    def test_check_and_final_exit_report_are_separate_obligations(self):
+        import sys
+
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        argv = [sys.executable, "-c", "print('verified')"]
+        check = {"id": "verify", "argv": argv, "evidence": {"type": "stdout_line", "line": "verified"}}
+        objective = "Verify the result and report the final exit code."
+        self.outcomes[objective] = [
+            {"kind": "check", "id": "verify", "count": 1},
+            {"kind": "exit", "argv": argv, "cwd": str(self.root), "count": 1, "success": True, "report": True},
+        ]
+        for code in (0, 1):
+            with self.subTest(code=code):
+                events, _ = self.session(
+                    [("command", {"argv": argv, "cwd": str(self.root)}), f"Exit code {code}."],
+                    [("You > ", objective), ("Reply > ", "yes")],
+                    action="fail", label=f"reported-{code}", trusted_policy={"checks": [check]},
+                )
+                validation = next(e for e in events if e["event"] == "validation")
+                self.assertEqual([t["kind"] for t in validation["targets"]], ["check", "exit"])
+                self.assertEqual([t["verified"] for t in validation["targets"]], [1, 1])
+                self.assertEqual(validation["reason_code"], "exit_report_mismatch" if code else "satisfied")
+                self.assertEqual(events[-1]["task"]["status"], "failed" if code else "completed")
+                self.assertEqual(sum(e["event"] == "test" for e in events), 1)
 
     def test_local_workspace_python_and_document(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN") or not shutil.which("pytest"):
@@ -1012,6 +1132,10 @@ class RepositorySession(unittest.TestCase):
         answers = [e["task"] for e in events if e["event"] == "answer"]
         self.assertEqual([a["status"] for a in answers], ["completed"] * 4)
         self.assertEqual(len({a["run_id"] for a in answers}), 4)
+        discussion = next(e for e in events if e["event"] == "validation")
+        self.assertEqual(discussion["run"], answers[0]["run_id"])
+        self.assertEqual(discussion["reason_code"], "satisfied")
+        self.assertEqual(discussion["targets"], [])
         starts = [
             idx for idx, event in enumerate(events) if event["event"] == "request"
         ]
@@ -1229,6 +1353,9 @@ class RepositorySession(unittest.TestCase):
         )
         self.assertEqual([e["success"] for e in events if e["event"] == "test"], [True])
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        check = next(e for e in events if e["event"] == "validation")
+        self.assertEqual(check["reason_code"], "stale_source")
+        self.assertEqual(check["targets"][0]["verified"], 0)
 
     def test_judge_receives_only_current_test_evidence(self):
         self.requirements.append(

@@ -1,4 +1,5 @@
 // Confirm actual receipts before asking the configured judge whether they address this request.
+use super::outcomes::{Receipt, Target};
 use super::*;
 use ai_agents::autonomy::{
     JudgeGate, ObservationResult, TaskValidationContext, ValidationObservationRequest,
@@ -26,6 +27,14 @@ pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision
     }
 }
 
+// Keep per-callback diagnostics out of the adapter checkpoint, model input and gate metrics.
+struct Assessment {
+    stage: &'static str,
+    reason_code: &'static str,
+    targets: Vec<Target>,
+    relevance: Option<(f64, f64)>,
+}
+
 impl AutonomyValidator for Evidence {
     fn descriptor(&self) -> &AdapterDescriptor {
         &self.descriptor
@@ -49,6 +58,54 @@ impl AutonomyValidator for Evidence {
         &self,
         i: &ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
+    ) -> ai_agents::Result<ValidationDecision> {
+        let mut assessment = Assessment {
+            stage: "context",
+            reason_code: "unresolved",
+            targets: Vec::new(),
+            relevance: None,
+        };
+        let decision = self.assess(i, task, &mut assessment)?;
+        if self.state.results.is_some()
+            && let ValidationDecision::Complete {
+                outcome, reason, ..
+            } = &decision
+        {
+            let check_id = i
+                .scope
+                .validation_attempts
+                .iter()
+                .find_map(|(check, attempt)| {
+                    (Some(attempt) == i.identity.attempt.as_ref()).then_some(check)
+                });
+            // This is the adapter's assessment, not a terminal decision or permission to retry.
+            let mut event = json!({
+                "event": "validation", "run": i.scope.key.run_id,
+                "objective_revision": i.scope.objective_revision, "cycle": i.scope.cycle,
+                "check_id": check_id, "stage": assessment.stage, "outcome": outcome,
+                "reason": reason, "reason_code": assessment.reason_code,
+                "targets": assessment.targets,
+                "retryable": match outcome {
+                    GateOutcome::Pass => Some(false),
+                    GateOutcome::Fail => Some(true),
+                    GateOutcome::Unknown => None,
+                },
+            });
+            if let Some((score, threshold)) = assessment.relevance {
+                event["relevance"] = json!({"score": score, "threshold": threshold});
+            }
+            self.state.record(event);
+        }
+        Ok(decision)
+    }
+}
+
+impl Evidence {
+    fn assess(
+        &self,
+        i: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+        assessment: &mut Assessment,
     ) -> ai_agents::Result<ValidationDecision> {
         let Some(answer) = i
             .evidence
@@ -93,18 +150,29 @@ impl AutonomyValidator for Evidence {
                     .unwrap_or(&tool.executed_arguments["command"]);
                 let local = self.state.local.as_ref();
                 let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
-                let attestation = tested.get(&tool.call_id).filter(|proof| {
-                    Some(&proof.revision) == revision.as_ref()
-                        && proof.operands == tool.executed_arguments
-                });
-                let current = eligible
-                    && tool.success
-                    && attestation.is_some_and(|proof| {
-                        proof.passed
-                            && proof.artifact == check.and_then(local::Check::artifact_version)
-                    })
-                    && check
-                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt));
+                let proof = tested
+                    .get(&tool.call_id)
+                    .filter(|p| p.operands == tool.executed_arguments);
+                let attestation = proof.filter(|p| Some(&p.revision) == revision.as_ref());
+                let status = match proof {
+                    None => Receipt::Unavailable,
+                    Some(_) if !eligible || revision.is_none() => Receipt::Unavailable,
+                    Some(_) if attestation.is_none() => Receipt::StaleSource,
+                    Some(p) if !tool.success || !p.passed => Receipt::Failed,
+                    Some(p) if p.artifact != check.and_then(local::Check::artifact_version) => {
+                        Receipt::StaleArtifact
+                    }
+                    Some(_)
+                        if check.map_or_else(
+                            || command::passed(&receipt, name),
+                            |c| c.matches(&receipt),
+                        ) =>
+                    {
+                        Receipt::Verified
+                    }
+                    Some(_) => Receipt::Failed,
+                };
+                let current = status == Receipt::Verified;
                 let check_id = if local.is_none() {
                     // The restricted runner returns its exact normalized argv, not a shell display string.
                     // The host attestation above still binds a pass to the actual call, reviewed operands and source.
@@ -114,9 +182,9 @@ impl AutonomyValidator for Evidence {
                         .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
                     let latest = restricted_latest
                         .entry(id.clone())
-                        .or_insert((observation.identity.sequence, current));
+                        .or_insert((observation.identity.sequence, status));
                     if latest.0 < observation.identity.sequence {
-                        *latest = (observation.identity.sequence, current);
+                        *latest = (observation.identity.sequence, status);
                     }
                     Some(id)
                 } else {
@@ -138,7 +206,7 @@ impl AutonomyValidator for Evidence {
                     },
                     cwd: &tool.executed_arguments["cwd"],
                     check: check_id,
-                    verified: current,
+                    status,
                     exit,
                 });
                 if local.is_some() {
@@ -215,46 +283,55 @@ impl AutonomyValidator for Evidence {
             let config: JudgeGate = serde_json::from_value(i.config.clone())?;
             // Preserve the restricted adapter's existing requirement to repair a failed target.
             // Only resolve multiplicity once actual receipts could otherwise allow completion.
-            if restricted_latest.values().any(|(_, pass)| !pass) {
+            if let Some((_, status)) = restricted_latest
+                .values()
+                .find(|(_, s)| *s != Receipt::Verified)
+            {
+                assessment.stage = "execution";
+                assessment.reason_code = status.code();
+                assessment.targets = restricted_latest
+                    .iter()
+                    .map(|(id, (_, s))| Target::latest(id, *s))
+                    .collect();
                 return Ok(unmet(false, true));
             }
             if self.state.local.is_some()
                 || !attempts.is_empty()
                 || matching_results().any(|r| r.metrics.get("command_requirements").is_some())
             {
+                assessment.stage = "requirements";
                 let needs = match outcomes::resolve(i, task, &checks, &self.state.root, &config) {
                     Ok(needs) => needs,
                     Err(next) => return Ok(next),
                 };
-                let proven = needs.matches(&checks, &mut attempts);
-                if proven.is_some() {
-                    retained = Some(json!(needs));
+                let Some(targets) = needs.assess(&checks, &mut attempts) else {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Requested command targets or counts could not be resolved",
+                    ));
+                };
+                retained = Some(json!(needs));
+                assessment.targets = targets;
+                if let Some(missing) = assessment.targets.iter().find(|t| !t.satisfied()) {
+                    assessment.reason_code = missing.reason_code;
+                    return Ok(decision(
+                        GateOutcome::Fail,
+                        "Requested command outcomes lack current execution evidence",
+                    ));
                 }
-                match proven {
-                    Some(true) => {
-                        if let Err(next) =
-                            needs.verify_report(&attempts, i, &answer.value.response, &config)
-                        {
-                            return Ok(next);
-                        }
-                    }
-                    Some(false) => {
-                        return Ok(decision(
-                            GateOutcome::Fail,
-                            "Requested command outcomes lack current execution evidence",
-                        ));
-                    }
-                    None => {
-                        return Ok(decision(
-                            GateOutcome::Unknown,
-                            "Requested command targets or counts could not be resolved",
-                        ));
-                    }
+                if let Err(next) =
+                    needs.verify_report(&attempts, i, &answer.value.response, &config)
+                {
+                    assessment.stage = "report";
+                    assessment.reason_code = "exit_report_mismatch";
+                    return Ok(next);
                 }
             }
+            assessment.stage = "obligations";
             let edit_due = !changed && remembered("edit_required");
             let test_due = !has_current_pass && remembered("test_required");
             if edit_due || test_due {
+                assessment.reason_code = missing_effect(edit_due, test_due);
                 return Ok(unmet(edit_due, test_due));
             }
             // Preserve the input dependency of every assessment used by this validation attempt.
@@ -280,18 +357,26 @@ impl AutonomyValidator for Evidence {
                 &mut dialogue,
             ) {
                 Ok((false, false)) => (),
-                Ok((edit, test)) => return Ok(unmet(edit, test)),
+                Ok((edit, test)) => {
+                    assessment.reason_code = missing_effect(edit, test);
+                    return Ok(unmet(edit, test));
+                }
                 Err(next) => return Ok(next),
             }
+            assessment.stage = "relevance";
             if let Some(item) = i.observations.get("relevance") {
-                let outcome = match item.result {
-                    ObservationResult::Judge { score }
-                        if score >= config.pass_threshold.unwrap_or(0.8) =>
-                    {
+                let outcome = if let ObservationResult::Judge { score } = item.result {
+                    let threshold = config.pass_threshold.unwrap_or(0.8);
+                    assessment.relevance = Some((score, threshold));
+                    if score >= threshold {
+                        assessment.reason_code = "satisfied";
                         GateOutcome::Pass
+                    } else {
+                        assessment.reason_code = "insufficient_relevance";
+                        GateOutcome::Fail
                     }
-                    ObservationResult::Judge { .. } => GateOutcome::Fail,
-                    _ => GateOutcome::Unknown,
+                } else {
+                    GateOutcome::Unknown
                 };
                 return Ok(decision(outcome, "Request and current repository evidence"));
             }
@@ -338,6 +423,8 @@ impl AutonomyValidator for Evidence {
                     .validate_model_observation_checkpoint(request, checkpoint, &reserved)
                     .is_err()
                 {
+                    assessment.stage = "checkpoint";
+                    assessment.reason_code = "checkpoint_limit";
                     outcome = decision(
                         GateOutcome::Unknown,
                         "Required selection and receipts exceed the checkpoint bound",
@@ -354,14 +441,6 @@ impl AutonomyValidator for Evidence {
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
         {
             metrics["required_dialogue"] = json!(selection);
-        }
-        if self.state.local.is_some()
-            && self.state.results.is_some()
-            && let ValidationDecision::Complete {
-                outcome, reason, ..
-            } = &outcome
-        {
-            self.state.record(json!({"event":"validation","outcome":outcome,"reason":reason,"objective_revision":i.scope.objective_revision}));
         }
         Ok(outcome)
     }
@@ -434,6 +513,15 @@ fn dialogue_identity(task: &TaskValidationContext<'_>) -> String {
         }
     }
     source_identity(&data)
+}
+
+fn missing_effect(edit: bool, test: bool) -> &'static str {
+    match (edit, test) {
+        (true, true) => "missing_edit_and_check",
+        (true, false) => "missing_edit",
+        (false, true) => "missing_check",
+        _ => "unresolved",
+    }
 }
 
 fn unmet(edit: bool, test: bool) -> ValidationDecision {
