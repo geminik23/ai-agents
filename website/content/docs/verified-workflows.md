@@ -127,6 +127,8 @@ If you stopped before any edit, the first comparison should be empty. For a succ
 
 Look for `contained_then_overlapping ... ok` and all four tests passing. A green result from before the last edit doesn’t verify the current source. Your independent rerun checks the files; it doesn’t retroactively provide evidence to a finished task.
 
+If the tests passed but the task stopped at `LimitReached`, the status alone does not tell you which condition was missing. To diagnose a run, start it with `--results` pointing to a new private directory outside the project. Read the [repository validation entries](@/docs/cli.md#why-a-passing-check-may-not-finish-the-task) for that run: a missing second pass and an answer that failed the relevance check call for different follow-up actions.
+
 Check the `Task` status separately from the test output. A live run can reach `LimitReached` even after a test passes if the completion check still hasn’t accepted the result. An approved edit can also fail to change the file. If the model never tries to finish with the repair unproven, you haven’t observed the policy difference. Use the [developer regression](#coding-what-happens-after-a-test-fails) for a repeatable comparison. Remove the private lab directory when you’re done.
 
 ## Prepare the development checkout

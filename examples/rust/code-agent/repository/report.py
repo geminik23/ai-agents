@@ -64,6 +64,9 @@ def report(directory):
                 + result.get("combined_output", event["output"]).rstrip()
                 + "\n```"
             )
+        elif kind == "validation":
+            print("\n### Completion check\n")
+            print(json.dumps({k: v for k, v in event.items() if k != "event"}, indent=2))
         elif kind == "answer":
             print("\n### Agent\n\n" + (event["text"] or "(no final response)"))
             print("\nTask", json.dumps(event["task"]))

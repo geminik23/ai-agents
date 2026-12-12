@@ -7,6 +7,7 @@
 - Homepage walkthroughs: compare repository repair policies, and verify which sources answered a research question
 - Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
 - Repository CLI: use provider-native endpoint configuration and record goal-review replies with their acknowledged outcomes
+- Repository reports: distinguish missing or stale checks, insufficient passes, exit reporting and answer relevance from the final task status
 - Repository coding agent: run a YAML-configured session in the Linux CLI, select conversation history independently of goal-change review, and verify approved edits and Cargo tests
 - Task guidance: preserve required references during completion checks and accept fresh guidance after an inconclusive objective-change decision
 - Diagnostics: connect trusted stdio language servers from Rust hosts, expose advisory reports and validate current rust-analyzer diagnostics for policy-authorized documents
