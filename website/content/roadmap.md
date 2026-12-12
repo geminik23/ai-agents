@@ -13,7 +13,7 @@ description = "What's shipped, what's next, and where the framework is headed."
 | Run a task from YAML, Rust or the CLI. Pause for review, resume with the same limits and check the outcome against evidence. Ordinary chat needs no task profile. | [Task hosting](@/docs/task-autonomy.md) |
 | Review a repository edit and its test results, or place, amend and cancel an order against a demo HTTP API. | [Run the flagship examples](@/docs/verified-workflows.md) |
 | Use native provider clients for chat, streaming and tool calls. Protocol and model support differ by provider. | [Provider guide](@/docs/providers.md) |
-| Migrate a Rust host or report consumer from 1.1.2. Building the libraries and CLI now requires Rust 1.94. | [Support and compatibility](@/docs/compatibility.md) |
+| Upgrade from 1.1.2. Building the libraries and CLI requires Rust 1.94. | [Migration guide](@/docs/migrating-from-1-1-2.md) |
 
 Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
 

@@ -47,4 +47,4 @@ anchor = "from-an-objective-to-verified-work"
 
 Start with a conversation or [see how the runtime fits together](@/docs/concepts.md#architecture). For a hands-on example, [repair a repository with your model on Linux](@/docs/verified-workflows.md#repair-a-repository-in-the-linux-cli). To check the two repair policies without a provider key, [reproduce the scripted comparison](@/docs/verified-workflows.md#coding-what-happens-after-a-test-fails).
 
-**Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Check the [Rust migration guide](@/docs/compatibility.md#rust-migration-from-1-1-2) for source-breaking changes before updating dependencies.
+**Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Check the [migration guide](@/docs/migrating-from-1-1-2.md) for model defaults, Rust source-breaking changes and report formats before updating dependencies.

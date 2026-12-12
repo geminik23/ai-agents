@@ -25,7 +25,7 @@ The diagram shows a completion decision. A question or [tool review](@/docs/cont
 
 Explicit task/skill invocations can supply a partial profile through Rust `*_with_overrides` methods or CLI `task run --overrides FILE`. It follows named/scoped settings, preserves required reviews and host ceilings, and remains bound to the same run through continuation and supported reconstruction. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only) and [CLI usage](@/docs/cli.md#development-task-cli).
 
-See [support and compatibility](@/docs/compatibility.md) for host prerequisites, release boundaries and migration from 1.1.2.
+See [support and compatibility](@/docs/compatibility.md) for host prerequisites and release boundaries, or [migrating from 1.1.2](@/docs/migrating-from-1-1-2.md) for upgrade steps.
 
 ## 1. Choose the smallest appropriate profile
 

@@ -135,13 +135,13 @@ Sequential steps support returned foreground pauses and task-owned coordinating 
 
 ### Report and Rust migration {#development-report-and-rust-migration}
 
-Development reports now use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
+1.2 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
 Suite observability now aggregates de-duplicated retained post-cursor events across observed turns/attempts, rather than returning only the last report. It is measured observed data, not proof of complete billing or execution authority; dropped/conflicting observations remain explicit. `observed_task_*` metrics use the latest observed revision per distinct run and do not sum cumulative resume snapshots twice or imply later cleanup state.
 
-Schema 3 adds `Scenario.interactions` and `TurnResult.interactions`; initialize them with empty vectors when migrating older Rust literals. `TaskInteractionResult` separates operation errors, capture errors and acknowledged task snapshots. Actual provider-boundary request capture now includes scripted skill and validator calls rather than only ordinary chat hook notifications; rejected pre-dispatch budget requests are not dispatched provider records. Exact captured requests remain assertion-only. Configuration checks validate the new script without constructing providers.
+See [migrating evaluations and reports](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for Rust literal and match changes. `TaskInteractionResult` separates operation errors, capture errors and acknowledged task snapshots. Actual provider-boundary request capture now includes scripted skill and validator calls rather than only ordinary chat hook notifications; rejected pre-dispatch budget requests are not dispatched provider records. Exact captured requests remain assertion-only. Configuration checks validate the new script without constructing providers.
 
-Affected earlier Rust literals include `Assertion.task`, `TurnEvidence.task`, `TurnResult.task`, `TurnObservabilityEvidence.events`, and `FixturesConfig.files`; use constructors/defaults where available. `ScenarioStep` adds `Task`, `ToolExecutionSource` adds `Task`, and observation `EventType` adds `TaskLifecycle`; update exhaustive matches. Controller validation records use the `task` source label. Model-requested tools still use `llm` even while admitted inside a task; task ownership does not rewrite invocation origin. Existing JSONL compatibility rows remain chat-only: explicit `task` or `steps` fields now reject instead of being ignored, while unrelated legacy compatibility fields remain tolerated. YAML remains strict. See [task inspection and eval hosts](@/docs/rust-api.md#task-evaluation-inspection-development-only).
+Controller validation records use the `task` source label. Model-requested tools still use `llm` even while admitted inside a task; task ownership does not rewrite invocation origin. Existing JSONL compatibility rows remain chat-only: explicit `task`, `steps` or `interactions` fields now reject instead of being ignored, while unrelated legacy compatibility fields remain tolerated. YAML remains strict. See [task inspection and eval hosts](@/docs/rust-api.md#task-evaluation-inspection-development-only).
 
 ## Choice routing in evals {#development-choice-routing-in-evals}
 
@@ -1212,7 +1212,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-Version 1.2 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See the development migration notes above before changing report consumers.
+Version 1.2 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
 
 ---
 

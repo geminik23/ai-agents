@@ -7,7 +7,7 @@ description = "Start with the CLI, embed in Rust, use a local model, or run a no
 
 Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#your-first-agent-rust), [local Ollama](#start-with-a-local-model), or [mocked evaluation](#start-with-a-mocked-evaluation).
 
-> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have changed. For example, numeric `temperature` and `max_tokens` in Rust agent specifications now use `Some(value)`. Review the [source-breaking changes and migration steps](@/docs/compatibility.md#rust-migration-from-1-1-2) before updating your dependencies.
+> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Check [model defaults and Rust source-breaking changes](@/docs/migrating-from-1-1-2.md) before updating your dependencies.
 
 ## Prerequisites
 

@@ -9,7 +9,7 @@
 
 > Status: **1.2**
 >
-> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have source-breaking changes, including optional model settings. Read the [migration guide](https://ai-agents.rs/docs/compatibility/#rust-migration-from-1-1-2) before updating your lockfile.
+> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have source-breaking changes, including optional model settings. Read the [migration guide](https://ai-agents.rs/docs/migrating-from-1-1-2/) before updating your lockfile.
 
 ## What can you build?
 
@@ -85,7 +85,7 @@ Prefer to build entirely in Rust? See the [Rust API guide](https://ai-agents.rs/
 - **Connect models and tools.** Choose [hosted or local providers](https://ai-agents.rs/docs/providers/), use built-in tools, connect MCP servers, or register a Rust implementation for your own service.
 - **Verify work beyond chat.** [Task profiles](https://ai-agents.rs/docs/task-autonomy/) can pause for a question or approval and check completion against evidence from the host. [Scenario evals](https://ai-agents.rs/docs/evaluation/) let you test those workflows separately.
 
-Model-callable tools require explicit grants. Tool policy and human review are not an OS sandbox: the host remains responsible for filesystem and network isolation, credentials and custom integrations. For platform limits, configured restart prerequisites and migration from 1.1.2, see [Support and compatibility](https://ai-agents.rs/docs/compatibility/).
+Model-callable tools require explicit grants. Tool policy and human review are not an OS sandbox: the host remains responsible for filesystem and network isolation, credentials and custom integrations. For platform limits and configured restart prerequisites, see [Support and compatibility](https://ai-agents.rs/docs/compatibility/).
 
 ## Documentation
 
