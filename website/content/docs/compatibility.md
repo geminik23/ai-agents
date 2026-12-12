@@ -2,14 +2,14 @@
 title = "Support and compatibility"
 weight = 15
 template = "docs.html"
-description = "Understand the development task support boundaries and migration from the published 1.1.2 Rust, YAML, CLI and report contracts."
+description = "Understand the 1.2 task support boundaries and migration from the published 1.1.2 Rust, YAML, CLI and report contracts."
 +++
 
-This page compares the development checkout with published **1.1.2**. The checkout still carries that manifest version; it does not mean the development additions were published in 1.1.2. The development target is 1.2; publication remains separate. Building the development libraries or CLI requires **Rust 1.94 or newer**, including builds without SQLite. Published 1.1.2 retains its Rust 1.88 minimum. Running a prebuilt CLI does not require installing Rust.
+This page describes **1.2** and migration from **1.1.2**. Building the libraries or CLI requires **Rust 1.94 or newer**, including builds without SQLite. Published 1.1.2 retains its Rust 1.88 minimum. Running a prebuilt CLI does not require installing Rust.
 
-The development SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency. When migrating an existing application, refresh its own lockfile, not just the framework lockfile. If Cargo keeps the previous native library locked, update SQLx and libsqlite3-sys together and check the resolved version. For example, migrating the previous workspace lock also required unlocking futures-core: `cargo update -p sqlx -p libsqlite3-sys -p futures-core`. If another SQLite crate in your application requires an incompatible libsqlite3-sys version, update that dependency as well: Cargo must resolve one native SQLite library.
+The 1.2 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency. When migrating an existing application, refresh its own lockfile, not just the framework lockfile. If Cargo keeps the previous native library locked, update SQLx and libsqlite3-sys together and check the resolved version. For example, migrating the previous workspace lock also required unlocking futures-core: `cargo update -p sqlx -p libsqlite3-sys -p futures-core`. If another SQLite crate in your application requires an incompatible libsqlite3-sys version, update that dependency as well: Cargo must resolve one native SQLite library.
 
-The development Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML. Rust callers using exhaustive literals for `RunArgs`, `ValidateArgs` or `RepositoryOptions` must initialize the new workspace inputs (or use `..Default::default()` where supported).
+The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML. Rust callers using exhaustive literals for `RunArgs`, `ValidateArgs` or `RepositoryOptions` must initialize the new workspace inputs (or use `..Default::default()` where supported).
 
 ## Task support boundaries
 
@@ -43,7 +43,9 @@ Existing YAML can keep its provider ID. OpenAI and OpenAI-compatible Chat apply 
 
 ## Rust migration from 1.1.2
 
-The development checkout contains source-breaking changes to existing public types. Optional YAML fields and serde defaults do not preserve exhaustive Rust literals or matches. Using the crate facade also does not hide changes to the types it re-exports. The 1.2 migration includes the changes below; the version label does not make existing exhaustive Rust usage source-compatible.
+Cargo requirements such as `ai-agents = "1.1"` allow 1.2 when resolving dependencies. Check the versions selected in your application’s `Cargo.lock` and compile your existing code before deploying an update.
+
+Version 1.2 contains source-breaking changes to existing public types. Optional YAML fields and serde defaults do not preserve exhaustive Rust literals or matches. Using the crate facade also does not hide changes to the types it re-exports. The 1.2 migration includes the changes below; the version label does not make existing exhaustive Rust usage source-compatible.
 
 For struct construction, prefer existing constructors or `..Default::default()` where the type supports them. Existing exhaustive literals need the following additions. Exhaustive destructuring also needs the added fields or `..` where ignoring them is appropriate.
 
@@ -88,7 +90,7 @@ Propagate or handle the error, for example with `?` in a fallible host operation
 
 The original required methods of `LLMProvider`, core and extended `Memory`, `Tool`, `AgentStorage`, `AgentHooks` and `ApprovalHandler` remain available. New defaulted methods allow ordinary implementations to compile without immediately implementing task capabilities. This does not make literals of the changed message, memory, tool-context or result types source-compatible.
 
-Custom tool authors should check that `Tool::input_schema()` accepts the inputs their implementation supports, including optional fields and local references. The development runtime enforces this schema before approval and rechecks the final arguments before execution. Bundle referenced definitions with the schema. See [Control execution](@/docs/control-execution.md).
+Custom tool authors should check that `Tool::input_schema()` accepts the inputs their implementation supports, including optional fields and local references. The 1.2 runtime enforces this schema before approval and rechecks the final arguments before execution. Bundle referenced definitions with the schema. See [Control execution](@/docs/control-execution.md).
 
 Task participation requires the corresponding real capability. A custom memory implementation must preserve provenance and managed provider accounting; an ordinary storage backend does not acquire `TaskRuns` from snapshot support. Keep unsupported capability errors visible. Do not opt in merely to make admission succeed.
 
@@ -102,7 +104,7 @@ Older messages and memory snapshots can be read with defaults for the new fields
 
 Task checkpoints have their own envelope and runtime payload versions. Their decoding, configuration compatibility and executable restoration are separate checks. A serialized identity or successfully decoded checkpoint is not a live execution binding.
 
-Published 1.1.2 eval output uses report schema **1**; development output uses schema **3**. Report readers should select supported schemas explicitly. Development reports distinguish a parent's response from task results and participant controls. `response_present: false` means there was no parent response; control results must not be substituted for it. Task observation metrics describe collected evidence, not a complete provider invoice. Shared reports remain redacted; exact recovery and assertion data require trusted host access.
+Published 1.1.2 eval output uses report schema **1**; 1.2 output uses schema **3**. Report readers should select supported schemas explicitly. Reports in 1.2 distinguish a parent's response from task results and participant controls. `response_present: false` means there was no parent response; control results must not be substituted for it. Task observation metrics describe collected evidence, not a complete provider invoice. Shared reports remain redacted; exact recovery and assertion data require trusted host access.
 
 Ordinary chat JSONL input remains supported. Task operations and participant interactions use strict YAML suites; they are rejected in the chat-only JSONL adapter. The older adapter ignored these extra keys, so remove them from ordinary chat rows or move intentional task/control scenarios to YAML. See [evaluation](@/docs/evaluation.md) for report and assertion semantics.
 
@@ -119,5 +121,3 @@ The facade retains `default`, `sqlite`, `redis-storage`, `http-context`, `full-s
 | Windows configured restart | Unavailable. Restoring a saved SQLite task in a new process requires native clock evidence and an exclusive process lease. The configured host provides these on Linux and macOS. |
 | Custom domain or opaque service, including MCP state | Supported component-factory integration; the installed host supplies truthful state compatibility and interrupted-preparation evidence. The default CLI cannot infer opaque server state. |
 | Redis | Experimental snapshot storage; no task-run durability capability. |
-
-The SQLite audit exception remains tracked pending an upstream dependency fix. The platform and extension boundaries above do not change the published 1.1.2 contract or complete release preparation.

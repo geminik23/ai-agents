@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="512" viewBox="0 0 320 512" role="img" aria-labelledby="title desc">
+  <title id="title">Building and running a YAML agent</title>
+  <desc id="desc">The CLI, an embedded Rust application and an evaluation use AgentBuilder. The host supplies implementations. Chat and optional task execution use the same runtime turn and can emit observations.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#506475"/></marker>
+    <style>
+      text { font: 15px system-ui, sans-serif; fill: #223b4a; text-anchor: middle; }
+      .name { font-size: 17px; font-weight: 650; }
+      .group { font-size: 14px; font-weight: 700; letter-spacing: 1px; text-anchor: start; }
+      .node rect { fill: white; stroke: #96abb8; }
+      .main rect { fill: #233e50; stroke: #233e50; }
+      .main text { fill: white; }
+      .host rect { fill: #fcf1da; stroke: #b79150; }
+      .control rect { fill: #e1f3f0; stroke: #669994; }
+      .edge { fill: none; stroke: #506475; stroke-width: 1.8; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="318" height="510" rx="12" fill="#f6f8fa" stroke="#bdccd3"/>
+  <g class="node">
+    <rect x="12" y="12" width="296" height="58" rx="7"/>
+    <text class="name" x="160" y="36">CLI, Rust app or evaluation</text>
+    <text x="160" y="56">YAML or agent specification</text>
+  </g>
+  <path class="edge" d="M160 70V94"/>
+  <g class="node main">
+    <rect x="12" y="96" width="296" height="52" rx="7"/>
+    <text class="name" x="160" y="117">AgentBuilder</text>
+    <text x="160" y="137">Build a configured agent</text>
+  </g>
+  <g class="node host">
+    <rect x="60" y="174" width="248" height="52" rx="7"/>
+    <text class="name" x="184" y="195">Host bindings</text>
+    <text x="184" y="215">Providers and tools</text>
+  </g>
+  <path class="edge" d="M183 174V150"/>
+  <rect x="12" y="250" width="296" height="182" rx="10" fill="#eaf0f4" stroke="#adbfcc"/>
+  <text class="group" x="24" y="273">RUNTIME AGENT</text>
+  <path class="edge" d="M34 148V248"/>
+  <g class="node">
+    <rect x="24" y="288" width="128" height="48" rx="7"/>
+    <text class="name" x="88" y="317">Chat</text>
+  </g>
+  <g class="node control">
+    <rect x="166" y="288" width="130" height="48" rx="7"/>
+    <text class="name" x="231" y="317">Task runner</text>
+  </g>
+  <path class="edge" d="M88 336V360"/>
+  <path class="edge" d="M231 336V360"/>
+  <g class="node main">
+    <rect x="24" y="362" width="272" height="56" rx="7"/>
+    <text class="name" x="160" y="385">Shared runtime turn</text>
+    <text x="160" y="405">Models, tools, state and skills</text>
+  </g>
+  <path class="edge" d="M62 432V469"/>
+  <text x="178" y="458">Events and metrics</text>
+  <g class="node">
+    <rect x="12" y="471" width="296" height="30" rx="7"/>
+    <text class="name" x="160" y="491">Observability</text>
+  </g>
+</svg>

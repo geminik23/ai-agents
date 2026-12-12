@@ -7,20 +7,22 @@ description = "Start with the CLI, embed in Rust, use a local model, or run a no
 
 Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#your-first-agent-rust), [local Ollama](#start-with-a-local-model), or [mocked evaluation](#start-with-a-mocked-evaluation).
 
+> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have changed. For example, numeric `temperature` and `max_tokens` in Rust agent specifications now use `Some(value)`. Review the [source-breaking changes and migration steps](@/docs/compatibility.md#rust-migration-from-1-1-2) before updating your dependencies.
+
 ## Prerequisites
 
-- **Rust 1.88+ for published 1.1.2; Rust 1.94+ for the development checkout** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.94+ for 1.2** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
 ## Installation
 
-Pick whichever option fits your workflow.
+Install the CLI, embed the library, or [build from source](#option-3-from-source).
 
 ### Option 1: CLI only (fastest)
 
 ```sh
-cargo install ai-agents-cli --version 1.1.2
+cargo install ai-agents-cli --version '~1.2' --locked
 ```
 
 ### Option 2: As a library
@@ -29,15 +31,15 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.1.2"
+ai-agents = "1.2"
 ```
 
 ### Option 3: From source
 
 ```sh
-git clone https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
-cargo build --release
+cargo build --release --locked -p ai-agents-cli
 ```
 
 The binary lands in `target/release/ai-agents-cli`.
@@ -72,6 +74,9 @@ ai-agents-cli run agent.yaml
 
 You're now in a REPL session. Type a message and press Enter. The agent responds using the model you configured. Type `/quit` to exit.
 
+- [Manage an order in conversation](@/docs/verified-workflows.md#manage-an-order): use a configured model and a local demo shop to place an order, change it, and read it back.
+- [Configure your first autonomous task](@/docs/configure-autonomy-task.md): run a tutor with the CLI and OpenAI, choose the audience and check whether the explanation fits. Both writing and grading use model calls.
+
 ---
 
 ## Your First Agent (Rust)
@@ -82,7 +87,7 @@ Add Tokio to the library dependencies so the asynchronous entry point can run:
 tokio = { version = "1", features = ["full"] }
 ```
 
-Create a `main.rs` that loads the same YAML file programmatically:
+Save `agent.yaml` from the CLI example next to `Cargo.toml`. Create `src/main.rs` in your Cargo project:
 
 ```rust
 use ai_agents::{Agent, AgentBuilder};
@@ -279,6 +284,7 @@ metadata:
 
 ## Next Steps
 
+- **[Runtime architecture](@/docs/concepts.md#architecture)** - see where CLI, Rust and evaluation share the same runtime
 - **[Build Agent Behavior](@/docs/build-behavior.md)** - choose states, skills, context, and processing steps
 - **[Control Execution](@/docs/control-execution.md)** - grant tools explicitly and add approval
 - **[Test and Observe](@/docs/test-and-observe.md)** - verify the behavior you build

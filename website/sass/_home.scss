@@ -103,10 +103,17 @@
   .home-cases { background: var(--bg-surface); scroll-margin-top: 5rem; }
   .workflow-run { padding: clamp(1rem, 3vw, 2rem); border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg); }
   .workflow-run + .workflow-run { margin-top: 1.5rem; }
+  .repair-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.5rem 1.5rem; font-size: 0.875rem; }
+  .repair-links a + a { color: var(--text-muted); text-decoration: underline; text-underline-offset: 0.2em; }
   .workflow-run h3 { margin: 0; font-size: clamp(1.65rem, 3vw, 2.35rem); line-height: 1.15; scroll-margin-top: 5rem; }
   .workflow-run .run-request { margin: 0.8rem 0; color: var(--text-heading); font-size: 1.05rem; }
   .run-contrast { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin: 1rem 0; }
   .run-contrast > div { display: flex; flex-direction: column; padding: 1rem; background: var(--bg-surface); border-inline-start: 3px solid var(--border-strong); }
+  [data-theme="light"] & {
+    .home-cases { background: var(--bg); }
+    .workflow-run { background: var(--bg-surface); }
+    .run-contrast > div { background: transparent; border-inline-start: 2px solid var(--border); }
+  }
   .run-contrast h4 { margin: 0; font-size: 1rem; }
   .run-contrast p { margin: 0.5rem 0 0.75rem; }
   .run-contrast strong { margin-top: auto; color: var(--accent-text); }

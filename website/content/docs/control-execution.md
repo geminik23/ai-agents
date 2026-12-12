@@ -35,15 +35,19 @@ Run the complete example from its recipe. With the CLI's interactive approval ha
 
 ## Understand the execution boundary
 
-```text
-Tool request → scope and policy checks → human approval when required
-             → approved arguments checked again → resource lock
-             → final admission → implementation → execution evidence
-```
+An operator approves an HTTP request. While the prompt is open, the host changes its policy to disallow the destination. Can the request still go out on the strength of that approval? No. The [shared runtime](@/docs/concepts.md#architecture) checks the call again before invoking the tool.
 
-The development runtime validates tool arguments against the registered implementation's JSON Schema before approval and checks the final arguments against the live implementation before invocation. Custom tools and MCP tools should publish self-contained input schemas. Local definitions and references are supported. An unresolved reference makes the tool unavailable.
+<figure class="docs-flow">
+  <picture>
+    <source media="(max-width: 659px)" srcset="/img/diagrams/tool-execution-narrow.svg" width="320" height="568">
+    <img src="/img/diagrams/tool-execution.svg" width="660" height="508" alt="The executor checks scope, schema and policy before any required approval. It rechecks final inputs and acquires resource locks for final admission. Automatic denial, human rejection or a failed recheck prevents invocation.">
+  </picture>
+  <figcaption>The dashed paths end before the tool runs. Human approval cannot override an automatic denial, and approval alone is not evidence of execution.</figcaption>
+</figure>
 
-Approval is bound to the reviewed operation. Modified arguments are checked again, and changed state or policy can prevent a call before invocation. Resource locking protects operations that cannot safely run together. These checks matter even when a model repeats a previously approved request.
+The runtime validates tool arguments against the registered implementation's JSON Schema before approval and checks the final arguments against the live implementation before invocation. Custom tools and MCP tools should publish self-contained input schemas. Local definitions and references are supported. An unresolved reference makes the tool unavailable.
+
+Approval is bound to the reviewed operation. If a reviewer edits the arguments, the final values must pass the checks again. The executor holds the necessary resource locks while checking that the runtime, policy and state are still current. An [additional task turn](@/docs/task-autonomy.md#from-an-objective-to-verified-work) does not grant permission to repeat a call.
 
 A tool also needs its host implementation. Tools such as `command`, `diagnostics`, and `web_search` require explicit host support; registering their names in YAML cannot supply that support. The [built-in tool reference](@/docs/built-in-tools.md) describes each tool's requirements.
 

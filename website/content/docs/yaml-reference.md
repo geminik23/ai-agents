@@ -16,9 +16,9 @@ Fixed framework-owned objects reject unknown fields. Misspelled top-level and ne
 
 ---
 
-## Development-only autonomy configuration
+## Autonomy configuration {#development-only-autonomy-configuration}
 
-The development tree accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; development task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
+Version 1.2 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; development task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
 
 ### Profile fields, defaults and merging
 
@@ -362,7 +362,7 @@ The simplest form: one LLM for everything. Use `llm` as a flat object.
 | `num_ctx` | `u32` | `null` | Local Ollama context window declaration, currently omitted from chat requests |
 | `keep_alive` | `string` or `number` | `null` | Local Ollama keep-alive declaration, currently omitted from chat requests |
 | `num_gpu` | `i32` | `null` | Local Ollama GPU layer declaration, currently omitted from chat requests |
-| `declared_pricing` | object | `null` | Development-only, host-audited priced capability for the explicit Rust task API; omitted means no built-in hard-priced binding |
+| `declared_pricing` | object | `null` | Host-audited priced capability for the explicit Rust task API; omitted means no built-in hard-priced binding |
 | *(any other key)* | | | Captured as a provider extra. Transmission depends on the selected backend. |
 
 ```yaml
@@ -411,7 +411,7 @@ llm:
   json_mode: true
 ```
 
-### Declared pricing (development only)
+### Declared pricing {#declared-pricing-development-only}
 
 A provider's optional `declared_pricing` object prepares a hard-priced capability; it does not enable YAML task execution. Its model/endpoint and server-enforced token ceilings must be verified by the trusted host, and prices must conservatively cover every supported billable token class. This is separate from floating-point `observability.cost` estimates. See the [provider/request-class inventory](@/docs/providers.md#declared-priced-task-capabilities-development-only) before selecting an adapter.
 
@@ -1432,7 +1432,7 @@ context:
     name: weather_provider
 ```
 
-### `type: instructions` (development only)
+### `type: instructions` {#type-instructions-development-only}
 
 Declares an advisory instruction source whose actual provider must be installed by the Rust host. Omission preserves existing behavior. The name is not filesystem authority, and a missing provider fails supported work requests rather than silently dropping instructions.
 
@@ -1545,7 +1545,7 @@ memory:
 
 When `max_recent_messages < compress_threshold`, the requested recent tail is preserved and only the older eligible prefix is summarized. When the requested tail is at least the threshold, the runtime clamps it to `compress_threshold - min(max(summarize_batch_size, 1), compress_threshold)` so compression still makes batch progress. With the defaults `50 / 30 / 10`, the effective protected tail is 20 and each threshold cycle summarizes 10 messages. Compression, add, restore, clear, snapshot, and eviction operations are serialized so a summarizer cannot remove a stale message prefix. Snapshots preserve the rolling summary, summarized-message count, and structured observations of incomplete signed native exchanges.
 
-In the development tree, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
+In 1.2, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
 
 ### `token_budget`
 
@@ -3105,7 +3105,7 @@ parallel_tools:
 
 MCP tools are declared inline in the `tools` list (not as a separate top-level block). See the [Tools section](#mcp-tool) for the full syntax.
 
-In the development checkout, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
+In 1.2, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
 
 ### Quick Reference
 

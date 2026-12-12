@@ -14,22 +14,24 @@ The `ai-agents-cli` crate runs YAML-defined agents on the ai-agents Rust runtime
 
 ## Installation
 
-### From crates.io (recommended)
+Building the CLI requires Rust 1.94 or newer.
+
+### From crates.io
 
 ```sh
-cargo install ai-agents-cli --version 1.1.2
+cargo install ai-agents-cli --version '~1.2' --locked
 ```
 
 ### From source
 
 ```sh
-git clone https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
-cargo build --release
+cargo build --release --locked -p ai-agents-cli
 # binary: target/release/ai-agents-cli
 ```
 
-### Without installing (development)
+### Without installing {#without-installing-development}
 
 ```sh
 cargo run -p ai-agents-cli -- run agent.yaml
@@ -39,14 +41,14 @@ cargo run -p ai-agents-cli -- run agent.yaml
 
 ## Commands
 
-The published CLI provides `run`, `eval` and `validate`. The development checkout additionally provides an unreleased `task` command family:
+The CLI provides the following commands:
 
 | Command    | Description                                      |
 | ---------- | ------------------------------------------------ |
 | `run`      | Load an agent YAML and start an interactive REPL |
 | `eval`     | Run declarative scenario suites against an agent |
 | `validate` | Check a YAML file for errors without starting    |
-| `task` | Development-only task execution and scoped journal management |
+| `task` | Task execution and scoped journal management |
 
 ### `run`
 
@@ -60,7 +62,7 @@ On Linux, start the development CLI in the trusted workspace with `ai-agents-cli
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
-#### Trusted local commands (development Linux CLI)
+#### Trusted local commands (Linux CLI) {#trusted-local-commands-development-linux-cli}
 
 Use this only for code you trust to run as your OS user. From the workspace root, pass the same operator-owned policy file to validation and execution:
 
@@ -106,9 +108,9 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
-## Development task CLI
+## Task CLI {#development-task-cli}
 
-These commands describe the development tree, not the published 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
+These commands describe version 1.2, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
 
 ```sh
 cargo run -p ai-agents-cli -- task run agent.yaml "Research the requested topic"
@@ -410,9 +412,9 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.
 Use `--plain` to skip the TUI and use the traditional line REPL instead.
 
-### Development task TUI
+### Task TUI {#development-task-tui}
 
-This section describes the development checkout, not the published 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
+This section describes version 1.2, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
 
 `F10` toggles the task view: run/revision/status, readable objective/profile/stage, optional canonical todos, historical tri-state validation, domain progress/stagnation/replan observations, file or non-file artifact references, cumulative turn/LLM/tool/command usage with finite or unlimited allowances, and stored active-time/wall-expiry facts. An inherited wall expiry remains visible even without a task wall budget. `Ctrl+Up/Down` selects an observed run, and `Ctrl+PageUp/PageDown` scrolls its details. These are observations, not fresh completion proofs or UI-enforced clocks. Missing measurements remain unavailable, not zero or Pass. Authoritative final answers return to chat; hiding the task view does not cancel execution.
 

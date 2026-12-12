@@ -2,30 +2,26 @@
 title = "Build, host and evaluate a task"
 weight = 14
 template = "docs.html"
-description = "Configure a development task, install domain evidence, service typed decisions and evaluate the same host contract."
+description = "Connect a task to your own checks in Rust, handle questions and approvals, and evaluate the same host."
 [extra]
 learning_guide = true
 +++
 
 # From an objective to verified work
 
-This guide covers the **development checkout**, not the published 1.1.2 API. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
+**New to tasks?** Start with [Your first autonomous task](@/docs/configure-autonomy-task.md) to try an interactive CLI task that requires both a question and a graded answer. This guide shows how to connect your own checks, handle pauses and evaluate the result.
 
-```text
-YAML objective / strategy / gates / policies
-                 +
-Rust providers / tools / domain bindings / ceilings
-                 |
-          configured task runner
-                 |
-       actual work and observations
-                 |
-  continue / review / question / replan / stop
-                 |
-     acknowledged result or retained pause
-                 |
-        assertions and safe reports
-```
+This guide covers version **1.2**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
+
+<figure class="docs-flow">
+  <picture>
+    <source media="(max-width: 659px)" srcset="/img/diagrams/autonomy-runner-narrow.svg" width="320" height="576">
+    <img src="/img/diagrams/autonomy-runner.svg" width="660" height="464" alt="A YAML profile and Rust host configure a task. The runner checks evidence and limits, then continues, replans, waits for a reply or ends the run. A reply resumes the same task with usage preserved.">
+  </picture>
+  <figcaption>The dashed arrows show two ways to keep working. Continuing starts another turn. A reply can resume a paused turn. Both keep the task’s accumulated usage.</figcaption>
+</figure>
+
+The diagram shows a completion decision. A question or [tool review](@/docs/control-execution.md#understand-the-execution-boundary) can also interrupt a turn before it produces a reply. In the [offline support example](#3-run-a-real-domain-round-trip-offline), the host answers a pending question without repeating the ticket lookup. [Restarting in a new process](#configured-process-restart) requires a separately prepared pause.
 
 Explicit task/skill invocations can supply a partial profile through Rust `*_with_overrides` methods or CLI `task run --overrides FILE`. It follows named/scoped settings, preserves required reviews and host ceilings, and remains bound to the same run through continuation and supported reconstruction. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only) and [CLI usage](@/docs/cli.md#development-task-cli).
 
@@ -93,13 +89,23 @@ The module deliberately has **no eval dependency**. It owns its named adapter re
 
 ## 3. Run a real domain round trip offline
 
-From the repository root:
+Use a [1.2 source checkout](@/docs/getting-started.md#option-3-from-source) and rustup. From the repository root, prepare the separate examples workspace. Its `examples/Cargo.lock` is not checked in. On a fresh checkout, install the examples toolchain, create the lock and build the host while online. These steps may download dependencies but do not call a model.
 
 ```sh
-cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked --offline
+rustup toolchain install 1.97.0 --profile minimal
+cargo +1.97.0 update --manifest-path examples/Cargo.toml --workspace
+cargo +1.97.0 build --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked
 ```
 
-This executable loads `support_resolution.yaml`, installs that same domain module, then uses a finite offline provider. It records a ticket source reference before asking the actual typed question, retains the same installation across the answer, and completes only after the actual ticket validator passes. It checks that the original reference survived, each domain operation ran once, limits stayed unchanged and model usage accumulated, then prints a bounded safe display. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
+If you already have a compatible examples lock, keep it and skip the update. Now run the support task offline from the same directory:
+
+```sh
+cargo +1.97.0 run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked --offline
+```
+
+Look for `summary.status` set to `completed` and `counters.llm_attempts` set to `4` in the final JSON. The host checks that the same run paused after two attempts and finished after four. It also verifies that the original ticket reference survived, each domain operation ran once and the limits stayed unchanged.
+
+The example loads `support_resolution.yaml`, installs the domain module and uses a finite offline provider. It supplies the answer to a typed question and completes only after the ticket validator passes. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
 
 For a normal application, configure providers/features first, install your domain before final construction, declare whether you can service responses, and retain the runtime/runner across pauses. `build_task_host().await` prepares configured task-capable storage; it does not start an objective or install production restart support.
 
