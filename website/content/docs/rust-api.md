@@ -103,7 +103,7 @@ Use `RuntimeAgent::try_new()` for fallible low-level hierarchy construction; `ne
 
 ## Autonomy configuration migration {#autonomy-configuration-migration-development-only}
 
-See [migration from 1.1.2](@/docs/compatibility.md#rust-migration-from-1-1-2) for changes to existing public structs, enum matches, runtime mutation results and report consumers.
+See [migration from 1.1.2](@/docs/migrating-from-1-1-2.md) for changes to existing public structs, enum matches, runtime mutation results and report consumers.
 
 Version 1.2 adds typed `autonomy` fields to `AgentSpec`, `StateDefinition`, and `SkillDefinition`. Existing exhaustive Rust struct literals must add `autonomy: AutonomyConfig::default()` for `AgentSpec`, or `autonomy: None` for states and skills. Existing `..Default::default()` literals remain usable where the type supports them. Omitted YAML keeps normal chat unchanged.
 

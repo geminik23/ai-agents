@@ -63,7 +63,7 @@
 - Task validation: development-only tri-state checks, tool/fallback/child observation continuation and external signals preserve post-turn controller progress; fixed host permits and single logical journal charges survive re-pause, without adding a second executor or inferring completion from unavailable evidence
 
 ### Changed
-- Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/compatibility/
+- Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/migrating-from-1-1-2/
 - SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
 - Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
 - Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
@@ -81,7 +81,7 @@
 - Evaluation budgets: declare a suite-only generation default and reserve the output limit sent by each provider request
 - Generation limits: ordinary requests defer to the provider by default; Anthropic Messages and hard cost admission require an explicit output bound
 - Google authentication: bind official key sources to the official HTTPS origin and require dedicated credentials for custom endpoints
-- Model output limits: Rust agent declarations use `Option<u32>` for `max_tokens` to preserve Responses omission and existing Chat limits
+- Model output limits: Rust agent declarations use `Option<u32>` for `max_tokens` to preserve omitted limits and forward explicit Chat limits
 - OpenAI Chat: preserve omitted sampling options, validate documented model and effort restrictions, and keep the compatible-server temperature default. Rust agent specifications use `Option<f32>` for `temperature`.
 - Rust command compatibility: command response literals include a defaulted execution state; legacy exited observations remain compatible while ambiguous interruptions retain recovery protection
 - Observation privacy: approval completion events retain decision states rather than free-form reasons, and tool arguments or copied failure bodies follow their respective disclosure opt-ins
