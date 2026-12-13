@@ -6964,6 +6964,7 @@ impl RuntimeAgent {
     /// A returned uncertainty marker keeps effect custody even when the tool future itself completed.
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
+    /// Recheck the selected operation after lock and ledger waits, including every retry.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
@@ -7150,7 +7151,8 @@ impl RuntimeAgent {
             message_invocation,
             async move {
                 // Final synchronous host checks may consume time without yielding to the driver's timeout monitor.
-                if crate::autonomy::response::check_response_admission().is_err()
+                if !self.choice_allows(&ctx.canonical_id, &args)
+                    || crate::autonomy::response::check_response_admission().is_err()
                     || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
                     || ai_agents_llm::validate_invocation_evidence().is_err()
                     || self.runtime_control.emergency_deny.load(Ordering::SeqCst)
@@ -7516,7 +7518,44 @@ impl RuntimeAgent {
         }
     }
 
+    // An installed prerequisite narrows all entry paths, even when an invocation omits the recipe's lifecycle.
+    // Only the original coordinator may use the acknowledged choice; child and unrelated chat calls cannot inherit it.
+    fn choice_allows(&self, tool: &str, args: &Value) -> bool {
+        let Some(rule) = self.autonomy_extensions().reviewed_choices.get(tool) else {
+            return true;
+        };
+        let Some(run) = crate::autonomy::current_execution() else {
+            return false;
+        };
+        if !run.is_coordinator(&self.info.id)
+            || crate::autonomy::current_child_operation().is_some()
+            || !self
+                .captured_task_owner()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, &run.owner))
+        {
+            return false;
+        }
+        let Some((input, choice, digest)) =
+            run.retained_choice(&rule.question, self.tools.version())
+        else {
+            return false;
+        };
+        let Some(source) = self
+            .tools
+            .get(&rule.question)
+            .filter(|t| t.id() == rule.question)
+        else {
+            return false;
+        };
+        let Ok(Some(prompt)) = source.task_question(&input) else {
+            return false;
+        };
+        crate::autonomy::suspension::choice_digest(&prompt, &choice).as_ref() == Some(&digest)
+            && (rule.check)(&prompt, &choice, args)
+    }
+
     // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
+    // Choice prerequisites precede any review and cannot replace independent mandatory consent.
     // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
     // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
     // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
@@ -7790,14 +7829,30 @@ impl RuntimeAgent {
         }
         security_result =
             Self::check_tool_input(security_result, resolved.tool.as_ref(), &executed_arguments);
-        if crate::autonomy::validation_requires_approval(&request)
+        let reviewed_choice = self
+            .autonomy_extensions()
+            .reviewed_choices
+            .contains_key(&canonical_id);
+        if reviewed_choice
+            && !security_result.is_blocked()
+            && !self.choice_allows(&canonical_id, &executed_arguments)
+        {
+            security_result = SecurityCheckResult::Block {
+                reason: "Current task choice does not permit this operation".into(),
+            };
+        }
+        if (reviewed_choice || crate::autonomy::validation_requires_approval(&request))
             && matches!(
                 security_result,
                 SecurityCheckResult::Allow | SecurityCheckResult::Warn { .. }
             )
         {
             security_result = SecurityCheckResult::RequireConfirmation {
-                message: "Host validation binding requires approval".into(),
+                message: if reviewed_choice {
+                    format!("Approve {canonical_id} for the selected proposal?")
+                } else {
+                    "Host validation binding requires approval".into()
+                },
             };
         }
         match &security_result {
@@ -8401,18 +8456,18 @@ impl RuntimeAgent {
         let binding_security_result = security_engine
             .validate_tool_execution_with_bindings(&canonical_id, &executed_arguments, &bindings)
             .await?;
-        let approval_confirmation_required =
-            crate::autonomy::validation_requires_approval(&request)
-                || matches!(
-                    binding_security_result,
-                    SecurityCheckResult::RequireConfirmation { .. }
+        let approval_confirmation_required = reviewed_choice
+            || crate::autonomy::validation_requires_approval(&request)
+            || matches!(
+                binding_security_result,
+                SecurityCheckResult::RequireConfirmation { .. }
+            )
+            || security_engine
+                .classification_approval_message(
+                    &canonical_id,
+                    &resolved.tool.classify_call(&executed_arguments),
                 )
-                || security_engine
-                    .classification_approval_message(
-                        &canonical_id,
-                        &resolved.tool.classify_call(&executed_arguments),
-                    )
-                    .is_some();
+                .is_some();
         let approval_binding = approval_record.as_ref().and_then(|record| {
             matches!(
                 record.status,
@@ -8714,7 +8769,20 @@ impl RuntimeAgent {
             }
             SecurityCheckResult::Allow | SecurityCheckResult::RequireConfirmation { .. } => {}
         }
-        let final_confirmation_required = crate::autonomy::validation_requires_approval(&request)
+        if !self.choice_allows(&canonical_id, &final_arguments) {
+            let reason = "Task choice changed before dispatch".to_owned();
+            let record = final_denial(
+                canonical_id,
+                reason.clone(),
+                ToolPolicyDecisionRecord::deny(reason),
+                metadata,
+                versions,
+            );
+            self.finish_tool_record(&record).await;
+            return Ok(record);
+        }
+        let final_confirmation_required = reviewed_choice
+            || crate::autonomy::validation_requires_approval(&request)
             || matches!(
                 final_security_result,
                 SecurityCheckResult::RequireConfirmation { .. }
@@ -8791,21 +8859,34 @@ impl RuntimeAgent {
         }
         // Park validated questions before locks and atomic rate admission, which belong only to an actual invocation.
         // The answer is bound to final approved arguments and is consumed only after resumed authorization succeeds.
+        let mut choice_digest = None;
         if let Some(execution) = crate::autonomy::current_execution()
             && execution.pauses_question(&self.info.id)
             && let Some(question) = resolved.tool.task_question(&final_arguments)?
-            && !crate::autonomy::suspension::has_resumed_question(
-                &request.call_id,
-                &final_arguments,
-            )
         {
-            let id = execution.park_question(
-                &self.info.id,
-                &request.call_id,
-                &final_arguments,
-                question,
-            )?;
-            return Err(AgentError::TaskSuspended(id));
+            if crate::autonomy::suspension::has_resumed_question(&request.call_id, &final_arguments)
+            {
+                if self
+                    .autonomy_extensions()
+                    .reviewed_choices
+                    .values()
+                    .any(|rule| rule.question == canonical_id)
+                {
+                    choice_digest = crate::autonomy::suspension::resumed_choice_digest(
+                        &request.call_id,
+                        &final_arguments,
+                        &question,
+                    );
+                }
+            } else {
+                let id = execution.park_question(
+                    &self.info.id,
+                    &request.call_id,
+                    &final_arguments,
+                    question,
+                )?;
+                return Err(AgentError::TaskSuspended(id));
+            }
         }
 
         //
@@ -9002,6 +9083,16 @@ impl RuntimeAgent {
             output_truncated,
             versions,
         );
+        record.metadata.remove("_task_retained_question");
+        if invoked
+            && eligible
+            && record.success
+            && let Some(digest) = choice_digest
+        {
+            record
+                .metadata
+                .insert("_task_retained_question".into(), digest);
+        }
         // Do not promote an independent tool's self-reported JSON or metadata to typed host evidence.
         record.metadata.remove("_fixed_host_operation");
         if invoked

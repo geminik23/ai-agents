@@ -384,6 +384,71 @@ impl RunExecution {
         self.acknowledged.read().clone()
     }
 
+    // Return only the unique acknowledged retained answer from the live coordinator's current goal.
+    // A second question is ambiguous even when its result failed. Never fall back to an earlier positive answer.
+    pub(crate) fn retained_choice(
+        &self,
+        question: &str,
+        registry: u64,
+    ) -> Option<(Value, String, Value)> {
+        let snapshot = self.acknowledged.read();
+        if snapshot.cancel_requested
+            || snapshot.owner_token.as_deref() != Some(&self.owner_token)
+            || self.stop_reason().is_some()
+            || self.owner.check().is_err()
+        {
+            return None;
+        }
+        let goal = snapshot.payload.get("objective_revision")?.as_u64()?;
+        let mut answer = None;
+        for item in snapshot
+            .payload
+            .get("evidence")?
+            .get("tool_calls")?
+            .as_array()?
+        {
+            if item["record"]["canonical_id"] != question {
+                continue;
+            }
+            let capture: TaskToolEvidence = serde_json::from_value(item.clone()).ok()?;
+            let record = capture.record;
+            let identity: EvidenceIdentity =
+                serde_json::from_value(record.metadata.get("_task_identity")?.clone()).ok()?;
+            if identity.objective_revision != goal {
+                continue;
+            }
+            if answer.is_some()
+                || identity.key != snapshot.key
+                || capture.run_id != self.run_id
+                || capture.origin != "shared_executor"
+                || capture.sequence != identity.sequence
+                || record.metadata.get("_task_runtime_id")?.as_str()? != snapshot.key.agent_id
+                || !record.metadata.get("_task_child_operation")?.is_null()
+                || record.registry_version != registry
+                || !tool_record_eligible(&record)
+                || !record.success
+                || record.output_truncated
+            {
+                return None;
+            }
+            let digest = record.metadata.get("_task_retained_question")?.clone();
+            let response: ai_agents_tools::QuestionResponse =
+                serde_json::from_str(&record.output).ok()?;
+            let [choice] = response.selected.as_slice() else {
+                return None;
+            };
+            if !response.answered
+                || response.unavailable
+                || response.timed_out
+                || response.other_text.is_some()
+            {
+                return None;
+            }
+            answer = Some((record.executed_arguments, choice.clone(), digest));
+        }
+        answer
+    }
+
     /// Copies a lifecycle decision before later executor admission; it can only narrow grants.
     pub(crate) fn set_lifecycle(&self, profile: &AutonomyProfile, state: &LifecycleState) {
         *self.lifecycle.write() = (profile.clone(), state.clone());

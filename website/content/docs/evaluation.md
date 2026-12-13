@@ -38,6 +38,8 @@ Run the current no-key task suites from the repository root:
 sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
 ```
 
+A retained question and a tool approval are distinct operations. In `support_resolution_live.yaml`, the first resume answers the question and must pause again without applying the change. The second resume approves the selected action. Check the run identity, increased revision, preserved calls and actual tool result rather than equating approval with success.
+
 The helper uses the normal CLI for stock integrations. A fixed `# Eval host: task-domain-evals` marker selects the repository's Rust host example for suites that require named domain validators, progress adapters or explicit host ceilings. That binary calls the same `EvalRunner::from_file(...).with_host(...)`; the marker cannot select an arbitrary program or grant tool authority. For example:
 
 ```sh

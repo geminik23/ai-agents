@@ -26,9 +26,9 @@ impl LLMProvider for Program {
     ) -> std::result::Result<LLMResponse, LLMError> {
         let program = [
             r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,
-            r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://original-context"}}"#,
-            r#"{"tool":"ask_user","arguments":{"question":"Confirm resolution","options":["yes"],"allow_other":false}}"#,
-            r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,
+            r#"{"tool":"ticket_source","arguments":{"value":"ticket://original-context"}}"#,
+            r#"{"tool":"ticket_choice","arguments":{}}"#,
+            r#"{"tool":"ticket_resolve","arguments":{}}"#,
             "The original ticket is resolved.",
         ];
         let next = self.0.fetch_add(1, Ordering::SeqCst);
@@ -182,13 +182,75 @@ async fn configured_public_consumer_restores_ticket_source_and_corpus_receipts()
         )
         .await
         .unwrap();
-    let done = runner
+    let selected = runner
         .resume(
             &saved.run.key.run_id,
             reviewed.run.revision,
             TaskResumeInput::UserAnswer {
                 request_id: reviewed.run.pending.as_ref().unwrap().id.clone(),
                 answer: json!({"answered":true,"selected":["yes"]}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(selected.run.status, TaskRunStatus::Paused);
+    assert_eq!(selected.run.key, saved.run.key);
+    assert!(selected.run.revision > reviewed.run.revision);
+    assert!(matches!(
+        selected.run.pending.as_ref().unwrap().kind,
+        TaskPendingKind::Approval
+    ));
+    assert_eq!(selected.run.counters.llm_attempts, 4);
+    // A restart at the second pause must retain the answer without applying it or approving the action.
+    let original = selected.run.pending.as_ref().unwrap().id.clone();
+    drop(runner);
+    drop(consumer);
+    let consumer = make_host();
+    let (runner, restarted) = consumer
+        .restore(saved.run.key.run_id.clone(), selected.run.revision)
+        .await
+        .unwrap();
+    let review = runner
+        .restoration_review(&saved.run.key.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = runner
+        .approve_restoration(
+            &saved.run.key.run_id,
+            restarted.run.revision,
+            &review.id,
+            ai_agents::hitl::ApprovalResult::Approved,
+        )
+        .await
+        .unwrap();
+    let request_id = pending.run.pending.as_ref().unwrap().id.clone();
+    assert_ne!(original, request_id);
+    assert!(
+        runner
+            .resume(
+                &saved.run.key.run_id,
+                pending.run.revision,
+                TaskResumeInput::Approval {
+                    request_id: original,
+                    result: ai_agents::hitl::ApprovalResult::Approved
+                }
+            )
+            .await
+            .is_err()
+    );
+    let current = consumer.runtime_binding(runner.runtime(), None).unwrap();
+    assert_eq!(
+        current.state["components"]["state"]["domain"]["state"]["records"]["ticket"],
+        "open"
+    );
+    let done = runner
+        .resume(
+            &saved.run.key.run_id,
+            pending.run.revision,
+            TaskResumeInput::Approval {
+                request_id,
+                result: ai_agents::hitl::ApprovalResult::Approved,
             },
         )
         .await
@@ -200,7 +262,12 @@ async fn configured_public_consumer_restores_ticket_source_and_corpus_receipts()
         .evidence
         .tool_calls
         .iter()
-        .filter(|entry| entry.record.canonical_id == "domain" && entry.record.executed)
+        .filter(|entry| {
+            matches!(
+                entry.record.canonical_id.as_str(),
+                "ticket_source" | "ticket_resolve"
+            ) && entry.record.executed
+        })
         .map(|entry| serde_json::from_str(&entry.record.output).unwrap())
         .collect();
     assert_eq!(records.len(), 2);

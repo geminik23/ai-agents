@@ -760,6 +760,55 @@ pub(crate) fn has_resumed_question(call_id: &str, args: &Value) -> bool {
         .unwrap_or(false)
 }
 
+// Hash only a real retained single choice. Do not copy private prompt text into record metadata.
+pub(crate) fn choice_digest(prompt: &Value, choice: &str) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+    let question: ai_agents_tools::QuestionRequest = serde_json::from_value(prompt.clone()).ok()?;
+    if question.default.is_some()
+        || question.multi_select
+        || choice.trim().is_empty()
+        || question
+            .options
+            .iter()
+            .filter(|option| option.as_str() == choice)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(Value::String(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(prompt, choice)).ok()?)
+    )))
+}
+
+// Capture the validated host response before consumption. A successful tool-shaped fallback is not that response.
+pub(crate) fn resumed_choice_digest(call: &str, args: &Value, prompt: &Value) -> Option<Value> {
+    RESUMED_QUESTION
+        .try_with(|slot| {
+            let slot = slot.borrow();
+            let (_, id, reviewed, answer) = slot.as_ref()?;
+            if id != call || reviewed != args {
+                return None;
+            }
+            let response: ai_agents_tools::QuestionResponse =
+                serde_json::from_value(answer.clone()).ok()?;
+            let [choice] = response.selected.as_slice() else {
+                return None;
+            };
+            if !response.answered
+                || response.unavailable
+                || response.timed_out
+                || response.other_text.is_some()
+            {
+                return None;
+            }
+            choice_digest(prompt, choice)
+        })
+        .ok()
+        .flatten()
+}
+
 /// A sibling or changed argument set cannot consume another question's response.
 pub(crate) fn take_resumed_question(call_id: &str, args: &Value) -> Option<Value> {
     RESUMED_QUESTION

@@ -421,9 +421,17 @@ impl BoundAutonomyProfile {
     }
 }
 
+// A host may narrow a reviewed operation using only a specific retained answer, never the conversation.
+type ChoiceCheck = dyn Fn(&Value, &str, &Value) -> bool + Send + Sync;
+pub(crate) struct ReviewedChoice {
+    pub(crate) question: String,
+    pub(crate) check: Arc<ChoiceCheck>,
+}
+
 /// Mutable registration is consumed at freeze; previous frozen handles cannot silently hot-swap.
 #[derive(Default)]
 pub struct AutonomyExtensions {
+    reviewed_choices: BTreeMap<String, ReviewedChoice>,
     todo_bindings: BTreeMap<String, ai_agents_tools::TodoStore>,
     validators: BTreeMap<(String, u32), Arc<dyn AutonomyValidator>>,
     progress: BTreeMap<(String, u32), Arc<dyn ProgressAdapter>>,
@@ -525,9 +533,40 @@ impl AutonomyExtensions {
         Ok(())
     }
 
+    /// Requires one retained single-choice answer in this coordinator objective and independent mandatory approval.
+    /// Supply canonical tool IDs. The pure predicate receives the installed question, selected option and normalized action arguments.
+    /// It must check the trusted proposal and current target, must not perform I/O, and may run more than once.
+    /// No grant is added. The service still owns atomic version checking and consumption; restored hosts must reinstall the same contract.
+    pub fn register_reviewed_choice(
+        &mut self,
+        tool: &str,
+        question: &str,
+        check: impl Fn(&Value, &str, &Value) -> bool + Send + Sync + 'static,
+    ) -> Result<()> {
+        if [tool, question]
+            .iter()
+            .any(|id| id.is_empty() || id.trim() != *id)
+            || tool == question
+            || self.reviewed_choices.contains_key(tool)
+        {
+            return Err(AgentError::Config(
+                "invalid or duplicate reviewed choice".into(),
+            ));
+        }
+        self.reviewed_choices.insert(
+            tool.into(),
+            ReviewedChoice {
+                question: question.into(),
+                check: Arc::new(check),
+            },
+        );
+        Ok(())
+    }
+
     /// Consumes registration before any runtime consumer captures implementations.
     pub fn freeze(self) -> Arc<FrozenAutonomyExtensions> {
         Arc::new(FrozenAutonomyExtensions {
+            reviewed_choices: self.reviewed_choices,
             todo_bindings: self.todo_bindings,
             validators: self.validators,
             progress: self.progress,
@@ -540,6 +579,7 @@ impl AutonomyExtensions {
 }
 
 pub struct FrozenAutonomyExtensions {
+    pub(crate) reviewed_choices: BTreeMap<String, ReviewedChoice>,
     todo_bindings: BTreeMap<String, ai_agents_tools::TodoStore>,
     validators: BTreeMap<(String, u32), Arc<dyn AutonomyValidator>>,
     progress: BTreeMap<(String, u32), Arc<dyn ProgressAdapter>>,

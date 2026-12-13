@@ -1479,6 +1479,7 @@ impl AgentBuilder {
     }
 
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
+    // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -1882,6 +1883,15 @@ impl AgentBuilder {
             .autonomy_extensions
             .take()
             .unwrap_or_else(|| crate::autonomy::AutonomyExtensions::builtins().freeze());
+        for (action, rule) in &extensions.reviewed_choices {
+            for id in [action, &rule.question] {
+                if tools_arc.get(id).is_none_or(|tool| tool.id() != id) {
+                    return Err(AgentError::Config(format!(
+                        "reviewed choice requires a canonical installed tool: {id}"
+                    )));
+                }
+            }
+        }
         let mut agent = RuntimeAgent::try_new(
             info,
             llm_registry_arc.clone(),

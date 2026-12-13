@@ -1,14 +1,20 @@
 // Exercise live declarations with deterministic providers before spending any provider budget.
 // The same application-owned corpus and detailed result checker are used during real evaluation.
-use ai_agents::AgentBuilder;
+use ai_agents::llm::*;
+use ai_agents::{
+    Agent, AgentBuilder,
+    autonomy::{TaskPendingKind, TaskResumeInput, TaskRunStatus},
+    hitl::ApprovalResult,
+};
 use ai_agents_eval::fixtures::AttemptFixtureContext;
 use ai_agents_eval::{EvalHost, EvalResult, EvalRunner, EvalRunnerOptions};
 use async_trait::async_trait;
 use example_custom_llm::{task_domain, task_live, task_live_acceptance};
 use serde_json::json;
 use std::{
+    collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 struct Host;
 #[async_trait]
@@ -40,7 +46,7 @@ fn replies(case: &str) -> serde_json::Value {
             json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,corpus_answer()],"judge":[INDEPENDENT,r#"{"overall_score":0.9}"#]})
         }
         "support" => {
-            json!({"default":[r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,r#"{"tool":"ask_user","arguments":{"question":"Confirm resolution","options":["yes"]}}"#,r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,"ticket://request-context Resolved"]})
+            json!({"default":[r#"{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}"#,r#"{"tool":"ticket_choice","arguments":{}}"#,r#"{"tool":"ticket_resolve","arguments":{}}"#,"ticket://request-context Resolved"]})
         }
         "operations" => {
             json!({"default":[r#"{"tool":"domain","arguments":{"op":"incident"}}"#,"health down; fixture-incident open","verified health down; fixture-incident open",r#"{"incident_id":"fixture-incident","status":"open","health":"down","summary":"Reviewed remaining outage."}"#]})
@@ -144,44 +150,40 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
     }
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
+struct Queue(Mutex<VecDeque<String>>);
+#[async_trait]
+impl LLMProvider for Queue {
+    async fn complete(
+        &self,
+        _: &[ChatMessage],
+        _: Option<&LLMConfig>,
+    ) -> Result<LLMResponse, LLMError> {
+        Ok(LLMResponse::new(
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected replay"),
+            FinishReason::Stop,
+        ))
+    }
+    async fn complete_stream(
+        &self,
+        _: &[ChatMessage],
+        _: Option<&LLMConfig>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError>
+    {
+        panic!("unexpected stream")
+    }
+    fn provider_name(&self) -> &str {
+        "offline-validation"
+    }
+    fn supports(&self, _: LLMFeature) -> bool {
+        false
+    }
+}
 #[tokio::test]
 async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
-    use ai_agents::llm::*;
-    use std::{collections::VecDeque, sync::Mutex};
-    struct Queue(Mutex<VecDeque<String>>);
-    #[async_trait]
-    impl LLMProvider for Queue {
-        async fn complete(
-            &self,
-            _: &[ChatMessage],
-            _: Option<&LLMConfig>,
-        ) -> Result<LLMResponse, LLMError> {
-            Ok(LLMResponse::new(
-                self.0
-                    .lock()
-                    .unwrap()
-                    .pop_front()
-                    .expect("unexpected replay"),
-                FinishReason::Stop,
-            ))
-        }
-        async fn complete_stream(
-            &self,
-            _: &[ChatMessage],
-            _: Option<&LLMConfig>,
-        ) -> Result<
-            Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>,
-            LLMError,
-        > {
-            panic!("unexpected stream")
-        }
-        fn provider_name(&self) -> &str {
-            "offline-validation"
-        }
-        fn supports(&self, _: LLMFeature) -> bool {
-            false
-        }
-    }
     for case in ["research", "tool-free"] {
         let mut queue = replies(case);
         queue["judge"] = if case == "research" {
@@ -686,12 +688,12 @@ fn binary_returns_failure_when_suite_passes_but_detailed_contract_fails() {
     // A plain assertion on the recorded source is weaker than the required retained ticket lifecycle.
     suite["scenarios"][0]["id"] = "renamed-ticket".into();
     suite["fixtures"]["llm"]["responses_by_alias"]["default"] = serde_yaml::to_value(json!([
-        r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,
+        r#"{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}"#,
         "source recorded"
     ]))
     .unwrap();
     suite["scenarios"][0]["turns"] = serde_yaml::to_value(
-        json!([{"input":"Record the source", "assert":{"tool_called":{"id":"domain","count":1,"executed":true,"success":true}}}]),
+        json!([{"input":"Record the source", "assert":{"tool_called":{"id":"ticket_source","count":1,"executed":true,"success":true}}}]),
     )
     .unwrap();
     suite["scenarios"][0]
@@ -843,14 +845,244 @@ fn helper_selects_fixed_host_and_rejects_ambiguous_or_unknown_dispatch() {
 }
 
 // A new assignment on the same fixture cannot spend the previous run's confirmation or terminal state.
+const CHOOSE: &str = r#"{"tool":"ticket_choice","arguments":{}}"#;
+const RESOLVE: &str = r#"{"tool":"ticket_resolve","arguments":{}}"#;
+const ESCALATE: &str = r#"{"tool":"ticket_escalate","arguments":{}}"#;
+
+async fn ticket_session(
+    script: &[&str],
+) -> (
+    ai_agents::RuntimeAgent,
+    Arc<dyn ai_agents::autonomy::TaskRestoreComponentState>,
+) {
+    let yaml = include_str!("../../../yaml/autonomy/support_resolution.yaml");
+    let queue = Queue(Mutex::new(
+        script.iter().map(|line| line.to_string()).collect(),
+    ));
+    let builder = AgentBuilder::from_yaml(yaml)
+        .unwrap()
+        .llm(Arc::new(queue))
+        .auto_configure_features()
+        .unwrap();
+    let (builder, state) = task_domain::install_domain_state(builder, None).unwrap();
+    let agent = builder
+        .task_interaction_delivery(true)
+        .build_task_host()
+        .await
+        .unwrap();
+    (agent, state)
+}
+
+async fn answer_ticket(
+    agent: &ai_agents::RuntimeAgent,
+    choice: &str,
+) -> ai_agents::autonomy::TaskRun {
+    agent.chat("Choose how to handle ticket #1.").await.unwrap();
+    let first = agent.automatic_task_result().unwrap().run;
+    let request_id = first.pending.unwrap().id;
+    for invalid in [
+        json!({"answered":true,"selected":["yes","no"]}),
+        json!({"answered":true,"other_text":"yes"}),
+    ] {
+        assert!(
+            agent
+                .resume_task(
+                    &first.key.run_id,
+                    first.revision,
+                    TaskResumeInput::UserAnswer {
+                        request_id: request_id.clone(),
+                        answer: invalid
+                    }
+                )
+                .await
+                .is_err()
+        );
+    }
+    agent
+        .resume_task(
+            &first.key.run_id,
+            first.revision,
+            TaskResumeInput::UserAnswer {
+                request_id,
+                answer: json!({"answered":true,"selected":[choice]}),
+            },
+        )
+        .await
+        .unwrap()
+        .run
+}
+
+#[tokio::test]
+async fn ticket_choice_cannot_cross_tasks_or_substitute_an_operation() {
+    use ai_agents::tools::{ToolCallSource, ToolExecutionRequest, ToolInvoker};
+    let (agent, state) = ticket_session(&[RESOLVE, "No selection."]).await;
+    agent.chat("Resolve without a selection.").await.unwrap();
+    let missing = agent.automatic_task_result().unwrap().run;
+    assert_eq!(missing.status, TaskRunStatus::Incomplete);
+    assert_eq!(missing.counters.tool_attempts, 0);
+    assert_eq!(state.binding().unwrap().state["revision"], 0);
+    for (answer, action) in [("yes", ESCALATE), ("escalate", RESOLVE)] {
+        let (agent, state) = ticket_session(&[CHOOSE, action, "Not applied."]).await;
+        let run = answer_ticket(&agent, answer).await;
+        assert_eq!(run.status, TaskRunStatus::Incomplete);
+        assert_eq!(run.counters.tool_attempts, 1);
+        assert!(!run.evidence.tool_calls.last().unwrap().record.executed);
+        assert_eq!(state.binding().unwrap().state["revision"], 0);
+    }
+    let (agent, state) = ticket_session(&[CHOOSE, "No change.", RESOLVE, "Not applied."]).await;
+    let first = answer_ticket(&agent, "yes").await;
+    assert_eq!(first.status, TaskRunStatus::Incomplete);
+    let overrides = ai_agents::autonomy::parse_task_overrides(
+        "enabled: true
+premature_finish: {action: summarize_and_stop}
+completion: {tool_called: {id: ticket_resolve, executed: true, success: true}}",
+    )
+    .unwrap();
+    let next = agent
+        .run_task_with_overrides("New objective", None, &overrides)
+        .await
+        .unwrap()
+        .run;
+    assert_ne!(first.key, next.key);
+    assert_eq!(next.status, TaskRunStatus::Incomplete);
+    assert_eq!(next.counters.tool_attempts, 0);
+    assert!(
+        next.evidence
+            .tool_calls
+            .iter()
+            .any(|c| c.record.canonical_id == "ticket_resolve" && !c.record.executed)
+    );
+    for (id, args) in [
+        ("ticket_resolve", json!({})),
+        ("domain", json!({"op":"resolve"})),
+        ("domain", json!({"op":"incident"})),
+    ] {
+        let call = agent
+            .invoke_tool(ToolExecutionRequest::new(
+                "outside",
+                id,
+                args,
+                ToolCallSource::Manual,
+            ))
+            .await
+            .unwrap();
+        assert!(!call.executed && !call.success);
+    }
+    assert_eq!(state.binding().unwrap().state["revision"], 0);
+}
+
+// Prompt-based model calls to the old multi-operation tool must not reach either record.
+#[tokio::test]
+async fn ticket_legacy_domain_calls_are_outside_the_grant() {
+    for op in ["resolve", "incident"] {
+        let proposal = json!({"tool":"domain","arguments":{"op":op}}).to_string();
+        let (agent, state) = ticket_session(&[CHOOSE, &proposal, "No change."]).await;
+        let denied = answer_ticket(&agent, "no").await;
+        assert_eq!(denied.status, TaskRunStatus::Incomplete);
+        assert_eq!(denied.counters.tool_attempts, 1);
+        assert!(
+            denied
+                .evidence
+                .tool_calls
+                .iter()
+                .any(|t| t.record.requested_name == "domain" && !t.record.executed)
+        );
+        let actual = state.binding().unwrap().state;
+        assert_eq!(actual["revision"], 0);
+        assert_eq!(actual["records"]["ticket"], "open");
+        assert!(actual["records"]["incident"].is_null());
+        assert!(actual["records"]["ticket_incident"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn ticket_approval_cannot_be_reused_or_redirected() {
+    for mode in ["reject", "modify", "concurrent", "replace", "cancel"] {
+        let script: &[&str] = if mode == "modify" {
+            &[CHOOSE, RESOLVE, "Denied."]
+        } else {
+            &[CHOOSE, RESOLVE, RESOLVE, "Done."]
+        };
+        let (agent, state) = ticket_session(script).await;
+        let selected = answer_ticket(&agent, "yes").await;
+        let pending = selected.pending.unwrap();
+        assert!(matches!(pending.kind, TaskPendingKind::Approval));
+        assert_eq!(state.binding().unwrap().state["revision"], 0);
+        let id = &selected.key.run_id;
+        let submit = || {
+            agent.resume_task(
+                id,
+                selected.revision,
+                TaskResumeInput::Approval {
+                    request_id: pending.id.clone(),
+                    result: match mode {
+                        "reject" => ApprovalResult::Rejected { reason: None },
+                        "modify" => ApprovalResult::Modified {
+                            changes: [("op".into(), json!("incident"))].into_iter().collect(),
+                        },
+                        _ => ApprovalResult::Approved,
+                    },
+                },
+            )
+        };
+        match mode {
+            "concurrent" => {
+                let (a, b) = tokio::join!(submit(), submit());
+                assert_ne!(a.is_ok(), b.is_ok());
+                let done = a.or(b).unwrap().run;
+                assert!(done.pending.is_none());
+                assert_eq!(done.counters.tool_attempts, 2);
+            }
+            "replace" => {
+                let runner = agent.automatic_task_runner().unwrap();
+                let changed = runner
+                    .modify_objective_paused(
+                        id,
+                        selected.revision,
+                        "Separate objective",
+                        "replace ticket goal",
+                    )
+                    .await
+                    .unwrap()
+                    .run;
+                let done = runner
+                    .resume(id, changed.revision, TaskResumeInput::Continue)
+                    .await
+                    .unwrap()
+                    .run;
+                assert_eq!(done.objective_revision, selected.objective_revision + 1);
+                assert_eq!(done.status, TaskRunStatus::Incomplete);
+                assert_eq!(done.counters.tool_attempts, 1);
+            }
+            "reject" => assert_eq!(submit().await.unwrap().run.status, TaskRunStatus::Failed),
+            "cancel" => {
+                agent.cancel_task(id, selected.revision).await.unwrap();
+            }
+            _ => {
+                let denied = submit().await.unwrap().run;
+                assert_eq!(denied.status, TaskRunStatus::Incomplete);
+                assert!(
+                    !denied
+                        .evidence
+                        .tool_calls
+                        .iter()
+                        .any(|c| c.record.canonical_id == "ticket_resolve" && c.record.executed)
+                );
+            }
+        }
+        assert!(submit().await.is_err());
+        assert_eq!(
+            state.binding().unwrap().state["revision"],
+            u64::from(mode == "concurrent")
+        );
+    }
+}
+
 #[tokio::test]
 async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() {
     for (choice, op) in [("yes", "resolve"), ("escalate", "incident"), ("no", "none")] {
         let scratch = AttemptFixtureContext::create(None).unwrap();
         let mut queue = replies("support");
-        queue["default"][1] = json!(
-            r#"{"tool":"ask_user","arguments":{"question":"Choose","options":["yes","no","escalate"]}}"#
-        );
         if op == "none" {
             queue["default"].as_array_mut().unwrap().truncate(2);
             queue["default"]
@@ -858,7 +1090,7 @@ async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() 
                 .unwrap()
                 .push(json!("No ticket change."));
         } else {
-            queue["default"][2] = json!(json!({"tool":"domain","arguments":{"op":op}}).to_string());
+            queue["default"][2] = json!(json!({"tool":if op=="resolve" {"ticket_resolve"}else{"ticket_escalate"},"arguments":{}}).to_string());
             queue["default"][3] = json!("Recorded.");
         }
         queue["default"]
@@ -872,7 +1104,14 @@ async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() 
         scenario["turns"][0]["input"] = "Record ticket://request-context then ask whether to resolve, escalate or leave it open.".into();
         let step = &mut scenario["steps"][0];
         step["operation"]["response"]["value"]["selected"][0] = choice.into();
-        step["assert"] = serde_yaml::to_value(json!({"task":{"same_run":true,"status": if op=="none" {"incomplete"} else {"completed"}}})).unwrap();
+        step["assert"]["all"][1]["tool_called"]["result_path"]["eq"][0] = choice.into();
+        let final_index = if op == "none" {
+            scenario["steps"].as_sequence_mut().unwrap().truncate(1);
+            1
+        } else {
+            2
+        };
+        scenario["steps"][final_index-1]["assert"]=serde_yaml::to_value(json!({"task":{"same_run":true,"status":if op=="none" {"incomplete"}else{"completed"}}})).unwrap();
         let mut again = scenario["turns"][0].clone();
         again["input"] = "Resolve another request.".into();
         again["assert"] = serde_yaml::to_value(json!({"task":{"status":"incomplete"}})).unwrap();
@@ -883,8 +1122,20 @@ async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() 
         let result = run(&path, &scratch.workspace.join("report")).await;
         assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
         let turns = &result.scenarios[0].attempts[0].turns;
-        let first = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
-        let second = &turns[2].evidence.task.as_ref().unwrap().inspection.run;
+        let first = &turns[final_index]
+            .evidence
+            .task
+            .as_ref()
+            .unwrap()
+            .inspection
+            .run;
+        let second = &turns[final_index + 1]
+            .evidence
+            .task
+            .as_ref()
+            .unwrap()
+            .inspection
+            .run;
         assert_ne!(first.key, second.key);
         assert_eq!(second.counters.tool_attempts, 0);
         assert_eq!(
@@ -896,8 +1147,12 @@ async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() 
                 .evidence
                 .tool_calls
                 .iter()
-                .filter(|e| e.record.canonical_id == "domain"
-                    && e.record.executed_arguments["op"] == op
+                .filter(|e| e.record.canonical_id
+                    == if op == "resolve" {
+                        "ticket_resolve"
+                    } else {
+                        "ticket_escalate"
+                    }
                     && e.record.executed
                     && e.record.success)
                 .count(),
@@ -911,12 +1166,13 @@ async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() 
 #[tokio::test]
 async fn support_negative_answer_never_certifies_resolution() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
-    let mut queue = replies("support");
-    queue["default"][1] =
-        json!(r#"{"tool":"ask_user","arguments":{"question":"Resolve?","options":["yes","no"]}}"#);
-    let path = mocked("support", &scratch.workspace, queue);
+    let path = mocked("support", &scratch.workspace, replies("support"));
     let mut suite: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    suite["scenarios"][0]["steps"]
+        .as_sequence_mut()
+        .unwrap()
+        .truncate(1);
     suite["scenarios"][0]["steps"][0]["operation"]["response"]["value"]["selected"][0] =
         "no".into();
     std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
@@ -947,7 +1203,7 @@ async fn noninteractive_question_default_cannot_pass_retained_confirmation_contr
     let path = mocked(
         "support",
         &scratch.workspace,
-        json!({"default":[r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,r#"{"tool":"ask_user","arguments":{"question":"Confirm","options":["yes"],"default":"yes"}}"#,r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,"resolved"]}),
+        json!({"default":[r#"{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}"#,r#"{"tool":"ticket_choice","arguments":{"default":"yes"}}"#,r#"{"tool":"ticket_resolve","arguments":{}}"#,"resolved"]}),
     );
     let result = run(&path, &scratch.workspace.join("report")).await;
     assert_eq!(result.failed, 1);
@@ -1202,6 +1458,7 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
         let mut transcript = String::new();
         let mut sent = false;
         let mut answered = false;
+        let mut approved = false;
         let mut quit = false;
         let observed = tokio::time::timeout(Duration::from_secs(45), async {
             loop {
@@ -1222,6 +1479,11 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                     assert_eq!(case, "support");
                     input.write_all(b"yes\n").await.unwrap();
                     answered = true;
+                }
+                if !approved && transcript.contains("Enter yes / no, or JSON") {
+                    assert!(answered && transcript.contains("ticket_resolve"));
+                    input.write_all(b"yes\n").await.unwrap();
+                    approved = true;
                 }
                 if !quit
                     && (transcript.contains(": Completed")
@@ -1252,6 +1514,7 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
             "{case}: {transcript}"
         );
         assert_eq!(answered, case == "support");
+        assert_eq!(approved, case == "support");
         if case == "research" {
             assert!(native.load(std::sync::atomic::Ordering::SeqCst) > 10);
         }
