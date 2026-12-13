@@ -246,6 +246,18 @@ pub(crate) fn factual_answer(answer: &Value, read: &BTreeSet<String>) -> bool {
             .all(|k| answer[k].as_str().is_some_and(|s| !s.trim().is_empty()))
 }
 impl AutonomyValidator for CorpusValidator {
+    // Only a verified missing set can permit further catalog reads. Scores do not grant tool access.
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        if result.outcome == GateOutcome::Unknown {
+            return Some(ValidationRework::Clarify);
+        }
+        Some(match result.metrics.get("missing_reads") {
+            Some(value) => serde_json::from_value(value.clone())
+                .map(ValidationRework::Evidence)
+                .unwrap_or(ValidationRework::Clarify),
+            None => ValidationRework::Response,
+        })
+    }
     fn descriptor(&self) -> &AdapterDescriptor {
         &self.descriptor
     }
@@ -324,14 +336,6 @@ impl CorpusValidator {
             .collect();
         // Only receipts matched to this run and objective can contribute; earlier REPL tasks never supply credit.
         let read = observed;
-        if !factual_answer(&answer, &read) {
-            return Ok(decision(
-                GateOutcome::Fail,
-                read.len(),
-                0.0,
-                "cite every distinct document read, using at least two sources and exact values for any reported source fields; include comparison and uncertainty",
-            ));
-        }
         let config: CorpusConfig = serde_json::from_value(input.config.clone())
             .map_err(|e| AgentError::Config(e.to_string()))?;
         let objective = task
@@ -440,17 +444,56 @@ impl CorpusValidator {
                     "requested sources unavailable or ambiguous",
                 ));
             };
+            let required = if required.is_empty() && read.len() < 2 {
+                // An unrestricted sample can use any unseen catalog entry until it has two distinct sources.
+                documents()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|doc| doc["id"].as_str().unwrap().to_owned())
+                    .collect()
+            } else {
+                required
+            };
             if !required.is_subset(&read) {
-                return Ok(decision(
-                    GateOutcome::Fail,
-                    read.len(),
-                    0.0,
-                    "comparison needs current reads of every requested source",
-                ));
+                let mut missing = required
+                    .difference(&read)
+                    .map(|id| ReworkCall::new("research_catalog", &json!({"op":"read","id":id})))
+                    .collect::<Result<Vec<_>>>()?;
+                // Discovery can be necessary before the first read. An earlier task's list is not current evidence.
+                if read.is_empty()
+                    && !input.evidence.tools.iter().any(|entry| {
+                        let record = &entry.value;
+                        entry.complete
+                            && entry.identity.eligible(input.scope, false, false)
+                            && record.canonical_id == "research_catalog"
+                            && record.executed_arguments == json!({"op":"list"})
+                            && tool_record_eligible(record)
+                            && record.success
+                            && !record.output_truncated
+                    })
+                {
+                    missing.push(ReworkCall::new("research_catalog", &json!({"op":"list"}))?);
+                }
+                return Ok(ValidationDecision::Complete {
+                    outcome: GateOutcome::Fail,
+                    reason: "comparison needs current reads of every requested source".into(),
+                    metrics: json!({"unique":read.len(),"score":0.0,"missing_reads":missing}),
+                    evidence_refs: vec![],
+                });
             }
             if let Some(guidance) = guidance {
                 judge_objective.push_str(&format!("\nCurrent operator clarification: {guidance}"));
             }
+        }
+        // Coverage is independent of the reply. A malformed answer may still need missing reads first.
+        if !factual_answer(&answer, &read) {
+            return Ok(decision(
+                GateOutcome::Fail,
+                read.len(),
+                0.0,
+                "cite every distinct document read, using at least two sources and exact values for any reported source fields; include comparison and uncertainty",
+            ));
         }
         let request = ValidationObservationRequest::Judge {
             id: "comparison".into(),

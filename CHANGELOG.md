@@ -3,6 +3,7 @@
 ## 1.2.0 - 2026-12-12
 
 ### Added
+- Task rework: choose separate responses to missing evidence, needed repairs and incomplete answers without repeating verified work
 - Task choices: let a Rust host require a matching answer in the current objective before requesting separate approval for a tool
 - Order agent: place, inspect, amend and cancel test-shop orders with separate approvals and refreshed shop data when a review becomes stale
 - Homepage walkthroughs: compare repository repair policies, and verify which sources answered a research question

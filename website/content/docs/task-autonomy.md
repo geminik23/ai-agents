@@ -184,6 +184,12 @@ Use the shared `task-domain-live --agent PATH --dry-config-check` binary to vali
 
 The live helper's `autonomy` category dispatches the four reviewed suites to the fixed domain eval binary. Its real mode requires explicit authorization. Detailed acceptance checks retained support state and ordered operations stages using exact in-memory evidence, while exported `acceptance.json` identifies the selected contract and check outcomes, not raw evidence. The example host selects checks before running from the recipe’s `metadata.domain_eval_contract`, independently of scenario labels and mock/live mode. Both the standard suite and detailed acceptance must pass. Dry checking validates local declarations, not provider access or executable runtime capabilities. See the [examples catalog](@/examples/_index.md) for commands and limitations.
 
+### What may happen after a failed check?
+
+A failed comparison may need another document or just a corrected answer. In `research_corpus_task.yaml`, the host resolves the requested set before grading the reply, even when the reply is malformed. With no current reads or catalog listing it can allow initial discovery. Once the list is available, only a missing read can run. Each attempt returns to validation. Once the sources are present, revising the reply cannot trigger another lookup. An unavailable reference is not a reason to assume a budget.
+
+For a contrast on the same host, change `premature_finish.rework.evidence` from `continue` to `summarize_and_stop`. A missing document now stops the task; an answer-only correction can still continue. [Rework policies](@/docs/yaml-reference.md#validation-rework) never replace the host's evidence or approval checks.
+
 ## 6. Read results without overclaiming
 
 | Observation | What it proves | What it does not prove |

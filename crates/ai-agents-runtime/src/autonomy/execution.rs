@@ -384,6 +384,64 @@ impl RunExecution {
         self.acknowledged.read().clone()
     }
 
+    // Read only the last acknowledged controller decision; serialized IDs never add to the caller's grants.
+    pub(crate) fn rework_allows(
+        &self,
+        agent: &crate::RuntimeAgent,
+        tool: &str,
+        args: &Value,
+        dispatched: bool,
+    ) -> bool {
+        let snapshot = self.acknowledged.read();
+        let payload = &snapshot.payload;
+        let Some(records) = payload["evidence"]["records"].as_array() else {
+            return false;
+        };
+        let Some(goal) = payload["objective_revision"].as_u64() else {
+            return false;
+        };
+        let Some((scope, value)) = super::rework::restriction(
+            records
+                .iter()
+                .filter(|r| r["origin"] == "controller")
+                .map(|r| &r["data"]),
+            goal,
+        ) else {
+            return true;
+        };
+        if !payload["counters"]["tool_attempts"]
+            .as_u64()
+            .is_some_and(|attempts| super::rework::permits(value, attempts, tool, args, dispatched))
+            || super::current_child_operation().is_some()
+            || snapshot.cancel_requested
+            || self.owner.check().is_err()
+        {
+            return false;
+        }
+        // Sample host sources outside the journal lock. An earlier approval cannot renew a stale evidence target.
+        let evidence_scope = if value["work"].get("evidence").is_some() {
+            let Ok(scope) = serde_json::from_value::<EvaluationScope>(scope.clone()) else {
+                return false;
+            };
+            if scope.key != snapshot.key {
+                return false;
+            }
+            Some(scope)
+        } else {
+            None
+        };
+        drop(snapshot);
+        agent
+            .captured_task_owner()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &self.owner))
+            && evidence_scope.is_none_or(|scope| {
+                agent
+                    .autonomy_extensions()
+                    .ensure_targets_current(&scope)
+                    .is_ok()
+            })
+    }
+
     // Return only the unique acknowledged retained answer from the live coordinator's current goal.
     // A second question is ambiguous even when its result failed. Never fall back to an earlier positive answer.
     pub(crate) fn retained_choice(
@@ -775,7 +833,7 @@ impl RunExecution {
 
     /// Persisted marker and final checks precede dispatch; an exact-cap result is allowed to complete.
     pub(crate) async fn admit(&self, tool: Option<&str>) -> Result<String> {
-        Box::pin(self.admit_resources(tool, None, None)).await
+        Box::pin(self.admit_resources(tool, None, None, None)).await
     }
 
     /// Footprints are computed from the actual implementation and approved arguments while existing executor locks are held.
@@ -831,6 +889,7 @@ impl RunExecution {
         };
         let id = Box::pin(self.admit_resources(
             Some(&ctx.canonical_id),
+            Some(args),
             None,
             footprint.as_ref().map(|prepared| &prepared.footprint),
         ))
@@ -838,11 +897,13 @@ impl RunExecution {
         Ok((id, footprint))
     }
 
+    /// Commit a restricted evidence attempt under the same serial guard as its cumulative counter.
     /// Atomic commitment includes settled charges and every outstanding conservative upper bound or target union.
     /// Live witnesses distinguish a pure resource refusal from any acknowledged admission; only the former can suspend without uncertain execution.
     async fn admit_resources(
         &self,
         tool: Option<&str>,
+        args: Option<&Value>,
         priced: Option<ProviderCostBound>,
         footprint: Option<&ToolWriteFootprint>,
     ) -> Result<String> {
@@ -940,6 +1001,21 @@ impl RunExecution {
                 });
             }
             if let Some(tool) = tool {
+                if let Some((_, value)) = super::rework::restriction(
+                    payload
+                        .evidence
+                        .records
+                        .iter()
+                        .filter(|r| r.origin == "controller")
+                        .map(|r| &r.data),
+                    payload.objective_revision,
+                ) && !args.is_some_and(|a| {
+                    super::rework::permits(value, payload.counters.tool_attempts, tool, a, false)
+                }) {
+                    return Err(AgentError::Tool(
+                        "task rework does not allow this operation".into(),
+                    ));
+                }
                 if !self.allows_tool(tool) {
                     return Err(AgentError::Tool("autonomy lifecycle denies tool".into()));
                 }
@@ -1437,7 +1513,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
         &self,
         bound: Option<ProviderCostBound>,
     ) -> std::result::Result<String, LLMError> {
-        self.admit_resources(None, bound, None)
+        self.admit_resources(None, None, bound, None)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))
     }

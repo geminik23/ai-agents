@@ -62,6 +62,8 @@ On Linux, start the development CLI in the trusted workspace with `ai-agents-cli
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
+The repository validator distinguishes the next safe step from the final outcome. A confirmed missing intermediate failure report stops the objective before another edit or command review. If the result is verified but the requested artifact or exit report is missing, continuation can revise only the answer. A missing repeat check can authorize no more than one matching attempt under the existing approval policy. A low relevance score alone does not prove that only wording is wrong. Configure [rework actions](@/docs/yaml-reference.md#validation-rework) to choose when to ask or stop.
+
 #### Why a passing check may not finish the task
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.

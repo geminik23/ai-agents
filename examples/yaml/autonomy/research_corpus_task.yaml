@@ -45,7 +45,9 @@ autonomy:
               llm: judge
               pass_threshold: 0.8  # Minimum semantic score after factual checks; this host requires an explicit value.
       premature_finish:
-        action: continue
+        action: summarize_and_stop
+        # Continue only for a known missing read or an answer revision. Neither action grants tools.
+        rework: {evidence: continue, response: continue}
         prompt: |
           Review the work since the latest user question. Catalog results before that question do not count.
           If current sources are missing, read them now. For a catalog-wide conclusion check every service.

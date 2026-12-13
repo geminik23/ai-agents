@@ -30,6 +30,11 @@ pub struct AdapterDescriptor {
 pub trait AutonomyValidator: Send + Sync {
     /// Returns immutable identity, input dependencies and capability needs.
     fn descriptor(&self) -> &AdapterDescriptor;
+    /// Classify only this adapter's acknowledged result. Returning None preserves the ordinary failure policy.
+    /// Derive constraints from trusted structural facts, never diagnostic text, candidate output or arbitrary metrics.
+    fn rework(&self, _result: &super::ValidationResult) -> Option<super::ValidationRework> {
+        None
+    }
     /// Validates the adapter's opaque configuration before binding or replacing it.
     fn validate_config(&self, config: &Value) -> Result<()>;
     /// Declares JSON pointers to filesystem operands in this adapter's configuration; other strings are opaque.

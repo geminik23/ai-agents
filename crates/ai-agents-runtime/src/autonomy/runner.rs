@@ -2014,6 +2014,7 @@ impl AutonomyRunner {
     /// Future erasure isolates retained validation data from nested model-message polling stacks.
     /// Per-schedule prefixes and selected replans resume after committed work without repeating progress or decision accounting.
     /// Settle acknowledged invalid observations here so controller reentry never treats them as an interrupted interaction.
+    /// Persist the next execution ceiling with its decision before any continuation or guidance can dispatch work.
     #[allow(clippy::too_many_arguments)]
     fn execute<'a>(
         &'a self,
@@ -2721,7 +2722,7 @@ impl AutonomyRunner {
                 }
                 let current = execution.load_owned().await?;
                 let payload: TaskCheckpointPayload = serde_json::from_value(current.payload)?;
-                let decision = checkpoint_decision(
+                let mut decision = checkpoint_decision(
                     &profile.settings,
                     &lifecycle,
                     &mut progress,
@@ -2761,6 +2762,32 @@ impl AutonomyRunner {
                         interaction_available: self.interaction_available(),
                     },
                 )?;
+                let rework = bound.rework(&scope, &evidence, &payload);
+                let rework_action = rework
+                    .as_ref()
+                    .map(|work| work.action(profile.settings.premature_finish.as_ref()));
+                if matches!(
+                    decision,
+                    CheckpointDecision::Continue
+                        | CheckpointDecision::AskUser
+                        | CheckpointDecision::Replan
+                        | CheckpointDecision::Limit
+                ) {
+                    if rework == Some(ValidationRework::Stop) {
+                        decision = CheckpointDecision::Terminal {
+                            status: TaskRunStatus::Incomplete,
+                            reason: "required_procedure_violated".into(),
+                        };
+                    } else if !matches!(decision, CheckpointDecision::Limit)
+                        && rework == Some(ValidationRework::Clarify)
+                        && rework_action == Some(PrematureFinishAction::SummarizeAndStop)
+                    {
+                        decision = CheckpointDecision::Terminal {
+                            status: TaskRunStatus::Incomplete,
+                            reason: "validation_needs_input".into(),
+                        };
+                    }
+                }
                 // Publish the consumed allowance and selected decision, not the advisory pre-turn values, into the result checkpoint.
                 let consumed_active = execution.consumed_active_millis()?;
                 execution.update(|payload| {
@@ -2788,9 +2815,13 @@ impl AutonomyRunner {
                 payload.progress.cycles_without_progress = progress.cycles_without_progress;
                 payload.progress.replans = progress.replans;
                 payload.progress.high_water_marks = serde_json::to_value(&progress)?;
+                let mut record = json!({"scope":scope,"gate":gate,"completion":completion,"validations":evidence.validations.iter().filter(|result| result.identity.cycle == scope.cycle).collect::<Vec<_>>(),"progress":progress.last_delta,"decision":decision});
+                if let Some(work) = &rework {
+                    record["rework"] = json!({"work":work,"attempts":payload.counters.tool_attempts});
+                }
                 payload.evidence.records.push(TaskEvidenceRecord { run_id: key.run_id.clone(), sequence: scope.cycle,
                     stage: scope.stage.clone(), attempt: None, origin: "controller".into(),
-                    data: json!({"scope":scope,"gate":gate,"completion":completion,"validations":evidence.validations.iter().filter(|result| result.identity.cycle == scope.cycle).collect::<Vec<_>>(),"progress":progress.last_delta,"decision":decision}) });
+                    data: record });
                 Ok(())
             }).await?;
                 // Only the acknowledged controller decision is exported; delivery never selects another intervention.
@@ -2901,8 +2932,8 @@ impl AutonomyRunner {
                         }
                         forced_continuation = progress.handled_sequence != Some(progress.sequence);
                         let policy = profile.settings.premature_finish.as_ref();
-                        let action = policy
-                            .and_then(|p| p.action)
+                        let action = rework_action
+                            .or_else(|| policy.and_then(|p| p.action))
                             .unwrap_or(PrematureFinishAction::Continue);
                         if progress.handled_sequence != Some(progress.sequence) {
                             match action {
@@ -3003,6 +3034,11 @@ impl AutonomyRunner {
                             }
                         }
                         instruction = policy.and_then(|p| p.prompt.clone()).unwrap_or_else(|| "Completion is not proven. Continue the objective using the failed gates and remaining allowance.".into());
+                        match &rework {
+                            Some(ValidationRework::Response) => instruction.push_str(" Revise only the reply using existing evidence. Do not call tools or invent unavailable information."),
+                            Some(ValidationRework::Evidence(_)) => instruction.push_str(" Collect one missing item of evidence only, then return for validation."),
+                            _ => {}
+                        }
                     }
                 }
                 if source != AutonomyTurnSource::ValidationFix {

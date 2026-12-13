@@ -6964,7 +6964,7 @@ impl RuntimeAgent {
     /// A returned uncertainty marker keeps effect custody even when the tool future itself completed.
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
-    /// Recheck the selected operation after lock and ledger waits, including every retry.
+    /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
@@ -7151,7 +7151,10 @@ impl RuntimeAgent {
             message_invocation,
             async move {
                 // Final synchronous host checks may consume time without yielding to the driver's timeout monitor.
-                if !self.choice_allows(&ctx.canonical_id, &args)
+                if dispatch_execution
+                    .as_ref()
+                    .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, true))
+                    || !self.choice_allows(&ctx.canonical_id, &args)
                     || crate::autonomy::response::check_response_admission().is_err()
                     || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
                     || ai_agents_llm::validate_invocation_evidence().is_err()
@@ -7555,7 +7558,7 @@ impl RuntimeAgent {
     }
 
     // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
-    // Choice prerequisites precede any review and cannot replace independent mandatory consent.
+    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
     // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
     // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
     // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
@@ -7829,6 +7832,15 @@ impl RuntimeAgent {
         }
         security_result =
             Self::check_tool_input(security_result, resolved.tool.as_ref(), &executed_arguments);
+        if !security_result.is_blocked()
+            && crate::autonomy::current_execution().is_some_and(|run| {
+                !run.rework_allows(self, &canonical_id, &executed_arguments, false)
+            })
+        {
+            security_result = SecurityCheckResult::Block {
+                reason: "Current validation does not permit this operation".into(),
+            };
+        }
         let reviewed_choice = self
             .autonomy_extensions()
             .reviewed_choices
@@ -8769,8 +8781,11 @@ impl RuntimeAgent {
             }
             SecurityCheckResult::Allow | SecurityCheckResult::RequireConfirmation { .. } => {}
         }
-        if !self.choice_allows(&canonical_id, &final_arguments) {
-            let reason = "Task choice changed before dispatch".to_owned();
+        if !self.choice_allows(&canonical_id, &final_arguments)
+            || crate::autonomy::current_execution()
+                .is_some_and(|run| !run.rework_allows(self, &canonical_id, &final_arguments, false))
+        {
+            let reason = "Task prerequisites do not permit final arguments".to_owned();
             let record = final_denial(
                 canonical_id,
                 reason.clone(),

@@ -444,6 +444,38 @@ async fn corpus_budget_reference_follows_conversation_policy() {
     }
 }
 
+// When a follow-up starts without current receipts, discover once before reading just the missing sources.
+#[tokio::test]
+async fn corpus_rework_allows_initial_discovery_but_not_repeated_listing() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let list = r#"{"tool":"research_catalog","arguments":{"op":"list"}}"#;
+    let a = r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#;
+    let b = r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#;
+    let queue = json!({"main":["No evidence.",list,"Listed.",list,a,"Read A.",b,corpus_answer()],
+        "judge":[INDEPENDENT,INDEPENDENT,INDEPENDENT,INDEPENDENT,r#"{"overall_score":1}"#]});
+    let path = mocked("research", &scratch.workspace, queue);
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    let task = &result.scenarios[0].attempts[0].turns[0]
+        .evidence
+        .task
+        .as_ref()
+        .unwrap()
+        .inspection
+        .run;
+    assert_eq!(task.status, TaskRunStatus::Completed);
+    assert_eq!(task.counters.tool_attempts, 3);
+    assert_eq!(
+        task.evidence
+            .tool_calls
+            .iter()
+            .filter(|e| e.record.executed_arguments["op"] == "list")
+            .map(|e| e.record.executed)
+            .collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
 // A high score cannot supply a requested source. Only the missing document needs a new read.
 #[tokio::test]
 async fn corpus_named_selection_requires_the_requested_sources_before_scoring() {
@@ -456,6 +488,7 @@ async fn corpus_named_selection_requires_the_requested_sources_before_scoring() 
         .push(json!({"id":"alerts-c"}));
     complete["comparison"] = json!("Birch costs 40 USD, Cedar costs 70 USD before SMS fees.");
     queue["main"].as_array_mut().unwrap().extend([
+        json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#),
         json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-c"}}"#),
         json!(complete.to_string()),
     ]);
@@ -471,6 +504,12 @@ async fn corpus_named_selection_requires_the_requested_sources_before_scoring() 
     let run = &turn.evidence.task.as_ref().unwrap().inspection.run;
     assert_eq!(run.status, ai_agents::TaskRunStatus::Completed);
     assert_eq!((run.counters.turns, run.counters.tool_attempts), (2, 3));
+    assert!(
+        run.evidence
+            .tool_calls
+            .iter()
+            .any(|e| !e.record.executed && e.record.executed_arguments["id"] == "alerts-a")
+    );
     let scores: Vec<_> = turn
         .evidence
         .llm_requests
@@ -497,6 +536,8 @@ async fn corpus_whole_catalog_requires_current_coverage_before_scoring() {
     complete["comparison"] = json!(
         "Cedar alone offers SMS, but its base price exceeds the budget. Birch meets the capacity and latency targets within budget."
     );
+    // Missing facts and invalid prose must not select answer-only rework before all required reads.
+    queue["main"][2] = json!("Incomplete comparison.");
     queue["main"].as_array_mut().unwrap().extend([
         json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-c"}}"#),
         json!(complete.to_string()),
@@ -613,7 +654,7 @@ async fn corpus_rejects_unread_or_incorrect_facts_before_managed_judge() {
     let path = mocked(
         "research",
         &scratch.workspace,
-        json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,answer.to_string(),corpus_answer()],"judge":[INDEPENDENT,r#"{"overall_score":0.9}"#]}),
+        json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,answer.to_string(),r#"{"tool":"research_catalog","arguments":{"op":"list"}}"#,corpus_answer()],"judge":[INDEPENDENT,INDEPENDENT,r#"{"overall_score":0.9}"#]}),
     );
     let result = run(&path, &scratch.workspace.join("report")).await;
     assert_eq!(result.passed, 1);
@@ -622,6 +663,15 @@ async fn corpus_rejects_unread_or_incorrect_facts_before_managed_judge() {
         .task
         .as_ref()
         .unwrap();
+    assert_eq!(task.inspection.run.counters.tool_attempts, 2);
+    assert!(
+        task.inspection
+            .run
+            .evidence
+            .tool_calls
+            .iter()
+            .any(|e| !e.record.executed && e.record.executed_arguments["op"] == "list")
+    );
     let checks: Vec<_> = task
         .inspection
         .evidence

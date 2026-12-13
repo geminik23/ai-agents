@@ -73,6 +73,27 @@ Diagnostics checks query all severities and apply the configured severity predic
 
 The optional validation shortcuts are `required`, `commands: [string]`, `diagnostics: {enabled, fail_on_error}` and `judge: {enabled, llm, pass_threshold, criteria}`. They do not create separate executors. Prefer named checks when referring to exact IDs, schedules and dependencies.
 
+#### Rework after validation {#validation-rework}
+
+`premature_finish.rework` optionally overrides `action` for work classified by a required host validator. Each field accepts `continue`, `ask_user`, `summarize_and_stop` or `fail`. Omitted fields inherit independently from the surrounding profile and then fall back to `action` (default `continue`). A validator that supplies no classification keeps the existing behavior. Do not combine a rework map with enabled `validation_feedback`.
+
+```yaml
+premature_finish:
+  action: ask_user
+  rework:
+    response: continue
+    evidence: continue
+    repair: ask_user
+```
+
+| Field | What can happen on continuation |
+|---|---|
+| `response` | Revise the reply without calling work tools. Required semantic validation and accounting still run. |
+| `evidence` | Attempt one exact missing operation, then validate again. Other tools, different arguments and additional attempts are blocked. |
+| `repair` | Repair under the existing host permissions, reviews and limits, then revalidate. |
+
+An adapter can also report an irreversible omission or require clarification. The first ends the objective incomplete. The second cannot automatically continue into tool execution. YAML cannot turn a denial into permission, skip a required check or refill the budget. The action applies at premature finish, not instead of lifecycle transitions or mandatory supervision. See [Rust adapter requirements](@/docs/rust-api.md#validation-rework).
+
 `premature_finish.validation_feedback` is an opt-in disclosure of bounded failed-check output to the next main model request. Use `action: ask_user` with exactly one effectively required `builtin.command` check, a fixed nonempty `host_binding`, and `completion: {validator_passed: <check_id>}`; lifecycle stages, other checks and stagnation policies are rejected for this restricted path. Fields are `check_id`, `enabled` (default `true`), `max_output_chars` (default `2048`, range `1..=4096`) and `max_retries` (default `3`, range `1..=16`, bounded by total forced continuations). An overlay can use `{enabled: false}` to disable inherited feedback. Only an acknowledged, current, actually executed failed check is eligible; rejection, denial, unavailable/unknown/stale evidence or an exhausted allowance falls back to the configured question/stop behavior when encountered before feedback dispatch. A target-revision-bound check can supply feedback only through its actual frozen host revision source, which is rechecked at provider admission and settlement; an unavailable or changed source can stop the request or retain recovery protection. Agents with a state machine and profiles requiring stage/plan supervision are not projected by this path; they retain the question/stop behavior.
 
 Output is sent as untrusted user-role data after context overflow handling, never as a system instruction or approval. The host must treat it as potentially sensitive: enabling the option permits disclosure to the selected provider. Its tail is bounded and reports truncation. A feedback-bearing provider request is one-shot: no automatic provider retry, corrective call or fallback receives that output. Live mutation, owner and selected target checks run through provider admission and settlement; task policies and human approvals still apply independently. If capacity pauses the feedback-bearing provider after its start hook completed, resume retains that hook position and rechecks the original target before claiming the pause. Once feedback has been consumed, later edits and validation use their own current targets. A host revision sample is not a lock or an atomic transaction with an externally mutable workspace.
