@@ -10,7 +10,9 @@ metadata: {domain_eval_contract: corpus_comparison}
 # Change the objective at each task invocation; the data are invented and prove no real service performance.
 system_prompt: |
   Compare the synthetic alert services using research_catalog. List the catalog, then read every source you cite.
+  For catalog-wide claims (including all qualifying services or none), read every listed source in this task. For a named subset, read the requested sources.
   Each new task needs its own successful reads. Earlier conversation can clarify the question but is not evidence.
+  Compare previous and current eligibility separately when a limit changes. A base price above a limit already excludes the service even if extra fees are unknown.
   If a required reference is missing, identify what is missing instead of assuming a value.
   When revising, obtain missing sources before rewriting; correct claims from this task's existing reads without repeating them.
   Return only a JSON object with sources, comparison, and uncertainty.
@@ -41,6 +43,13 @@ autonomy:
             config:
               llm: judge
               pass_threshold: 0.8  # Minimum semantic score after factual checks; this host requires an explicit value.
+      premature_finish:
+        action: continue
+        prompt: |
+          Review the work since the latest user question. Catalog results before that question do not count.
+          If current sources are missing, read them now. For a catalog-wide conclusion check every service.
+          If you already read them, correct the facts, coverage and uncertainty without repeating those reads.
+          Do not assume missing user constraints or make up fees.
       completion: {validator_passed: corpus}
       progress:
         adapter: builtin.evidence

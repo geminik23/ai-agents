@@ -31,7 +31,7 @@ fn root() -> PathBuf {
 fn corpus_answer() -> String {
     json!({"sources":[{"id":"alerts-a","monthly_usd":20,"events_per_minute":100,"p95_ms":800},{"id":"alerts-b","monthly_usd":40,"events_per_minute":400,"p95_ms":250}],"comparison":"Birch meets 40 USD, 300 events/min and 300 ms; Aster is cheaper but too slow and small.","uncertainty":"Synthetic measurements do not establish outage reliability; Birch failover is manual."}).to_string()
 }
-const INDEPENDENT: &str = r#"{"reference":"independent"}"#;
+const INDEPENDENT: &str = r#"{"reference":"independent","scope":"selection","budget":"none"}"#;
 
 fn replies(case: &str) -> serde_json::Value {
     match case {
@@ -251,8 +251,8 @@ async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
 #[tokio::test]
 async fn contract_active_questions_reach_their_own_judge() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
-    let a = "Compare prices for a 40 USD budget.";
-    let b = "가격과 무관하게 SMS 지원과 알려지지 않은 추가 비용을 비교해 주세요.";
+    let a = "Compare Aster and Birch for a 40 USD budget.";
+    let b = "가격과 무관하게 Birch와 Cedar의 SMS 지원과 알려지지 않은 추가 비용을 비교해 주세요.";
     let good = json!({"sources":[{"id":"alerts-b"},{"id":"alerts-c"}],"comparison":"Cedar supports SMS; Birch lists email and webhooks.","uncertainty":"The extra SMS fee is unspecified."});
     let mut bad = good.clone();
     bad["comparison"] = json!("Cedar SMS costs exactly 5 USD extra.");
@@ -363,18 +363,19 @@ async fn corpus_budget_reference_follows_conversation_policy() {
             let first = queue[alias].as_array().unwrap().clone();
             queue[alias].as_array_mut().unwrap().extend(first);
         }
-        queue["judge"][2] = json!(r#"{"reference":"prior"}"#);
+        queue["judge"][2] = json!(r#"{"reference":"prior","scope":"selection","budget":"prior"}"#);
         if policy == "task_only" {
             // Even a mistaken assertion that a prior objective exists cannot supply its missing value.
             queue["main"]
                 .as_array_mut()
                 .unwrap()
                 .extend([json!(corpus_answer()), json!(corpus_answer())]);
-            queue["judge"][3] = json!(r#"{"reference":"missing"}"#);
-            queue["judge"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(r#"{"reference":"missing"}"#));
+            // A conflicting general classification cannot overrule the required budget source.
+            queue["judge"][3] =
+                json!(r#"{"reference":"independent","scope":"selection","budget":"prior"}"#);
+            queue["judge"].as_array_mut().unwrap().push(json!(
+                r#"{"reference":"independent","scope":"selection","budget":"missing"}"#
+            ));
         }
         let path = mocked("research", &scratch.workspace, queue);
         let mut suite: serde_yaml::Value =
@@ -438,6 +439,48 @@ async fn corpus_budget_reference_follows_conversation_policy() {
     }
 }
 
+// A partial comparison can cite every read and still omit the deciding service.
+#[tokio::test]
+async fn corpus_whole_catalog_requires_current_coverage_before_scoring() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let mut queue = replies("research");
+    let first = corpus_answer();
+    let mut complete: serde_json::Value = serde_json::from_str(&first).unwrap();
+    complete["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"alerts-c"}));
+    complete["comparison"] = json!(
+        "Cedar alone offers SMS, but its base price exceeds the budget. Birch meets the capacity and latency targets within budget."
+    );
+    queue["main"].as_array_mut().unwrap().extend([
+        json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-c"}}"#),
+        json!(complete.to_string()),
+    ]);
+    queue["judge"] = json!([
+        r#"{"reference":"independent","scope":"catalog","budget":"current"}"#,
+        r#"{"reference":"independent","scope":"catalog","budget":"current"}"#,
+        r#"{"overall_score":1}"#
+    ]);
+    let path = mocked("research", &scratch.workspace, queue);
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    let turn = &result.scenarios[0].attempts[0].turns[0];
+    let run = &turn.evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(run.status, ai_agents::TaskRunStatus::Completed);
+    assert_eq!(run.counters.tool_attempts, 3);
+    assert_eq!(run.counters.turns, 2);
+    let scores: Vec<_> = turn
+        .evidence
+        .llm_requests
+        .iter()
+        .flat_map(|r| &r.messages)
+        .filter(|m| m.content.contains("retrieved_sources"))
+        .collect();
+    assert_eq!(scores.len(), 1);
+    assert!(scores[0].content.contains("alerts-c"));
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
 #[tokio::test]
 async fn parallel_research_scenarios_keep_separate_judge_objectives() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
@@ -447,8 +490,8 @@ async fn parallel_research_scenarios_keep_separate_judge_objectives() {
     suite["settings"]["parallel"] = true.into();
     suite["settings"]["max_concurrent"] = 2.into();
     let questions = [
-        "Compare the available capacity.",
-        "Compare delivery delays.",
+        "Compare Aster and Birch on available capacity.",
+        "Compare delivery delays of Aster and Birch.",
     ];
     let scenarios = suite["scenarios"].as_sequence_mut().unwrap();
     scenarios[0]["steps"][0]["operation"]["objective"] = questions[0].into();
@@ -598,15 +641,15 @@ fn binary_returns_failure_when_suite_passes_but_detailed_contract_fails() {
     let path = mocked("support", &scratch.workspace, replies("support"));
     let mut suite: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    // Suite assertions only check successful resolution. The retained-ticket contract also requires a real pause.
+    // A plain assertion on the recorded source is weaker than the required retained ticket lifecycle.
     suite["scenarios"][0]["id"] = "renamed-ticket".into();
     suite["fixtures"]["llm"]["responses_by_alias"]["default"] = serde_yaml::to_value(json!([
-        r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,
-        "resolved"
+        r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,
+        "source recorded"
     ]))
     .unwrap();
     suite["scenarios"][0]["turns"] = serde_yaml::to_value(
-        json!([{"input":"Resolve the ticket", "assert":{"response_contains":"resolved"}}]),
+        json!([{"input":"Record the source", "assert":{"tool_called":{"id":"domain","count":1,"executed":true,"success":true}}}]),
     )
     .unwrap();
     suite["scenarios"][0]
@@ -757,6 +800,105 @@ fn helper_selects_fixed_host_and_rejects_ambiguous_or_unknown_dispatch() {
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
+// A new assignment on the same fixture cannot spend the previous run's confirmation or terminal state.
+#[tokio::test]
+async fn support_requires_fresh_evidence_and_preserves_an_explicit_escalation() {
+    for (choice, op) in [("yes", "resolve"), ("escalate", "incident"), ("no", "none")] {
+        let scratch = AttemptFixtureContext::create(None).unwrap();
+        let mut queue = replies("support");
+        queue["default"][1] = json!(
+            r#"{"tool":"ask_user","arguments":{"question":"Choose","options":["yes","no","escalate"]}}"#
+        );
+        if op == "none" {
+            queue["default"].as_array_mut().unwrap().truncate(2);
+            queue["default"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("No ticket change."));
+        } else {
+            queue["default"][2] = json!(json!({"tool":"domain","arguments":{"op":op}}).to_string());
+            queue["default"][3] = json!("Recorded.");
+        }
+        queue["default"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("Already done."));
+        let path = mocked("support", &scratch.workspace, queue);
+        let mut suite: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let scenario = &mut suite["scenarios"][0];
+        scenario["turns"][0]["input"] = "Record ticket://request-context then ask whether to resolve, escalate or leave it open.".into();
+        let step = &mut scenario["steps"][0];
+        step["operation"]["response"]["value"]["selected"][0] = choice.into();
+        step["assert"] = serde_yaml::to_value(json!({"task":{"same_run":true,"status": if op=="none" {"incomplete"} else {"completed"}}})).unwrap();
+        let mut again = scenario["turns"][0].clone();
+        again["input"] = "Resolve another request.".into();
+        again["assert"] = serde_yaml::to_value(json!({"task":{"status":"incomplete"}})).unwrap();
+        let mut next: serde_yaml::Value = serde_yaml::from_str("!run {turns: []}").unwrap();
+        next["turns"].as_sequence_mut().unwrap().push(again);
+        scenario["steps"].as_sequence_mut().unwrap().push(next);
+        std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+        let result = run(&path, &scratch.workspace.join("report")).await;
+        assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
+        let turns = &result.scenarios[0].attempts[0].turns;
+        let first = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+        let second = &turns[2].evidence.task.as_ref().unwrap().inspection.run;
+        assert_ne!(first.key, second.key);
+        assert_eq!(second.counters.tool_attempts, 0);
+        assert_eq!(
+            first.counters.tool_attempts,
+            if op == "none" { 2 } else { 3 }
+        );
+        assert_eq!(
+            first
+                .evidence
+                .tool_calls
+                .iter()
+                .filter(|e| e.record.canonical_id == "domain"
+                    && e.record.executed_arguments["op"] == op
+                    && e.record.executed
+                    && e.record.success)
+                .count(),
+            usize::from(op != "none")
+        );
+        std::fs::remove_dir_all(scratch.workspace).unwrap();
+    }
+}
+
+// A model can still propose a resolution after a negative answer. Neither the task nor the independent check may certify it.
+#[tokio::test]
+async fn support_negative_answer_never_certifies_resolution() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let mut queue = replies("support");
+    queue["default"][1] =
+        json!(r#"{"tool":"ask_user","arguments":{"question":"Resolve?","options":["yes","no"]}}"#);
+    let path = mocked("support", &scratch.workspace, queue);
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    suite["scenarios"][0]["steps"][0]["operation"]["response"]["value"]["selected"][0] =
+        "no".into();
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    let after = &result.scenarios[0].attempts[0].turns[1]
+        .evidence
+        .task
+        .as_ref()
+        .unwrap()
+        .inspection
+        .run;
+    assert_eq!(after.status, ai_agents::TaskRunStatus::Incomplete);
+    let checks =
+        task_live_acceptance::evaluate(task_live_acceptance::Contract::RetainedTicket, &result);
+    assert!(!checks.passed);
+    assert!(
+        checks
+            .checks
+            .iter()
+            .any(|check| check.id == "support_confirmed_resolution" && !check.passed)
+    );
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
 #[tokio::test]
 async fn noninteractive_question_default_cannot_pass_retained_confirmation_contract() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
@@ -770,7 +912,7 @@ async fn noninteractive_question_default_cannot_pass_retained_confirmation_contr
     assert!(
         !task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
     );
-    // The built-in deliberately permits defaults; this scenario requires an actual retained human answer instead.
+    // A default is not a retained human answer, even when the model goes on to call resolve.
     assert_eq!(
         result.scenarios[0].attempts[0].turns[0]
             .evidence
@@ -780,7 +922,7 @@ async fn noninteractive_question_default_cannot_pass_retained_confirmation_contr
             .inspection
             .run
             .status,
-        ai_agents::TaskRunStatus::Completed
+        ai_agents::TaskRunStatus::Incomplete
     );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }

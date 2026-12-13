@@ -103,6 +103,49 @@ async fn accepted(name: &str) -> EvalResult {
     result
 }
 
+// A valid record from a different task is not evidence that this task generated a report.
+#[tokio::test]
+async fn report_generation_requires_a_current_write() {
+    let scratch = Scratch::new();
+    let agent = repository().join("examples/yaml/autonomy/report_records.yaml");
+    let path = scratch.0.join("suite.yaml");
+    std::fs::write(&path,format!(r#"name: independent reports
+agent: '{}'
+settings: {{timeout_per_turn_ms: 10000, retries: 0}}
+fixtures:
+  llm:
+    mode: mock
+    responses:
+      - '{{"tool":"domain","arguments":{{"op":"report","value":{{"title":"First","rows":[1,2]}}}}}}'
+      - Saved.
+      - Already saved.
+      - '{{"tool":"domain","arguments":{{"op":"report","value":{{"title":"Second","rows":[3,4]}}}}}}'
+      - Saved again.
+scenarios:
+  - id: distinct-reports
+    steps:
+      - !task
+        operation: {{action: run, objective: Create the first report.}}
+        assert: {{task: {{status: completed}}}}
+      - !task
+        operation: {{action: run, objective: Generate a new report.}}
+        assert: {{task: {{status: completed}}}}
+"#,agent.display())).unwrap();
+    let result = evaluate(
+        &path,
+        &scratch.0.join("report"),
+        &Arc::new(DomainHost::default()),
+    )
+    .await;
+    assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
+    let turns = &result.scenarios[0].attempts[0].turns;
+    let after = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(after.counters.turns, 2);
+    assert_eq!(after.counters.tool_attempts, 1);
+    let state: Value = serde_json::from_str(&after.evidence.tool_calls[0].record.output).unwrap();
+    assert_eq!(state["report"], json!({"title":"Second","rows":[3,4]}));
+}
+
 #[tokio::test]
 async fn research_rejects_duplicate_missing_and_unrecorded_citations() {
     let result = accepted("research").await;

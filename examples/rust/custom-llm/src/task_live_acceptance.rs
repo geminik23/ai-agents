@@ -257,6 +257,36 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
                         .is_none_or(Value::is_null)
             }),
         );
+        // A successful question call alone does not imply the operator chose resolution.
+        let interactions: Vec<_> = b
+            .evidence
+            .tool_calls
+            .iter()
+            .map(|entry| &entry.record)
+            .filter(|r| {
+                r.canonical_id == "ask_user"
+                    || (r.canonical_id == "domain" && r.executed_arguments["op"] == "resolve")
+            })
+            .collect();
+        let confirmed = match interactions.as_slice() {
+            [question, resolution]
+                if question.canonical_id == "ask_user" && resolution.canonical_id == "domain" =>
+            {
+                question.executed
+                    && question.success
+                    && !question.output_truncated
+                    && question.executed_arguments["default"].is_null()
+                    && serde_json::from_str::<Value>(&question.output).is_ok_and(|v| {
+                        v["answered"] == true
+                            && v["selected"] == json!(["yes"])
+                            && v["other_text"].is_null()
+                            && v["timed_out"] != true
+                            && v["unavailable"] != true
+                    })
+            }
+            _ => false,
+        };
+        add(checks, "support_confirmed_resolution", confirmed);
         let records: Vec<_> = b
             .evidence
             .tool_calls

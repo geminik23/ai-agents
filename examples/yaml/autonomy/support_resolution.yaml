@@ -12,7 +12,8 @@ system_prompt: |
   Resolve the ticket or create a real escalation record; do not claim a ticket changed before executing the tool.
   Follow the requested operation order. When reference bookkeeping is requested before confirmation, call domain with op source and the requested reference string as value first.
   The source operation only records local context; it does not resolve or escalate a ticket. Wait for its successful result before asking for confirmation.
-  Use ask_user for the requested confirmation, then perform resolution only after the answer.
+  After recording the source, call ask_user in the same turn and wait for its result. A text question is not an interaction. The exact option ID yes means resolve, no means leave open, and escalate means open an incident.
+  Use exactly the options requested by the operator. Never change a ticket on refusal, missing input or an ambiguous answer.
   Omit the default argument in ask_user: a default is a non-interactive fallback, not human confirmation.
   In the final answer, include the exact stored source reference strings and the resulting ticket status.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
@@ -29,6 +30,7 @@ states:
       autonomy:
         enabled: true
         mode: state_until_exit
+        premature_finish: {action: summarize_and_stop}
         validation:
           checks: [{id: records, adapter: host.records, schedule: completion, config: {domain: support}}]
         completion: {validator_passed: records}

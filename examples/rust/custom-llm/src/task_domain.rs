@@ -132,6 +132,71 @@ impl Tool for RecordTool {
     }
 }
 
+// Completion evidence for this single-ticket demo, not permission to execute a service operation.
+// Only a current, ordered answer and one matching receipt count; an old terminal state cannot be reused.
+fn support_completed(input: &ValidationInput<'_>, data: &Value) -> bool {
+    let mut choice = None;
+    let mut completed = false;
+    let mut records: Vec<_> = input
+        .evidence
+        .tools
+        .iter()
+        .filter(|entry| entry.identity.eligible(input.scope, false, false))
+        .collect();
+    records.sort_by_key(|entry| entry.identity.sequence);
+    for entry in records {
+        let tool = &entry.value;
+        let op = tool.executed_arguments["op"].as_str();
+        let question = tool.canonical_id == "ask_user";
+        if !question
+            && !(tool.canonical_id == "domain" && matches!(op, Some("resolve" | "incident")))
+        {
+            continue;
+        }
+        if completed
+            || !entry.complete
+            || !tool_record_eligible(tool)
+            || !tool.success
+            || tool.output_truncated
+        {
+            return false;
+        }
+        if question {
+            let Ok(answer) =
+                serde_json::from_str::<ai_agents::tools::QuestionResponse>(&tool.output)
+            else {
+                return false;
+            };
+            if choice.is_some()
+                || !answer.answered
+                || answer.unavailable
+                || answer.timed_out
+                || answer.other_text.is_some()
+                || !tool.executed_arguments["default"].is_null()
+                || answer.selected.len() != 1
+            {
+                return false;
+            }
+            choice = answer.selected.into_iter().next();
+        } else {
+            let Ok(actual) = serde_json::from_str::<Value>(&tool.output) else {
+                return false;
+            };
+            // These are exact option IDs in this recipe, not inferred intent from free text.
+            completed = match (choice.as_deref(), op) {
+                (Some("yes"), Some("resolve")) => {
+                    actual["ticket"] == "resolved" && data["ticket"] == "resolved"
+                }
+                (Some("escalate"), Some("incident")) => {
+                    actual["incident"]["status"] == "open" && data["incident"] == actual["incident"]
+                }
+                _ => return false,
+            };
+        }
+    }
+    completed
+}
+
 struct RecordValidator {
     descriptor: AdapterDescriptor,
     records: Arc<Records>,
@@ -199,9 +264,24 @@ impl AutonomyValidator for RecordValidator {
                 });
                 unique >= input.config["min_unique"].as_u64().unwrap_or(2) as usize && cited
             }
-            "support" => data["ticket"] == "resolved" || data["incident"]["status"] == "open",
+            "support" => support_completed(input, &data),
             "report" => {
-                data["report"]["title"].is_string()
+                // The stored shape alone could be left over from a different task in this session.
+                let written_here = input.evidence.tools.iter().any(|entry| {
+                    let tool = &entry.value;
+                    entry.complete
+                        && entry.identity.eligible(input.scope, false, false)
+                        && tool.canonical_id == "domain"
+                        && tool_record_eligible(tool)
+                        && tool.success
+                        && !tool.output_truncated
+                        && tool.executed_arguments["op"] == "report"
+                        && tool.executed_arguments["value"] == data["report"]
+                        && serde_json::from_str::<Value>(&tool.output)
+                            .is_ok_and(|r| r["report"] == data["report"])
+                });
+                written_here
+                    && data["report"]["title"].is_string()
                     && data["report"]["rows"]
                         .as_array()
                         .is_some_and(|rows| rows.len() == 2 && rows.iter().all(Value::is_number))

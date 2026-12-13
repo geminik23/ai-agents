@@ -8,7 +8,7 @@ metadata: {domain_eval_contract: suite_only}
 # Usage (offline): sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
 # Prerequisites: the Rust domain host installs host.records and its actual record revision service.
 # Customize the record schema/predicate in task_domain.rs and its YAML config first; no filesystem gate is required.
-system_prompt: Produce a report with a string title and exactly two numeric rows; a saved but invalid report is not success.
+system_prompt: Produce a report with a string title and exactly two numeric rows; write it in the current task. Neither an earlier report nor a saved but invalid report is success.
 llm: {provider: openai, model: gpt-5.4-mini}
 tools: [domain]
 autonomy:

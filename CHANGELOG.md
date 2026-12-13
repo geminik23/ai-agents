@@ -118,7 +118,8 @@
 
 ### Fixed
 - Tool approval: apply the default deadline to mandatory confirmations without allowing timeout approval to bypass them
-- Research example: check question references independently of the answer before comparing current sources
+- Research example: check the budget source and require full current coverage for catalog-wide comparisons
+- Domain examples: require a matching ticket decision and action for completion, and reject reports left over from another task
 - Repository CLI: distinguish intermediate failure reports from final command requirements and avoid prompting for edits already blocked by a failed check
 - Task validation: distinguish invalid model replies from low scores and uncertain calls without repeating completed work
 - Task CLI: let settled foreground operations exit when storage inspection takes longer than the display refresh interval

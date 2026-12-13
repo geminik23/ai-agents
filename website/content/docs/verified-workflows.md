@@ -211,7 +211,7 @@ Each task must establish its own reads. In a shared conversation the model may a
 
 ### Follow a reference in the current source checkout
 
-Unlike the historical checkout above, the current host checks whether the question depends on an earlier operator constraint before scoring a comparison. This can add a paid model request per assessment. The model resolving the reference can receive the previous operator objective and the current clarification if available. Previous answers and reads are not evidence for a new comparison.
+Unlike the historical checkout above, the current host checks the comparison scope and whether the question depends on an earlier operator constraint before scoring a comparison. A claim about all eligible services needs a fresh read of every catalog entry. For a narrower comparison try `Compare only Aster and Birch by price and notification features.` This can add a paid model request per assessment. The model resolving the reference can receive the previous operator objective and the current clarification if available. Previous answers and reads are not evidence for a new comparison.
 
 In one session, start with the price question above. After a completed comparison, try `/task run --profile research Of the services within the budget I just gave, which offers SMS, and what fees remain unknown?` Neither service within $40 lists SMS. Cedar’s base price is $70 and its SMS surcharge is unknown. With an $80 budget its base price fits, but you still cannot conclude that the total fits.
 
