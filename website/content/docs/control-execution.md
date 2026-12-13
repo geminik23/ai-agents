@@ -47,6 +47,8 @@ An operator approves an HTTP request. While the prompt is open, the host changes
 
 The runtime validates tool arguments against the registered implementation's JSON Schema before approval and checks the final arguments against the live implementation before invocation. Custom tools and MCP tools should publish self-contained input schemas. Local definitions and references are supported. An unresolved reference makes the tool unavailable.
 
+A security rule and an explicit tool rule can both ask about the same call. Approving the first does not approve the second. If the first expires while you review the second, the tool cannot start. An interactive terminal may still wait for input; a late `yes` has no authority. At a retained task prompt, use `stop` or `cancel` to end the wait. See [approval deadlines and timeout policy](@/docs/yaml-reference.md#hitl-human-in-the-loop).
+
 Approval is bound to the reviewed operation. If a reviewer edits the arguments, the final values must pass the checks again. The executor holds the necessary resource locks while checking that the runtime, policy and state are still current. An [additional task turn](@/docs/task-autonomy.md#from-an-objective-to-verified-work) does not grant permission to repeat a call.
 
 A tool also needs its host implementation. Tools such as `command`, `diagnostics`, and `web_search` require explicit host support; registering their names in YAML cannot supply that support. The [built-in tool reference](@/docs/built-in-tools.md) describes each tool's requirements.

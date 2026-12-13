@@ -468,7 +468,7 @@ impl AutonomyRunner {
                     ai_agents_hitl::ApprovalResult::Timeout,
                 ) => {
                     response = super::suspension::BatchResponse::Approval(
-                        child.task_approval_timeout_result()?,
+                        child.task_approval_timeout_result(group.batch.approvals[0].gate)?,
                     )
                 }
                 super::suspension::BatchResponse::QuestionTimeout => {}
@@ -1448,7 +1448,8 @@ impl AutonomyRunner {
                     ai_agents_hitl::ApprovalResult::Timeout,
                 ) => {
                     result = super::suspension::BatchResponse::Approval(
-                        self.agent.task_approval_timeout_result()?,
+                        self.agent
+                            .task_approval_timeout_result(batch.approvals[0].gate)?,
                     );
                 }
                 super::suspension::BatchResponse::QuestionTimeout => {}

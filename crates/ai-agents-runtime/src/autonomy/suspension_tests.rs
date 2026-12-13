@@ -617,6 +617,21 @@ fn fixture_request_timeout(
     expired: bool,
     timeout: Option<u64>,
 ) -> Fixture {
+    fixture_gates(
+        approved, two_calls, conditions, repeated, expired, timeout, false,
+    )
+}
+
+// Add an independent policy gate without changing tool identity or the explicit approval policy.
+fn fixture_gates(
+    approved: bool,
+    two_calls: bool,
+    conditions: bool,
+    repeated: bool,
+    expired: bool,
+    timeout: Option<u64>,
+    mandatory: bool,
+) -> Fixture {
     let first = Arc::new(AtomicUsize::new(0));
     let second = Arc::new(AtomicUsize::new(0));
     let mut calls = if two_calls {
@@ -703,6 +718,13 @@ fn fixture_request_timeout(
         yaml.replace(
             "hitl:\n",
             &format!("hitl:\n  default_timeout_seconds: {seconds}\n  on_timeout: approve\n"),
+        )
+    } else {
+        yaml
+    };
+    let yaml = if mandatory {
+        format!(
+            "{yaml}tool_security:\n  enabled: true\n  tools:\n    first: {{require_confirmation: true}}\n"
         )
     } else {
         yaml

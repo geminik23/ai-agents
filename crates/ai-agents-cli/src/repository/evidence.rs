@@ -131,6 +131,7 @@ impl Evidence {
         let mut changed = false;
         let mut facts = Vec::new();
         let mut attempts = Vec::new();
+        let mut failed_checks = Vec::new();
         for observation in &i.evidence.tools {
             if !observation.complete || !observation.identity.eligible(i.scope, false, false) {
                 continue;
@@ -138,6 +139,7 @@ impl Evidence {
             let tool = &observation.value;
             let eligible = ai_agents::autonomy::tool_record_eligible(tool);
             let mut fact = json!({"tool":tool.canonical_id,"executed":tool.executed,"success":eligible && tool.success,"approval":tool.approval,"path":tool.executed_arguments.get("path")});
+            fact["cycle"] = json!(observation.identity.cycle);
             if tool.canonical_id == "command" && tool.executed {
                 let name = tool.executed_arguments["expected_test"]
                     .as_str()
@@ -190,12 +192,23 @@ impl Evidence {
                 } else {
                     check.map(|c| c.id.clone())
                 };
-                let exit = (eligible
-                    && attestation.is_some()
+                // History explains the work sequence but never satisfies a final check or process outcome.
+                let observed_exit = (eligible
+                    && proof.is_some()
+                    && !tool.output_truncated
                     && receipt["execution_state"] == "finished"
                     && receipt["termination"] == "exited")
                     .then(|| receipt["exit_code"].as_i64())
                     .flatten();
+                let exit = observed_exit.filter(|_| attestation.is_some());
+                fact["observed_exit"] = json!(observed_exit);
+                fact["evidence_status"] = json!(status.code());
+                if observation.identity.cycle == i.scope.cycle
+                    && status == Receipt::Failed
+                    && let Some(id) = &check_id
+                {
+                    failed_checks.push(json!({"check":id,"observed_exit":observed_exit}));
+                }
                 attempts.push(outcomes::Attempt {
                     sequence: observation.identity.sequence,
                     call: &tool.call_id,
@@ -278,9 +291,65 @@ impl Evidence {
                 "Required selection source is unavailable",
             ));
         }
+        // Grade a conditional report while the actual failed turn is still available. Never reconstruct it from a later claim.
+        let mut prior_reports = Vec::new();
+        for prior in matching_results().filter(|v| v.identity.cycle < i.scope.cycle) {
+            if let Some(report) = prior.metrics.get("failure_report") {
+                if !matches!(report.as_str(), Some("reported" | "not_required")) {
+                    assessment.stage = "report";
+                    assessment.reason_code = "failure_report_unavailable";
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "An earlier failure report was missing or unresolved",
+                    ));
+                }
+                prior_reports.push(json!({"cycle":prior.identity.cycle, "failure_report":report}));
+            }
+        }
+        let mut report = None;
         let mut retained = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
             let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            if !failed_checks.is_empty() {
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess ONLY the intermediate reporting obligation for the failed checks this turn, not repair, final success or final reporting. Return exactly {"report":"not_required"} if the operator did not request a report at this stage, {"report":"reported"} if the turn reply explicitly communicates the required failure result, or {"report":"missing"} if required but absent, contradicted or unclear. A terse failure statement suffices for a single check unless details were requested. A plan, an exit in the tool data or a later promise is not a report. Do not infer content absent from the reply."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "failure_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"failed_checks":failed_checks,"turn_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("failure_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Report {
+                    report: String,
+                }
+                let disposition = match &item.result {
+                    ObservationResult::Interpretation { json } if item.request == request => {
+                        serde_json::from_str::<Report>(json).ok().map(|v| v.report)
+                    }
+                    _ => None,
+                };
+                report = Some(match disposition.as_deref() {
+                    Some("reported") if !answer.value.response.trim().is_empty() => "reported",
+                    Some("not_required") => "not_required",
+                    _ => {
+                        assessment.stage = "report";
+                        assessment.reason_code = "failure_report_unavailable";
+                        report = Some("missing");
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Required intermediate failure report missing or unresolved",
+                        ));
+                    }
+                });
+            }
             // Preserve the restricted adapter's existing requirement to repair a failed target.
             // Only resolve multiplicity once actual receipts could otherwise allow completion.
             if let Some((_, status)) = restricted_latest
@@ -381,6 +450,12 @@ impl Evidence {
                 return Ok(decision(outcome, "Request and current repository evidence"));
             }
             let mut body = json!({"reply":answer.value.response,"current_task_receipts":facts});
+            if let Some(needs) = &retained {
+                body["final_command_requirements"] = needs.clone();
+            }
+            if !prior_reports.is_empty() {
+                body["prior_failed_checks"] = json!(prior_reports);
+            }
             if selection.source.is_some() {
                 dialogue = PriorDialogue::Required;
                 body["selection_guidance"] = json!(selection.guidance);
@@ -413,6 +488,9 @@ impl Evidence {
                     && (projected.source.is_some() || retained.is_some()))
             {
                 let mut reserved = obligation_metrics(false, false);
+                if !failed_checks.is_empty() {
+                    reserved["failure_report"] = json!("not_required");
+                }
                 if projected.source.is_some() {
                     reserved["required_dialogue"] = json!(projected);
                 }
@@ -431,6 +509,11 @@ impl Evidence {
                     );
                 }
             }
+        }
+        if !failed_checks.is_empty()
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["failure_report"] = json!(report.unwrap_or("missing"));
         }
         if let Some(requirements) = retained
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome

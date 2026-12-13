@@ -117,6 +117,9 @@
 - Rust configuration compatibility: typed autonomy fields, validation driver bounds and objective-bound todo identities require affected struct literals to be updated; these development additions are not the published stable API
 
 ### Fixed
+- Tool approval: apply the default deadline to mandatory confirmations without allowing timeout approval to bypass them
+- Research example: check question references independently of the answer before comparing current sources
+- Repository CLI: distinguish intermediate failure reports from final command requirements and avoid prompting for edits already blocked by a failed check
 - Task validation: distinguish invalid model replies from low scores and uncertain calls without repeating completed work
 - Task CLI: let settled foreground operations exit when storage inspection takes longer than the display refresh interval
 - CLI REPL: keep foreground session state out of caller poll frames to prevent stack exhaustion in nested task validation

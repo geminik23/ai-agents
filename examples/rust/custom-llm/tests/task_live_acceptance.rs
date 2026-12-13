@@ -31,10 +31,12 @@ fn root() -> PathBuf {
 fn corpus_answer() -> String {
     json!({"sources":[{"id":"alerts-a","monthly_usd":20,"events_per_minute":100,"p95_ms":800},{"id":"alerts-b","monthly_usd":40,"events_per_minute":400,"p95_ms":250}],"comparison":"Birch meets 40 USD, 300 events/min and 300 ms; Aster is cheaper but too slow and small.","uncertainty":"Synthetic measurements do not establish outage reliability; Birch failover is manual."}).to_string()
 }
+const INDEPENDENT: &str = r#"{"reference":"independent"}"#;
+
 fn replies(case: &str) -> serde_json::Value {
     match case {
         "research" => {
-            json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,corpus_answer()],"judge":[r#"{"overall_score":0.9}"#]})
+            json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,corpus_answer()],"judge":[INDEPENDENT,r#"{"overall_score":0.9}"#]})
         }
         "support" => {
             json!({"default":[r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,r#"{"tool":"ask_user","arguments":{"question":"Confirm resolution","options":["yes"]}}"#,r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,"ticket://request-context Resolved"]})
@@ -181,7 +183,11 @@ async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
     }
     for case in ["research", "tool-free"] {
         let mut queue = replies(case);
-        queue["judge"] = json!(["invalid score"]);
+        queue["judge"] = if case == "research" {
+            json!([INDEPENDENT, "invalid score"])
+        } else {
+            json!(["invalid score"])
+        };
         let mut registry = LLMRegistry::new();
         for alias in ["main", "judge"] {
             registry.register(
@@ -217,7 +223,7 @@ async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
         );
         assert_eq!(
             run.counters.llm_attempts,
-            if case == "research" { 4 } else { 2 }
+            if case == "research" { 5 } else { 2 }
         );
         let reads: Vec<_> = run
             .evidence
@@ -259,7 +265,9 @@ async fn contract_active_questions_reach_their_own_judge() {
     ]);
     // The mock supplies the quality decisions. Inspect the actual request and the resulting retry, not multilingual model accuracy.
     queue["judge"].as_array_mut().unwrap().extend([
+        json!(INDEPENDENT),
         json!(r#"{"overall_score":0.1}"#),
+        json!(INDEPENDENT),
         json!(r#"{"overall_score":0.9}"#),
     ]);
     let path = mocked("research", &scratch.workspace, queue);
@@ -327,6 +335,7 @@ async fn contract_active_questions_reach_their_own_judge() {
                 let data: serde_json::Value =
                     serde_json::from_str(request["response"].as_str().unwrap()).unwrap();
                 assert_eq!(&data["candidate"], candidate);
+                assert!(data.get("prior_operator_objective").is_none());
             }
             let task = turns[i].evidence.task.as_ref().unwrap();
             assert!(
@@ -342,6 +351,91 @@ async fn contract_active_questions_reach_their_own_judge() {
         task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
     );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+// Compare the actual judge data, not the scores supplied by this model double.
+#[tokio::test]
+async fn corpus_budget_reference_follows_conversation_policy() {
+    for (policy, budget) in [("session", 40), ("session", 80), ("task_only", 40)] {
+        let scratch = AttemptFixtureContext::create(None).unwrap();
+        let mut queue = replies("research");
+        for alias in ["main", "judge"] {
+            let first = queue[alias].as_array().unwrap().clone();
+            queue[alias].as_array_mut().unwrap().extend(first);
+        }
+        queue["judge"][2] = json!(r#"{"reference":"prior"}"#);
+        if policy == "task_only" {
+            // Even a mistaken assertion that a prior objective exists cannot supply its missing value.
+            queue["main"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!(corpus_answer()), json!(corpus_answer())]);
+            queue["judge"][3] = json!(r#"{"reference":"missing"}"#);
+            queue["judge"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(r#"{"reference":"missing"}"#));
+        }
+        let path = mocked("research", &scratch.workspace, queue);
+        let mut suite: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut recipe: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(suite["agent"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        recipe["autonomy"]["profiles"]["research"]["conversation_context"] = policy.into();
+        std::fs::write(
+            scratch.workspace.join("recipe.yaml"),
+            serde_yaml::to_string(&recipe).unwrap(),
+        )
+        .unwrap();
+        suite["agent"] = "recipe.yaml".into();
+        let goal = format!("Compare prices within {budget} USD.");
+        let steps = suite["scenarios"][0]["steps"].as_sequence_mut().unwrap();
+        steps[0]["operation"]["objective"] = goal.clone().into();
+        let mut second = steps[0].clone();
+        second["operation"]["objective"] = "앞서 정한 예산으로 어떤 서비스를 쓸 수 있나요?".into();
+        steps.push(second);
+        std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+        let result = run(&path, &scratch.workspace.join("report")).await;
+        let turns = &result.scenarios[0].attempts[0].turns;
+        if policy == "task_only" {
+            assert!(turns[1].evidence.llm_requests.iter().all(|r| {
+                r.messages
+                    .iter()
+                    .all(|m| !m.content.contains("retrieved_sources") && !m.content.contains(&goal))
+            }));
+            assert_eq!(
+                turns[1]
+                    .evidence
+                    .task
+                    .as_ref()
+                    .unwrap()
+                    .inspection
+                    .run
+                    .status,
+                ai_agents::TaskRunStatus::Incomplete
+            );
+            std::fs::remove_dir_all(scratch.workspace).unwrap();
+            continue;
+        }
+        let payload = turns[1]
+            .evidence
+            .llm_requests
+            .iter()
+            .flat_map(|r| &r.messages)
+            .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+            .find(|item| item.get("criteria").is_some())
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(payload["response"].as_str().unwrap()).unwrap();
+        let target = payload["objective"].as_str().unwrap();
+        assert!(target.contains(&goal));
+        assert!(target.ends_with("앞서 정한 예산으로 어떤 서비스를 쓸 수 있나요?"));
+        assert!(!data.to_string().contains(&goal));
+        assert_eq!(data["retrieved_sources"].as_array().unwrap().len(), 2);
+        std::fs::remove_dir_all(scratch.workspace).unwrap();
+    }
 }
 
 #[tokio::test]
@@ -432,7 +526,7 @@ async fn corpus_rejects_unread_or_incorrect_facts_before_managed_judge() {
     let path = mocked(
         "research",
         &scratch.workspace,
-        json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,answer.to_string(),corpus_answer()],"judge":[r#"{"overall_score":0.9}"#]}),
+        json!({"main":[r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-a"}}"#,r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-b"}}"#,answer.to_string(),corpus_answer()],"judge":[INDEPENDENT,r#"{"overall_score":0.9}"#]}),
     );
     let result = run(&path, &scratch.workspace.join("report")).await;
     assert_eq!(result.passed, 1);
@@ -705,7 +799,7 @@ async fn separate_tasks_in_one_host_use_only_their_own_corpus_receipts() {
     queue["judge"]
         .as_array_mut()
         .unwrap()
-        .push(json!(r#"{"overall_score":0.9}"#));
+        .extend([json!(INDEPENDENT), json!(r#"{"overall_score":0.9}"#)]);
     let path = mocked("research", &scratch.workspace, queue);
     let mut suite: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -866,7 +960,10 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                 }
                 let is_judge = request["messages"]
                     .to_string()
-                    .contains("Evaluate the supplied data against the criteria");
+                    .contains("Evaluate the supplied data against the criteria")
+                    || request["messages"]
+                        .to_string()
+                        .contains("Interpret the objective");
                 let reply = if is_judge {
                     judge.pop_front()
                 } else {

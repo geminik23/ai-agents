@@ -350,7 +350,7 @@ impl AutonomyRunner {
                                 result = pending_child
                                     .as_deref()
                                     .unwrap_or(&self.agent)
-                                    .task_approval_timeout_result()?;
+                                    .task_approval_timeout_result(approval.gate)?;
                                 timeout_id = Some(approval.request_id.clone());
                             } else if matches!(result, ApprovalResult::Timeout) {
                                 return Err(AgentError::HITLTimeout);
@@ -359,6 +359,7 @@ impl AutonomyRunner {
                                 *response = BatchResponse::Approval(result.clone());
                             }
                             receipts.push(BatchAuthorization {
+                                gate: approval.gate,
                                 request_id: approval.request_id.clone(),
                                 call_id: approval.call_id,
                                 trigger: approval.trigger,

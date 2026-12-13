@@ -2414,6 +2414,49 @@ fn task_subprocess_report_requires_real_file_effect_and_policy_denial_cannot_be_
     }
 }
 
+// Classification and configured HITL review the same write independently.
+#[test]
+fn task_subprocess_write_approval_deadlines() {
+    for delayed in [1, 2, 0] {
+        let files = Fixture::new(&[]);
+        let path = files.dir.join("receipt.txt");
+        let call =
+            json!({"tool":"file_write","arguments":{"path":path,"content":"approved"}}).to_string();
+        let provider = Fixture::new(&[&call, "done"]);
+        let task = TASK.replace("tools: []", "tools: [file_write]");
+        let agent = provider.agent(&format!("{task}  hitl: {{on_approval_required: pause_run}}\nhitl:\n  default_timeout_seconds: 1\n  on_timeout: reject\n  tools:\n    file_write: {{require_approval: true}}\ntool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n    file_write:\n      write_paths: ['{}']\n", files.dir.display()));
+        let mut seen = std::collections::BTreeSet::new();
+        let out = provider.interact(
+            &["task", "run", agent.to_str().unwrap(), "report"],
+            |text, _| {
+                let (_, _, id) = pending_header(text)?;
+                if !seen.insert(id) {
+                    return None;
+                }
+                if seen.len() == delayed {
+                    thread::sleep(Duration::from_millis(1200));
+                    return Some("yes\nstop\n".into());
+                }
+                Some("yes\n".into())
+            },
+        );
+        if delayed == 0 {
+            assert_exit(&out, 0);
+            assert_eq!(seen.len(), 2);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "approved");
+        } else {
+            assert_eq!(
+                seen.len(),
+                delayed,
+                "{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            assert!(!path.exists());
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+}
+
 #[test]
 fn task_subprocess_limit_revision_never_refills_consumed_calls() {
     let f = Fixture::new(&["draft", "done"]);

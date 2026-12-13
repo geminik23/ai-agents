@@ -207,3 +207,12 @@ Check the `Task` line and the answer. Aster costs $20 per month, Birch $40 and C
 Look for Cedar and an **unspecified** extra SMS fee. Check the cited source IDs and the task status, then enter `/quit`.
 
 Each task must establish its own reads. In a shared conversation the model may answer from earlier context without calling the catalog again. Those earlier reads don’t count. `Incomplete` with `no_progress` and zero tool attempts means the new task didn’t collect fresh evidence. A normal REPL exit doesn’t mean the task succeeded. If you see `RecoveryRequired`, stop and inspect the run before attempting more work.
+
+
+### Follow a reference in the current source checkout
+
+Unlike the historical checkout above, the current host checks whether the question depends on an earlier operator constraint before scoring a comparison. This can add a paid model request per assessment. The model resolving the reference can receive the previous operator objective and the current clarification if available. Previous answers and reads are not evidence for a new comparison.
+
+In one session, start with the price question above. After a completed comparison, try `/task run --profile research Of the services within the budget I just gave, which offers SMS, and what fees remain unknown?` Neither service within $40 lists SMS. Cedar’s base price is $70 and its SMS surcharge is unknown. With an $80 budget its base price fits, but you still cannot conclude that the total fits.
+
+If the host cannot resolve the reference, give the amount explicitly in a new question. This also works without prior context. Inspect the new reads and status: even with explicit constraints a model may not retrieve enough sources or produce a valid comparison.

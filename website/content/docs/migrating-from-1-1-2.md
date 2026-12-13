@@ -127,6 +127,8 @@ In a fallible host function, change `let old = agent.remove_context("draft");` t
 
 ### Extension implementations
 
+Review [HITL timeouts](@/docs/yaml-reference.md#hitl-human-in-the-loop) before upgrading. The default deadline now also covers mandatory tool confirmations. A slow approval handler can no longer authorize a tool after expiry. `on_timeout: approve` is not a way to skip mandatory security, classification or host checks.
+
 Ordinary implementations of `LLMProvider`, `Memory`, `Tool`, `AgentStorage`, `AgentHooks` and `ApprovalHandler` can keep their required methods. Check the types they construct against the table above. Check custom `Tool::input_schema()` against actual arguments, including optional fields and local references. The runtime [validates before approval and rechecks final arguments](@/docs/control-execution.md). Register each tool only once.
 
 Task participation is separate. Snapshot support alone does not grant `TaskRuns`. Do not advertise capabilities unless your implementation preserves the required state, provenance and accounting.

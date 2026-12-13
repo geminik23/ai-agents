@@ -118,6 +118,20 @@ struct CorpusConfig {
     question: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceDecision {
+    reference: Reference,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reference {
+    Independent,
+    Prior,
+    Missing,
+}
+
 pub struct CorpusValidator {
     descriptor: AdapterDescriptor,
     corpus: Arc<Corpus>,
@@ -204,14 +218,14 @@ impl AutonomyValidator for CorpusValidator {
         input: &ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
     ) -> Result<ValidationDecision> {
-        self.evaluate_for(input, Some(task.objective))
+        self.evaluate_for(input, Some(task))
     }
 }
 impl CorpusValidator {
     fn evaluate_for(
         &self,
         input: &ValidationInput<'_>,
-        objective: Option<&str>,
+        task: Option<&TaskValidationContext<'_>>,
     ) -> Result<ValidationDecision> {
         let receipts = self.corpus.read.lock().unwrap().clone();
         let Some(current) = input
@@ -265,7 +279,8 @@ impl CorpusValidator {
         }
         let config: CorpusConfig = serde_json::from_value(input.config.clone())
             .map_err(|e| AgentError::Config(e.to_string()))?;
-        let objective = objective
+        let objective = task
+            .map(|t| t.objective)
             .or(config.question.as_deref())
             .filter(|q| !q.trim().is_empty())
             .ok_or_else(|| {
@@ -280,14 +295,81 @@ impl CorpusValidator {
             .filter(|d| read.contains(d["id"].as_str().unwrap()))
             .cloned()
             .collect();
+        // Prior operator constraints can resolve references, but neither old answers nor old reads are sources.
+        let data = json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION});
+        let mut judge_objective = objective.to_owned();
+        if let Some(task) = task {
+            let prior = task.previous_exchange().map(|(goal, _)| goal);
+            let guidance = task.operator_guidance();
+            // A fluent candidate can supply a plausible but invented constraint. Resolve the question without it.
+            let lookup = ValidationObservationRequest::Interpret {
+                id: "reference".into(),
+                config: JudgeGate {
+                    llm: Some(config.llm.clone()), pass_threshold: None,
+                    criteria: vec![r#"Decide whether the current question explicitly refers to an earlier operator constraint. The service catalog is always available separately. A question about the services, prices or capabilities does not by itself refer to an earlier constraint. Do not carry over an unrelated earlier restriction. Return exactly {"reference":"independent"} if the question stands alone or current guidance supplies the constraint, {"reference":"prior"} if it refers to a constraint supplied by the prior operator objective, or {"reference":"missing"} for any unresolved reference. Explicit current values replace old ones. Do not answer the question."#.into()],
+                },
+                objective: objective.to_owned(),
+                context: json!({"prior_operator_objective":prior,"current_operator_guidance":guidance}),
+            };
+            let Some(item) = input.observations.get("reference") else {
+                if task
+                    .validate_model_observation_checkpoint(
+                        &lookup,
+                        &Value::Null,
+                        &json!({"unique": read.len(), "score": 0.0}),
+                    )
+                    .is_err()
+                {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        read.len(),
+                        0.0,
+                        "reference exceeds checkpoint bound",
+                    ));
+                }
+                return Ok(ValidationDecision::NeedObservations {
+                    requests: vec![lookup],
+                    checkpoint: Value::Null,
+                });
+            };
+            let reference = match &item.result {
+                ObservationResult::Interpretation { json } if item.request == lookup => {
+                    serde_json::from_str::<ReferenceDecision>(json).ok()
+                }
+                _ => None,
+            };
+            match (reference.map(|v| v.reference), prior) {
+                (Some(Reference::Independent), _) => (),
+                (Some(Reference::Prior), Some(goal)) => {
+                    // Keep operator constraints on the objective side, separate from untrusted candidate claims.
+                    judge_objective = format!(
+                        "Prior operator objective (reference only): {goal}\nCurrent question: {objective}"
+                    );
+                }
+                _ => {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        read.len(),
+                        0.0,
+                        "required question reference unavailable",
+                    ));
+                }
+            }
+            if let Some(guidance) = guidance {
+                judge_objective.push_str(&format!("\nCurrent operator clarification: {guidance}"));
+            }
+        }
         let request = ValidationObservationRequest::Judge {
             id: "comparison".into(),
             config: JudgeGate {
                 llm: Some(config.llm), pass_threshold: Some(config.pass_threshold),
-                criteria: vec!["Assess the comparison against the supplied objective in any language. Does it address the requested priorities and trade-offs using the retrieved documents, distinguish unknown facts from established facts, and avoid unsupported claims?".into()],
+                criteria: vec![
+                    "Read the operator constraints in the objective before the candidate. Determine the eligible alternatives from retrieved_sources yourself, then check whether the answer includes an ineligible alternative or excludes an eligible one. A contradiction of a constraint, a missing necessary reference or an invented fact fails the entire answer: return {\"overall_score\":0.0}.".into(),
+                    "Assess the requested priorities, trade-offs and uncertainty in any language. Distinguish known base costs from unknown extras. A supported negative conclusion can be correct. Return a JSON object with overall_score, never a bare number.".into(),
+                ],
             },
-            response: json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION}).to_string(),
-            objective: objective.to_owned(),
+            response: data.to_string(),
+            objective: judge_objective,
         };
         if let Some(observation) = input.observations.get("comparison") {
             // A fixed standalone input can change independently of a task driver. Never reuse a score for another comparison.
@@ -315,7 +397,27 @@ impl CorpusValidator {
                 },
                 read.len(),
                 score,
-                "grounded comparison",
+                if score >= config.pass_threshold {
+                    "grounded comparison"
+                } else {
+                    "comparison below required score"
+                },
+            ));
+        }
+        // Never silently drop a constraint to fit the journal or dispatch a result that cannot be acknowledged.
+        if task.is_some_and(|t| {
+            t.validate_judge_checkpoint(
+                &request,
+                &Value::Null,
+                &json!({"unique": read.len(), "score": f64::MIN_POSITIVE}),
+            )
+            .is_err()
+        }) {
+            return Ok(decision(
+                GateOutcome::Unknown,
+                read.len(),
+                0.0,
+                "comparison context exceeds checkpoint bound",
             ));
         }
         Ok(ValidationDecision::NeedObservations {

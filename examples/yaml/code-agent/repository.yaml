@@ -31,7 +31,10 @@ states:
               adapter: repository.receipts
               schedule: completion
               config:
-                criteria: ["Evaluate the reply against the current objective. Use preceding dialogue only to resolve references. Prior tasks do not impose new work. Discussion may finish without effects. Verify claims about edits or tests against the current task receipts, including the recorded test results."]
+                criteria:
+                  - Evaluate the final reply against the full current objective. Use preceding dialogue only to resolve references. Prior tasks do not impose new work. Discussion may finish without effects.
+                  - Evaluate requested intermediate steps in their own cycles. Use observed_exit and the prior_failed_checks report decisions. A reported failure was already communicated in its own cycle. Do not require the final reply to repeat a prior report unless explicitly requested.
+                  - Check the final claims against actual changes, final_command_requirements and verified results on current files. Tool success alone is not a passed test. A prior failure does not negate a later verified repair. Reject unrelated replies or unsupported claims.
         completion: {validator_passed: work}
         # Change just this action to continue to let the agent rework an unmet objective.
         premature_finish: {action: ask_user, on_unavailable: stop}

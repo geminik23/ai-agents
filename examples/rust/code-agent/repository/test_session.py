@@ -49,7 +49,9 @@ def local_model(
                 return
             if resolving:
                 payload = json.loads(request["messages"][-1]["content"])
-                if payload["objective"] == "Extract reported process exits":
+                if "failed_checks" in payload["context"]:
+                    reply = json.dumps({"report": "missing" if payload["context"]["turn_reply"] == "No report." else "reported"})
+                elif payload["objective"] == "Extract reported process exits":
                     reply = json.dumps(
                         {
                             "exits": {"Exit code 1.": [1], "Exit code 0.": [0]}.get(
@@ -356,8 +358,18 @@ class RepositorySession(unittest.TestCase):
                         replies, steps, action="continue", label=label, configure=bounded, record=record
                     )
                     self.assertEqual(self.lib.read_text(), original.replace("last.1 = end;", "last.1 = last.1.max(end);"))
-                    self.assertEqual(len(requests), 7 + int(score is not None))
+                    self.assertEqual(len(requests), 8 + int(score is not None))
                     self.assertEqual(len(judge_inputs(requests)), int(score is not None))
+                    if score is not None:
+                        body = json.loads(judge_inputs(requests)[0]["response"])
+                        commands = [r for r in body["current_task_receipts"] if r["tool"] == "command"]
+                        self.assertEqual(commands[0]["observed_exit"], 101)
+                        self.assertFalse(commands[0]["verified_on_current_files"])
+                        self.assertNotIn("verified_result", commands[0])
+                        self.assertLess(commands[0]["cycle"], commands[1]["cycle"])
+                        self.assertEqual(body["final_command_requirements"]["commands"][0]["kind"], "check")
+                        self.assertEqual(body["prior_failed_checks"][0]["failure_report"], "reported")
+                        self.assertNotIn("turn_reply", body["prior_failed_checks"][0])
                     self.assertFalse(self.judgments)
                     transcript = (self.work / label / "terminal.txt").read_text()
                     self.assertIn(": " + ("Completed" if count == 1 and score == 1.0 else "LimitReached"), transcript)
@@ -2545,6 +2557,28 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(self.requirements, [0])
         self.assertFalse(any(e["event"] == "mutation" for e in events))
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_missing_intermediate_report_cannot_be_replaced_by_later_claim(self):
+        events, requests = self.session(
+            [self.command, "No report.", self.read, self.edit, self.command, "I reported the failure. Verified."],
+            [("You > ", "Report the failure before repairing and verifying.")] + [("Reply > ", "yes")] * 3,
+            action="continue",
+            configure=lambda s: s.replace("        mode: state_until_exit", "        mode: state_until_exit\n        max_turns: 2"),
+        )
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+        self.assertFalse(judge_inputs(requests))
+        self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["failure_report_unavailable"] * 2)
+
+    def test_blocked_edit_does_not_prompt_before_controller_return(self):
+        events, _ = self.session(
+            [self.command, self.edit, "Failed.", self.read, self.edit, self.command, "Verified."],
+            [("You > ", "Repair and verify the regression.")] + [("Reply > ", "yes")] * 3,
+            action="continue",
+        )
+        edits = [e for e in events if e["event"] == "tool" and e["tool"] == "file_edit"]
+        self.assertEqual([e["executed"] for e in edits], [False, True])
+        self.assertEqual(sum(e["event"] == "review" for e in events), 3)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
 
     def test_failure_policy(self):
         rework = [self.read, self.edit, self.command, "The fix passed."]

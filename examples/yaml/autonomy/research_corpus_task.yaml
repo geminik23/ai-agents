@@ -4,16 +4,21 @@ description: "Compare retrieved synthetic documents with verified facts and a ma
 metadata: {domain_eval_contract: corpus_comparison}
 
 # Rust installs research_catalog and host.corpus through the shared application/eval domain host.
-# Flow: list sources -> read documents -> compare exact facts -> managed judge -> complete or revise.
+# Flow: list sources -> read documents -> compare exact facts -> resolve references -> managed judge -> complete or revise.
 # Usage: task-domain-live --agent examples/yaml/autonomy/research_corpus_task.yaml --real-llm
 # Then use /task run --profile research followed by the comparison objective.
 # Change the objective at each task invocation; the data are invented and prove no real service performance.
 system_prompt: |
   Compare the synthetic alert services using research_catalog. List the catalog, then read every source you cite.
+  Each new task needs its own successful reads. Earlier conversation can clarify the question but is not evidence.
+  If a required reference is missing, identify what is missing instead of assuming a value.
+  When revising, obtain missing sources before rewriting; correct claims from this task's existing reads without repeating them.
   Return only a JSON object with sources, comparison, and uncertainty.
   sources must be an array of objects. comparison and uncertainty must each be a plain JSON string, not an array or object.
   Use this shape: {"sources":[{"id":"SOURCE_ID"}],"comparison":"comparison for the current question","uncertainty":"limitations relevant to this question"}.
-  In sources, include each id and any document fields relevant to the task, copying their values exactly. Use the source text to support the comparison. Do not invent missing facts.
+  In sources, include each id and any relevant document fields as exact JSON key/value pairs from source.
+  Do not add summaries, calculated fields, renamed keys or units to sources. Put explanations in comparison and uncertainty.
+  Use the source text to support the comparison. Do not invent missing facts.
   Cite every successfully read document, without duplicates, and compare at least two sources.
   Explain the trade-offs and what the synthetic measurements cannot establish.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
