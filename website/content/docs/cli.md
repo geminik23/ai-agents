@@ -70,13 +70,15 @@ With `--results DIR`, both repository modes write a `validation` entry to `DIR/e
 |---|---|
 | `missing_execution`, `stale_source`, `stale_artifact`, `latest_failed`, `unverified_execution` | Check the requested target, current inputs and actual execution receipt. A previous pass cannot cover a later failure. |
 | `insufficient_attempts` | Compare `targets[].verified` with `required`. Only distinct calls in the most recent requested window count. A failed reproduction is not a second pass on the repaired source. |
-| `failure_report_unavailable` | A required failure report was missing or could not be established in its original turn. A later claim cannot replace it. |
+| `failure_report_missing` | The original reply was judged to have omitted a required intermediate report. Later work cannot repair the order of events. |
+| `failure_report_unavailable` | The original reporting obligation or reply could not be established. This is not a confirmed omission. |
+| `artifact_report_missing` | A `fresh_file` check passed, but the reply was judged to be missing requested results. Check which values the agent could actually see. |
 | `exit_report_mismatch` | The answer’s reported exits could not be matched to the observed process results. A verified `exit` target does not certify a test or artifact. |
 | `insufficient_relevance` | The answer scored below the configured threshold even though the preceding evidence checks passed. Compare `relevance.score` with `relevance.threshold` and review the answer against the objective. |
 | `missing_edit`, `missing_check`, `missing_edit_and_check` | A required effect still lacks eligible evidence. An approval or preview does not supply it. |
 | `unresolved`, `checkpoint_limit` | Inspect the stage and reason before deciding whether to clarify the request or reduce the evidence size. |
 
-`targets` describes check or exit obligations. Before the requested count is known, a restricted execution check reports only the latest result and omits `required`. No `relevance` value is recorded when that assessment did not run. `retryable` describes a failed check that can be reassessed with new evidence or a revised answer (`false` for a pass, `null` for an unknown outcome). It does not grant another turn, authorize a command or make it safe to replay an effect. Keep the entire directory private: other entries can contain source and command output.
+`targets` describes check or exit obligations. Before the requested count is known, a restricted execution check reports only the latest result and omits `required`. No `relevance` value is recorded when that assessment did not run. `retryable` describes a failed check that can be reassessed with new evidence or a revised answer (`false` for a pass or an already missed intermediate report, `null` for an unknown outcome). It does not grant another turn, authorize a command or make it safe to replay an effect. Keep the entire directory private: other entries can contain source and command output.
 
 #### Trusted local commands (Linux CLI) {#trusted-local-commands-development-linux-cli}
 
@@ -99,6 +101,8 @@ A local `command` receipt proves invocation and exit, **not** that the requested
 ```
 
 `checks` is not a program allowlist. Other commands still get a separate review, but do not supply these checks. Choose a trustworthy test runner and a line specific to a passing case, not a generic success banner. For a build, `fresh_file` takes an absolute `path` in a canonical output directory outside the workspace and the exact expected UTF-8 `text` (up to 65,536 bytes). The file must not already match before the command and must still match at validation. Use a fresh output location for repeat builds. Both checks require a complete, untruncated successful exit and unchanged watched source. Put generated files, build targets and caches outside the workspace; in local mode changes inside it invalidate source evidence. Keep external tools, dependencies and outputs under operator control.
+
+When the requested checks include a verified `fresh_file`, a separate managed interpretation checks whether the final reply supplies any results the operator requested. This can add a model call before relevance scoring. It does not forward the operator’s expected text or read the external file into the conversation. If the user needs a summary, have the reviewed program print only the values you intend to share. A missing report is not evidence that the build failed. The diagnostic does not restrict later turns: `continue` can still propose another command. Decline unnecessary writes.
 
 The repository host declines further edits and commands while a failed check is waiting for the controller, before asking you to review a proposal it cannot run. It still checks the actual operands and workspace revision at execution. When a check fails, a managed interpretation request compares that turn’s actual reply with the reporting obligation and observed failures. This can cost an additional model call even without `--results`. Later relevance checks receive the same objective’s report decisions, execution cycles, observed exits and final command requirements. Reporting a failure before editing does not replace an explicit request to report the final exit. Earlier results do not prove that the current files pass.
 

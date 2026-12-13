@@ -124,6 +124,8 @@ struct ReferenceDecision {
     reference: Reference,
     scope: ComparisonScope,
     budget: BudgetSource,
+    #[serde(default)]
+    selected: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -131,6 +133,41 @@ struct ReferenceDecision {
 enum ComparisonScope {
     Catalog,
     Selection,
+    Sample,
+}
+
+// Resolve names extracted from the request, never from the answer or the set already read.
+// Extra reads are allowed: a later cycle can repair a wrong selection without erasing its history.
+impl ReferenceDecision {
+    fn required_sources(&self, catalog: &Value) -> Option<BTreeSet<String>> {
+        let docs = catalog.as_array()?;
+        match self.scope {
+            ComparisonScope::Catalog if self.selected.is_empty() => docs
+                .iter()
+                .map(|d| d["id"].as_str().map(str::to_owned))
+                .collect(),
+            ComparisonScope::Sample if self.selected.is_empty() => Some(BTreeSet::new()),
+            ComparisonScope::Selection if (2..=docs.len()).contains(&self.selected.len()) => {
+                let mut ids = BTreeSet::new();
+                for name in &self.selected {
+                    let mut matches = docs.iter().filter(|doc| {
+                        let title = doc["title"].as_str().unwrap_or_default();
+                        doc["id"] == *name
+                            || title.eq_ignore_ascii_case(name)
+                            || title
+                                .strip_suffix(" alerts")
+                                .is_some_and(|short| short.eq_ignore_ascii_case(name))
+                    });
+                    let id = matches.next()?["id"].as_str()?;
+                    if matches.next().is_some() || !ids.insert(id.to_owned()) {
+                        return None;
+                    }
+                }
+                Some(ids)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,10 +362,10 @@ impl CorpusValidator {
                 config: JudgeGate {
                     llm: Some(config.llm.clone()), pass_threshold: None,
                     criteria: vec![
-                        r#"Extract requirements only, without answering. Return exactly one JSON object with three fields: {"reference":"independent|prior|missing","scope":"catalog|selection","budget":"none|current|prior|missing"}. Choose one value per field."#.into(),
+                        r#"Extract requirements only, without answering. Return exactly one JSON object: {"reference":"independent|prior|missing","scope":"catalog|selection|sample","budget":"none|current|prior|missing","selected":[]}. Choose one value per classification."#.into(),
                         "A reference to a previous user constraint requires the actual value in prior_operator_objective. Use missing if absent or ambiguous. Use prior for a comparison of old and new limits even when the new limit is explicit. Otherwise current values override old ones. An unrelated new question is independent.".into(),
                         "For budget, use none ONLY when the question does not require a spending limit. Use current for an explicit amount in the question or clarification, prior for an earlier amount needed now, and missing if the amount is required but unavailable. An implicit earlier budget is never a request to ignore price.".into(),
-                        "Use catalog for any catalog-wide conclusion, eligible set or claim that nothing qualifies. Use selection only when the operator restricts the comparison to particular alternatives or explicitly requests a sample. The catalog itself is not a prior user constraint.".into(),
+                        "Choose scope by the set the operator asked to compare, not the subset you predict will qualify. Default to catalog, including price, feature or eligibility questions without named alternatives. A constraint is not a selection. Use selection ONLY if you can list at least two distinct requested service names or IDs in selected. Use sample only for an explicitly unrestricted sample. For catalog and sample return selected: []. The catalog itself is not a prior user constraint.".into(),
                     ],
                 },
                 objective: objective.to_owned(),
@@ -355,6 +392,7 @@ impl CorpusValidator {
                     checkpoint: Value::Null,
                 });
             };
+
             let reference = match &item.result {
                 ObservationResult::Interpretation { json } if item.request == lookup => {
                     serde_json::from_str::<ReferenceDecision>(json).ok()
@@ -394,15 +432,20 @@ impl CorpusValidator {
                     "Prior operator objective (reference only): {goal}\nCurrent question: {objective}"
                 );
             }
-            // The model chooses the comparison scope, not whether a particular document was read.
-            if matches!(requirements.scope, ComparisonScope::Catalog)
-                && docs.len() != documents().as_array().unwrap().len()
-            {
+            let Some(required) = requirements.required_sources(&documents()) else {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "requested sources unavailable or ambiguous",
+                ));
+            };
+            if !required.is_subset(&read) {
                 return Ok(decision(
                     GateOutcome::Fail,
                     read.len(),
                     0.0,
-                    "catalog-wide conclusion needs every current source",
+                    "comparison needs current reads of every requested source",
                 ));
             }
             if let Some(guidance) = guidance {

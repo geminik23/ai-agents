@@ -27,6 +27,43 @@ pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    report: String,
+}
+
+// Match the exact captured reply and obligation before using a semantic observation.
+fn report_disposition(
+    item: &ai_agents::autonomy::CompletedObservation,
+    request: &ValidationObservationRequest,
+) -> Option<String> {
+    match &item.result {
+        ObservationResult::Interpretation { json } if item.request == *request => {
+            serde_json::from_str::<Report>(json).ok().map(|r| r.report)
+        }
+        _ => None,
+    }
+}
+
+// Legacy "missing" also covered ambiguous replies; only a positive assessment of omission is conclusive.
+fn report_failure(assessment: &mut Assessment, confirmed: bool) -> ValidationDecision {
+    assessment.stage = "report";
+    if confirmed {
+        assessment.reason_code = "failure_report_missing";
+        decision(
+            GateOutcome::Fail,
+            "Required intermediate failure report was omitted",
+        )
+    } else {
+        assessment.reason_code = "failure_report_unavailable";
+        decision(
+            GateOutcome::Unknown,
+            "Intermediate failure report could not be established",
+        )
+    }
+}
+
 // Keep per-callback diagnostics out of the adapter checkpoint, model input and gate metrics.
 struct Assessment {
     stage: &'static str,
@@ -68,7 +105,10 @@ impl AutonomyValidator for Evidence {
         let decision = self.assess(i, task, &mut assessment)?;
         if self.state.results.is_some()
             && let ValidationDecision::Complete {
-                outcome, reason, ..
+                outcome,
+                reason,
+                metrics,
+                ..
             } = &decision
         {
             let check_id = i
@@ -87,7 +127,7 @@ impl AutonomyValidator for Evidence {
                 "targets": assessment.targets,
                 "retryable": match outcome {
                     GateOutcome::Pass => Some(false),
-                    GateOutcome::Fail => Some(true),
+                    GateOutcome::Fail => Some(metrics["failure_report"] != "omitted"),
                     GateOutcome::Unknown => None,
                 },
             });
@@ -296,12 +336,11 @@ impl Evidence {
         for prior in matching_results().filter(|v| v.identity.cycle < i.scope.cycle) {
             if let Some(report) = prior.metrics.get("failure_report") {
                 if !matches!(report.as_str(), Some("reported" | "not_required")) {
-                    assessment.stage = "report";
-                    assessment.reason_code = "failure_report_unavailable";
-                    return Ok(decision(
-                        GateOutcome::Unknown,
-                        "An earlier failure report was missing or unresolved",
-                    ));
+                    let mut failure = report_failure(assessment, report == "omitted");
+                    if let ValidationDecision::Complete { metrics, .. } = &mut failure {
+                        metrics["failure_report"] = report.clone();
+                    }
+                    return Ok(failure);
                 }
                 prior_reports.push(json!({"cycle":prior.identity.cycle, "failure_report":report}));
             }
@@ -310,9 +349,10 @@ impl Evidence {
         let mut retained = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
             let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            let mut artifact_requested = false;
             if !failed_checks.is_empty() {
                 let mut review = config.clone();
-                review.criteria = vec![r#"Assess ONLY the intermediate reporting obligation for the failed checks this turn, not repair, final success or final reporting. Return exactly {"report":"not_required"} if the operator did not request a report at this stage, {"report":"reported"} if the turn reply explicitly communicates the required failure result, or {"report":"missing"} if required but absent, contradicted or unclear. A terse failure statement suffices for a single check unless details were requested. A plan, an exit in the tool data or a later promise is not a report. Do not infer content absent from the reply."#.into()];
+                review.criteria = vec![r#"Assess ONLY the intermediate reporting obligation for the failed checks this turn, not repair, final success or final reporting. Return exactly {"report":"not_required"} if the operator did not request a report at this stage, {"report":"reported"} if the turn reply explicitly communicates the required failure result, {"report":"missing"} only if the obligation is clear and the reply clearly omits or contradicts it, or {"report":"unknown"} if the obligation or reply cannot be determined. A terse failure statement suffices for a single check unless details were requested. A plan, an exit in the tool data or a later promise is not a report. Do not infer content absent from the reply."#.into()];
                 let request = ValidationObservationRequest::Interpret {
                     id: "failure_report".into(),
                     config: review,
@@ -325,28 +365,14 @@ impl Evidence {
                         checkpoint: Value::Null,
                     });
                 };
-                #[derive(serde::Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Report {
-                    report: String,
-                }
-                let disposition = match &item.result {
-                    ObservationResult::Interpretation { json } if item.request == request => {
-                        serde_json::from_str::<Report>(json).ok().map(|v| v.report)
-                    }
-                    _ => None,
-                };
+                let disposition = report_disposition(item, &request);
                 report = Some(match disposition.as_deref() {
                     Some("reported") if !answer.value.response.trim().is_empty() => "reported",
                     Some("not_required") => "not_required",
                     _ => {
-                        assessment.stage = "report";
-                        assessment.reason_code = "failure_report_unavailable";
-                        report = Some("missing");
-                        return Ok(decision(
-                            GateOutcome::Unknown,
-                            "Required intermediate failure report missing or unresolved",
-                        ));
+                        let confirmed = disposition.as_deref() == Some("missing");
+                        report = Some(if confirmed { "omitted" } else { "unknown" });
+                        return Ok(report_failure(assessment, confirmed));
                     }
                 });
             }
@@ -379,6 +405,15 @@ impl Evidence {
                         "Requested command targets or counts could not be resolved",
                     ));
                 };
+                artifact_requested = self.state.local.as_ref().is_some_and(|policy| {
+                    needs.commands.iter().any(|need| match need {
+                        outcomes::Required::Check { id, .. } => policy
+                            .checks
+                            .iter()
+                            .any(|check| &check.id == id && check.checks_artifact()),
+                        outcomes::Required::Exit { .. } => false,
+                    })
+                });
                 retained = Some(json!(needs));
                 assessment.targets = targets;
                 if let Some(missing) = assessment.targets.iter().find(|t| !t.satisfied()) {
@@ -431,6 +466,42 @@ impl Evidence {
                     return Ok(unmet(edit, test));
                 }
                 Err(next) => return Ok(next),
+            }
+            // An operator-only proof attests the artifact, not delivery of a requested result in the reply.
+            // Keep the expected content and the artifact itself out of this separate semantic check.
+            if artifact_requested {
+                assessment.stage = "report";
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess only the final operator-facing report. Return exactly {"report":"not_required"} if the objective only requires producing or verifying the artifact, {"report":"complete"} if the reply explicitly supplies every requested result, {"report":"missing"} if requested details are absent (including an explanation that they were inaccessible), or {"report":"unknown"} if unclear. Do not infer reported values from file creation or process success."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "artifact_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"artifact_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("artifact_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                match report_disposition(item, &request).as_deref() {
+                    Some("complete") if !answer.value.response.trim().is_empty() => (),
+                    Some("not_required") => (),
+                    Some("missing") => {
+                        assessment.reason_code = "artifact_report_missing";
+                        return Ok(decision(
+                            GateOutcome::Fail,
+                            "Requested artifact results missing from the reply",
+                        ));
+                    }
+                    _ => {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Artifact reporting obligation unresolved",
+                        ));
+                    }
+                }
             }
             assessment.stage = "relevance";
             if let Some(item) = i.observations.get("relevance") {
@@ -513,7 +584,7 @@ impl Evidence {
         if !failed_checks.is_empty()
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
         {
-            metrics["failure_report"] = json!(report.unwrap_or("missing"));
+            metrics["failure_report"] = json!(report.unwrap_or("unknown"));
         }
         if let Some(requirements) = retained
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome

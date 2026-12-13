@@ -65,7 +65,9 @@
 ### Changed
 - Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/migrating-from-1-1-2/
 - SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
-- Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
+- Research comparison: check that current reads cover the services named in the active question before scoring the answer
+- Task approvals: skip review requests for tools blocked by incomplete lifecycle stages
+- Repository reports: distinguish omitted intermediate reports from inconclusive assessments and check requested final results separately from fresh file creation
 - Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
 - Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
 - Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation

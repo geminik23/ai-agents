@@ -16645,6 +16645,7 @@ Respond in JSON format:
             .await
     }
 
+    // Do not solicit consent for a tool still blocked by a prerequisite. Admission rechecks the live stage after review.
     // Only configured reviews may approve by timeout. Real human consent expires even after handler return.
     // Parked requests retain their original clocks through the owner instead of starting a new direct wait.
     async fn request_bound_approval(
@@ -16657,6 +16658,15 @@ Respond in JSON format:
         let Some(mut request) = check_result.into_request() else {
             return Ok(ApprovalResult::Approved);
         };
+
+        if let Some(review) = tool_review
+            && crate::autonomy::current_execution()
+                .is_some_and(|run| !run.allows_tool(review.tool.id()))
+        {
+            return Ok(ApprovalResult::Rejected {
+                reason: Some("Task lifecycle prerequisite is not satisfied".into()),
+            });
+        }
 
         // Profile auto-if-policy never approves a request that the current policy/HITL boundary still requires a human to review.
         if crate::autonomy::current_execution().is_some_and(|execution| {

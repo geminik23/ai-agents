@@ -31,7 +31,8 @@ fn root() -> PathBuf {
 fn corpus_answer() -> String {
     json!({"sources":[{"id":"alerts-a","monthly_usd":20,"events_per_minute":100,"p95_ms":800},{"id":"alerts-b","monthly_usd":40,"events_per_minute":400,"p95_ms":250}],"comparison":"Birch meets 40 USD, 300 events/min and 300 ms; Aster is cheaper but too slow and small.","uncertainty":"Synthetic measurements do not establish outage reliability; Birch failover is manual."}).to_string()
 }
-const INDEPENDENT: &str = r#"{"reference":"independent","scope":"selection","budget":"none"}"#;
+const INDEPENDENT: &str = r#"{"reference":"independent","scope":"selection","budget":"none","selected":["Aster","Birch"]}"#;
+const BIRCH_CEDAR: &str = r#"{"reference":"independent","scope":"selection","budget":"none","selected":["Birch","Cedar"]}"#;
 
 fn replies(case: &str) -> serde_json::Value {
     match case {
@@ -265,9 +266,9 @@ async fn contract_active_questions_reach_their_own_judge() {
     ]);
     // The mock supplies the quality decisions. Inspect the actual request and the resulting retry, not multilingual model accuracy.
     queue["judge"].as_array_mut().unwrap().extend([
-        json!(INDEPENDENT),
+        json!(BIRCH_CEDAR),
         json!(r#"{"overall_score":0.1}"#),
-        json!(INDEPENDENT),
+        json!(BIRCH_CEDAR),
         json!(r#"{"overall_score":0.9}"#),
     ]);
     let path = mocked("research", &scratch.workspace, queue);
@@ -363,7 +364,9 @@ async fn corpus_budget_reference_follows_conversation_policy() {
             let first = queue[alias].as_array().unwrap().clone();
             queue[alias].as_array_mut().unwrap().extend(first);
         }
-        queue["judge"][2] = json!(r#"{"reference":"prior","scope":"selection","budget":"prior"}"#);
+        queue["judge"][2] = json!(
+            r#"{"reference":"prior","scope":"selection","budget":"prior","selected":["Aster","Birch"]}"#
+        );
         if policy == "task_only" {
             // Even a mistaken assertion that a prior objective exists cannot supply its missing value.
             queue["main"]
@@ -437,6 +440,45 @@ async fn corpus_budget_reference_follows_conversation_policy() {
         assert_eq!(data["retrieved_sources"].as_array().unwrap().len(), 2);
         std::fs::remove_dir_all(scratch.workspace).unwrap();
     }
+}
+
+// A high score cannot supply a requested source. Only the missing document needs a new read.
+#[tokio::test]
+async fn corpus_named_selection_requires_the_requested_sources_before_scoring() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let mut queue = replies("research");
+    let mut complete: serde_json::Value = serde_json::from_str(&corpus_answer()).unwrap();
+    complete["sources"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"alerts-c"}));
+    complete["comparison"] = json!("Birch costs 40 USD, Cedar costs 70 USD before SMS fees.");
+    queue["main"].as_array_mut().unwrap().extend([
+        json!(r#"{"tool":"research_catalog","arguments":{"op":"read","id":"alerts-c"}}"#),
+        json!(complete.to_string()),
+    ]);
+    queue["judge"] = json!([BIRCH_CEDAR, BIRCH_CEDAR, r#"{"overall_score":1}"#]);
+    let path = mocked("research", &scratch.workspace, queue);
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    suite["scenarios"][0]["steps"][0]["operation"]["objective"] =
+        "Birch와 Cedar의 기본 요금을 비교해 주세요.".into();
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    let result = run(&path, &scratch.workspace.join("report")).await;
+    let turn = &result.scenarios[0].attempts[0].turns[0];
+    let run = &turn.evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(run.status, ai_agents::TaskRunStatus::Completed);
+    assert_eq!((run.counters.turns, run.counters.tool_attempts), (2, 3));
+    let scores: Vec<_> = turn
+        .evidence
+        .llm_requests
+        .iter()
+        .flat_map(|r| &r.messages)
+        .filter(|m| m.content.contains("retrieved_sources"))
+        .collect();
+    assert_eq!(scores.len(), 1);
+    assert!(scores[0].content.contains("alerts-c"));
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
 // A partial comparison can cite every read and still omit the deciding service.
@@ -941,7 +983,7 @@ async fn separate_tasks_in_one_host_use_only_their_own_corpus_receipts() {
     queue["judge"]
         .as_array_mut()
         .unwrap()
-        .extend([json!(INDEPENDENT), json!(r#"{"overall_score":0.9}"#)]);
+        .extend([json!(BIRCH_CEDAR), json!(r#"{"overall_score":0.9}"#)]);
     let path = mocked("research", &scratch.workspace, queue);
     let mut suite: serde_yaml::Value =
         serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();

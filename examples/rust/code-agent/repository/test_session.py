@@ -50,7 +50,10 @@ def local_model(
             if resolving:
                 payload = json.loads(request["messages"][-1]["content"])
                 if "failed_checks" in payload["context"]:
-                    reply = json.dumps({"report": "missing" if payload["context"]["turn_reply"] == "No report." else "reported"})
+                    reports = {"No report.": "missing", "Ambiguous.": "unknown"}
+                    reply = json.dumps({"report": reports.get(payload["context"]["turn_reply"], "reported")})
+                elif "artifact_reply" in payload["context"]:
+                    reply = json.dumps({"report": "missing" if payload["context"]["artifact_reply"] == "Cannot read the result." else "complete"})
                 elif payload["objective"] == "Extract reported process exits":
                     reply = json.dumps(
                         {
@@ -786,6 +789,51 @@ class RepositorySession(unittest.TestCase):
                 self.assertEqual(validation["reason_code"], "exit_report_mismatch" if code else "satisfied")
                 self.assertEqual(events[-1]["task"]["status"], "failed" if code else "completed")
                 self.assertEqual(sum(e["event"] == "test" for e in events), 1)
+
+    def test_verified_artifact_is_not_the_requested_report(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        self.root = self.work / "document"
+        self.root.mkdir()
+        output = self.work / "summary.txt"
+        (self.root / "build.py").write_text(
+            "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('private expected value')\n"
+        )
+        argv = [sys.executable, "build.py", str(output)]
+        policy = {"checks": [{"id": "document", "argv": argv, "evidence": {
+            "type": "fresh_file", "path": str(output), "text": "private expected value",
+        }}]}
+        objective = "Build the document and tell me its contents."
+        self.outcomes[objective] = [{"kind": "check", "id": "document", "count": 1}]
+        events, requests = self.session(
+            [("command", {"argv": argv, "cwd": str(self.root)}), "Cannot read the result."],
+            [("You > ", objective), ("Reply > ", "yes")],
+            trusted_policy=policy, action="summarize_and_stop",
+        )
+        self.assertEqual(output.read_text(), "private expected value")
+        self.assertNotIn("private expected value", json.dumps(requests))
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["artifact_report_missing"])
+        self.assertEqual(sum(e["event"] == "test" for e in events), 1)
+
+        # A program can deliberately publish a summary. Revising the reply need not rerun it.
+        output.unlink()
+        (self.root / "build.py").write_text(
+            "from pathlib import Path\nimport sys\nPath(sys.argv[1]).write_text('result: 77')\nprint('result: 77')\n"
+        )
+        policy["checks"][0]["evidence"]["text"] = "result: 77"
+        events, _ = self.session(
+            [("command", {"argv": argv, "cwd": str(self.root)}), "Cannot read the result.", "The result is 77."],
+            [("You > ", objective), ("Reply > ", "yes")],
+            trusted_policy=policy, action="continue", label="revised-report",
+        )
+        self.assertEqual(output.read_text(), "result: 77")
+        self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["artifact_report_missing", "satisfied"])
+        self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+        self.assertEqual(sum(e["event"] == "test" for e in events), 1)
+        self.assertEqual(events[-1]["task"]["status"], "completed")
 
     def test_local_workspace_python_and_document(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN") or not shutil.which("pytest"):
@@ -2567,7 +2615,18 @@ class RepositorySession(unittest.TestCase):
         )
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
         self.assertFalse(judge_inputs(requests))
-        self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["failure_report_unavailable"] * 2)
+        decisions = [e for e in events if e["event"] == "validation"]
+        self.assertEqual([(e["reason_code"], e["retryable"]) for e in decisions], [("failure_report_missing", False)] * 2)
+
+    def test_ambiguous_intermediate_report_is_not_a_confirmed_violation(self):
+        events, requests = self.session(
+            [self.command, "Ambiguous."],
+            [("You > ", "Report the failure before repairing."), ("Reply > ", "yes")],
+            action="summarize_and_stop",
+        )
+        self.assertFalse(judge_inputs(requests))
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["failure_report_unavailable"])
 
     def test_blocked_edit_does_not_prompt_before_controller_return(self):
         events, _ = self.session(

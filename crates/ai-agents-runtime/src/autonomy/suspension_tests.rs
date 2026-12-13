@@ -766,6 +766,26 @@ fn fixture_gates(
     (agent, runner, store, first, second, provider)
 }
 
+// A pending review must describe an admissible operation, not a way around a missing prerequisite.
+#[tokio::test]
+async fn lifecycle_denial_precedes_retained_review() {
+    let (_, runner, _, first, _, _) = fixture(false, false);
+    let profile: AutonomyProfile = serde_yaml::from_str(
+        "lifecycle:\n  - id: prepare\n    required_before_tools: [first]\n    completion: {tool_called: {id: second, executed: true}}\npremature_finish: {action: summarize_and_stop}\n",
+    ).unwrap();
+    let result = runner
+        .run_with_overrides("objective", None, &profile)
+        .await
+        .unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Incomplete);
+    assert!(result.run.pending.is_none());
+    assert_eq!(result.run.counters.tool_attempts, 0);
+    assert_eq!(first.load(Ordering::SeqCst), 0);
+    let calls = &result.run.evidence.tool_calls;
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].record.executed);
+}
+
 // A safe pause releases the durable claim but excludes ordinary chat until the exact turn finishes.
 #[tokio::test]
 async fn approval_pause_resumes_exact_native_batch_without_repeating_user_or_assistant_commit() {
