@@ -4,7 +4,9 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-**Current release series: v1.2.** Use the same task controller from YAML, Rust or the CLI. Explore the supported workflows below, or skip to [future directions](#up-next).
+**Documentation series: 1.2.** Check [platform and host support](@/docs/compatibility.md#task-support-boundaries) or [upgrade from 1.1.2](@/docs/migrating-from-1-1-2.md). For package availability, see [crates.io](https://crates.io/crates/ai-agents).
+
+[Highlights](#highlights-of-v1-2) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
 
 ## Highlights of v1.2
 
@@ -12,7 +14,7 @@ description = "What's shipped, what's next, and where the framework is headed."
 | --- | --- |
 | Run a task from YAML, Rust or the CLI. Pause for review, resume with the same limits and check the outcome against evidence. Ordinary chat needs no task profile. | [Task hosting](@/docs/task-autonomy.md) |
 | Review a repository edit and its test results, or place, amend and cancel an order against a demo HTTP API. | [Run the flagship examples](@/docs/verified-workflows.md) |
-| Use native provider clients for chat, streaming and tool calls. Protocol and model support differ by provider. | [Provider guide](@/docs/providers.md) |
+| Choose a first-party integration or an existing compatibility backend. Streaming and tool support depend on the request path and model. | [Provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) |
 | Upgrade from 1.1.2. Building the libraries and CLI requires Rust 1.94. | [Migration guide](@/docs/migrating-from-1-1-2.md) |
 
 Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
@@ -29,7 +31,7 @@ The following directions have no assigned release:
 
 ## Feature Catalog
 
-Every planned feature and its current status. Entries are ordered by release target, while the status field keeps the release/version note.
+Done means implemented in the indicated series. Check the support table for prerequisites. Planned work has no promised release date.
 
 | Feature | Description | Status | Notes |
 | --- | --- | --- | --- |
@@ -54,11 +56,11 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **Stable Foundation Release** | Dynamic spawning, orchestration, persona, actor memory, relationship memory, CLI/TUI, runtime optimization, built-in tools, and release hardening | ✅ Done | v1.0.0 |
 | **Hierarchical LLM Routing** | Typed auxiliary role defaults and local aliases across execution, orchestration, memory, spawning, web extraction, and evaluation | ✅ Done | v1.1.0; one-time documented Rust source-compatibility exception |
 | **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, optional todos, completion gates, validation loops, retained pause/resume, composition and task events | ✅ Done | v1.2.0; [support boundaries](@/docs/compatibility.md#task-support-boundaries) |
-| **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a later integration after the Generalized Autonomy Runner ships, not part of the first Python package scope. | Planned after v1.0 | Release unassigned |
-| **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned after v1.0 | Release unassigned; builds on existing observability and tracing |
-| **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned after v1.0 | Release unassigned |
+| **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a separate future integration, not part of the first Python package scope. | Planned | Release unassigned |
+| **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned | Release unassigned; builds on existing observability and tracing |
+| **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned | Release unassigned |
 | **Context-aware knowledge retrieval** | Local document search and replaceable search providers | Proposed | No release assigned; embedding search planned as an example |
-| **Background Tasks & Runtime Maintenance Scheduling** | Run scheduled reports and event-driven tasks through the existing runtime maintenance queue | Planned after v1.0 | Release unassigned |
+| **Background Tasks & Runtime Maintenance Scheduling** | Run scheduled reports and event-driven tasks through the existing runtime maintenance queue | Planned | Release unassigned |
 | **Desktop Agent Studio** | Optional desktop app for authoring, validating, running, and inspecting YAML agents | Planned optional | May be skipped, shipped as a separate product, or added as an optional workspace. Repo and license are TBD. Not a v1.0 blocker. |
 | **Episodic Memory** | Structured event records with participants, significance, and source tracking | Planned | Release unassigned |
 | **Conversation Style Modifiers** | LLM-based dynamic tone, formality, and style adaptation | Planned | Should remain separate from core behavior semantics |
@@ -104,6 +106,5 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **v1.0.0** | Stable foundation - frozen public contracts, Rust 1.88 MSRV, strict validation, focused safety hardening, release checks, and synchronized documentation |
 | **v1.1.0** | Hierarchical LLM Routing - auxiliary role aliases with local overrides, validated bindings, child snapshots, and documented Rust API migration |
 | **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
-| **v1.2.0** | Generalized task execution, native provider integrations, and verified coding and order workflows. Building from source requires Rust 1.94. |
 
 ---

@@ -5,10 +5,46 @@ template = "docs.html"
 description = "Make tool access explicit, add approval, and inspect what actually executed."
 
 [extra]
-learning_guide = true
+group = "build"
 +++
 
 Tool access is an execution decision. The prompt explains the agent's task, while tool declarations, policy, and human approval determine which operations may proceed. Start with the smallest set of tools needed for the task.
+
+## Check a calculator grant
+
+**Did the calculator run, or did the model just say 408?** Switch from the first chat to the [Tools recipe](@/examples/recipe-use-tools.md). You need a [source checkout](@/docs/getting-started.md#option-3-from-source) and Cargo. The test supplies model responses, not calculator results. It needs no provider key.
+
+**Terminal · repository root (POSIX shell).** Start with a new directory name so you can distinguish all three reports. Copy the agent, not the test. The `--agent` argument selects your copy instead of the suite’s default agent.
+
+```sh
+mkdir calculator-lab
+cp examples/yaml/basic/simple_tools.yaml calculator-lab/agent.yaml
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/allowed
+```
+
+**Observe:** expect one passing scenario. The [suite](https://github.com/geminik23/ai-agents/blob/main/examples/eval/mocked/basic/simple_tools_mocked.yaml) requires one successful calculator execution, the expression `24 * 17`, the result `408.0` and no clock or echo call.
+
+**Change one grant.** In `calculator-lab/agent.yaml`, remove only `- name: calculator` under `tools:`. Leave `datetime`, `echo`, the prompt and the suite untouched. Predict which assertion will fail, then repeat the test:
+
+```sh
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/removed
+```
+
+**Expected failure:** open `calculator-lab/removed/failures.md`. Look for a failed `tool_called` assertion with **0 matching successful executions** instead of 1. A file error, invalid configuration or zero scenarios is not this result. If it still passes, check that `--agent` points to the file you edited.
+
+**Restore and check.** Put the calculator entry back at its original indentation. Run the same check with a fresh destination:
+
+```sh
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/restored
+```
+
+Expect one pass again. Compare the three [reports](@/docs/test-and-observe.md#read-the-reports). A grant lets a live model request a tool; it does not force the model to use it. A correct answer alone cannot establish execution.
 
 ## Declare access before adding approval
 

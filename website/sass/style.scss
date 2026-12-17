@@ -29,6 +29,7 @@
   --bg-elevated: #1c1e24;
   --border: #2e323a;
   --border-strong: #4a4f59;
+  --input-border: #676f7a;
   --text: #d0d4d9;
   --text-muted: #9aa0a6;
   --text-heading: #f1f3f5;
@@ -71,6 +72,7 @@
   --bg-elevated: #ffffff;
   --border: #d9dfe3;
   --border-strong: #bdc5cb;
+  --input-border: #818891;
   --text: #343b42;
   --text-muted: #555e67;
   --text-heading: #1d2227;
@@ -104,7 +106,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 
 html {
-  scroll-behavior: smooth;
+  scroll-behavior: auto;
   font-size: 16px;
   -webkit-text-size-adjust: 100%;
 }
@@ -234,8 +236,8 @@ p { margin: 0 0 1.25em; }
 .btn-outline {
   background: var(--bg-surface);
   color: var(--text-heading);
-  border-color: var(--border);
-  &:hover { background: var(--bg-surface-2); color: var(--text-heading); border-color: var(--border-strong); transform: translateY(-1px); }
+  border: 1px solid var(--border-strong);
+  &:hover { background: var(--bg-surface-2); color: var(--text-heading); border-color: var(--input-border); }
 }
 
 // Also support .btn-secondary as alias
@@ -459,20 +461,21 @@ pre {
 }
 
 .blog-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 1.75rem;
-  transition: border-color 0.2s, transform 0.2s, background 0.2s;
-
-  &:hover { border-color: var(--border-strong); transform: translateY(-2px); }
-
-  h2, h3 { margin-bottom: 0.35rem; }
+  padding-block: 1.5rem;
+  border-bottom: 1px solid var(--border);
+  h2, h3 { font-size: 1.35rem; margin-bottom: .45rem; }
   h2 a, h3 a { color: var(--text-heading); }
-  h2 a::after, h3 a::after { content: " ↗"; font-size: 0.7em; font-weight: 400; color: var(--link); }
   h2 a:hover, h3 a:hover { color: var(--link-hover); }
   p:last-child { margin-bottom: 0; }
 }
+.blog-featured {
+  padding: clamp(1rem, 4vw, 3rem);
+  background: var(--bg-surface);
+  border-left: 3px solid var(--accent-text);
+  border-radius: 0 10px 10px 0;
+  h2 { font-size: clamp(1.5rem, 4vw, 2.6rem); letter-spacing: -.03em; }
+}
+.blog-practice { margin-top: 1rem; font-weight: 600; }
 
 .blog-meta {
   font-size: 0.825rem;
@@ -686,3 +689,7 @@ html.theme-transition *::after {
 @import "agent-demo";
 @import "growth";
 @import "hero-background";
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

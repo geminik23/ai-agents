@@ -5,20 +5,22 @@ template = "docs.html"
 description = "Choose routing, pipelines, concurrent work, discussions, or handoffs."
 
 [extra]
-learning_guide = true
+group = "build"
 +++
 
 Use multiple agents when a task benefits from distinct instructions, expertise, or stages. The parent owns the user conversation; registered child agents do the delegated work. Start with a fixed pattern whose result you can inspect.
 
 ## Match the pattern to the task
 
-| Pattern | Use it for | Example |
-| --- | --- | --- |
-| Router | Select a specialist for the request | [Customer support](@/examples/recipe-delegate-support.md) |
-| Pipeline | Pass work through ordered stages | [Write, review, edit](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/content_pipeline.yaml) |
-| Concurrent | Ask independent specialists and aggregate | [Multiple analysis perspectives](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/stock_analysis_concurrent.yaml) |
-| Group chat | Iterate through discussion or review | [Code review](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/code_review_group_chat.yaml) |
-| Handoff | Transfer work between specialists during a turn | [Support handoff](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/support_handoff.yaml) |
+Follow the input, not the number of agents. The arrows describe routing or data flow, **not** a copy of every permission, budget or message.
+
+<dl class="pattern-map">
+  <dt>Router</dt><dd><span>Parent → billing <b>or</b> support → parent</span>Choose one specialist, not both. <a href="#start-with-a-support-router">Try the support router</a>.</dd>
+  <dt>Pipeline</dt><dd><span>Writer → reviewer → editor</span>The editor also receives the writer’s draft directly. <a href="https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/content_pipeline.yaml">Follow the named inputs</a>.</dd>
+  <dt>Concurrent</dt><dd><span>Input → [ A + B + C ] → aggregate</span>Ask independently, then combine results under a partial-failure policy. <a href="https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/stock_analysis_concurrent.yaml">Compare analyses</a>.</dd>
+  <dt>Group chat</dt><dd><span>Shared thread → A → B → C ↺</span>Repeat until a stop condition or limit. <a href="https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/code_review_group_chat.yaml">Follow a code review</a>.</dd>
+  <dt>Handoff</dt><dd><span>General → stay <b>or</b> transfer → decide again</span>The current participant can answer or pass control within the handoff limit. <a href="https://github.com/geminik23/ai-agents/blob/main/examples/yaml/orchestration/support_handoff.yaml">Inspect a transfer</a>.</dd>
+</dl>
 
 Router behavior composes delegate states and transitions. Pipeline, concurrent, group-chat, and handoff blocks provide dedicated handlers. Dynamic orchestration tools are also available when explicitly enabled. These are defined coordination patterns; choose one before designing a more elaborate topology.
 

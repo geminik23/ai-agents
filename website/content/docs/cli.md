@@ -1,16 +1,22 @@
 +++
 title = "CLI Guide"
-weight = 3
+weight = 51
 template = "docs.html"
 description = "Install ai-agents-cli to run YAML agents, validate configuration, and execute evaluation suites from the command line."
 
 [extra]
 seo_title = "AI Agents CLI: Run, Validate, and Evaluate YAML Agents"
+group = "reference"
+lookup = [
+  { anchor = "ask-user-behavior", terms = "ask_user", note = "Question tool: answer a prompt in the CLI.", priority = 3 },
+]
 +++
 
 The `ai-agents-cli` crate runs YAML-defined agents on the ai-agents Rust runtime. Use it to start a conversation, validate an agent configuration, or run evaluation suites from the terminal. For provider setup and your first conversation, follow [Getting Started](@/docs/getting-started.md).
 
 ---
+
+[Start a conversation](#run) · [Use the line prompt](#plain-mode-fallback) · [Run a task](#development-task-cli) · [Work in a Linux repository](#work-in-a-repository) · [Test a scenario](#eval) · [Read task results](#output-cancellation-and-exit)
 
 ## Installation
 
@@ -58,7 +64,7 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 #### Work in a repository
 
-On Linux, start the development CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+On Linux, start the 1.2 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
@@ -239,7 +245,7 @@ The development `eval` command also accepts typed `!task` steps and task asserti
 | `-o, --output <DIR>` | Output directory. Default: `./eval_results`. |
 | `-i, --id <ID>` | Run one scenario ID. Repeatable. |
 | `-t, --tags <TAG>` | Run scenarios matching tags. Repeatable. |
-| `--tag-mode <all|any>` | Tag match behavior. Default: `any`. |
+| `--tag-mode <MODE>` | Match `all` or `any` selected tags. Default: `any`. |
 | `--language <LANG>` | Run only scenarios for a language. Repeatable. |
 | `--retries <N>` | Override retry count. |
 | `--timeout <MS>` | Override per-turn timeout in milliseconds. |
@@ -309,8 +315,8 @@ Implementation notes:
 
 | Flag                      | Description                                                  |
 | ------------------------- | ------------------------------------------------------------ |
-| `--stream`                | Stream tokens to the terminal as they arrive                 |
-| `--show-tools`            | Print tool calls and their results                           |
+| `--stream`                | Request [streaming](#streaming) on a supporting backend |
+| `--show-tools`            | Show tool activity; see [how to interpret it](#example-session) |
 | `--show-state`            | Display the current state in the prompt and show transitions |
 | `--show-timing`           | Show elapsed time for each LLM response                     |
 | `--no-builtins`           | Disable built-in REPL slash commands                         |
@@ -546,7 +552,9 @@ When you type `/` in the input area, a floating completion popup appears above t
 
 ### Streaming
 
-When `--stream` is enabled, provisional tokens appear in real time in the chat area while tool calls and state transitions are displayed as they happen. The finalized response becomes the authoritative stored message, replacing the preview when output processing, reflection, or a committed transition changed the text. If the event stream ends without a final response or terminal error, the CLI and TUI report an incomplete-stream error instead of treating provisional content as completed; the TUI also clears its preview and active tool state. Pressing Esc while a turn is active abandons that turn's local display and clears the spinner, preview, and active tool state. It does not cancel the spawned runtime/provider request, but later events from the abandoned turn are ignored and cannot overwrite or clear a newer turn.
+`--stream` requests streaming; it cannot add streaming to a backend. Avoid `deepseek` and `phind` for both the main stream and its [fallback](@/docs/providers.md#streaming-and-fallback). For blocking chat, omit the flag and make sure `metadata.cli.streaming` is not enabled.
+
+On a streaming text path, provisional tokens appear in the chat area. [Buffered decisions](@/docs/rust-api.md#streaming), including explicit `tool_choice`, can deliver committed text in one chunk. The finalized response becomes the authoritative stored message, replacing the preview when output processing, reflection, or a committed transition changed the text. If the event stream ends without a final response or terminal error, the CLI and TUI report an incomplete-stream error instead of treating provisional content as completed; the TUI also clears its preview and active tool state. Pressing Esc while a turn is active abandons that turn's local display and clears the spinner, preview, and active tool state. It does not cancel the spawned runtime/provider request, but later events from the abandoned turn are ignored and cannot overwrite or clear a newer turn.
 
 ### `ask_user` behavior
 
@@ -584,7 +592,7 @@ echo "hello" | ai-agents-cli run agent.yaml --plain
 
 ## CLI Metadata in YAML
 
-You can bake default CLI settings into the agent YAML itself using the `metadata.cli` block. Command-line flags override these values.
+Set CLI defaults in `metadata.cli`. For example, `--stream` enables streaming, but omitting it does not disable streaming enabled by the file.
 
 ```yaml
 name: DemoAgent
@@ -627,41 +635,20 @@ metadata:
 
 ## Example Session
 
-Here's what a typical REPL session looks like with `--stream --show-tools --show-timing`:
+**Output excerpt · `run` with `--plain --stream --show-tools`.** This run used the [tools example](@/examples/recipe-use-tools.md) with `gpt-5.4-nano`. Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
 
 ```text
-=== Welcome to DemoAgent ===
-Agent: DemoAgent v1.0.0
-
-  Try asking about the weather
-  Type /help for commands
-
-Type '/help' for commands, '/quit' to exit.
-
-You > What's 2 + 2?
-
-Agent: Let me calculate that for you.
-  [Tool: calculator... ✓]
-
-The answer is 4.
-
-  Tools used: calculator
-  (0.8s)
-
-You > /state
-Current state: idle
-
-You > /info
-Agent: DemoAgent v1.0.0
-Description: A helpful demo assistant
-Skills: 2
-State: idle
-
-You > /quit
-Goodbye!
+You > Use the calculator for 24 * 17.
+[Tool: Calculator... ok]
+24 * 17 = **408**.
+Agent (authoritative final): 24 * 17 = **408**.
 ```
 
-When `--show-state` is active, the prompt changes to show the current state:
+Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. A failed result uses `failed:` instead of `ok`.
+
+**`Tools used:` is not proof of success.** Streaming lists calls not already displayed; the non-streaming list can include failed or rejected requests. Check [execution assertions](@/docs/test-and-observe.md#choose-the-evidence-that-proves-the-behavior) and the actual file or service state. A delegated reply can identify the participant with `[Delegated to …]`.
+
+**Illustrative prompts · `--show-state`.** Read the current state in the prompt. A streamed transition can show `none` for an unavailable previous state; that is not proof the conversation had no prior state.
 
 ```text
 [idle] You > start a new task
@@ -676,22 +663,24 @@ When `--show-state` is active, the prompt changes to show the current state:
 
 ## Environment Variables
 
-Every LLM provider reads its API key from an environment variable. Set the one that matches your agent's `llm.provider`:
+Check the credential for each configured [provider and endpoint](@/docs/providers.md#overview). Local Ollama uses no key. Compatible servers can use a dedicated variable named by `api_key_env`. Setting a key does not verify model access.
 
 | Provider          | Environment Variable     |
 | ----------------- | ------------------------ |
 | OpenAI            | `OPENAI_API_KEY`         |
 | Anthropic         | `ANTHROPIC_API_KEY`      |
+| `anthropic-compatible` | Optional via `api_key_env` |
 | Google (Gemini)   | `GOOGLE_API_KEY`         |
 | DeepSeek          | `DEEPSEEK_API_KEY`       |
 | Groq              | `GROQ_API_KEY`           |
 | xAI (Grok)        | `XAI_API_KEY`            |
 | Mistral           | `MISTRAL_API_KEY`        |
 | Cohere            | `COHERE_API_KEY`         |
-| Phind             | `PHIND_API_KEY`          |
+| [Phind (legacy)](@/docs/providers.md#phind) | `PHIND_API_KEY` |
 | OpenRouter        | `OPENROUTER_API_KEY`     |
 | Ollama            | *(none — runs locally)*  |
-| openai-compatible | *(set via `api_key_env` in YAML)* |
+| Ollama Cloud      | `OLLAMA_API_KEY`         |
+| `openai-compatible` | Optional via `api_key_env` |
 
 Example with OpenAI:
 

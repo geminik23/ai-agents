@@ -1,51 +1,61 @@
 {% extends "base.html" %}
-
 {% block scripts %}<script src="{{ get_url(path='js/examples.js') }}" defer></script>{% endblock scripts %}
 {% block content %}
+{% set catalog = load_data(path="catalog/recipes.toml") %}
 <div class="container section-padding examples-shell">
     <header class="examples-header">
-        <p class="examples-eyebrow">Build from a working example</p>
+        <p class="examples-eyebrow">Examples</p>
         <h1>What do you want your agent to do?</h1>
-        <p>Choose a starting point, follow the execution flow, and adapt the original YAML. Each guide includes setup steps and links to its source.</p>
-        <a href="#full-catalog" class="examples-catalog-link">Browse the complete example catalog <span aria-hidden="true">↓</span></a>
+        <p>Choose a workflow or learn one capability. For every example in the repository, <a href="#full-catalog">browse the full catalog ↓</a></p>
     </header>
     <section aria-label="Find an example" data-example-gallery>
         <form class="examples-filters" data-example-filters hidden role="search" aria-label="Filter examples">
-            <label class="examples-search">Search examples
-                <input type="search" name="query" placeholder="Try approval, memory, or local" autocomplete="off" aria-controls="example-cards">
+            <label class="examples-search">Search workflows and recipes
+                <input type="search" name="query" placeholder="Try order or research" autocomplete="off" aria-controls="example-cards">
             </label>
-            <label>Goal
-                <select name="goal" aria-controls="example-cards"><option value="">Any goal</option></select>
-            </label>
-            <label>Feature
-                <select name="feature" aria-controls="example-cards"><option value="">Any feature</option></select>
-            </label>
-            <label>Setup
-                <select name="setup" aria-controls="example-cards"><option value="">Any setup</option></select>
-            </label>
+            {% for name in ["goal", "feature", "setup"] %}
+            <label>{{ name | capitalize }}<select name="{{ name }}" aria-controls="example-cards"><option value="">Any {{ name }}</option></select></label>
+            {% endfor %}
             <button class="btn btn-outline" type="reset">Reset filters</button>
         </form>
-        <p class="examples-count" data-example-count role="status" aria-live="polite" aria-atomic="true">{{ section.pages | length }} starting points</p>
-        <div class="examples-grid" id="example-cards">
-            {% for example in section.pages %}
-            <article class="example-card" data-example-card data-goal="{{ example.extra.goal }}" data-features="{{ example.extra.features | join(sep='|') }}" data-setup="{{ example.extra.setup }}">
-                <p class="example-goal">{{ example.extra.goal }}</p>
-                <h2><a href="{{ example.permalink }}">{{ example.title }} <span aria-hidden="true">↗</span></a></h2>
-                <p>{{ example.description }}</p>
-                <ul class="example-features" aria-label="Features">
-                    {% for feature in example.extra.features %}<li>{{ feature }}</li>{% endfor %}
-                </ul>
-                <div class="example-card-footer">
-                    <span>{{ example.extra.setup }}</span>
-                    {% if example.extra.mocked_eval %}<span class="example-check">Mocked check included</span>{% else %}<span>Local server required</span>{% endif %}
+        <p class="examples-count" data-example-count role="status" aria-live="polite" aria-atomic="true">{{ section.pages | length + catalog.workflows | length }} starting points</p>
+        <div id="example-cards">
+            <section data-example-group>
+                <h2>Featured workflows</h2>
+                {% for guide in catalog.workflows %}
+                {% set doc = get_page(path='docs/' ~ guide.page ~ '.md') %}
+                <article class="workflow-entry" data-example-card data-goal="{{ guide.goal }}" data-features="{{ guide.features | join(sep='|') }}" data-aliases="{{ guide.aliases }}">
+                    <div><h3><a href="{{ doc.permalink }}#{{ guide.routes[0].anchor }}">{{ guide.title }}</a></h3><p>“{{ guide.request }}”</p></div>
+                    <p><strong>Check</strong>{{ guide.check }}</p>
+                    <div>{% for route in guide.routes %}<p data-setup="{{ route.setup }}"><a href="{{ doc.permalink }}#{{ route.anchor }}">{{ route.label }} →</a><br>{{ route.needs }}</p>{% endfor %}</div>
+                </article>
+                {% endfor %}
+            </section>
+            <section data-example-group>
+                <h2>Learn one capability</h2>
+                <p>Use a source checkout and Cargo. Hosted sessions send data to the provider and can incur charges. Fixed checks are separate runs.</p>
+                <div class="examples-grid">
+                    {% for example in section.pages %}
+                    <article class="example-card" data-example-card data-goal="{{ example.extra.goal }}" data-features="{{ example.extra.features | join(sep='|') }}">
+                        <p class="example-goal">{{ example.extra.goal }}</p>
+                        <h3><a href="{{ example.permalink }}">{{ example.title }} <span aria-hidden="true">↗</span></a></h3>
+                        <p>“{{ example.extra.request }}”</p>
+                        <p><strong>Check:</strong> {{ example.extra.check }}</p>
+                        <ul class="example-features" aria-label="Features">{% for feature in example.extra.features %}<li>{{ feature }}</li>{% endfor %}</ul>
+                        <div class="example-card-footer">
+                            <a href="{{ example.permalink }}#before-you-run" data-setup="{{ example.extra.setup }}">{{ example.extra.setup }} · Setup →</a>
+                            {% if example.extra.mocked_eval %}<a href="{{ example.permalink }}#check-the-behavior" data-setup="No-key check">No-key check · Mocked model →</a>{% endif %}
+                        </div>
+                    </article>
+                    {% endfor %}
                 </div>
-            </article>
-            {% endfor %}
+            </section>
         </div>
         <div class="examples-empty" data-example-empty hidden>
-            <h2>No matching examples</h2>
-            <p>Try a broader search or clear your filters to see all starting points.</p>
-            <button class="btn btn-outline" type="button" data-example-reset>Show all examples</button>
+            <h2>No matching workflows or recipes</h2>
+            <p>Try a broader search or change a filter. This search doesn’t cover the full repository.</p>
+            <button class="btn btn-outline" type="button" data-example-reset>Reset filters</button>
+            <a href="#full-catalog">Browse the full catalog</a>
         </div>
     </section>
     <section class="examples-full-catalog" id="full-catalog" aria-labelledby="catalog-title">

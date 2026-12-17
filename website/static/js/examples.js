@@ -5,13 +5,19 @@
     const form = gallery.querySelector("[data-example-filters]");
     const count = gallery.querySelector("[data-example-count]");
     const empty = gallery.querySelector("[data-example-empty]");
-    const cards = Array.from(gallery.querySelectorAll("[data-example-card]"), (element) => ({
-        element,
-        goal: element.dataset.goal,
-        feature: element.dataset.features.split("|"),
-        setup: element.dataset.setup,
-        text: element.textContent.toLowerCase(),
-    }));
+    const groups = gallery.querySelectorAll("[data-example-group]");
+    const cards = Array.from(gallery.querySelectorAll("[data-example-card]"), (element) => {
+        const routes = Array.from(element.querySelectorAll("[data-setup]"));
+        const common = element.cloneNode(true);
+        common.querySelectorAll("[data-setup]").forEach((node) => node.remove());
+        const { goal, features, aliases = "" } = element.dataset;
+        return {
+            element, goal, routes,
+            feature: features.split("|"),
+            setup: routes.map((route) => route.dataset.setup),
+            text: [common.textContent, goal, features, aliases].join(" ").toLowerCase(),
+        };
+    });
     const fields = form.elements;
     // Populate controls from the rendered catalog so new recipes need only metadata.
     for (const name of ["goal", "feature", "setup"]) {
@@ -30,13 +36,20 @@
         const setup = fields.namedItem("setup").value;
         let visible = 0;
         for (const card of cards) {
-            const matches = terms.every((term) => card.text.includes(term))
-                && (!goal || card.goal === goal)
-                && (!feature || card.feature.includes(feature))
-                && (!setup || card.setup === setup);
+            // A live route cannot satisfy a requirement on the separate fixed check.
+            let routeMatches = false;
+            for (const route of card.routes) {
+                const text = [card.text, route.dataset.setup, route.textContent].join(" ").toLowerCase();
+                route.hidden = (setup && route.dataset.setup !== setup) || !terms.every((term) => text.includes(term));
+                if (!route.hidden) routeMatches = true;
+            }
+            const matches = routeMatches && (!goal || card.goal === goal) && (!feature || card.feature.includes(feature));
+            const first = card.routes.find((route) => !route.hidden);
+            if (first && first.querySelector("a")) card.element.querySelector("h3 a").href = first.querySelector("a").href;
             card.element.hidden = !matches;
             if (matches) visible += 1;
         }
+        groups.forEach((group) => { group.hidden = !group.querySelector("[data-example-card]:not([hidden])"); });
         count.textContent = `${visible} of ${cards.length} starting points`;
         empty.hidden = visible !== 0;
     };

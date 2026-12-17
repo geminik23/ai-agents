@@ -1,6 +1,5 @@
 {% extends "base.html" %}
-{% block
-content %}
+{% block content %}
 <div class="container section-padding blog-shell">
     <div class="blog-header">
         <h1>Blog</h1>
@@ -11,11 +10,12 @@ content %}
     </div>
 
     <div class="blog-list">
-        {% if paginator is defined and paginator %} {% set posts = paginator.pages %} {% else %} {%
-        set posts = section.pages | sort(attribute="date") | reverse %} {% endif %} {% for page in
-        posts %}
-        <article class="blog-card">
-            <h3><a href="{{ page.permalink }}">{{ page.title }}</a></h3>
+        {% if paginator is defined %}{% set posts = paginator.pages %}{% else %}{% set posts = section.pages %}{% endif %}
+        {% for page in posts %}
+        {% set featured = loop.first and (paginator is not defined or paginator.current_index == 1) %}
+        <article class="blog-card{% if featured %} blog-featured{% endif %}">
+            {% if featured %}<p class="page-eyebrow">Latest article</p>{% endif %}
+            <h2><a href="{{ page.permalink }}">{{ page.title }}</a></h2>
             <div class="blog-meta">
                 {% if page.date %}
                 <time datetime="{{ page.date }}">{{ page.date | date(format="%B %d, %Y") }}</time>
@@ -35,6 +35,7 @@ content %}
                 {% endfor %}
             </div>
             {% endif %}
+            {% if featured and page.extra.practice is defined %}<p class="blog-practice"><a href="{{ get_url(path='@/docs/verified-workflows.md') }}#{{ page.extra.practice }}">Try the repository repair →</a></p>{% endif %}
         </article>
         {% endfor %}
     </div>

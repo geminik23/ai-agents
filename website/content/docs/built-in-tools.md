@@ -1,14 +1,20 @@
 +++
 title = "Built-in Tools"
-weight = 8
+weight = 53
 template = "docs.html"
 description = "Configure built-in tools for YAML agents: inputs, outputs, access grants, execution policies, host integrations, and evaluation coverage."
 
 [extra]
 seo_title = "Built-in Tools for YAML Agents"
+group = "reference"
+lookup = [
+  { anchor = "controlled-filesystem-mutation", terms = "file_edit", note = "Edit a file under the current workspace policy.", priority = 2 },
+]
 +++
 
 The ai-agents Rust runtime registers 30 canonical built-in tools for YAML agents, including calculation, file operations, repository inspection, and web access. A YAML agent can expose one only by granting its canonical ID in top-level `tools:`; omitted or empty `tools:` grants no ordinary tools, and state-level lists can narrow but not widen that grant. See the [YAML Reference](@/docs/yaml-reference.md) for tool security and scoping, [Concepts](@/docs/concepts.md) for the runtime model, and the [Examples catalog](@/examples/_index.md) for runnable agents.
+
+**Where does it run?** [Local utilities](#local-compute-and-legacy-utility-tools) · [Filesystem changes](#controlled-filesystem-mutation) · [Host-backed tools](#host-backed-and-session-tools) · [Network requests](#web-and-http-tools). Check [unavailable behavior](#unavailable-and-fallback-behavior) before assuming that a registered implementation can run.
 
 ## Canonical inventory
 

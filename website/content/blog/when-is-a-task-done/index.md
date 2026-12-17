@@ -5,6 +5,8 @@ description = "Follow a code repair, a support ticket, and a shop order to see w
 template = "blog-page.html"
 [taxonomies]
 tags = ["release", "design"]
+[extra]
+practice = "repair-a-repository-in-the-linux-cli"
 +++
 
 AI Agents v1.2 introduces the [Autonomy Runner](@/docs/task-autonomy.md) for tasks that outlast a single conversation turn.

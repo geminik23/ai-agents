@@ -1,28 +1,124 @@
 {% set presets = load_data(path="catalog/home-agents.toml") %}
 {% set conversations = load_data(path="catalog/home-conversations.json") %}
+{% set calculator = load_data(path="catalog/calculator-demo.json") %}
+{% set approval = load_data(path="catalog/execution-demo.json") %}
 <div class="agent-showcase" data-tabs>
-    <div class="agent-showcase-heading"><span>Choose an agent</span><div class="agent-preset-tabs" role="tablist" aria-label="Agent examples">
-        {% for agent in presets.agents %}<button type="button" role="tab" id="agent-tab-{{ agent.id }}" aria-controls="agent-panel-{{ agent.id }}" aria-selected="{% if loop.first %}true{% else %}false{% endif %}">{{ agent.name }}</button>{% endfor %}
-    </div></div>
-    {% for agent in presets.agents %}
-    {% set definition = load_data(path=agent.yaml_path, format="plain") %}
-    {% set definition_lines = definition | split(pat="\n") %}
-    <section class="agent-preset-panel" id="agent-panel-{{ agent.id }}" role="tabpanel" aria-labelledby="agent-tab-{{ agent.id }}" tabindex="0">
+    <div class="agent-showcase-heading">
+        <div class="behavior-tabs" role="tablist" aria-label="Explore agent behavior">
+            {% for name in ["Chat", "Tools", "Approval", "Tasks"] %}
+            <button type="button" role="tab" id="behavior-{{ name | lower }}" aria-controls="demo-{{ name | lower }}" aria-selected="{% if name == 'Tools' %}true{% else %}false{% endif %}">{{ name }}</button>
+            {% endfor %}
+        </div>
+        <span class="demo-caption">Recorded examples · No live calls</span>
+    </div>
+
+    <section id="demo-chat" class="behavior-panel" role="tabpanel" aria-labelledby="behavior-chat" tabindex="0">
+        <label class="chat-picker" hidden>Chat example
+            <select id="chat-preset">
+                {% for agent in presets.agents %}<option value="{{ agent.id }}">{{ agent.name }}</option>{% endfor %}
+            </select>
+        </label>
+        {% for agent in presets.agents %}
+        {% set definition = load_data(path=agent.yaml_path, format="plain") %}
+        {% set definition_lines = definition | split(pat="\n") %}
+        <section class="agent-preset-panel behavior-split" id="agent-panel-{{ agent.id }}" data-preset="{{ agent.id }}" aria-labelledby="agent-tab-{{ agent.id }}">
+            <div class="agent-definition">
+                <div class="agent-panel-heading"><span>{{ agent.id }}.yaml</span><span>Complete file</span></div>
+                <pre class="code-block" data-copy-label="Copy YAML"><code>{% for line in definition_lines %}<span{% if loop.index <= 4 %} class="agent-definition-personality"{% endif %}>{{ line }}</span>{% if not loop.last %}{{ "\n" }}{% endif %}{% endfor %}</code></pre>
+            </div>
+            <div class="agent-conversation">
+                <div class="agent-panel-heading"><strong id="agent-tab-{{ agent.id }}">{{ agent.name }}</strong><span>Recorded · mock model</span></div>
+                {% for exchange in conversations.agents %}{% if exchange.id == agent.id %}
+                <div class="agent-chat-message agent-chat-user"><span class="agent-chat-speaker">You</span><p>{{ exchange.input }}</p></div>
+                <div class="agent-chat-message agent-chat-reply"><span class="agent-chat-speaker">{{ agent.name }}</span><p>{{ exchange.response }}</p></div>
+                {% endif %}{% endfor %}
+            </div>
+            <div class="agent-run-strip">
+                <div><span>Live chat sends messages to OpenAI · charges may apply</span><code>ai-agents-cli run {{ agent.id }}.yaml</code></div>
+                <a href="{{ get_url(path=agent.download_path) }}" download="{{ agent.id }}.yaml">Download YAML ↓</a>
+                <a href="{{ start }}#your-first-agent-cli">Setup &amp; run →</a>
+            </div>
+        </section>
+        {% endfor %}
+    </section>
+
+    <section id="demo-tools" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-tools" tabindex="0">
         <div class="agent-definition">
-            <div class="agent-panel-heading"><span class="agent-stage">01 / Define</span><span>{{ agent.id }}.yaml</span></div>
-            <pre class="code-block" data-copy-label="Copy YAML"><code>{% for line in definition_lines %}<span{% if loop.index <= 4 %} class="agent-definition-personality"{% endif %}>{{ line }}</span>{% if not loop.last %}{{ "\n" }}{% endif %}{% endfor %}</code></pre>
-            <p class="agent-definition-note">Change the name and instructions. That's your agent.</p>
+            <div class="agent-panel-heading"><span>simple_tools.yaml</span><span>Excerpt</span></div>
+            <pre class="code-block" data-copy-label="Copy excerpt"><code><span class="code-keyword">tools</span>:
+  - name: <mark>{{ calculator.tool }}</mark>
+  - name: datetime
+  - name: echo</code></pre>
+            <p class="demo-note">Grant access to three tools. The model can request one or answer directly.</p>
         </div>
         <div class="agent-conversation">
-            <div class="agent-panel-heading"><span class="agent-stage">02 / Converse</span><span>Recorded · mock model</span></div>
-            {% for exchange in conversations.agents %}{% if exchange.id == agent.id %}
-            <div class="agent-chat-message agent-chat-user"><span class="agent-chat-speaker">You</span><p>{{ exchange.input }}</p></div>
-            <div class="agent-chat-message agent-chat-reply"><span class="agent-chat-speaker"><span class="agent-avatar" aria-hidden="true">↳</span>{{ agent.name }}</span><p>{{ exchange.response }}</p></div>
-            {% endif %}{% endfor %}
-            <p class="agent-purpose">{{ agent.description }}</p>
+            <div class="agent-panel-heading"><strong>Tools</strong><span>Fixed model · real calculator</span></div>
+            <h2 class="demo-request">{{ calculator.question }}</h2>
+            <ol class="demo-trace calculator-trace">
+                <li><span>Tool called</span><code>{{ calculator.tool }}</code></li>
+                <li><span>Input</span><code>{{ calculator.expression }}</code></li>
+                <li class="demo-result is-success"><span>Verified result</span><strong>{{ calculator.result }}</strong></li>
+            </ol>
+            <p class="demo-note">The check requires a successful call, not just the right answer.</p>
         </div>
-        <div class="agent-run-strip"><div><span class="agent-stage">03 / Run it</span><code>ai-agents-cli run {{ agent.id }}.yaml</code></div><a href="{{ get_url(path=agent.download_path) }}" download="{{ agent.id }}.yaml">Download YAML <span aria-hidden="true">↓</span></a><a href="{{ get_url(path='@/docs/getting-started.md') }}#your-first-agent-cli">Setup &amp; run <span aria-hidden="true">→</span></a></div>
+        <div class="agent-run-strip">
+            <span>Source checkout · No API key for this check</span>
+            <a href="{{ get_url(path='@/examples/recipe-use-tools.md') }}#original-yaml">View full YAML</a>
+            <a href="{{ get_url(path='@/docs/control-execution.md') }}#check-a-calculator-grant">Remove the grant and test again →</a>
+        </div>
     </section>
-    {% endfor %}
-    <details class="agent-demo-about"><summary>About these examples</summary><p>Each complete YAML definition was run through the framework with a fixed mock response to make this recorded demo reproducible. The page makes no model requests. Download a definition and run it with your configured provider to get real model responses.</p></details>
+
+    <section id="demo-approval" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-approval" tabindex="0">
+        <div class="agent-definition">
+            <div class="agent-panel-heading"><span>hitl_basic.yaml</span><span>Excerpt</span></div>
+            <pre class="code-block" data-copy-label="Copy excerpt"><code><span class="code-keyword">hitl</span>:
+  on_timeout: reject
+  tools:
+    http:
+      <mark>require_approval: true</mark></code></pre>
+            <p class="demo-note">Require review for HTTP calls. Approval still cannot override a policy denial.</p>
+        </div>
+        <div class="agent-conversation">
+            <div class="agent-panel-heading"><strong>Approval</strong><span>Model, review and HTTP fixtures</span></div>
+            <h2 class="demo-request">Did the HTTP tool run?</h2>
+            <ul class="demo-trace">
+                {% for turn in approval.turns %}
+                <li{% if turn.executed %} class="demo-result is-success"{% endif %}><span>{{ turn.label }}</span><strong>{% if turn.executed %}Fixture ran{% else %}No call{% endif %}</strong></li>
+                {% endfor %}
+            </ul>
+            <p class="demo-note">Rejection and timeout pass their checks because the HTTP fixture never runs.</p>
+        </div>
+        <div class="agent-run-strip">
+            <span>Live recipe · Approved requests can reach the network</span>
+            <a href="{{ get_url(path='@/examples/recipe-approve-tools.md') }}#original-yaml">View full YAML</a>
+            <a href="{{ get_url(path='@/examples/recipe-approve-tools.md') }}#approval-demo-heading">Inspect the three records →</a>
+        </div>
+    </section>
+
+    <section id="demo-tasks" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-tasks" tabindex="0">
+        <div class="agent-definition">
+            <div class="agent-panel-heading"><span>repository.yaml</span><span>State excerpt</span></div>
+            <pre class="code-block" data-copy-label="Copy excerpt"><code><span class="code-keyword">autonomy</span>:
+  completion: {validator_passed: work}
+  premature_finish:
+    <mark>action: ask_user</mark>
+    on_unavailable: stop</code></pre>
+            <p class="demo-note">Inside the repository state, the host checks the repair. A failure report alone is not a fix.</p>
+        </div>
+        <div class="agent-conversation">
+            <div class="agent-panel-heading"><strong>Task policy</strong><span>Fixed model · real local test</span></div>
+            <h2 class="demo-request">Fix a failing test</h2>
+            <ol class="demo-trace">
+                <li><span>First test</span><strong>Failed</strong></li>
+                <li><span>Agent tries to finish</span><strong>Repair not proven</strong></li>
+                <li class="demo-result"><span>Runner asks for guidance</span><strong>Operator stops</strong></li>
+            </ol>
+            <p class="demo-note">No edits in this recording. What if the runner allows another turn?</p>
+        </div>
+        <div class="agent-run-strip">
+            <span>Repository example · Linux CLI and source required</span>
+            <a href="{{ work }}#coding-what-happens-after-a-test-fails">Reproduce the check</a>
+            <a href="#coding-and-order">Compare with continue ↓</a>
+        </div>
+    </section>
 </div>

@@ -1,8 +1,11 @@
 +++
 title = "Getting Started"
-weight = 1
+weight = 10
 template = "docs.html"
 description = "Start with the CLI, embed in Rust, use a local model, or run a no-key evaluation."
+
+[extra]
+group = "start"
 +++
 
 Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#your-first-agent-rust), [local Ollama](#start-with-a-local-model), or [mocked evaluation](#start-with-a-mocked-evaluation).
@@ -17,7 +20,9 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Installation
 
-Install the CLI, embed the library, or [build from source](#option-3-from-source).
+Choose **one** way to start. For a conversation, install the CLI below, then [save your first file](#your-first-agent-cli). You don’t need a Rust application or a repository checkout. Already have the CLI? Check `ai-agents-cli --version` for the 1.2 series.
+
+The registry command requires a published 1.2 package and the clone command requires the `v1.2.0` tag. If testing a candidate before publication, build from the matching source checkout instead.
 
 ### Option 1: CLI only (fastest)
 
@@ -42,13 +47,17 @@ cd ai-agents
 cargo build --release --locked -p ai-agents-cli
 ```
 
-The binary lands in `target/release/ai-agents-cli`.
+The binary lands in `target/release/ai-agents-cli`. For the commands below, put that directory on your `PATH` or use the absolute path to this binary. The mocked test runs from the checkout root; the first conversation can run anywhere.
 
 ---
 
 ## Your First Agent (CLI)
 
+Start in an empty directory with the [1.2 CLI](#option-1-cli-only-fastest). **Downloaded a homepage agent?** Use its filename (`assistant.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
+
 ### 1. Create `agent.yaml`
+
+**agent.yaml · complete file**
 
 ```yaml
 name: MyAgent
@@ -60,11 +69,17 @@ llm:
 
 This agent omits top-level `tools:`, so it has no tool access. Add top-level `tools:` explicitly when you want to grant tools.
 
-### 2. Set your API key
+**Terminal · same directory** (substitute your downloaded filename here and when running)
 
 ```sh
-export OPENAI_API_KEY=sk-...
+ai-agents-cli validate agent.yaml
 ```
+
+Look for `Valid agent spec: MyAgent` or your downloaded agent’s name. This checks the definition, not connectivity or model access. If the file cannot be found, check your directory and filename first.
+
+### 2. Set your API key
+
+Set `OPENAI_API_KEY` in your terminal environment, not in the YAML. **Running this example sends your prompt and messages to OpenAI and may incur charges.** Use sample data. Prefer not to send anything? [Run a fixed test](#start-with-a-mocked-evaluation) or [use a local model](#start-with-a-local-model).
 
 ### 3. Run it
 
@@ -72,7 +87,16 @@ export OPENAI_API_KEY=sk-...
 ai-agents-cli run agent.yaml
 ```
 
-You're now in a REPL session. Type a message and press Enter. The agent responds using the model you configured. Type `/quit` to exit.
+**In the terminal UI**, ask `How should I plan a focused morning?` and press Enter. Look for a reply, then type `/quit`. On an interactive terminal `run` normally opens a full-screen interface. For a line prompt (`You >`), use `ai-agents-cli run agent.yaml --plain` instead. If validation passed but chat fails, check the provider key and model access.
+
+### Change one instruction
+
+Using the complete file above, replace just `system_prompt` with `"Answer in exactly three short steps."` Save, validate, start another session and ask the same question. Compare the structure, not exact wording. A new conversation can incur another charge. The instruction changes the request to the model; it does not enforce a format or add tools.
+
+**Choose what to change next.** A task is optional.
+
+- [Allow a calculator and prove it ran](@/docs/control-execution.md#check-a-calculator-grant) using a separate no-key source example.
+- [Change behavior across turns](@/docs/build-behavior.md) or [embed the same file in Rust](#your-first-agent-rust).
 
 - [Manage an order in conversation](@/docs/verified-workflows.md#manage-an-order): use a configured model and a local demo shop to place an order, change it, and read it back.
 - [Configure your first autonomous task](@/docs/configure-autonomy-task.md): run a tutor with the CLI and OpenAI, choose the audience and check whether the explanation fits. Both writing and grading use model calls.
@@ -81,13 +105,19 @@ You're now in a REPL session. Type a message and press Enter. The agent responds
 
 ## Your First Agent (Rust)
 
-Add Tokio to the library dependencies so the asynchronous entry point can run:
+Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
+
+**Cargo.toml · dependencies**
 
 ```toml
-tokio = { version = "1", features = ["full"] }
+[dependencies]
+ai-agents = "1.2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
-Save `agent.yaml` from the CLI example next to `Cargo.toml`. Create `src/main.rs` in your Cargo project:
+Save the [complete agent.yaml](#your-first-agent-cli) next to `Cargo.toml`. Set `OPENAI_API_KEY` outside the file. The app sends the prompt and greeting to OpenAI and may incur charges.
+
+**src/main.rs · complete file**
 
 ```rust
 use ai_agents::{Agent, AgentBuilder};
@@ -109,7 +139,9 @@ async fn main() -> ai_agents::Result<()> {
 
 This is the same builder chain used by the CLI. `auto_configure_mcp()` and `auto_configure_spawner()` are safe to keep in the chain even when the YAML does not use MCP tools or a `spawner:` section.
 
-Or build an agent entirely in code without YAML:
+**Terminal · project root:** run `cargo run`. Look for the model’s reply to `Hello!` on standard output. See [the builder](@/docs/rust-api.md#agentbuilder) for extension points.
+
+**Alternative src/main.rs:** to build entirely in code without YAML, replace the file above with this version:
 
 ```rust
 use ai_agents::{Agent, AgentBuilder, UnifiedLLMProvider, ProviderType};
@@ -130,13 +162,13 @@ async fn main() -> ai_agents::Result<()> {
 }
 ```
 
-Run it with `cargo run`. That's all you need - one YAML, a few lines of Rust.
+Run this alternative with `cargo run` from the same directory. It makes its own paid model request.
 
 ---
 
 ## Start With a Local Model
 
-Install [Ollama](https://ollama.com), start its local server, and download the model you want to use. If the server is already running, only the pull command is needed. Run the pull command in a second terminal while `serve` is running.
+Install the [CLI](#option-1-cli-only-fastest) and [Ollama](https://ollama.com). Start the local server and download `llama3.1` (network and disk space required). The [separate local recipe](@/examples/recipe-local-chat.md) uses `llama3.2`; match the exact model name to the file you run. If the server is already running, only the pull command is needed. Run the pull command in a second terminal while `serve` is running.
 
 ```sh
 ollama serve
@@ -156,9 +188,10 @@ llm:
   model: llama3.1
 ```
 
-Then run:
+From the same directory, run these commands. Send a greeting and look for a reply, then enter `/quit`.
 
 ```sh
+ai-agents-cli validate local-agent.yaml
 ai-agents-cli run local-agent.yaml
 ```
 
@@ -168,7 +201,7 @@ The model runs through your local Ollama server, with no hosted provider API key
 
 Use this path to try agent construction, runtime execution, assertions, and reports without installing a model or setting an API key. It uses the repository's agent and suite files, so first follow the source checkout instructions under [Installation](#installation).
 
-From the repository root:
+**Terminal · repository root.** Cargo may download dependencies the first time. Use a new output directory if you already have a report.
 
 ```sh
 cargo run -p ai-agents-cli -- eval \
@@ -177,9 +210,9 @@ cargo run -p ai-agents-cli -- eval \
   --output target/eval/mocked/basic/simple_chat_mocked
 ```
 
-This suite supplies a fixed greeting and checks the response. Open `target/eval/mocked/basic/simple_chat_mocked/summary.md` for the result. Compilation may download dependencies; the scenario itself does not call a model provider.
+Expect `1/1 passed, 0 failed, 0 skipped` and the output path. This suite supplies a fixed greeting and checks the response. Open `target/eval/mocked/basic/simple_chat_mocked/summary.md` for the result. Compilation may download dependencies; the scenario itself does not call a model provider.
 
-Continue with [Test and Observe](@/docs/test-and-observe.md) to inspect evidence, add assertions, and distinguish mocked regression tests from live model checks.
+Try [removing one calculator grant](@/docs/control-execution.md#check-a-calculator-grant), or continue with [Test and Observe](@/docs/test-and-observe.md) to inspect evidence, add assertions, and distinguish mocked regression tests from live model checks.
 
 ---
 
@@ -189,8 +222,8 @@ These flags work with `ai-agents-cli run`:
 
 | Flag             | Description                                      |
 | ---------------- | ------------------------------------------------ |
-| `--stream`       | Stream tokens to the terminal as they arrive     |
-| `--show-tools`   | Print tool calls and their results               |
+| `--stream`       | Request [streaming](@/docs/cli.md#streaming) on a supporting backend |
+| `--show-tools`   | Display tool activity; [check success separately](@/docs/cli.md#example-session) |
 | `--show-state`   | Display agent state after each turn               |
 | `--show-timing`  | Show how long each LLM call takes                |
 
@@ -228,7 +261,7 @@ Once inside the REPL session, these slash commands are available:
 
 ## Using Other Providers
 
-Swap the `llm` block in your YAML to switch providers. Everything else stays the same.
+For this tool-free chat, replace the `llm` block and configure the destination’s credentials. Check [provider requirements](@/docs/providers.md#overview) before reusing settings: output limits, streaming and native tools differ by endpoint and model.
 
 ### Anthropic
 
@@ -260,7 +293,7 @@ export GOOGLE_API_KEY=AI...
 ```yaml
 llm:
   provider: ollama
-  model: llama3
+  model: llama3.1
 ```
 
 No environment variable required - just make sure [Ollama](https://ollama.com) is running locally on the default port.

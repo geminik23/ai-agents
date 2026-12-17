@@ -1,13 +1,13 @@
 +++
 title = "Build, host and evaluate a task"
-weight = 14
+weight = 32
 template = "docs.html"
 description = "Connect a task to your own checks in Rust, handle questions and approvals, and evaluate the same host."
 [extra]
-learning_guide = true
+group = "run"
 +++
 
-# From an objective to verified work
+## From an objective to verified work
 
 **New to tasks?** Start with [Your first autonomous task](@/docs/configure-autonomy-task.md) to try an interactive CLI task that requires both a question and a graded answer. This guide shows how to connect your own checks, handle pauses and evaluate the result.
 
@@ -111,6 +111,16 @@ For a normal application, configure providers/features first, install your domai
 
 ## Configured process restart
 
+**Do you still have the original session?** Answering a question does not usually require a new process. Restart is an optional host capability, not part of the first tutor exercise.
+
+| Same foreground process | New process after a prepared pause |
+| --- | --- |
+| Keep the live runner and pending request. | Confirm the durable save and prepared exit (`3`), not merely `Paused`. |
+| Answer the displayed question or review. | Check revision, clock, policy and bindings; review restoration separately. |
+| Resume within the original usage and deadlines. | Answer the original request under current checks, retaining prior usage. |
+
+If the save or external outcome is uncertain, stop and reconcile it. `RecoveryRequired` is not permission to repeat the operation. See [support boundaries](@/docs/compatibility.md#task-support-boundaries).
+
 Use `ConfiguredTaskRestoreHost` for declarative runtimes that must survive a prepared pause. The CLI installs this host when `autonomy.restoration_timeout_ms` is present. The complete `examples/yaml/autonomy/restartable_analysis.yaml` example configures a clarification question and semantic completion check:
 
 ```yaml
@@ -178,7 +188,13 @@ Use `!task` for explicit run/skill/control steps and returned foreground pauses.
 
 ### Provider-backed examples
 
-`research_corpus_task.yaml` adds a small synthetic service catalog. The Rust host supplies `research_catalog` and `host.corpus`: actual successful reads establish source evidence, each cited ID and each reported structured field are checked against the actual reads, and a managed reference check determines whether the question stands alone before a judge compares the answer to this run’s objective and retrieved documents. This adds a model request for each structurally eligible task assessment. The same check distinguishes a catalog-wide conclusion from a selected comparison. Catalog-wide claims require every source in the current catalog. For a named comparison, the host resolves the names or IDs extracted from the request and checks that every selected source was read in this task. Reading two different sources does not suffice. Unresolved or duplicate selections cannot establish coverage. An explicitly unrestricted sample still needs at least two distinct reads. The reference check can receive the preceding acknowledged operator objective and current clarification when allowed. It does not use a candidate answer to infer a missing constraint. Only a required prior objective is added to the comparison. If a reference cannot be resolved, the check stays unknown. With `task_only`, restate the constraint explicitly; previous reads never count. Compare budget and latency in one run, then SMS support and its unspecified fee in another; neither question becomes a permanent scoring rule. Optional `host.corpus` config `question` is for a standalone validator invocation without task context, not an override for a running task. The original source-ID-only research fixture remains available. The operations review validates a final JSON report against the actual incident ID, status and health, so a generic completion message cannot replace the required report.
+[Try a follow-up question](@/docs/verified-workflows.md#follow-a-reference-in-the-current-source-checkout) with `research_corpus_task.yaml` and a small synthetic service catalog.
+
+The Rust host supplies `research_catalog` and `host.corpus`: actual successful reads establish source evidence, each cited ID and each reported structured field are checked against the actual reads, and a managed reference check determines whether the question stands alone before a judge compares the answer to this run’s objective and retrieved documents. This adds a model request for each structurally eligible task assessment.
+
+**Coverage.** The same check distinguishes a catalog-wide conclusion from a selected comparison. Catalog-wide claims require every source in the current catalog. For a named comparison, the host resolves the names or IDs extracted from the request and checks that every selected source was read in this task. Reading two different sources does not suffice. Unresolved or duplicate selections cannot establish coverage. An explicitly unrestricted sample still needs at least two distinct reads.
+
+**Conversation context.** The reference check can receive the preceding acknowledged operator objective and current clarification when allowed. It does not use a candidate answer to infer a missing constraint. Only a required prior objective is added to the comparison. If a reference cannot be resolved, the check stays unknown. With `task_only`, restate the constraint explicitly; previous reads never count. Compare budget and latency in one run, then SMS support and its unspecified fee in another; neither question becomes a permanent scoring rule. Optional `host.corpus` config `question` is for a standalone validator invocation without task context, not an override for a running task. The original source-ID-only research fixture remains available. The operations review validates a final JSON report against the actual incident ID, status and health, so a generic completion message cannot replace the required report.
 
 Use the shared `task-domain-live --agent PATH --dry-config-check` binary to validate declarations and registered adapter configuration without constructing providers. `--real-llm` explicitly starts the provider-backed CLI; it requires credentials and incurs cost. Research uses `/task run --profile research OBJECTIVE`, operations/tool-free use `/task run OBJECTIVE`, and support enters through ordinary state-owned input. The executable honors YAML provider settings and adds no cumulative task ceilings or price schedule. Omitted task-loop limits remain omitted through `PreparedAgentSpec`; explicit user limits remain effective. Main/judge output caps in these examples are 16,384/8,192 tokens per response. Evaluation calls/tokens/cost/time budgets belong to the separate eval suites. This is not a production restart host.
 

@@ -12,7 +12,7 @@
                 <button type="button" role="tab" id="growth-tab-states" aria-controls="growth-states" aria-selected="false"><span aria-hidden="true">03</span>States</button>
                 <button type="button" role="tab" id="growth-tab-agents" aria-controls="growth-agents" aria-selected="false"><span aria-hidden="true">04</span>Multiple agents</button>
             </div>
-            <p class="growth-instructions">Keep your name, prompt, and model. Each tab shows a separate addition to your <code>agent.yaml</code>.</p>
+            <p class="growth-instructions">Keep your name, prompt and model. Each tab is a separate excerpt, not a complete file. <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#complete-minimal-example">See a minimal file →</a></p>
             <div class="growth-panel" id="growth-tools" role="tabpanel" aria-labelledby="growth-tab-tools" tabindex="0">
                 <div class="growth-code">
                     <div class="growth-code-heading"><span>Add to agent.yaml</span><span>Tools</span></div>
@@ -26,7 +26,7 @@
                     <p>Make a calculator, clock, and echo tool available to the model. It can request a useful tool, read the result, and respond.</p>
                     <div class="growth-illustration"><span>Illustrative flow</span><p>“What is 24 × 17?” <b aria-hidden="true">→</b> calculator <b aria-hidden="true">→</b> response</p></div>
                     <p class="growth-contract">A tool declaration grants access; it does not force a tool call. These three tools are built in.</p>
-                    <div class="growth-links"><a href="{{ get_url(path='@/examples/recipe-use-tools.md') }}">Run the tools example <span aria-hidden="true">→</span></a><a href="{{ get_url(path='@/docs/control-execution.md') }}">Understand tool access</a></div>
+                    <div class="growth-links"><a href="{{ get_url(path='@/examples/recipe-use-tools.md') }}">Run the tools example <span aria-hidden="true">→</span></a><a href="{{ get_url(path='@/docs/control-execution.md') }}#check-a-calculator-grant">Check the grant</a><a href="{{ get_url(path='@/examples/recipe-approve-tools.md') }}#approval-demo-heading">Compare approvals</a></div>
                 </div>
             </div>
             <div class="growth-panel" id="growth-memory" role="tabpanel" aria-labelledby="growth-tab-memory" tabindex="0">
