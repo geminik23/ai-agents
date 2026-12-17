@@ -7347,6 +7347,7 @@ impl RuntimeAgent {
     ///
     /// Hooks and `ToolExecutionRecord` finalization remain request-level and occur once after this retry loop returns.
     /// Direct approval is checked before each new effect, never against an already returned result.
+    /// A spent evidence slot ends retries with the actual failed receipt, not an admission error that hides it.
     async fn run_tool_with_retries(
         &self,
         approval_deadline: Option<Instant>,
@@ -7386,7 +7387,14 @@ impl RuntimeAgent {
                 .await?
             };
             invoked |= attempt_invoked;
-            if !eligible || result.success || timed_out || cancelled || attempts >= max_retries {
+            if !eligible
+                || result.success
+                || timed_out
+                || cancelled
+                || attempts >= max_retries
+                || crate::autonomy::current_execution()
+                    .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, false))
+            {
                 return Ok((result, timed_out, cancelled, invoked, eligible));
             }
             attempts += 1;

@@ -35,7 +35,47 @@ pub enum ValidationRework {
     Repair,
 }
 
+// Capacity, progress and lifecycle decisions share a single interpretation of the selected policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReworkDisposition {
+    Irreversible,
+    Stop(TaskRunStatus, &'static str),
+    Guidance,
+    Continue,
+}
+
 impl ValidationRework {
+    // Lifecycle transitions have their own bounded repair contract. Missing prerequisites still apply.
+    pub(super) fn disposition(
+        &self,
+        policy: Option<&PrematureFinishConfig>,
+        transition: bool,
+        exhausted: bool,
+    ) -> Option<ReworkDisposition> {
+        use ReworkDisposition::{Continue, Guidance, Stop};
+        if matches!(self, Self::Stop) {
+            return Some(ReworkDisposition::Irreversible);
+        }
+        if transition && !matches!(self, Self::Clarify) {
+            return None;
+        }
+        Some(match self.action(policy) {
+            PrematureFinishAction::SummarizeAndStop => Stop(
+                TaskRunStatus::Incomplete,
+                match self {
+                    Self::Clarify => "validation_needs_input",
+                    _ => "premature_finish",
+                },
+            ),
+            PrematureFinishAction::Fail => Stop(TaskRunStatus::Failed, "premature_finish"),
+            PrematureFinishAction::Continue if exhausted => {
+                Stop(TaskRunStatus::LimitReached, "continuation_capacity")
+            }
+            PrematureFinishAction::Continue => Continue,
+            PrematureFinishAction::AskUser => Guidance,
+        })
+    }
+
     // A missing prerequisite takes precedence over response editing. Conflicting action classes cannot widen scope.
     fn combine(self, other: Self) -> Self {
         use ValidationRework::*;
@@ -75,9 +115,10 @@ impl BoundAutonomyProfile {
         scope: &EvaluationScope,
         evidence: &EvaluationEvidence,
         prior: &TaskCheckpointPayload,
-    ) -> Option<ValidationRework> {
-        // A skipped or stale required check must not silently lift the previous cycle's execution ceiling.
-        let restricted = restriction(
+    ) -> (Option<ValidationRework>, BTreeSet<String>) {
+        // Remember which checks imposed the ceiling, not all checks that might run in a later stage.
+        // A deferred or stale owner cannot release its restriction just because another check ran.
+        let previous = restriction(
             prior
                 .evidence
                 .records
@@ -86,20 +127,34 @@ impl BoundAutonomyProfile {
                 .map(|r| &r.data),
             scope.objective_revision,
         )
-        .is_some();
-        self.checks
+        .map(|(_, work)| work);
+        let mut owners = BTreeSet::new();
+        let work = self
+            .checks
             .iter()
             .filter(|c| c.check.required.unwrap_or(true))
             .filter_map(|check| {
-                let result = latest_validation(&evidence.validations, &check.check.id, scope);
-                let Some(result) = result.filter(|r| r.identity.cycle == scope.cycle) else {
-                    return (restricted && check.stage.is_none())
-                        .then_some(ValidationRework::Clarify);
-                };
-                if result.outcome == GateOutcome::Pass {
+                let id = &check.check.id;
+                let result = latest_validation(&evidence.validations, id, scope)
+                    .filter(|r| r.identity.cycle == scope.cycle);
+                if result.is_some_and(|r| r.outcome == GateOutcome::Pass) {
                     return None;
                 }
-                let work = check.adapter.rework(result)?;
+                let classified = result.and_then(|r| check.adapter.rework(r));
+                // Older decisions have no owner list. Require fresh proof rather than guessing ownership.
+                if classified.is_none()
+                    && !previous.is_some_and(|p| {
+                        p["checks"]
+                            .as_array()
+                            .is_none_or(|ids| ids.is_empty() || ids.iter().any(|v| v == id))
+                    })
+                {
+                    return None;
+                }
+                owners.insert(id.clone());
+                let (Some(result), Some(work)) = (result, classified) else {
+                    return Some(ValidationRework::Clarify);
+                };
                 Some(match work {
                     _ if result.outcome == GateOutcome::Unknown => ValidationRework::Clarify,
                     ValidationRework::Evidence(ref calls) if calls.is_empty() => {
@@ -108,7 +163,8 @@ impl BoundAutonomyProfile {
                     _ => work,
                 })
             })
-            .reduce(ValidationRework::combine)
+            .reduce(ValidationRework::combine);
+        (work, owners)
     }
 }
 

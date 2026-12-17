@@ -78,8 +78,10 @@ impl TaskRestoreComponents for Components {
                 .transpose()?
                 .unwrap_or_default(),
         ));
+        let combined = self.mode.starts_with("policy-");
         let builder = if shared.is_none() {
             builder.llm(Arc::new(Program {
+                combined,
                 directory: self.directory.clone(),
                 value: value.clone(),
             }))
@@ -87,7 +89,19 @@ impl TaskRestoreComponents for Components {
             builder
         };
         let mut extensions = AutonomyExtensions::builtins();
+        if combined {
+            extensions.register_reviewed_choice(
+                "record_update",
+                "ask_user",
+                |q, choice, args| {
+                    q["question"] == "Confirm saved record"
+                        && choice == "yes"
+                        && args == &json!({"source":"persisted-source"})
+                },
+            )?;
+        }
         extensions.register_validator(Arc::new(DomainValidator {
+            combined,
             descriptor: AdapterDescriptor {
                 id: "host.record".into(),
                 contract_version: 1,
@@ -124,6 +138,7 @@ impl TaskRestoreComponents for Components {
 }
 
 struct Program {
+    combined: bool,
     directory: PathBuf,
     value: Arc<Mutex<DomainState>>,
 }
@@ -136,12 +151,13 @@ impl LLMProvider for Program {
         _: Option<&LLMConfig>,
     ) -> std::result::Result<LLMResponse, LLMError> {
         let mut state = self.value.lock();
-        let response = match state.cursor {
-            0 => r#"{"tool":"record_update","arguments":{"source":"persisted-source"}}"#,
-            1 => {
-                r#"{"tool":"ask_user","arguments":{"question":"Confirm saved record","options":["yes"],"allow_other":false}}"#
-            }
-            2 => "done",
+        let effect = r#"{"tool":"record_update","arguments":{"source":"persisted-source"}}"#;
+        let question = r#"{"tool":"ask_user","arguments":{"question":"Confirm saved record","options":["yes"],"allow_other":false}}"#;
+        let response = match (self.combined, state.cursor) {
+            (false, 0) | (true, 2 | 3) => effect,
+            (false, 1) | (true, 0) => question,
+            (true, 1) => "draft",
+            (false, 2) | (true, 4) => "done",
             _ => {
                 return Err(LLMError::Config(
                     "unexpected replay or extra provider work".into(),
@@ -241,6 +257,7 @@ impl HostRevisionSource for Revision {
     }
 }
 struct DomainValidator {
+    combined: bool,
     descriptor: AdapterDescriptor,
     value: Arc<Mutex<DomainState>>,
 }
@@ -257,6 +274,16 @@ impl AutonomyValidator for DomainValidator {
             ));
         }
         Ok(())
+    }
+    // Missing proof permits only the exact recorded operation, never two attempts in a restored batch.
+    fn rework(&self, _: &ValidationResult) -> Option<ValidationRework> {
+        if !self.combined {
+            return None;
+        }
+        Some(ValidationRework::Evidence(
+            [ReworkCall::new("record_update", &json!({"source":"persisted-source"})).unwrap()]
+                .into(),
+        ))
     }
     // A final model answer cannot replace a missing or reset domain record.
     fn evaluate(&self, _: &ValidationInput<'_>) -> Result<ValidationDecision> {
@@ -293,12 +320,21 @@ fn host(directory: &Path, mode: &str) -> Arc<ConfiguredTaskRestoreHost> {
 
 // The real configured factory and SQLite backend remain unchanged; this transport drops exactly one committed acknowledgement.
 struct LostAckStore {
+    inspection: Option<TaskRunSnapshot>,
     inner: Arc<ScopedTaskRunStore>,
     review: bool,
     armed: std::sync::atomic::AtomicBool,
 }
 #[async_trait]
 impl TaskRunStore for LostAckStore {
+    // Only startup inspection sees the damaged copy. The committed image remains untouched.
+    async fn inspect_candidate(&self, id: &str) -> Result<Option<TaskRunSnapshot>> {
+        if let Some(image) = &self.inspection {
+            assert_eq!(image.key.run_id, id);
+            return Ok(Some(image.clone()));
+        }
+        self.inner.inspect_candidate(id).await
+    }
     // Creation is unrelated to the selected reconstruction acknowledgement.
     async fn create(&self, snapshot: &TaskRunSnapshot) -> Result<()> {
         self.inner.create(snapshot).await
@@ -387,13 +423,97 @@ async fn configured_process_worker() {
         return;
     };
     let directory = PathBuf::from(std::env::var_os("AI_AGENTS_CONFIGURED_DIRECTORY").unwrap());
-    let host = host(&directory, &mode);
-    if matches!(mode.as_str(), "seed" | "crash-effect") {
+    let fixture = mode.strip_prefix("fixture-");
+    let mode = fixture.unwrap_or(&mode).to_owned();
+    let mut host = host(&directory, &mode);
+    if fixture.is_some() {
+        Arc::get_mut(&mut host).unwrap().test_clock = Some(|| {
+            let now = chrono::Utc::now();
+            Ok(TaskUtcEvidence {
+                earliest: now,
+                latest: now,
+            })
+        });
+    }
+    if matches!(mode.as_str(), "seed" | "crash-effect" | "policy-seed") {
         let agent = host.build().await.unwrap();
         let paused = agent
             .run_task("update and confirm the record", None)
             .await
             .unwrap();
+        let paused = if mode == "policy-seed" {
+            let chosen = agent
+                .resume_task(
+                    &paused.run.key.run_id,
+                    paused.run.revision,
+                    TaskResumeInput::UserAnswer {
+                        request_id: paused.run.pending.unwrap().id,
+                        answer: json!({"answered":true,"selected":["yes"]}),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                chosen.run.pending.as_ref().unwrap().kind,
+                TaskPendingKind::Approval
+            ));
+            assert_eq!(chosen.run.counters.tool_attempts, 1);
+            assert_eq!(chosen.run.counters.llm_attempts, 3);
+            let inner = host.scope().open_store().await.unwrap();
+            let saved = inner.load(&chosen.run.key.run_id).await.unwrap().unwrap();
+            let request = || TaskStartupRequest {
+                profile: None,
+                config_identity: host.scope().identity().into(),
+                config: PreparedAgentSpec::from_yaml_strict(
+                    &std::fs::read_to_string(directory.join("agent.yaml")).unwrap(),
+                )
+                .unwrap()
+                .spec()
+                .autonomy
+                .clone(),
+                ceilings: Default::default(),
+            };
+            assert!(
+                AutonomyRunner::select_startup(request(), inner.as_ref(), host.as_ref())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            for field in ["checks", "attempts", "work", "rework", "objective_revision"] {
+                let mut image = saved.clone();
+                let data = image.payload["evidence"]["records"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r["data"].get("rework").is_some())
+                    .unwrap();
+                let decision = &mut data["data"];
+                match field {
+                    "rework" => {
+                        decision.as_object_mut().unwrap().remove(field);
+                    }
+                    "objective_revision" => decision["scope"][field] = json!(999),
+                    "checks" => decision["rework"][field] = json!(["other"]),
+                    _ => decision["rework"][field] = Value::Null,
+                }
+                let damaged = LostAckStore {
+                    inner: inner.clone(),
+                    inspection: Some(image),
+                    review: false,
+                    armed: false.into(),
+                };
+                assert!(
+                    AutonomyRunner::select_startup(request(), &damaged, host.as_ref())
+                        .await
+                        .is_err(),
+                    "{field}"
+                );
+            }
+            chosen
+        } else {
+            paused
+        };
         assert_eq!(paused.run.status, TaskRunStatus::Paused);
         assert!(
             agent
@@ -415,11 +535,15 @@ async fn configured_process_worker() {
         serde_json::from_slice(&std::fs::read(directory.join("request.json")).unwrap()).unwrap();
     let id = request["id"].as_str().unwrap().to_string();
     let revision = request["revision"].as_u64().unwrap();
-    if matches!(mode.as_str(), "ack-restore" | "ack-review") {
+    if matches!(
+        mode.as_str(),
+        "ack-restore" | "ack-review" | "policy-ack" | "policy-ack-review"
+    ) {
         let inner = host.scope().open_store().await.unwrap();
         let fault = Arc::new(LostAckStore {
+            inspection: None,
             inner: inner.clone(),
-            review: mode == "ack-review",
+            review: mode.ends_with("ack-review"),
             armed: std::sync::atomic::AtomicBool::new(true),
         });
         let result = AutonomyRunner::restore_paused(
@@ -440,7 +564,7 @@ async fn configured_process_worker() {
             host.clone(),
         )
         .await;
-        if mode == "ack-review" {
+        if mode.ends_with("ack-review") {
             let (runner, paused) = result.unwrap();
             let review = runner.restoration_review(&id).await.unwrap().unwrap();
             assert!(
@@ -460,9 +584,16 @@ async fn configured_process_worker() {
                     .resume(
                         &id,
                         saved.revision,
-                        TaskResumeInput::UserAnswer {
-                            request_id: paused.run.pending.as_ref().unwrap().id.clone(),
-                            answer: json!({"answered":true,"selected":["yes"]}),
+                        if mode == "policy-ack-review" {
+                            TaskResumeInput::Approval {
+                                request_id: paused.run.pending.as_ref().unwrap().id.clone(),
+                                result: ai_agents_hitl::ApprovalResult::Approved,
+                            }
+                        } else {
+                            TaskResumeInput::UserAnswer {
+                                request_id: paused.run.pending.as_ref().unwrap().id.clone(),
+                                answer: json!({"answered":true,"selected":["yes"]}),
+                            }
                         }
                     )
                     .await
@@ -476,20 +607,21 @@ async fn configured_process_worker() {
         assert_eq!(saved.status, TaskRunStatus::Paused);
         assert!(saved.revision > revision);
         assert!(saved.owner_token.is_none());
-        assert_eq!(
-            std::fs::read_to_string(directory.join("calls.log"))
-                .unwrap()
-                .lines()
-                .count(),
-            2
-        );
-        assert_eq!(
-            std::fs::read_to_string(directory.join("effects.log"))
-                .unwrap()
-                .lines()
-                .count(),
-            1
-        );
+        let calls = std::fs::read_to_string(directory.join("calls.log")).unwrap();
+        if mode.starts_with("policy-") {
+            assert_eq!(calls, "0\n1\n2\n");
+            assert_eq!(saved.payload["counters"]["tool_attempts"], 1);
+            assert!(!directory.join("effects.log").exists());
+        } else {
+            assert_eq!(calls.lines().count(), 2);
+            assert_eq!(
+                std::fs::read_to_string(directory.join("effects.log"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1
+            );
+        }
         std::fs::write(
             directory.join("request.json"),
             serde_json::to_vec(&json!({"id":id,"revision":saved.revision})).unwrap(),
@@ -517,6 +649,44 @@ async fn configured_process_worker() {
         return;
     }
     let (runner, paused) = host.restore(id, revision).await.unwrap();
+    if mode == "policy-restore" {
+        let id = &paused.run.key.run_id;
+        let review = runner.restoration_review(id).await.unwrap().unwrap();
+        let pending = runner
+            .approve_restoration(
+                id,
+                paused.run.revision,
+                &review.id,
+                ai_agents_hitl::ApprovalResult::Approved,
+            )
+            .await
+            .unwrap()
+            .run;
+        assert!(!directory.join("effects.log").exists());
+        assert_eq!(pending.counters.tool_attempts, 1);
+        let done = runner
+            .resume(
+                id,
+                pending.revision,
+                TaskResumeInput::Approval {
+                    request_id: pending.pending.unwrap().id,
+                    result: ai_agents_hitl::ApprovalResult::Approved,
+                },
+            )
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(done.status, TaskRunStatus::Completed);
+        assert_eq!(done.counters.llm_attempts, 5);
+        assert_eq!(done.counters.tool_attempts, 2);
+        assert!(
+            done.evidence
+                .tool_calls
+                .iter()
+                .any(|r| r.record.canonical_id == "record_update" && !r.record.executed)
+        );
+        return;
+    }
     assert_eq!(
         std::fs::read_to_string(directory.join("calls.log"))
             .unwrap()
@@ -596,6 +766,64 @@ async fn snapshot(directory: &Path) -> TaskRunSnapshot {
     let snapshot = storage.load_task_run(&runs[0].key).await.unwrap().unwrap();
     storage.close().await;
     snapshot
+}
+
+// The service accepts duplicates, so only the restored ledger can prevent a second matching review and dispatch.
+#[tokio::test]
+async fn combined_process_restart_preserves_choice_and_single_evidence_attempt() {
+    if SystemTaskClock::sample().is_err()
+        && std::env::var_os("AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK").as_deref()
+            != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    check_policy_restart("native").await;
+}
+
+// Exercise the journal even on machines without a certified clock, separately from native acceptance.
+#[tokio::test]
+async fn combined_fixture_clock_restart_checks_ack_and_integrity() {
+    check_policy_restart("fixture").await;
+}
+
+// A lost transport ACK cannot consume or authorize the pending operation in either reconstruction phase.
+async fn check_policy_restart(clock: &str) {
+    let directory = std::env::temp_dir().join(format!(
+        "{clock}-policy-restoration-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    std::fs::write(directory.join("agent.yaml"),format!("name: CombinedProcess\nsystem_prompt: Record work.\ntools: [record_update, ask_user]\nhitl: {{default_timeout_seconds: 120}}\nautonomy:\n  enabled: true\n  restoration_timeout_ms: 5000\n  persistence: {{enabled: true, resume_on_start: true}}\n  hitl: {{on_user_question: pause_run, on_approval_required: pause_run}}\n  premature_finish: {{action: fail, rework: {{evidence: continue}}}}\n  validation: {{checks: [{{id: record, adapter: host.record, config: {{}}}}]}}\n  completion: {{validator_passed: record}}\nstorage: {{type: sqlite, path: '{}' }}\n",directory.join("tasks.sqlite").display())).unwrap();
+    for mode in [
+        "policy-seed",
+        "policy-ack",
+        "policy-ack-review",
+        "policy-restore",
+    ] {
+        let mode = if clock == "fixture" {
+            format!("fixture-{mode}")
+        } else {
+            mode.to_owned()
+        };
+        let output = worker(&directory, &mode).await;
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    assert_eq!(snapshot(&directory).await.status, TaskRunStatus::Completed);
+    assert_eq!(
+        std::fs::read_to_string(directory.join("effects.log")).unwrap(),
+        "effect\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(directory.join("calls.log")).unwrap(),
+        "0\n1\n2\n3\n4\n"
+    );
+    crate::remove_sqlite_test_directory(&directory)
+        .await
+        .unwrap();
 }
 
 // This checks successful recovery as well as refusal while a worker lease is held and refusal after an unacknowledged real effect.

@@ -1,3 +1,5 @@
+#[path = "combined_policy_tests.rs"]
+mod combined_policy_tests;
 #[path = "restoration_response_tests.rs"]
 mod restoration_tests;
 use super::*;
