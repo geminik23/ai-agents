@@ -124,6 +124,7 @@ pub fn run(root: &Path) -> Result<()> {
     for transport in ["stdio", "http"] {
         let dir = run.join(transport);
         std::fs::create_dir(&dir)?;
+        eprintln!("MCP integration {transport}: starting in {}", dir.display());
         let mut owned = if transport == "http" {
             Some(OwnedServer(
                 Command::new(&executable)

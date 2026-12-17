@@ -24,6 +24,12 @@ The fixture suite allows ten seconds per turn; startup and shutdown observations
 
 Artifacts are retained under `target/mcp-integration/<unique-run>/`: generated YAML, redacted eval reports, server events, process readiness and closure receipts. Inputs and state are synthetic. No provider key or external MCP service is required.
 
-The feature gates test-server dependencies in the non-publishable `xtask`; ordinary framework builds and default tests do not execute this command. Native platform CI runs it as a separate step after the existing tests. Process observation currently supports Linux/macOS, matching the enabled matrix; Windows remains deferred.
+The feature gates test-server dependencies in the non-publishable `xtask`; ordinary framework builds and default tests do not execute this command. Native platform CI runs it as a separate step after the workspace tests on Linux, macOS and Windows. On Windows, the observer opens a process handle before acknowledging the stdio server so it can verify exit for that exact child.
+
+### Diagnosing an interrupted run
+
+Use the directory printed when each transport starts. Check `ready.json`, the stdio observer's `observed` marker, and `events.jsonl` to distinguish startup, discovery and actual calls. The expected effects are an increment of 7, an intentional failure, then an increment of 11 for a total of 18. A `closed` marker alone does not prove process exit or a passing evaluation.
+
+On Windows x64 MSVC, keep the default debug profile for this check. With `mcp-integration` enabled, the `xtask` executable reserves 2 MiB for its main stack because it drives the evaluation and MCP client on the same thread. This does not change library consumers, the CLI or worker threads. If a stack overflow recurs, compare the executable's stack reserve and first failing call stack with a standalone `EvalRunner` using the same fixture before changing the reserve.
 
 The existing Python transport fixtures remain responsible for malformed/unfinished oversized bodies, HTTPS trust and SDK cancellation regressions. This test adds real Rust-server integration; it does not claim compatibility with every SDK implementation or the legacy HTTP+SSE transport.
