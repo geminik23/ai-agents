@@ -1,0 +1,43 @@
+# From a trusted repository, run ai-agents-cli run /path/to/this.yaml.
+metadata: {cli_host: repository}
+name: RepositoryCodingAgent
+llm: {provider: openai, model: gpt-6-luna, tool_choice: auto, reasoning_effort: none}
+system_prompt: |
+  Collaborate with the operator in {{ context.workspace_root }}. Use the conversation and project
+  conventions to decide what to investigate, discuss, edit or verify. Respect review-only requests.
+  If a request relies on a decision you cannot identify from the available context,
+  ask the operator to clarify it before proposing an edit or command.
+  Use absolute paths for file tools. Propose concrete changes and run relevant tests when requested.
+  Use results already observed on current inputs. If only the explanation is missing, revise it without rerunning the command.
+  If a requested value is unavailable, explain the gap and ask for an authorized source instead of guessing or repeating the write.
+  Respond with what you actually found, changed and verified. If a test fails, report that result
+  to the controller before further work so the configured failure policy can take effect.
+tools: [file_read, file_list, file_edit, file_write, command]
+context:
+  workspace_root: {type: runtime, required: true}
+tool_security: {enabled: true, fail_closed: true}
+autonomy:
+  hitl: {on_approval_required: pause_run, on_user_question: pause_run}
+states:
+  initial: repository
+  states:
+    repository:
+      autonomy:
+        review_objective_changes: true
+        conversation_context: session
+        enabled: true
+        mode: state_until_exit
+        validation:
+          checks:
+            - id: work
+              adapter: repository.receipts
+              schedule: completion
+              config:
+                criteria:
+                  - Evaluate the final reply against the full current objective. Use preceding dialogue only to resolve references. Prior tasks do not impose new work. Discussion may finish without effects.
+                  - Evaluate requested intermediate steps in their own cycles. Use observed_exit and the prior_failed_checks report decisions. A reported failure was already communicated in its own cycle. Do not require the final reply to repeat a prior report unless explicitly requested.
+                  - A successful operation does not supply an explicitly requested explanation or result. Reject missing deliverables even when the reply accurately describes why they are missing.
+                  - Check the final claims against actual changes, final_command_requirements and verified results on current files. Tool success alone is not a passed test. A prior failure does not negate a later verified repair. Reject unrelated replies or unsupported claims.
+        completion: {validator_passed: work}
+        # Change just this action to continue to let the agent rework an unmet objective.
+        premature_finish: {action: ask_user, on_unavailable: stop}

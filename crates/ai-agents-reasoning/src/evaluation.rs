@@ -3,15 +3,15 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvaluationResult {
     pub passed: bool,
-    pub confidence: f32,
+    pub confidence: f64,
     pub criteria_results: Vec<CriterionResult>,
 }
 
 impl EvaluationResult {
-    pub fn new(passed: bool, confidence: f32) -> Self {
+    pub fn new(passed: bool, confidence: impl Into<f64>) -> Self {
         Self {
             passed,
-            confidence,
+            confidence: confidence.into(),
             criteria_results: Vec::new(),
         }
     }

@@ -1,6 +1,8 @@
 # Curated learning paths. YAML and eval suites remain the runnable sources of truth.
 [[recipes]]
 slug = "first-chat"
+request = "Plan a focused morning."
+check = "A model reply in chat; a fixed greeting in the test."
 title = "Start a conversation"
 summary = "Build a small conversational agent, then verify its response without an API key."
 goal = "Conversation"
@@ -15,6 +17,8 @@ docs = ["getting-started", "providers", "evaluation"]
 
 [[recipes]]
 slug = "local-chat"
+request = "Tell me one fact about the moon."
+check = "A reply from the local Ollama server, not a fixture."
 title = "Chat with a local model"
 summary = "Use the native Ollama provider with a model running on your own machine."
 goal = "Conversation"
@@ -23,11 +27,13 @@ setup = "Local model"
 source = "examples/yaml/basic/ollama_chat.yaml"
 prerequisites = ["Install Ollama and start its server with `ollama serve`.", "Pull the configured model with `ollama pull llama3.2`. No hosted provider key is needed."]
 flow = ["Send the conversation to the local Ollama server.", "Generate with llama3.2 and the configured context window.", "Keep recent messages in memory during this process."]
-customize = ["Choose a model you have pulled locally.", "Tune num_ctx, keep_alive, and num_gpu for your machine."]
+customize = ["Choose a model you have pulled locally.", "Set the context window on the local server or model."]
 docs = ["providers", "getting-started"]
 
 [[recipes]]
 slug = "use-tools"
+request = "What is 24 * 17?"
+check = "Look for a calculator execution and its result, not just 408."
 title = "Let an agent use tools"
 summary = "Give an agent explicit access to a calculator, the clock, and an echo tool."
 goal = "Tools and approval"
@@ -35,13 +41,15 @@ features = ["Tools"]
 setup = "Hosted model"
 source = "examples/yaml/basic/simple_tools.yaml"
 eval = "examples/eval/mocked/basic/simple_tools_mocked.yaml"
-prerequisites = ["Set OPENAI_API_KEY for interactive execution.", "The three declared tools are built in; no external tool server is required."]
+prerequisites = ["Set OPENAI_API_KEY for interactive execution. Messages go to OpenAI and may incur charges.", "The three declared tools are built in; no external tool server is required.", "Check access to the model in the file. If it is unavailable, use a copy with a supported model (for example, `gpt-5.4-nano`) and run that file instead. The fixed check below uses the original recipe without a provider."]
 flow = ["Expose only the tools declared in the agent configuration.", "Let the model request a useful tool, or answer directly.", "Return the tool result to the model for its response."]
-customize = ["Change the declared tools to fit your task.", "Keep tool grants explicit; a prompt that mentions a tool does not grant access."]
+customize = ["[Remove and restore the calculator grant](@/docs/control-execution.md#check-a-calculator-grant) and compare the three reports.", "Keep tool grants explicit; a prompt that mentions a tool does not grant access."]
 docs = ["built-in-tools", "yaml-reference", "evaluation"]
 
 [[recipes]]
 slug = "support-states"
+request = "I cannot sign in."
+check = "Which support state did the conversation enter?"
 title = "Guide a support conversation"
 summary = "Route requests through support states, nested troubleshooting, escalation, and clarification."
 goal = "Workflow"
@@ -56,6 +64,8 @@ docs = ["concepts", "yaml-reference", "evaluation"]
 
 [[recipes]]
 slug = "approve-tools"
+request = "Fetch a URL for me."
+check = "Compare approval, rejection and timeout with actual execution."
 title = "Ask before making a request"
 summary = "Pause HTTP tool calls for human approval and inspect approval, rejection, and timeout evidence."
 goal = "Tools and approval"
@@ -70,6 +80,8 @@ docs = ["built-in-tools", "yaml-reference", "evaluation"]
 
 [[recipes]]
 slug = "delegate-support"
+request = "Why did my bill go up?"
+check = "Check which specialist took the request."
 title = "Delegate to specialist agents"
 summary = "Use state transitions to select a billing or technical specialist and forward the conversation."
 goal = "Workflow"
@@ -85,6 +97,8 @@ docs = ["concepts", "yaml-reference", "evaluation"]
 
 [[recipes]]
 slug = "conversation-memory"
+request = "My name is Mira. What is my name?"
+check = "Compare recall in this session with a fresh session."
 title = "Remember the conversation"
 summary = "Keep a bounded message history while an agent is running."
 goal = "Conversation"
@@ -99,6 +113,8 @@ docs = ["concepts", "yaml-reference"]
 
 [[recipes]]
 slug = "model-roles"
+request = "Route a support question."
+check = "Inspect which configured alias handles each operation."
 title = "Choose models by responsibility"
 summary = "Route auxiliary work to named models while keeping the main response model explicit."
 goal = "Model routing"
@@ -110,3 +126,54 @@ prerequisites = ["Set OPENAI_API_KEY for interactive execution with the configur
 flow = ["Detect language with an explicit local model override.", "Select a skill or reasoning path using its configured role.", "Generate the response with the main model.", "Evaluate the state transition with the state role's model."]
 customize = ["Assign provider/model settings to the llms aliases.", "Set local, role, group, or router defaults to control inheritance. A role alias does not enable a feature or provide error fallback."]
 docs = ["yaml-reference", "providers", "evaluation"]
+
+# Guides have their own hosts and commands. Never generate a generic run command for them.
+[[workflows]]
+title = "Coding · Repair a regression"
+request = "Fix the failing test and verify the repair."
+goal = "Repository repair"
+features = ["Tools", "Approval", "Autonomy"]
+aliases = "coding repository repair regression"
+check = "Inspect the diff and a new test on the changed source."
+page = "verified-workflows"
+routes = [
+  {label = "Try the Linux CLI", setup = "Hosted model", needs = "Linux · 1.2 source · rustup · bubblewrap · paid model, shares source", anchor = "repair-a-repository-in-the-linux-cli"},
+  {label = "Reproduce the comparison", setup = "No-key check", needs = "Pinned source · Linux · rustup · Python · bubblewrap · real edits and tests", anchor = "coding-what-happens-after-a-test-fails"},
+]
+
+[[workflows]]
+title = "Order · Replace an item"
+request = "Replace the second item in my order."
+goal = "Service integration"
+features = ["Tools", "Approval", "MCP"]
+aliases = "order shop replace cancel quote"
+check = "Read the same order ID after a decision. No real payments."
+page = "verified-workflows"
+routes = [
+  {label = "Start the demo shop", setup = "Hosted model", needs = "1.2 source · Cargo · Python 3.11+ · MCP · paid model", anchor = "manage-an-order"},
+]
+
+[[workflows]]
+title = "Research · Compare sources"
+request = "Which plans include SMS?"
+goal = "Research"
+features = ["Tools", "Autonomy"]
+aliases = "research corpus sources catalog citations"
+check = "Compare fresh reads and citations. An unspecified fee is not zero."
+page = "verified-workflows"
+routes = [
+  {label = "Compare two questions", setup = "No-key check", needs = "Pinned source · Rust host · synthetic catalog · fixed checks", anchor = "research-change-the-question-not-the-corpus"},
+  {label = "Try a follow-up", setup = "Hosted model", needs = "1.2 source · Rust host · synthetic catalog · paid model", anchor = "follow-a-reference-in-the-current-source-checkout"},
+]
+
+[[workflows]]
+title = "First task · Teach a topic"
+request = "Explain database checkpoints."
+goal = "Conversation"
+features = ["Tools", "Autonomy"]
+aliases = "autonomy task tutor ask_user judge"
+check = "A question must run and the explanation must pass review."
+page = "configure-autonomy-task"
+routes = [
+  {label = "Run CheckpointTutor", setup = "Hosted model", needs = "Installed CLI · paid model for writing and grading · no database", anchor = "should-the-agent-keep-working"},
+]

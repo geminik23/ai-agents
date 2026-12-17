@@ -2,6 +2,10 @@
 
 use std::str::FromStr;
 
+#[cfg(test)]
+#[path = "sqlite_cancel_tests.rs"]
+mod cancellation_tests;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -74,14 +78,32 @@ pub enum SessionOrderBy {
 
 #[cfg(feature = "sqlite")]
 pub struct SqliteStorage {
-    pool: sqlx::SqlitePool,
+    pub(super) pool: sqlx::SqlitePool,
+    durable_task_runs: bool,
 }
 
 #[cfg(feature = "sqlite")]
 impl SqliteStorage {
+    /// Opens the actual database and distinguishes file-backed durable commits from process-local SQLite databases.
     pub async fn new(path: &str) -> Result<Self> {
         let pool = Self::connect(path).await?;
-        let storage = Self { pool };
+        let databases: Vec<(i64, String, String)> = sqlx::query_as("PRAGMA database_list")
+            .fetch_all(&pool)
+            .await
+            .map_err(|error| AgentError::Persistence(error.to_string()))?;
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool)
+            .await
+            .map_err(|error| AgentError::Persistence(error.to_string()))?;
+        // SQLite FULL (2) or EXTRA (3) acknowledges synchronized file commits; an in-memory database has no main filename.
+        let durable_task_runs = databases
+            .iter()
+            .any(|(_, name, file)| name == "main" && !file.is_empty())
+            && matches!(synchronous, 2 | 3);
+        let storage = Self {
+            pool,
+            durable_task_runs,
+        };
         storage.run_migrations().await?;
         Ok(storage)
     }
@@ -95,6 +117,7 @@ impl SqliteStorage {
         self.pool.close().await;
     }
 
+    /// Returns connections only after cancelled custom transaction initialization has relinquished its write lock.
     async fn connect(path: &str) -> Result<sqlx::SqlitePool> {
         // Ensure parent directories exist -- SQLite's create_if_missing only creates the file.
         if path != ":memory:"
@@ -113,14 +136,33 @@ impl SqliteStorage {
         let options = sqlx::sqlite::SqliteConnectOptions::from_str(path)
             .map_err(|e| AgentError::Persistence(e.to_string()))?
             .create_if_missing(true)
-            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal);
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .synchronous(sqlx::sqlite::SqliteSynchronous::Full);
 
-        sqlx::SqlitePool::connect_with(options)
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .after_release(|connection, _| {
+                Box::pin(Self::rollback_cancelled_initialization(connection))
+            })
+            .connect_with(options)
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))
     }
 
+    // SQLx custom BEGIN may be acknowledged before its Transaction guard exists; cancellation must not leak that writer into the pool.
+    // Backend rollback repairs only the connection, never invocation receipts, effect certainty or retained task ownership.
+    async fn rollback_cancelled_initialization(
+        connection: &mut sqlx::SqliteConnection,
+    ) -> std::result::Result<bool, sqlx::Error> {
+        use sqlx::sqlite::SqliteTransactionManager;
+        use sqlx_core::transaction::TransactionManager;
+        while SqliteTransactionManager::get_transaction_depth(connection) > 0 {
+            SqliteTransactionManager::rollback(connection).await?;
+        }
+        Ok(true)
+    }
+
     async fn run_migrations(&self) -> Result<()> {
+        super::sqlite_tasks::migrate(&self.pool).await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -413,7 +455,7 @@ impl SqliteStorage {
     }
 
     pub async fn search_sessions(&self, query: &SessionQuery) -> Result<Vec<SessionInfo>> {
-        let mut sql = String::from(
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             r#"
             SELECT DISTINCT s.session_id, s.agent_id, s.created_at, s.updated_at,
                    s.message_count, s.current_state, s.metadata
@@ -423,29 +465,32 @@ impl SqliteStorage {
             "#,
         );
 
-        if query.agent_id.is_some() {
-            sql.push_str(" AND s.agent_id = ?");
+        if let Some(value) = &query.agent_id {
+            sql.push(" AND s.agent_id = ").push_bind(value);
         }
-        if query.state.is_some() {
-            sql.push_str(" AND s.current_state = ?");
+        if let Some(value) = &query.state {
+            sql.push(" AND s.current_state = ").push_bind(value);
         }
-        if query.tag.is_some() {
-            sql.push_str(" AND t.tag = ?");
+        if let Some(value) = &query.tag {
+            sql.push(" AND t.tag = ").push_bind(value);
         }
-        if query.user_id.is_some() {
-            sql.push_str(" AND json_extract(s.metadata, '$.user_id') = ?");
+        if let Some(value) = &query.user_id {
+            sql.push(" AND json_extract(s.metadata, '$.user_id') = ")
+                .push_bind(value);
         }
-        if query.created_after.is_some() {
-            sql.push_str(" AND s.created_at >= ?");
+        if let Some(value) = &query.created_after {
+            sql.push(" AND s.created_at >= ")
+                .push_bind(value.to_rfc3339());
         }
-        if query.created_before.is_some() {
-            sql.push_str(" AND s.created_at <= ?");
+        if let Some(value) = &query.created_before {
+            sql.push(" AND s.created_at <= ")
+                .push_bind(value.to_rfc3339());
         }
-        if query.updated_after.is_some() {
-            sql.push_str(" AND s.updated_at >= ?");
+        if let Some(value) = &query.updated_after {
+            sql.push(" AND s.updated_at >= ")
+                .push_bind(value.to_rfc3339());
         }
-
-        sql.push_str(match query.order_by {
+        sql.push(match query.order_by {
             SessionOrderBy::UpdatedAtDesc => " ORDER BY s.updated_at DESC",
             SessionOrderBy::UpdatedAtAsc => " ORDER BY s.updated_at ASC",
             SessionOrderBy::CreatedAtDesc => " ORDER BY s.created_at DESC",
@@ -453,48 +498,14 @@ impl SqliteStorage {
             SessionOrderBy::MessageCountDesc => " ORDER BY s.message_count DESC",
         });
 
-        if let Some(limit) = query.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+        if query.limit.is_some() || query.offset.is_some() {
+            sql.push(" LIMIT ")
+                .push_bind(query.limit.map_or(-1, i64::from));
         }
         if let Some(offset) = query.offset {
-            sql.push_str(&format!(" OFFSET {}", offset));
+            sql.push(" OFFSET ").push_bind(i64::from(offset));
         }
-
-        let mut q = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                String,
-                i64,
-                Option<String>,
-                Option<String>,
-            ),
-        >(&sql);
-
-        if let Some(ref agent_id) = query.agent_id {
-            q = q.bind(agent_id);
-        }
-        if let Some(ref state) = query.state {
-            q = q.bind(state);
-        }
-        if let Some(ref tag) = query.tag {
-            q = q.bind(tag);
-        }
-        if let Some(ref user_id) = query.user_id {
-            q = q.bind(user_id);
-        }
-        if let Some(ref created_after) = query.created_after {
-            q = q.bind(created_after.to_rfc3339());
-        }
-        if let Some(ref created_before) = query.created_before {
-            q = q.bind(created_before.to_rfc3339());
-        }
-        if let Some(ref updated_after) = query.updated_after {
-            q = q.bind(updated_after.to_rfc3339());
-        }
-
+        let q = sql.build_query_as::<SessionInfoRow>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -586,7 +597,49 @@ impl SqliteStorage {
 #[cfg(feature = "sqlite")]
 #[async_trait]
 impl AgentStorage for SqliteStorage {
+    /// SQL operations contain no provider invocations; commit acknowledgements and cancellation retain the existing backend contract.
+    fn task_providers(&self) -> Option<Vec<std::sync::Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+
+    async fn create_task_run(
+        &self,
+        snapshot: &ai_agents_core::autonomy::TaskRunSnapshot,
+    ) -> Result<()> {
+        self.task_create(snapshot).await
+    }
+    async fn load_task_run(
+        &self,
+        key: &ai_agents_core::autonomy::TaskRunKey,
+    ) -> Result<Option<ai_agents_core::autonomy::TaskRunSnapshot>> {
+        self.task_load(key).await
+    }
+    async fn list_task_runs(
+        &self,
+        filter: &ai_agents_core::autonomy::TaskRunFilter,
+    ) -> Result<Vec<ai_agents_core::autonomy::TaskRunSummary>> {
+        self.task_list(filter).await
+    }
+    async fn mutate_task_run(
+        &self,
+        key: &ai_agents_core::autonomy::TaskRunKey,
+        mutation: &ai_agents_core::autonomy::TaskRunMutation,
+    ) -> Result<ai_agents_core::autonomy::TaskRunSnapshot> {
+        self.task_mutate(key, mutation).await
+    }
+    async fn delete_task_run(
+        &self,
+        key: &ai_agents_core::autonomy::TaskRunKey,
+        revision: u64,
+    ) -> Result<()> {
+        self.task_delete(key, revision).await
+    }
+
+    /// Distinguishes transactional task support from the lifetime of this actual database's backing file.
     fn supports(&self, capability: StorageCapability) -> bool {
+        if capability == StorageCapability::DurableTaskRuns {
+            return self.durable_task_runs;
+        }
         matches!(
             capability,
             StorageCapability::Snapshot
@@ -596,6 +649,7 @@ impl AgentStorage for SqliteStorage {
                 | StorageCapability::ActorFacts
                 | StorageCapability::ActorRelationships
                 | StorageCapability::ActorDataDeletion
+                | StorageCapability::TaskRuns
         )
     }
 
@@ -745,48 +799,43 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn list_sessions_filtered(&self, filter: &SessionFilter) -> Result<Vec<SessionSummary>> {
-        let mut sql = String::from(
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT session_id, agent_id, created_at, updated_at, message_count, metadata FROM sessions WHERE 1=1",
         );
-        let mut binds: Vec<String> = vec![];
 
         if let Some(ref agent_id) = filter.agent_id {
-            sql.push_str(" AND agent_id = ?");
-            binds.push(agent_id.clone());
+            sql.push(" AND agent_id = ").push_bind(agent_id);
         }
         if let Some(ref actor_id) = filter.actor_id {
-            sql.push_str(" AND json_extract(metadata, '$.actor_id') = ?");
-            binds.push(actor_id.clone());
+            sql.push(" AND json_extract(metadata, '$.actor_id') = ")
+                .push_bind(actor_id);
         }
         if let Some(ref tags) = filter.tags {
             for tag in tags {
-                sql.push_str(
-                    " AND session_id IN (SELECT session_id FROM session_tags WHERE tag = ?)",
-                );
-                binds.push(tag.clone());
+                sql.push(" AND session_id IN (SELECT session_id FROM session_tags WHERE tag = ")
+                    .push_bind(tag)
+                    .push(")");
             }
         }
         if let Some(ref after) = filter.created_after {
-            sql.push_str(" AND created_at >= ?");
-            binds.push(after.to_rfc3339());
+            sql.push(" AND created_at >= ")
+                .push_bind(after.to_rfc3339());
         }
         if let Some(ref before) = filter.created_before {
-            sql.push_str(" AND created_at <= ?");
-            binds.push(before.to_rfc3339());
+            sql.push(" AND created_at <= ")
+                .push_bind(before.to_rfc3339());
         }
 
-        sql.push_str(" ORDER BY updated_at DESC");
+        sql.push(" ORDER BY updated_at DESC");
 
         if let Some(limit) = filter.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push(" LIMIT ")
+                .push_bind(i64::try_from(limit).map_err(|_| {
+                    AgentError::Persistence("session limit exceeds SQLite integer range".into())
+                })?);
         }
 
-        let mut q =
-            sqlx::query_as::<_, (String, String, String, String, i64, Option<String>)>(&sql);
-        for b in &binds {
-            q = q.bind(b);
-        }
-
+        let q = sql.build_query_as::<(String, String, String, String, i64, Option<String>)>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -953,52 +1002,45 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn query_facts(&self, agent_id: &str, filter: &FactFilter) -> Result<Vec<KeyFact>> {
-        let mut sql = String::from(
-            "SELECT id, actor_id, category, content, confidence, salience, extracted_at, last_accessed, source_message_id, source_language FROM actor_facts WHERE agent_id = ?",
+        let mut sql = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT id, actor_id, category, content, confidence, salience, extracted_at, last_accessed, source_message_id, source_language FROM actor_facts WHERE agent_id = ",
         );
-        let mut str_binds: Vec<String> = vec![agent_id.to_string()];
+        sql.push_bind(agent_id);
 
         if let Some(ref actor_id) = filter.actor_id {
-            sql.push_str(" AND actor_id = ?");
-            str_binds.push(actor_id.clone());
+            sql.push(" AND actor_id = ").push_bind(actor_id);
         }
         if let Some(ref category) = filter.category {
-            sql.push_str(" AND category = ?");
-            str_binds.push(category.to_string());
+            sql.push(" AND category = ").push_bind(category.to_string());
         }
         if let Some(min_conf) = filter.min_confidence {
-            sql.push_str(&format!(" AND confidence >= {}", min_conf));
+            sql.push(" AND confidence >= ").push_bind(min_conf);
         }
         if let Some(min_sal) = filter.min_salience {
-            sql.push_str(&format!(" AND salience >= {}", min_sal));
+            sql.push(" AND salience >= ").push_bind(min_sal);
         }
 
-        sql.push_str(" ORDER BY (salience * confidence) DESC");
+        sql.push(" ORDER BY (salience * confidence) DESC");
 
         if let Some(limit) = filter.limit {
-            sql.push_str(&format!(" LIMIT {}", limit));
+            sql.push(" LIMIT ")
+                .push_bind(i64::try_from(limit).map_err(|_| {
+                    AgentError::Persistence("fact limit exceeds SQLite integer range".into())
+                })?);
         }
 
-        let mut q = sqlx::query_as::<
-            _,
-            (
-                String,
-                String,
-                String,
-                String,
-                f64,
-                f64,
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ),
-        >(&sql);
-        // query_facts selects 10 columns including actor_id
-        for b in &str_binds {
-            q = q.bind(b);
-        }
-
+        let q = sql.build_query_as::<(
+            String,
+            String,
+            String,
+            String,
+            f64,
+            f64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )>();
         let rows = q
             .fetch_all(&self.pool)
             .await
@@ -1053,12 +1095,15 @@ impl AgentStorage for SqliteStorage {
         Ok(())
     }
 
+    /// Deletes actor data only after excluding active task writers within the same write transaction.
     async fn delete_actor_data(&self, agent_id: &str, actor_id: &str) -> Result<()> {
         let mut transaction = self
             .pool
-            .begin()
+            .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        super::sqlite_tasks::delete_actor_tasks(&mut transaction, agent_id, actor_id).await?;
 
         sqlx::query("DELETE FROM actor_facts WHERE agent_id = ? AND actor_id = ?")
             .bind(agent_id)
@@ -1288,12 +1333,14 @@ mod tests {
         let mut snapshot = AgentSnapshot::new("test-agent".into());
         snapshot.memory = MemorySnapshot::new(vec![
             ChatMessage {
+                provenance: None,
                 role: Role::User,
                 content: "Hello".to_string(),
                 name: None,
                 timestamp: None,
             },
             ChatMessage {
+                provenance: None,
                 role: Role::Assistant,
                 content: "Hi there!".to_string(),
                 name: None,
@@ -1333,6 +1380,21 @@ mod tests {
         ] {
             assert!(storage.supports(capability));
         }
+    }
+
+    #[tokio::test]
+    async fn linked_sqlite_contains_wal_fix() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        let components: Vec<u32> = version.split('.').map(|n| n.parse().unwrap()).collect();
+        println!("linked SQLite {version}");
+        assert!(
+            components.as_slice() >= [3, 54, 0].as_slice(),
+            "unpatched SQLite {version}"
+        );
     }
 
     #[tokio::test]
@@ -1621,6 +1683,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bound_filters_keep_scope_order_and_pagination() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let mut snapshot = create_test_snapshot().await;
+        let agent = "reader's agent";
+        snapshot.agent_id = agent.into();
+        let tag = "reader's tag";
+        let meta = SqliteMetadata {
+            tags: vec![tag.into()],
+            user_id: Some("owner".into()),
+            ..Default::default()
+        };
+        for session in ["first", "second"] {
+            storage
+                .save_with_metadata(session, &snapshot, &meta)
+                .await
+                .unwrap();
+        }
+        snapshot.agent_id = "other".into();
+        storage
+            .save_with_metadata("foreign", &snapshot, &meta)
+            .await
+            .unwrap();
+        let matches = storage
+            .search_sessions(&SessionQuery {
+                agent_id: Some(agent.into()),
+                tag: Some(tag.into()),
+                user_id: Some("owner".into()),
+                order_by: SessionOrderBy::CreatedAtAsc,
+                offset: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].agent_id, agent);
+        let summaries = storage
+            .list_sessions_filtered(&SessionFilter {
+                agent_id: Some(agent.into()),
+                tags: Some(vec![tag.into()]),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].agent_id, agent);
+
+        let fact = create_test_fact("actor", "selected");
+        storage
+            .save_facts(agent, "actor", std::slice::from_ref(&fact))
+            .await
+            .unwrap();
+        let mut filter = FactFilter {
+            actor_id: Some("actor".into()),
+            category: Some(fact.category),
+            min_confidence: Some(0.85),
+            min_salience: Some(0.75),
+            limit: Some(1),
+        };
+        let facts = storage.query_facts(agent, &filter).await.unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].content, "selected");
+        filter.min_confidence = Some(0.95);
+        assert!(
+            storage
+                .query_facts(agent, &filter)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
     async fn test_sqlite_exists() {
         let storage = SqliteStorage::in_memory().await.unwrap();
 
@@ -1846,5 +1981,34 @@ mod tests {
 
         let not_found = storage.get_session_info("nonexistent").await.unwrap();
         assert!(not_found.is_none());
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod task_lifetime_tests {
+    use super::*;
+
+    // Identical conditional operations do not make an in-memory database survive process exit.
+    #[tokio::test]
+    async fn task_durability_comes_from_the_actual_database() {
+        let memory = SqliteStorage::in_memory().await.unwrap();
+        assert!(memory.supports(StorageCapability::TaskRuns));
+        assert!(!memory.supports(StorageCapability::DurableTaskRuns));
+        let directory =
+            std::env::temp_dir().join(format!("task-durability-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let file = SqliteStorage::new(directory.join("tasks.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(file.supports(StorageCapability::TaskRuns));
+        assert!(file.supports(StorageCapability::DurableTaskRuns));
+        let synchronous: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&file.pool)
+            .await
+            .unwrap();
+        assert_eq!(synchronous, 2);
+        memory.close().await;
+        file.close().await;
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

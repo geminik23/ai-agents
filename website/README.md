@@ -32,7 +32,15 @@ The `build.sh` script syncs `examples/README.md` into the site content before ru
 ./website/build.sh serve -i 0.0.0.0 -p 8080
 ```
 
-> **Note:** Run from the project root or from inside `website/`. The script > resolves paths relative to itself.
+> **Note:** Run from the project root or from inside `website/`. The script resolves paths relative to itself.
+
+### Check the homepage walkthroughs locally
+
+From the repository root run `sh website/build.sh serve` and open `http://127.0.0.1:1111/`. The first view pairs a Tools excerpt with a fixed model request and an actual calculator check. Use arrow keys, Home and End to switch between Chat, Tools, Approval and Tasks. These are separate examples, not one agent changing permissions. In Chat, select each preset and match its full file to the clipboard, download and run command. Without JavaScript all cases and files should remain readable.
+
+Follow **Compare policies** to `/#coding-and-order`. Highlight each policy; both records should stay readable and a selection must not run a tool. The Linux walkthrough uses the current checkout; reproducing the recorded comparison uses a pinned revision. Follow the order and research links to check which host and model each requires. Check both themes at desktop and mobile widths. Use subtle borders on labeled controls, a distinct input boundary, and a visible keyboard focus ring.
+
+The editable instructions and recorded results are in `content/docs/verified-workflows.md`. When a recipe or its host changes, replay the documented commands on a fresh checkout before updating those fields. A successful Zola build checks links and the existing demo records, not whether the documented task ran.
 
 ## Deployment
 
@@ -138,13 +146,31 @@ These generated pages and the README-derived examples index are ignored by Git.
 When serving locally, restart the wrapper after changing recipe metadata or source
 YAML; Zola watches website sources but does not rerun the generator itself.
 
-The documentation hub uses `docs-index.html`. Learning guides set
-`extra.learning_guide = true`; existing reference pages keep their URLs and anchors.
+Use `[[workflows]]` for a guide with its own commands, host or setup. Give it a Docs page stem and one or more routes with a distinct setup, requirements and real section ID. These entries link to guides; they do not generate recipes. Keep the request and result separate. A no-key check is an alternative route, not proof that the live path works without credentials.
+
+### Add a guide or search term
+
+Set `template = "docs.html"`, a unique `weight` and an `[extra]` `group` in the page frontmatter. Keep each group contiguous. Labels and end-of-group recommendations live in `content/docs/_index.md`. The hub, menus and pager all use the resulting section order. Keep published fragments when moving or retitling a section; use an explicit heading ID if necessary.
+
+The hub also renders a single inert heading tree for exact section search. The search dialog reads it locally or requests the hub on demand. The existing Elasticlunr index handles page text separately. For a field that does not occur in the heading, add an entry to the owning page’s `extra.lookup` array with `anchor`, `terms` (lowercase aliases separated by `|`), `note` and numeric `priority` (higher first). Use the actual generated ID. Test both matching and ambiguous queries from another page.
+
+After `sh website/build.sh build`, run `python3 website/scripts/check_site.py` from the repository root. This checks generated navigation, anchors, search targets, table content and offered files. Also test the mobile menus, focus after following and dismissing search, no-script links, and clipboard values in a browser. These checks do not run agents or verify published packages.
+
 The role selection explorer at `/explore/roles/` explains mapping-form inheritance
 without making model requests. Its generated YAML uses declared aliases and the
 same local → role → group → router → main order as the Rust resolver.
 
-The approval recipe displays an assertion-backed walkthrough of the public HITL mocked
+The Tools panel uses `catalog/calculator-demo.json`. To refresh it, review the public agent and scenario first. The question, tool name and expression come from the reviewed fixture, not private report strings. Verify these labels against `calculator_example()` if the fixture changes. Run the unchanged suite with a fresh output directory, then capture only its public summary:
+
+```sh
+cargo run -p ai-agents-cli --locked -- eval \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output target/website-demo/calculator
+python3 website/scripts/capture_execution_demo.py --calculator target/website-demo/calculator/summary.json
+sh website/build.sh build
+```
+
+The approval panel and recipe share an assertion-backed walkthrough of the public HITL mocked
 suite. It is a recorded evaluation, with model, HTTP, and approval fixtures; it is
 not a live session, raw event trace, or provider benchmark. To refresh it from the
 current checkout:

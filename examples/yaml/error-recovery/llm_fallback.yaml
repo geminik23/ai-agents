@@ -16,15 +16,14 @@ system_prompt: |
   Answer questions clearly and concisely.
 
 # Two named LLMs: primary for normal use, fallback for resilience.
-# In production these would be different models or providers.
-# Here both use the same model so the example runs without extra setup.
+# Both use the same provider account. This demonstrates model failover, not recovery from a provider outage.
 llms:
   primary:
     provider: openai
     model: gpt-4.1-mini
   fallback:
     provider: openai
-    model: gpt-4.1-nano
+    model: gpt-5.4-nano
   # Real-world alternatives:
   #
   # Cloud + local fallback:

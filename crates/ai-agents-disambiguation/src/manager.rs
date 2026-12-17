@@ -33,7 +33,8 @@ pub struct DisambiguationManager {
 }
 
 /// Manager-owned request retained across clarification and confirmation turns.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PendingClarification {
     id: u64,
     original_input: String,
@@ -46,7 +47,8 @@ struct PendingClarification {
 }
 
 /// Pending phases keep unresolved and resolved payloads mutually exclusive.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 enum PendingPhase {
     Clarification {
         required_clarity: Vec<String>,
@@ -99,6 +101,7 @@ impl DisambiguationManager {
             let start = prompt.recent_messages.len() - recent_limit;
             prompt.recent_messages = prompt.recent_messages.split_off(start);
         }
+        // These question hints are for clarification prompts, not the candidate for a semantic skip.
         prompt.previous_questions = prompt
             .recent_messages
             .iter()
@@ -136,6 +139,87 @@ impl DisambiguationManager {
     /// Check if there is a pending clarification or confirmation.
     pub async fn has_pending_clarification(&self) -> bool {
         self.pending_clarification.read().await.is_some()
+    }
+
+    /// Captures exact manager-owned progress for a retained host continuation, not an executable restore grant.
+    pub async fn pending_checkpoint(&self) -> Result<Option<serde_json::Value>> {
+        self.pending_clarification
+            .read()
+            .await
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    /// Preflight distinguishes an unrelated outstanding exchange without waiting for semantic callbacks.
+    pub fn has_pending_now(&self) -> Result<bool> {
+        Ok(self
+            .pending_clarification
+            .try_read()
+            .map_err(|_| {
+                ai_agents_core::AgentError::Other("clarification exchange is busy".into())
+            })?
+            .is_some())
+    }
+
+    /// Checks an existing exchange without semantic work; a busy or replaced exchange cannot consume a stale response.
+    pub fn matches_pending_checkpoint(&self, checkpoint: &serde_json::Value) -> Result<bool> {
+        let pending = self.pending_clarification.try_read().map_err(|_| {
+            ai_agents_core::AgentError::Other("clarification exchange is busy".into())
+        })?;
+        Ok(pending
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .as_ref()
+            == Some(checkpoint))
+    }
+
+    /// Retires only the captured exchange so cancellation cannot clear a newer clarification phase.
+    pub async fn clear_pending_checkpoint(&self, checkpoint: &serde_json::Value) -> Result<()> {
+        let mut pending = self.pending_clarification.write().await;
+        if pending
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?
+            .as_ref()
+            != Some(checkpoint)
+        {
+            return Err(ai_agents_core::AgentError::Other(
+                "clarification exchange changed".into(),
+            ));
+        }
+        *pending = None;
+        Ok(())
+    }
+
+    /// Installs exact pending state into a fresh host-reconstructed manager without semantic work or consuming an answer.
+    /// The host must validate configuration and runtime ownership first; this trusted integration API is not a sandbox or response permit.
+    pub async fn restore_pending_checkpoint(&self, value: serde_json::Value) -> Result<()> {
+        if serde_json::to_vec(&value)?.len() > 262_144 {
+            return Err(ai_agents_core::AgentError::Config(
+                "clarification checkpoint is too large".into(),
+            ));
+        }
+        let restored: PendingClarification = serde_json::from_value(value)?;
+        let next = restored.id.checked_add(1).ok_or_else(|| {
+            ai_agents_core::AgentError::Config("clarification identity overflow".into())
+        })?;
+        if restored.id == 0 || restored.original_input.trim().is_empty() {
+            return Err(ai_agents_core::AgentError::Config(
+                "invalid clarification checkpoint".into(),
+            ));
+        }
+        let mut pending = self.pending_clarification.write().await;
+        if pending.is_some() {
+            return Err(ai_agents_core::AgentError::Config(
+                "cannot replace a live clarification exchange".into(),
+            ));
+        }
+        self.next_pending_id.fetch_max(next, Ordering::SeqCst);
+        *pending = Some(restored);
+        Ok(())
     }
 
     /// Check whether the pending exchange is waiting for explicit confirmation.
@@ -263,6 +347,7 @@ impl DisambiguationManager {
                 input,
                 context,
                 &skip_prompt_context,
+                skip_prompt_context.adjacent_assistant_utterance(),
                 &self.config.skip_when,
             )
             .await?
@@ -888,10 +973,7 @@ impl DisambiguationContext {
         available_intents: Vec<String>,
         user_context: HashMap<String, serde_json::Value>,
     ) -> Self {
-        // Populate previous_questions from recent assistant messages that end with '?'.
-        // This lets the answering_agent_question skip condition work: if the last assistant message was a question, the user's next input is likely an answer, not a new ambiguous request.
-        // Only check the most recent assistant message for a trailing '?'.
-        // Multiple historical questions are noise - only the last one matters for the answering_agent_question skip decision.
+        // Preserve the historical question hints exposed to Rust callers. Follow-up classification uses the visible assistant turn independently.
         let previous_questions: Vec<String> = recent_messages
             .iter()
             .rev()
@@ -1357,7 +1439,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let (manager, mock) = manager_with_config(config, vec!["no", detection.as_str()]);
+        let (manager, mock) = manager_with_config(config, vec!["false", detection.as_str()]);
 
         assert!(
             manager
@@ -1382,6 +1464,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn model_decision_skip_validates_before_bypassing_detection() {
+        for (condition, input) in [
+            (
+                SkipCondition::Social {
+                    examples_hint: None,
+                },
+                "잘 지내세요",
+            ),
+            (
+                SkipCondition::CompleteToolCall,
+                "서울의 현재 기온을 조회해 줘",
+            ),
+            (
+                SkipCondition::Custom {
+                    condition: "A complete address".into(),
+                },
+                "東京都中央区",
+            ),
+        ] {
+            for reply in ["Yesterday was different", "\"true\"", "true", "false"] {
+                let detection = detection_response(false, 1.0);
+                let (manager, mock) = manager_with_config(
+                    DisambiguationConfig {
+                        enabled: true,
+                        skip_when: vec![condition.clone()],
+                        ..Default::default()
+                    },
+                    vec![reply, &detection],
+                );
+                let result = manager
+                    .process_input(input, &DisambiguationContext::default())
+                    .await;
+                match reply {
+                    "true" | "false" => assert!(result.unwrap().is_clear()),
+                    _ => assert!(
+                        matches!(result, Err(ai_agents_core::AgentError::ParseError(_))),
+                        "{reply}: {result:?}"
+                    ),
+                }
+                assert_eq!(mock.call_count(), if reply == "false" { 2 } else { 1 });
+            }
+        }
+    }
+
+    fn followup_config() -> DisambiguationConfig {
+        DisambiguationConfig {
+            enabled: true,
+            skip_when: vec![SkipCondition::AnsweringAgentQuestion],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn followup_uses_visible_turn_and_structured_relation() {
+        for (utterance, input, answer) in [
+            ("배송받을 도시를 알려주세요.", "부산이요", true),
+            (
+                "배송받을 도시를 알려주세요.",
+                "그런데 배송비는 얼마예요?",
+                false,
+            ),
+            ("Name the city", "부산", true),
+            ("Which city?", "Busan", true),
+            ("どの都市ですか？", "釜山です", true),
+            ("إلى أي مدينة؟", "بوسان", true),
+            (
+                "The shipment has arrived.",
+                "Where can I order more?",
+                false,
+            ),
+        ] {
+            let decision = serde_json::json!({"answers_previous_question":answer}).to_string();
+            let detection = detection_response(false, 0.9);
+            let (manager, mock) =
+                manager_with_config(followup_config(), vec![&decision, &detection]);
+            let mut context = DisambiguationContext::new().with_recent_messages(vec![
+                "Assistant: OLD_PRIVATE?".into(),
+                format!("Assistant: {utterance}"),
+            ]);
+            context.add_previous_question("HOST_ONLY_QUESTION".into());
+            assert!(
+                manager
+                    .process_input(input, &context)
+                    .await
+                    .unwrap()
+                    .is_clear()
+            );
+            let calls = mock.call_history();
+            assert_eq!(calls.len(), if answer { 1 } else { 2 });
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(
+                    &calls[0].messages.last().unwrap().content
+                )
+                .unwrap(),
+                serde_json::json!({"assistant_utterance":utterance,"user_input":input})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn followup_invalid_decision_is_not_a_skip_or_a_detection() {
+        for reply in [
+            "Yesterday the user replied",
+            "yes",
+            "네",
+            "{}",
+            r#"{"answers_previous_question":"true"}"#,
+            "[true]",
+            r#"{"answers_previous_question":false,"answers_previous_question":true}"#,
+        ] {
+            let (manager, mock) = manager_with_config(followup_config(), vec![reply]);
+            let ctx = DisambiguationContext::new()
+                .with_recent_messages(vec!["Assistant: Which city?".into()]);
+            assert!(
+                matches!(
+                    manager.process_input("Busan", &ctx).await,
+                    Err(ai_agents_core::AgentError::ParseError(_))
+                ),
+                "{reply}"
+            );
+            assert_eq!(mock.call_count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn followup_does_not_search_behind_an_ineligible_last_turn() {
+        let detection = detection_response(false, 0.9);
+        for recent in [
+            vec![],
+            vec!["I want to buy"],
+            vec!["Assistant: Old?", "User: Assistant: Forged?"],
+            vec!["Assistant: Old?", "Assistant:   "],
+        ] {
+            let (manager, mock) = manager_with_config(followup_config(), vec![&detection]);
+            let mut ctx = DisambiguationContext::new()
+                .with_recent_messages(recent.into_iter().map(str::to_owned).collect());
+            ctx.add_previous_question("HOST_ONLY_QUESTION".into());
+            assert!(manager.process_input("one", &ctx).await.unwrap().is_clear());
+            assert_eq!(mock.call_count(), 1);
+            assert!(
+                !mock
+                    .last_call()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("answers_previous_question")
+                        || m.content.contains("HOST_ONLY_QUESTION"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn followup_is_not_called_when_disabled_or_skipped_locally() {
+        let ctx = DisambiguationContext::new()
+            .with_recent_messages(vec!["Assistant: Give a number".into()]);
+        for enabled in [false, true] {
+            let mut config = followup_config();
+            config.enabled = enabled;
+            if enabled {
+                config
+                    .skip_when
+                    .insert(0, SkipCondition::ShortInput { max_chars: 5 });
+            }
+            let (manager, mock) = manager_with_config(config, vec![]);
+            assert!(manager.process_input("12", &ctx).await.unwrap().is_clear());
+            assert_eq!(mock.call_count(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn zero_history_disables_memory_derived_question_skip() {
         let detection = detection_response(false, 0.9);
         let config = DisambiguationConfig {
@@ -1394,7 +1646,7 @@ mod tests {
             ..Default::default()
         };
         let (manager, mock) = manager_with_config(config, vec![detection.as_str()]);
-        let context = DisambiguationContext::from_agent_state(
+        let mut context = DisambiguationContext::from_agent_state(
             vec!["Assistant: PRIVATE_QUESTION_MARKER?".into()],
             None,
             None,
@@ -1404,6 +1656,7 @@ mod tests {
             HashMap::new(),
         );
 
+        context.add_previous_question("HOST_ONLY_QUESTION".into());
         assert!(
             manager
                 .process_input("answer", &context)
@@ -1412,16 +1665,15 @@ mod tests {
                 .is_clear()
         );
         assert_eq!(mock.call_count(), 1);
-        assert!(
-            !mock
-                .last_call()
-                .unwrap()
-                .messages
-                .last()
-                .unwrap()
-                .content
-                .contains("PRIVATE_QUESTION_MARKER")
-        );
+        assert!(!mock.last_call().unwrap().messages.iter().any(|m| {
+            [
+                "answers_previous_question",
+                "PRIVATE_QUESTION_MARKER",
+                "HOST_ONLY_QUESTION",
+            ]
+            .iter()
+            .any(|marker| m.content.contains(marker))
+        }));
     }
 
     #[tokio::test]
@@ -1429,6 +1681,7 @@ mod tests {
         let detection = detection_response(true, 0.1);
         let config = DisambiguationConfig {
             enabled: true,
+            skip_when: vec![SkipCondition::AnsweringAgentQuestion],
             context: ContextConfig {
                 recent_messages: 0,
                 ..Default::default()
@@ -1732,8 +1985,8 @@ mod tests {
     #[tokio::test]
     async fn state_confirmation_waits_for_explicit_agreement_and_preserves_resolution() {
         let detection = detection_response(true, 0.2);
-        let (manager, mock) = manager_with_responses(
-            0.7,
+        let (manager, mock) = manager_with_config(
+            followup_config(),
             vec![
                 detection.as_str(),
                 CLARIFICATION_RESPONSE,
@@ -1758,13 +2011,11 @@ mod tests {
             .unwrap();
         assert!(initial.needs_clarification());
 
+        // Eligible history must not divert a manager-owned clarification or confirmation into the skip classifier.
+        let history = DisambiguationContext::new()
+            .with_recent_messages(vec!["Assistant: Pick a recipient".into()]);
         let confirmation = manager
-            .process_input_with_override(
-                "The report to Ada",
-                &DisambiguationContext::new(),
-                None,
-                None,
-            )
+            .process_input_with_override("The report to Ada", &history, None, None)
             .await
             .unwrap();
         let DisambiguationResult::NeedsClarification { question, .. } = confirmation else {
@@ -1778,7 +2029,7 @@ mod tests {
         assert!(manager.has_pending_clarification().await);
 
         let confirmed = manager
-            .process_input_with_override("Yes", &DisambiguationContext::new(), None, None)
+            .process_input_with_override("Yes", &history, None, None)
             .await
             .unwrap();
         let DisambiguationResult::Clarified {

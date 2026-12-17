@@ -1,0 +1,197 @@
+// Exercise a programmatic policy change that cannot be issued by reloading the foreground YAML.
+use super::*;
+use ai_agents::autonomy::{AutonomyProfile, TaskResumeInput, TaskRunStatus};
+use ai_agents::llm::{FinishReason, LLMResponse};
+use ai_agents_llm::mock::MockLLMProvider;
+
+#[tokio::test]
+#[ignore = "requires native Linux bubblewrap and a rustup toolchain"]
+async fn legacy_choice_survives_guidance_edit_test_and_next_request() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let root = folder.path();
+    fs::create_dir(root.join("src"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='choice'\nversion='0.1.0'\nedition='2021'\n",
+    )?;
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n[[package]]\nname='choice'\nversion='0.1.0'\n",
+    )?;
+    let source = root.join("src/lib.rs");
+    fs::write(
+        &source,
+        "pub const VALUE: u32 = 0;\n#[test] fn selected() {assert_eq!(VALUE,9);}\n",
+    )?;
+    let yaml = r#"name: Consumer
+system_prompt: Help the operator.
+llm: {provider: openai, model: fixture}
+tools: [file_read, file_edit, command]
+context: {workspace_root: {type: runtime, required: true}}
+tool_security: {enabled: true, fail_closed: true}
+autonomy: {enabled: true, completion: {response_not_empty: true}, hitl: {on_approval_required: pause_run, on_user_question: pause_run}}
+states: {initial: work, states: {work: {}}}
+"#;
+    let state = Arc::new(State {
+        root: root.into(),
+        local: None,
+        watch: Default::default(),
+        review: Default::default(),
+        tested: Default::default(),
+        awaiting_validation: Default::default(),
+        results: None,
+    });
+    state.refresh()?;
+    let mut extensions = AutonomyExtensions::builtins();
+    evidence::install_checks(&mut extensions, state.clone(), ["work".to_owned()])?;
+    let mut provider = MockLLMProvider::new("fixture");
+    let text = |s: &str| LLMResponse::new(s, FinishReason::Stop);
+    let tool = |id: &str, name: &str, arguments: Value| {
+        LLMResponse::new("", FinishReason::ToolCall)
+            .with_tool_calls(vec![
+                serde_json::from_value(json!({"id":id,"name":name,"arguments":arguments})).unwrap(),
+            ])
+            .unwrap()
+    };
+    let score = |n: f64| text(&json!({"overall_score":n}).to_string());
+    let selected = evidence::restricted_check_id(
+        &json!(root),
+        &json!(["cargo", "test", "--locked", "--offline", "--lib"]),
+        "selected",
+    );
+    for response in [
+        text("Yes."),
+        text("Claimed complete."),
+        score(0.5),
+        score(1.),
+        score(1.),
+        score(1.),
+        tool("read", "file_read", json!({"path":source})),
+        tool(
+            "edit",
+            "file_edit",
+            json!({"path":source,"old_text":"u32 = 0","new_text":"u32 = 9"}),
+        ),
+        tool(
+            "check",
+            "command",
+            json!({"cwd":root,"argv":["cargo","test","--locked","--offline","--lib"],"expected_test":"selected"}),
+        ),
+        text("Changed to nine and verified selected."),
+        text(
+            &json!({"resolved":true,"commands":[{"kind":"check", "id":selected,"count":1}]})
+                .to_string(),
+        ),
+        score(1.),
+        text("Nine."),
+    ] {
+        provider.add_response(response);
+    }
+    let agent = AgentBuilder::from_prepared_spec(declaration(yaml, root, None)?)
+        .tools(workspace_tools(&state)?)
+        .hooks(state.clone())
+        .llm(Arc::new(provider.clone()))
+        .auto_configure_features()?
+        .autonomy_extensions(extensions)
+        .approval_handler(crate::CliApprovalHandler::from_metadata(None))
+        .task_interaction_delivery(true)
+        .build_task_host()
+        .await?;
+    agent.set_command_runner(Arc::new(command::CargoRunner {
+        root: root.into(),
+        toolchain: installed_toolchain()?,
+        state: state.clone(),
+    }));
+    let runner = agent.task_runner()?;
+    let choices = "Compare seven first and nine second.";
+    assert_eq!(
+        runner.run(choices, None).await?.run.status,
+        TaskRunStatus::Completed
+    );
+    let profile: AutonomyProfile = serde_yaml::from_str(
+        r#"
+conversation_context: session
+premature_finish: {action: ask_user, on_unavailable: stop}
+validation: {checks: [{id: work, adapter: repository.receipts, schedule: completion, config: {criteria: [Check the requested change and test.]}}]}
+completion: {validator_passed: work}
+"#,
+    )?;
+    let objective = "Apply the second option and run its test.";
+    let pending = runner
+        .run_with_overrides(objective, None, &profile)
+        .await?
+        .run;
+    let id = pending.key.run_id.clone();
+    assert!(matches!(
+        runner
+            .task_interaction(&id, pending.revision)
+            .await?
+            .unwrap()
+            .prompt,
+        TaskHostPrompt::Question(_)
+    ));
+    let mut result = runner
+        .resume(
+            &id,
+            pending.revision,
+            TaskResumeInput::UserAnswer {
+                request_id: pending.pending.unwrap().id,
+                answer: json!("Continue with the original choice."),
+            },
+        )
+        .await?;
+    for expected in ["file_edit", "command"] {
+        let review = runner
+            .task_interaction(&id, result.run.revision)
+            .await?
+            .expect("expected approval");
+        assert!(
+            matches!(&review.prompt,TaskHostPrompt::Approval{trigger,..} if trigger["name"]==expected)
+        );
+        state.presenting(&review);
+        result = runner
+            .resume(
+                &id,
+                result.run.revision,
+                TaskResumeInput::Approval {
+                    request_id: review.request_id,
+                    result: ai_agents::ApprovalResult::approved(),
+                },
+            )
+            .await?;
+    }
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    assert!(fs::read_to_string(source)?.contains("u32 = 9"));
+    assert_eq!(state.tested.lock().unwrap().len(), 1);
+    let calls = provider.call_history();
+    assert!(calls[1].messages.iter().any(|m| m.content == choices));
+    let data: Value =
+        serde_json::from_str(&calls.last().unwrap().messages.last().unwrap().content)?;
+    let judged: Value = serde_json::from_str(data["response"].as_str().unwrap())?;
+    assert_eq!(judged["preceding_exchange"]["operator"], choices);
+    assert!(
+        judged["current_task_receipts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["verified_on_current_files"] == true)
+    );
+    let follow: AutonomyProfile = serde_yaml::from_str("conversation_context: session")?;
+    assert_eq!(
+        runner
+            .run_with_overrides("What did we select?", None, &follow)
+            .await?
+            .run
+            .status,
+        TaskRunStatus::Completed
+    );
+    assert!(
+        provider
+            .last_call()
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Changed to nine"))
+    );
+    Ok(())
+}

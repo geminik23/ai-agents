@@ -59,10 +59,11 @@ def generate():
                        f'description = {json.dumps(recipe["summary"])}',
                        'template = "example.html"', f'slug = "{slug}"',
                        f"weight = {index}", "[extra]"]
-        for key in ("goal", "features", "setup", "source"):
+        for key in ("goal", "features", "setup", "source", "request", "check"):
             frontmatter.append(f"{key} = {json.dumps(recipe[key])}")
         frontmatter += [f'mocked_eval = {str(bool(suite)).lower()}', "+++", "", MARKER, ""]
-        content = ["## What you will build", "", recipe["summary"], "", "## Before you run", "",
+        content = ["## What you will build", "", f'**Try asking:** “{recipe["request"]}”', "",
+                   f'**Check:** {recipe["check"]}', "", "## Before you run", "",
                    "Use a full [repository checkout](" + github + ") and run the commands from its root. "
                    "Install the Rust toolchain required by the repository; Cargo builds the CLI on first use.", ""]
         content += [f"- {item}" for item in recipe["prerequisites"]]
@@ -83,8 +84,8 @@ def generate():
                         f"[Read the mocked suite]({github}/blob/main/{suite}) · "
                         "[Understand evaluation reports](@/docs/evaluation.md)", ""]
         else:
-            content += ["This local-provider example has no dedicated mocked suite in the catalog. "
-                        "Use the local server to check its actual response, or follow the "
+            content += ["This recipe has no dedicated mocked suite in the catalog. "
+                        "Use the setup above to check its actual response, or follow the "
                         "[first conversation example](@/examples/recipe-first-chat.md) for a credential-free runtime smoke test. "
                         "A mocked test does not verify your local Ollama installation.", ""]
         content += ["## Make it yours", ""]

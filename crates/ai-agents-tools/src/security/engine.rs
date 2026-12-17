@@ -47,6 +47,7 @@ pub struct ToolSecurityEngine {
     config: ToolSecurityConfig,
     tool_call_tracker: Arc<RwLock<ToolCallTracker>>,
     policy_version: u64,
+    review_workspace_argv: bool,
 }
 
 impl ToolSecurityEngine {
@@ -74,9 +75,17 @@ impl ToolSecurityEngine {
         config.validate()?;
         Ok(Self {
             config,
+            review_workspace_argv: false,
             tool_call_tracker: Arc::new(RwLock::new(ToolCallTracker::default())),
             policy_version,
         })
+    }
+
+    /// Allow a trusted host to request individual review of unlisted argv, never unattended execution.
+    /// This live opt-in is not a serialized YAML grant and does not relax configured denials or exact lists.
+    pub fn with_reviewed_workspace_argv(mut self) -> Self {
+        self.review_workspace_argv = true;
+        self
     }
 
     /// Revalidates the immutable configuration owned by this engine.
@@ -731,7 +740,15 @@ impl ToolSecurityEngine {
                 });
             }
             let has_exact_allowlist = command_has_exact_allowlist(tool_config);
-            if command_requires_exact_allowlist(tool_id) && !has_exact_allowlist {
+            if command_requires_exact_allowlist(tool_id)
+                && !has_exact_allowlist
+                && !(self.review_workspace_argv
+                    && tool_config.require_confirmation
+                    && !tool_config.allow_without_confirmation
+                    && !command.is_string
+                    && args.get("command").is_none()
+                    && !command.argv.is_empty())
+            {
                 return Some(SecurityCheckResult::Block {
                     reason: format!(
                         "Tool '{}' requires allowed_commands or command_templates before execution",

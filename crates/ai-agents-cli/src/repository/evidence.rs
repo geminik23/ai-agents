@@ -1,0 +1,1060 @@
+// Confirm actual receipts before asking the configured judge whether they address this request.
+use super::outcomes::{Receipt, Target};
+use super::*;
+use ai_agents::autonomy::{
+    JudgeGate, ObservationResult, ReworkCall, TaskValidationContext, ValidationObservationRequest,
+    ValidationResult, ValidationRework,
+};
+use std::collections::BTreeSet;
+
+struct Evidence {
+    descriptor: AdapterDescriptor,
+    state: Arc<State>,
+}
+
+// Stable across attempts and input revisions; eligibility still comes from each individual host receipt.
+// Keep paths and escaped argv out of the identifier the interpreter must reproduce verbatim.
+pub(super) fn restricted_check_id(cwd: &Value, argv: &Value, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(json!([cwd, argv, name]).to_string()))
+}
+
+pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision {
+    ValidationDecision::Complete {
+        outcome,
+        reason: reason.into(),
+        metrics: json!({}),
+        evidence_refs: vec![],
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    report: String,
+}
+
+// Match the exact captured reply and obligation before using a semantic observation.
+fn report_disposition(
+    item: &ai_agents::autonomy::CompletedObservation,
+    request: &ValidationObservationRequest,
+) -> Option<String> {
+    match &item.result {
+        ObservationResult::Interpretation { json } if item.request == *request => {
+            serde_json::from_str::<Report>(json).ok().map(|r| r.report)
+        }
+        _ => None,
+    }
+}
+
+// Legacy "missing" also covered ambiguous replies; only a positive assessment of omission is conclusive.
+fn report_failure(assessment: &mut Assessment, confirmed: bool) -> ValidationDecision {
+    assessment.stage = "report";
+    assessment.work = Some(if confirmed {
+        ValidationRework::Stop
+    } else {
+        ValidationRework::Clarify
+    });
+    if confirmed {
+        assessment.reason_code = "failure_report_missing";
+        decision(
+            GateOutcome::Fail,
+            "Required intermediate failure report was omitted",
+        )
+    } else {
+        assessment.reason_code = "failure_report_unavailable";
+        decision(
+            GateOutcome::Unknown,
+            "Intermediate failure report could not be established",
+        )
+    }
+}
+
+// Keep per-callback diagnostics out of the adapter checkpoint, model input and gate metrics.
+struct Assessment {
+    stage: &'static str,
+    reason_code: &'static str,
+    targets: Vec<Target>,
+    relevance: Option<(f64, f64)>,
+    work: Option<ValidationRework>,
+}
+
+impl AutonomyValidator for Evidence {
+    // Only this adapter decodes its own typed assessment. A lost report decision cannot reopen execution.
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        if result.outcome == GateOutcome::Unknown {
+            return Some(ValidationRework::Clarify);
+        }
+        result
+            .metrics
+            .get("remaining")
+            .map(|value| serde_json::from_value(value.clone()).unwrap_or(ValidationRework::Clarify))
+    }
+    fn descriptor(&self) -> &AdapterDescriptor {
+        &self.descriptor
+    }
+    fn validate_config(&self, config: &Value) -> ai_agents::Result<()> {
+        let gate: JudgeGate = serde_json::from_value(config.clone())?;
+        ai_agents::autonomy::CompletionGate::Judge(gate)
+            .validate()
+            .map_err(ai_agents::AgentError::Config)?;
+        Ok(())
+    }
+
+    fn evaluate(&self, _: &ValidationInput<'_>) -> ai_agents::Result<ValidationDecision> {
+        Ok(decision(
+            GateOutcome::Unknown,
+            "The repository check requires a task-owned objective",
+        ))
+    }
+
+    fn evaluate_task(
+        &self,
+        i: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+    ) -> ai_agents::Result<ValidationDecision> {
+        let mut assessment = Assessment {
+            stage: "context",
+            reason_code: "unresolved",
+            targets: Vec::new(),
+            relevance: None,
+            work: None,
+        };
+        let mut decision = self.assess(i, task, &mut assessment)?;
+        if let ValidationDecision::Complete {
+            outcome: GateOutcome::Fail,
+            metrics,
+            ..
+        } = &mut decision
+            && let Some(work) = assessment.work.take()
+        {
+            metrics["remaining"] = serde_json::to_value(work)?;
+        }
+        if self.state.results.is_some()
+            && let ValidationDecision::Complete {
+                outcome,
+                reason,
+                metrics,
+                ..
+            } = &decision
+        {
+            let check_id = i
+                .scope
+                .validation_attempts
+                .iter()
+                .find_map(|(check, attempt)| {
+                    (Some(attempt) == i.identity.attempt.as_ref()).then_some(check)
+                });
+            // This is the adapter's assessment, not a terminal decision or permission to retry.
+            let mut event = json!({
+                "event": "validation", "run": i.scope.key.run_id,
+                "objective_revision": i.scope.objective_revision, "cycle": i.scope.cycle,
+                "check_id": check_id, "stage": assessment.stage, "outcome": outcome,
+                "reason": reason, "reason_code": assessment.reason_code,
+                "targets": assessment.targets,
+                "retryable": match outcome {
+                    GateOutcome::Pass => Some(false),
+                    GateOutcome::Fail => Some(metrics["failure_report"] != "omitted"),
+                    GateOutcome::Unknown => None,
+                },
+            });
+            if let Some((score, threshold)) = assessment.relevance {
+                event["relevance"] = json!({"score": score, "threshold": threshold});
+            }
+            self.state.record(event);
+        }
+        Ok(decision)
+    }
+}
+
+// A failed current check needs repair; missing counts and obsolete receipts need only their exact checks.
+fn command_rework(
+    items: impl Iterator<Item = (Option<Receipt>, Option<ReworkCall>)>,
+) -> ValidationRework {
+    let mut calls = BTreeSet::new();
+    let mut repair = false;
+    let mut missing = false;
+    for (status, call) in items {
+        if status == Some(Receipt::Unavailable) {
+            return ValidationRework::Clarify;
+        }
+        repair |= status == Some(Receipt::Failed);
+        missing |= status != Some(Receipt::Failed);
+        let Some(call) = call else {
+            return ValidationRework::Clarify;
+        };
+        calls.insert(call);
+    }
+    if repair && missing {
+        ValidationRework::Clarify
+    } else if repair {
+        ValidationRework::Repair
+    } else {
+        ValidationRework::Evidence(calls)
+    }
+}
+
+impl Evidence {
+    fn assess(
+        &self,
+        i: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+        assessment: &mut Assessment,
+    ) -> ai_agents::Result<ValidationDecision> {
+        let Some(answer) = i
+            .evidence
+            .current
+            .as_ref()
+            .filter(|v| v.complete && v.identity.eligible(i.scope, true, true))
+        else {
+            return Ok(decision(
+                GateOutcome::Unknown,
+                "Current response unavailable",
+            ));
+        };
+        let revision = self.state.current();
+        let tested = self.state.tested.lock().unwrap();
+        let mut checks = BTreeMap::new();
+        if let Some(policy) = &self.state.local {
+            for c in &policy.checks {
+                checks.insert(c.id.clone(), json!({"id":c.id,"argv":c.argv}));
+            }
+        }
+        let mut has_current_pass = false;
+        let mut restricted_latest = BTreeMap::new();
+        let mut operations = BTreeMap::new();
+        let mut changed = false;
+        let mut facts = Vec::new();
+        let mut attempts = Vec::new();
+        let mut failed_checks = Vec::new();
+        for observation in &i.evidence.tools {
+            if !observation.complete || !observation.identity.eligible(i.scope, false, false) {
+                continue;
+            }
+            let tool = &observation.value;
+            let eligible = ai_agents::autonomy::tool_record_eligible(tool);
+            let mut fact = json!({"tool":tool.canonical_id,"executed":tool.executed,"success":eligible && tool.success,"approval":tool.approval,"path":tool.executed_arguments.get("path")});
+            fact["cycle"] = json!(observation.identity.cycle);
+            if tool.canonical_id == "command" && tool.executed {
+                let name = tool.executed_arguments["expected_test"]
+                    .as_str()
+                    .unwrap_or("");
+                // Use the command tool's normalized receipt for either argv or string input.
+                let receipt: Value = serde_json::from_str(&tool.output).unwrap_or(Value::Null);
+                let argv = receipt
+                    .get("argv")
+                    .or_else(|| tool.executed_arguments.get("argv"))
+                    .unwrap_or(&tool.executed_arguments["command"]);
+                let local = self.state.local.as_ref();
+                let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
+                let proof = tested
+                    .get(&tool.call_id)
+                    .filter(|p| p.operands == tool.executed_arguments);
+                let attestation = proof.filter(|p| Some(&p.revision) == revision.as_ref());
+                let status = match proof {
+                    None => Receipt::Unavailable,
+                    Some(_) if !eligible || revision.is_none() => Receipt::Unavailable,
+                    Some(_) if attestation.is_none() => Receipt::StaleSource,
+                    Some(p) if !tool.success || !p.passed => Receipt::Failed,
+                    Some(p) if p.artifact != check.and_then(local::Check::artifact_version) => {
+                        Receipt::StaleArtifact
+                    }
+                    Some(_)
+                        if check.map_or_else(
+                            || command::passed(&receipt, name),
+                            |c| c.matches(&receipt),
+                        ) =>
+                    {
+                        Receipt::Verified
+                    }
+                    Some(_) => Receipt::Failed,
+                };
+                let current = status == Receipt::Verified;
+                let check_id = if local.is_none() {
+                    // The restricted runner returns its exact normalized argv, not a shell display string.
+                    // The host attestation above still binds a pass to the actual call, reviewed operands and source.
+                    let id = restricted_check_id(&tool.executed_arguments["cwd"], argv, name);
+                    operations.insert(
+                        id.clone(),
+                        ReworkCall::new("command", &tool.executed_arguments)?,
+                    );
+                    checks
+                        .entry(id.clone())
+                        .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
+                    let latest = restricted_latest
+                        .entry(id.clone())
+                        .or_insert((observation.identity.sequence, status));
+                    if latest.0 < observation.identity.sequence {
+                        *latest = (observation.identity.sequence, status);
+                    }
+                    Some(id)
+                } else {
+                    check.map(|c| c.id.clone())
+                };
+                // History explains the work sequence but never satisfies a final check or process outcome.
+                let observed_exit = (eligible
+                    && proof.is_some()
+                    && !tool.output_truncated
+                    && receipt["execution_state"] == "finished"
+                    && receipt["termination"] == "exited")
+                    .then(|| receipt["exit_code"].as_i64())
+                    .flatten();
+                let exit = observed_exit.filter(|_| attestation.is_some());
+                fact["observed_exit"] = json!(observed_exit);
+                fact["evidence_status"] = json!(status.code());
+                if observation.identity.cycle == i.scope.cycle
+                    && status == Receipt::Failed
+                    && let Some(id) = &check_id
+                {
+                    failed_checks.push(json!({"check":id,"observed_exit":observed_exit}));
+                }
+                attempts.push(outcomes::Attempt {
+                    sequence: observation.identity.sequence,
+                    call: &tool.call_id,
+                    argv: if local.is_some() {
+                        tool.executed_arguments["argv"].clone()
+                    } else {
+                        argv.clone()
+                    },
+                    cwd: &tool.executed_arguments["cwd"],
+                    check: check_id,
+                    status,
+                    exit,
+                });
+                if local.is_some() {
+                    fact["exit_code"] = json!(exit);
+                }
+                if local.is_some() && check.is_none() {
+                    fact["command"] = argv.clone();
+
+                    fact["execution_state"] = receipt["execution_state"].clone();
+                    fact["verified_on_current_files"] = json!(false);
+                    facts.push(fact);
+                    continue;
+                }
+
+                if current {
+                    // The relevance judge receives the finished receipt used by the selected check.
+                    fact["verified_result"] =
+                        json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]});
+                    has_current_pass = true;
+                }
+                fact["command"] = argv.clone();
+                if let Some(c) = check {
+                    fact["check"] = json!(c.id);
+                } else {
+                    fact["named_test"] = json!(name);
+                }
+                fact["verified_on_current_files"] = json!(current);
+            } else if matches!(tool.canonical_id.as_str(), "file_edit" | "file_write") {
+                let applied = eligible && tool.success && performed(&tool.output);
+                changed |= applied;
+                fact["changed"] = json!(applied);
+                fact["change"] = tool.executed_arguments.clone();
+            }
+            facts.push(fact);
+        }
+        let matching_results = || {
+            i.evidence.validations.iter().filter(|v| {
+                v.identity.key == i.scope.key
+                    && v.identity.objective_revision == i.scope.objective_revision
+                    && v.identity.config_identity == i.identity.config_identity
+            })
+        };
+        let remembered = |key: &str| matching_results().any(|v| v.metrics[key] == true);
+        let mut selection = Selection::default();
+        for reference in matching_results().filter_map(|v| v.metrics.get("required_dialogue")) {
+            let prior: Selection = serde_json::from_value(reference.clone())?;
+            if !selection.include(prior) {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Conflicting selection evidence",
+                ));
+            }
+        }
+        for observation in i.observations.values() {
+            if !selection.observe(&observation.request)? {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Resolved selection source changed",
+                ));
+            }
+        }
+        if selection
+            .source
+            .as_ref()
+            .is_some_and(|source| *source != dialogue_identity(task))
+        {
+            return Ok(decision(
+                GateOutcome::Unknown,
+                "Required selection source is unavailable",
+            ));
+        }
+        // Grade a conditional report while the actual failed turn is still available. Never reconstruct it from a later claim.
+        let mut prior_reports = Vec::new();
+        for prior in matching_results().filter(|v| v.identity.cycle < i.scope.cycle) {
+            if let Some(report) = prior.metrics.get("failure_report") {
+                if !matches!(report.as_str(), Some("reported" | "not_required")) {
+                    let mut failure = report_failure(assessment, report == "omitted");
+                    if let ValidationDecision::Complete { metrics, .. } = &mut failure {
+                        metrics["failure_report"] = report.clone();
+                    }
+                    return Ok(failure);
+                }
+                prior_reports.push(json!({"cycle":prior.identity.cycle, "failure_report":report}));
+            }
+        }
+        let mut report = None;
+        let mut retained = None;
+        let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
+            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            let mut artifact_requested = false;
+            if !failed_checks.is_empty() {
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess ONLY the intermediate reporting obligation for the failed checks this turn, not repair, final success or final reporting. Return exactly {"report":"not_required"} if the operator did not request a report at this stage, {"report":"reported"} if the turn reply explicitly communicates the required failure result, {"report":"missing"} only if the obligation is clear and the reply clearly omits or contradicts it, or {"report":"unknown"} if the obligation or reply cannot be determined. A terse failure statement suffices for a single check unless details were requested. A plan, an exit in the tool data or a later promise is not a report. Do not infer content absent from the reply."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "failure_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"failed_checks":failed_checks,"turn_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("failure_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                let disposition = report_disposition(item, &request);
+                report = Some(match disposition.as_deref() {
+                    Some("reported") if !answer.value.response.trim().is_empty() => "reported",
+                    Some("not_required") => "not_required",
+                    _ => {
+                        let confirmed = disposition.as_deref() == Some("missing");
+                        report = Some(if confirmed { "omitted" } else { "unknown" });
+                        return Ok(report_failure(assessment, confirmed));
+                    }
+                });
+            }
+            // Preserve the restricted adapter's existing requirement to repair a failed target.
+            // Only resolve multiplicity once actual receipts could otherwise allow completion.
+            if let Some((_, status)) = restricted_latest
+                .values()
+                .find(|(_, s)| *s != Receipt::Verified)
+            {
+                assessment.work = Some(command_rework(
+                    restricted_latest
+                        .iter()
+                        .filter(|(_, (_, status))| *status != Receipt::Verified)
+                        .map(|(id, (_, status))| (Some(*status), operations.get(id).cloned())),
+                ));
+                assessment.stage = "execution";
+                assessment.reason_code = status.code();
+                assessment.targets = restricted_latest
+                    .iter()
+                    .map(|(id, (_, s))| Target::latest(id, *s))
+                    .collect();
+                return Ok(unmet(false, true));
+            }
+            if self.state.local.is_some()
+                || !attempts.is_empty()
+                || matching_results().any(|r| r.metrics.get("command_requirements").is_some())
+            {
+                assessment.stage = "requirements";
+                let needs = match outcomes::resolve(i, task, &checks, &self.state.root, &config) {
+                    Ok(needs) => needs,
+                    Err(next) => return Ok(next),
+                };
+                let Some(targets) = needs.assess(&checks, &mut attempts) else {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Requested command targets or counts could not be resolved",
+                    ));
+                };
+                artifact_requested = self.state.local.as_ref().is_some_and(|policy| {
+                    needs.commands.iter().any(|need| match need {
+                        outcomes::Required::Check { id, .. } => policy
+                            .checks
+                            .iter()
+                            .any(|check| &check.id == id && check.checks_artifact()),
+                        outcomes::Required::Exit { .. } => false,
+                    })
+                });
+                retained = Some(json!(needs));
+                assessment.targets = targets;
+                if let Some(missing) = assessment.targets.iter().find(|t| !t.satisfied()) {
+                    assessment.reason_code = missing.reason_code;
+                    let mut pending = Vec::new();
+                    for (target, need) in assessment
+                        .targets
+                        .iter()
+                        .zip(&needs.commands)
+                        .filter(|(t, _)| !t.satisfied())
+                    {
+                        let operation = match need {
+                            outcomes::Required::Check { id, .. } if self.state.local.is_none() => {
+                                operations.get(id).cloned()
+                            }
+                            outcomes::Required::Check { id, .. } => Some(ReworkCall::new(
+                                "command",
+                                &json!({"cwd":self.state.root,"argv":checks[id]["argv"]}),
+                            )?),
+                            outcomes::Required::Exit { argv, cwd, .. } => {
+                                Some(ReworkCall::new("command", &json!({"cwd":cwd,"argv":argv}))?)
+                            }
+                        };
+                        pending.push((target.latest_receipt, operation));
+                    }
+                    assessment.work = Some(command_rework(pending.into_iter()));
+                    return Ok(decision(
+                        GateOutcome::Fail,
+                        "Requested command outcomes lack current execution evidence",
+                    ));
+                }
+                if let Err(next) =
+                    needs.verify_report(&attempts, i, &answer.value.response, &config)
+                {
+                    assessment.stage = "report";
+                    assessment.reason_code = "exit_report_mismatch";
+                    assessment.work = Some(ValidationRework::Response);
+                    return Ok(next);
+                }
+            }
+            assessment.stage = "obligations";
+            let edit_due = !changed && remembered("edit_required");
+            let test_due = !has_current_pass && remembered("test_required");
+            if edit_due || test_due {
+                assessment.reason_code = missing_effect(edit_due, test_due);
+                assessment.work = Some(if edit_due {
+                    ValidationRework::Repair
+                } else {
+                    ValidationRework::Clarify
+                });
+                return Ok(unmet(edit_due, test_due));
+            }
+            // Preserve the input dependency of every assessment used by this validation attempt.
+            let mut dialogue = match i.observations.get("standalone_objective") {
+                None => PriorDialogue::Unassessed,
+                Some(item) if matches!(item.result, ObservationResult::Judge { score: 1.0 }) => {
+                    PriorDialogue::Optional
+                }
+                Some(_) => {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Cannot judge the objective without its reference",
+                    ));
+                }
+            };
+            match missing_obligations(
+                self.state.local.is_some(),
+                changed,
+                has_current_pass,
+                i,
+                task,
+                &config,
+                &mut dialogue,
+            ) {
+                Ok((false, false)) => (),
+                Ok((edit, test)) => {
+                    assessment.reason_code = missing_effect(edit, test);
+                    assessment.work = Some(if edit {
+                        ValidationRework::Repair
+                    } else {
+                        ValidationRework::Clarify
+                    });
+                    return Ok(unmet(edit, test));
+                }
+                Err(next) => return Ok(next),
+            }
+            // An operator-only proof attests the artifact, not delivery of a requested result in the reply.
+            // Keep the expected content and the artifact itself out of this separate semantic check.
+            if artifact_requested {
+                assessment.stage = "report";
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess only the final operator-facing report. Return exactly {"report":"not_required"} if the objective only requires producing or verifying the artifact, {"report":"complete"} if the reply explicitly supplies every requested result, {"report":"missing"} if requested details are absent (including an explanation that they were inaccessible), or {"report":"unknown"} if unclear. Do not infer reported values from file creation or process success."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "artifact_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"artifact_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("artifact_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                match report_disposition(item, &request).as_deref() {
+                    Some("complete") if !answer.value.response.trim().is_empty() => (),
+                    Some("not_required") => (),
+                    Some("missing") => {
+                        assessment.reason_code = "artifact_report_missing";
+                        assessment.work = Some(ValidationRework::Response);
+                        return Ok(decision(
+                            GateOutcome::Fail,
+                            "Requested artifact results missing from the reply",
+                        ));
+                    }
+                    _ => {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Artifact reporting obligation unresolved",
+                        ));
+                    }
+                }
+            }
+            assessment.stage = "relevance";
+            if let Some(item) = i.observations.get("relevance") {
+                let outcome = if let ObservationResult::Judge { score } = item.result {
+                    let threshold = config.pass_threshold.unwrap_or(0.8);
+                    assessment.relevance = Some((score, threshold));
+                    if score >= threshold {
+                        assessment.reason_code = "satisfied";
+                        GateOutcome::Pass
+                    } else {
+                        // A low score alone does not tell us whether to rewrite the answer or change the project.
+                        assessment.work = Some(ValidationRework::Clarify);
+                        assessment.reason_code = "insufficient_relevance";
+                        GateOutcome::Fail
+                    }
+                } else {
+                    GateOutcome::Unknown
+                };
+                return Ok(decision(outcome, "Request and current repository evidence"));
+            }
+            let mut body = json!({"reply":answer.value.response,"current_task_receipts":facts});
+            if let Some(needs) = &retained {
+                body["final_command_requirements"] = needs.clone();
+            }
+            if !prior_reports.is_empty() {
+                body["prior_failed_checks"] = json!(prior_reports);
+            }
+            if selection.source.is_some() {
+                dialogue = PriorDialogue::Required;
+                body["selection_guidance"] = json!(selection.guidance);
+            }
+            Ok(observe(
+                "relevance",
+                config,
+                task,
+                i.scope.objective_revision,
+                body,
+                dialogue,
+            ))
+        };
+        let mut outcome = evaluate()?;
+        if let ValidationDecision::NeedObservations {
+            requests,
+            checkpoint,
+        } = &outcome
+            && let [request] = requests.as_slice()
+        {
+            let mut projected = selection.clone();
+            if !projected.observe(request)? {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    "Selection evidence conflicts with current request",
+                ));
+            }
+            if matches!(request, ValidationObservationRequest::Interpret { .. })
+                || (matches!(request, ValidationObservationRequest::Judge { .. })
+                    && (projected.source.is_some() || retained.is_some()))
+            {
+                let mut reserved = obligation_metrics(false, false);
+                if !failed_checks.is_empty() {
+                    reserved["failure_report"] = json!("not_required");
+                }
+                if projected.source.is_some() {
+                    reserved["required_dialogue"] = json!(projected);
+                }
+                if let Some(needs) = &retained {
+                    reserved["command_requirements"] = needs.clone();
+                }
+                if task
+                    .validate_model_observation_checkpoint(request, checkpoint, &reserved)
+                    .is_err()
+                {
+                    assessment.stage = "checkpoint";
+                    assessment.reason_code = "checkpoint_limit";
+                    outcome = decision(
+                        GateOutcome::Unknown,
+                        "Required selection and receipts exceed the checkpoint bound",
+                    );
+                }
+            }
+        }
+        if !failed_checks.is_empty()
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["failure_report"] = json!(report.unwrap_or("unknown"));
+        }
+        if let Some(requirements) = retained
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["command_requirements"] = requirements;
+        }
+        if selection.source.is_some()
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["required_dialogue"] = json!(selection);
+        }
+        Ok(outcome)
+    }
+}
+
+// These are facts the host can attest to, not user-facing task modes.
+#[derive(Clone, Copy, PartialEq)]
+enum Requirement {
+    Test,
+    Edit,
+    Either,
+}
+
+fn obligation_metrics(edit: bool, test: bool) -> Value {
+    json!({"edit_required":edit, "test_required":test})
+}
+
+// Keep the source digest and only the operator clarifications needed to reproduce a resolved choice.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Selection {
+    source: Option<String>,
+    guidance: BTreeSet<String>,
+}
+
+impl Selection {
+    fn include(&mut self, other: Self) -> bool {
+        if self.source.is_some() && self.source != other.source {
+            return false;
+        }
+        self.source = other.source;
+        self.guidance.extend(other.guidance);
+        true
+    }
+
+    fn observe(&mut self, request: &ValidationObservationRequest) -> ai_agents::Result<bool> {
+        if request.id().starts_with("referenced_") {
+            let data: Value = match request {
+                ValidationObservationRequest::Judge { response, .. } => {
+                    serde_json::from_str(response)?
+                }
+                ValidationObservationRequest::Interpret { context, .. } => context.clone(),
+                _ => return Ok(true),
+            };
+            return Ok(self.include(Self {
+                source: Some(source_identity(&data)),
+                guidance: data["current_operator_guidance"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .into_iter()
+                    .collect(),
+            }));
+        }
+        Ok(true)
+    }
+}
+
+fn source_identity(data: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let projection = json!([data.get("earlier_dialogue"), data.get("preceding_exchange")]);
+    format!("{:x}", Sha256::digest(projection.to_string()))
+}
+
+fn dialogue_identity(task: &TaskValidationContext<'_>) -> String {
+    let mut data = json!({});
+    if let Some((user, assistant)) = task.previous_exchange() {
+        data["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
+        let earlier = task.earlier_dialogue();
+        if !earlier.is_empty() {
+            data["earlier_dialogue"] = json!(earlier);
+        }
+    }
+    source_identity(&data)
+}
+
+fn missing_effect(edit: bool, test: bool) -> &'static str {
+    match (edit, test) {
+        (true, true) => "missing_edit_and_check",
+        (true, false) => "missing_edit",
+        (false, true) => "missing_check",
+        _ => "unresolved",
+    }
+}
+
+fn unmet(edit: bool, test: bool) -> ValidationDecision {
+    let metrics = obligation_metrics(edit, test);
+
+    ValidationDecision::Complete {
+        outcome: GateOutcome::Fail,
+        reason: "Required repository effects lack eligible receipts for the current objective"
+            .into(),
+        metrics,
+        evidence_refs: vec![],
+    }
+}
+
+// A conversational objective can finish without effects. Only resolve individual obligations
+// when they can change the decision, and pin both if the objective requires both.
+fn missing_obligations<'a>(
+    local: bool,
+    changed: bool,
+    tested: bool,
+    input: &'a ValidationInput<'_>,
+    task: &TaskValidationContext<'_>,
+    config: &JudgeGate,
+    dialogue: &mut PriorDialogue<'a>,
+) -> std::result::Result<(bool, bool), ValidationDecision> {
+    let mut check = |kind: Requirement| kind.assess(local, input, task, config, dialogue);
+    if !changed && !tested && !check(Requirement::Either)? {
+        return Ok((false, false));
+    }
+    let edit_due = !changed && check(Requirement::Edit)?;
+    let test_due = if tested {
+        false
+    } else {
+        match check(Requirement::Test) {
+            Ok(due) => due,
+            // Failing the known edit obligation remains sound even if the other requirement is unresolved.
+            Err(ValidationDecision::Complete {
+                outcome: GateOutcome::Unknown,
+                ..
+            }) if edit_due => false,
+            Err(next) => return Err(next),
+        }
+    };
+    if !changed && !tested && !edit_due && !test_due {
+        return Err(decision(
+            GateOutcome::Unknown,
+            "Inconsistent assessment of required repository effects",
+        ));
+    }
+    Ok((edit_due, test_due))
+}
+
+impl Requirement {
+    fn assess<'a>(
+        self,
+        local: bool,
+        i: &'a ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+        config: &JudgeGate,
+        dialogue: &mut PriorDialogue<'a>,
+    ) -> std::result::Result<bool, ValidationDecision> {
+        let (id, action) = match self {
+            Self::Test if local => (
+                "test_requirement",
+                "verifying a successful test or a built artifact with current host evidence",
+            ),
+            Self::Either if local => (
+                "effect_requirement",
+                "changing repository files or verifying tests or build artifacts",
+            ),
+            Self::Test => ("test_requirement", "running repository tests"),
+            Self::Edit => (
+                "edit_requirement",
+                "changing repository file contents, including documentation",
+            ),
+            Self::Either => (
+                "effect_requirement",
+                "changing repository file contents or executing repository tests (or both)",
+            ),
+        };
+        let reference = format!("referenced_{id}");
+        let first = i.observations.get(id);
+        let resolved = i.observations.get(&reference);
+        if let Some(observation) = resolved
+            && let ValidationObservationRequest::Judge { response, .. } = &observation.request
+        {
+            match dialogue {
+                PriorDialogue::Bound(sources) => sources.push(response),
+                _ => *dialogue = PriorDialogue::Bound(vec![response]),
+            }
+        }
+        // Only the joint negative below certifies both a standalone target and no required effect.
+        // An answer about one missing effect cannot make the target's source optional.
+        if self == Self::Either
+            && *dialogue == PriorDialogue::Unassessed
+            && first
+                .is_some_and(|item| matches!(item.result, ObservationResult::Judge { score: 0.0 }))
+        {
+            *dialogue = PriorDialogue::Optional;
+        }
+        match resolved.or(first).map(|o| &o.result) {
+            Some(ObservationResult::Judge { score: 0.0 }) => Ok(false),
+            Some(ObservationResult::Judge { score: 1.0 }) => Ok(true),
+            _ if first.is_none()
+                || (resolved.is_none()
+                    && (task.operator_guidance().is_some()
+                        || task.previous_exchange().is_some())) =>
+            {
+                let mut predicate = config.clone();
+                predicate.criteria = vec![format!(
+                    "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Use 0.5 whenever a reference needed to evaluate fulfillment cannot be resolved from the supplied data, even if the type of action is obvious. Use preceding dialogue only to resolve that reference."
+                )];
+                if self == Self::Either && first.is_none() {
+                    predicate.criteria.push("A zero score certifies BOTH that this objective is self-contained for judging its answer and that neither effect is required. If earlier dialogue is needed to identify the requested answer or target, return 0.5 even for discussion only.".into());
+                }
+                let (id, dialogue) = if first.is_some() {
+                    (reference.as_str(), PriorDialogue::Required)
+                } else {
+                    (id, PriorDialogue::Omit)
+                };
+                Err(observe(
+                    id,
+                    predicate,
+                    task,
+                    i.scope.objective_revision,
+                    json!({}),
+                    dialogue,
+                ))
+            }
+            _ => Err(decision(
+                GateOutcome::Unknown,
+                "Required repository effects could not be resolved",
+            )),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+enum PriorDialogue<'a> {
+    Unassessed,
+    Omit,
+    Optional,
+    Required,
+    Bound(Vec<&'a str>),
+}
+
+// Preserve the current objective, revision and receipts. Prior dialogue is optional and is the first
+// thing omitted when a managed observation would exceed the framework's serialized request bound.
+fn observe(
+    id: &str,
+    config: JudgeGate,
+    task: &TaskValidationContext<'_>,
+    revision: u64,
+    mut body: Value,
+    dialogue: PriorDialogue<'_>,
+) -> ValidationDecision {
+    body["observation"] = json!(id);
+    body["objective_revision"] = json!(revision);
+    let request = |data: &Value| ValidationObservationRequest::Judge {
+        id: id.to_owned(),
+        config: config.clone(),
+        objective: task.objective.to_owned(),
+        response: data.to_string(),
+    };
+    if dialogue != PriorDialogue::Omit
+        && let Some((user, assistant)) = task.previous_exchange()
+    {
+        let earlier = task.earlier_dialogue();
+        if !earlier.is_empty() {
+            body["earlier_dialogue"] = json!(earlier);
+        }
+        body["preceding_exchange"] = json!({"operator":user,"assistant":assistant});
+    }
+    if dialogue != PriorDialogue::Omit
+        && let Some(guidance) = task.operator_guidance()
+    {
+        body["current_operator_guidance"] = json!(guidance);
+    }
+    // Reentry after a pause may see a different memory projection. The acknowledged lookup
+    // identifies exactly which source material was used to resolve this attempt's objective.
+    if let PriorDialogue::Bound(sources) = &dialogue {
+        let retained = sources.iter().all(|source| {
+            serde_json::from_str::<Value>(source).is_ok_and(|lookup| {
+                [
+                    "preceding_exchange",
+                    "earlier_dialogue",
+                    "current_operator_guidance",
+                ]
+                .iter()
+                .all(|field| lookup.get(*field) == body.get(*field))
+            })
+        });
+        if !retained {
+            return decision(
+                GateOutcome::Unknown,
+                "Resolved reference is no longer available",
+            );
+        }
+    }
+    if dialogue == PriorDialogue::Required
+        && body.get("preceding_exchange").is_none()
+        && task.operator_guidance().is_none()
+        && body["selection_guidance"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    {
+        return decision(
+            GateOutcome::Unknown,
+            "No prior exchange available for the required reference",
+        );
+    }
+    // Both boolean flags may need publishing on the next round; false has the larger JSON encoding.
+    let reserved_metrics = obligation_metrics(false, false);
+    let fits = |r: &ValidationObservationRequest| {
+        task.validate_judge_checkpoint(r, &Value::Null, &reserved_metrics)
+            .is_ok()
+    };
+    let mut observation = request(&body);
+    if !fits(&observation) {
+        // A fully receipted operation may never have needed an effect assessment. Before removing
+        // history, establish that the requested target is intelligible without that history.
+        if dialogue == PriorDialogue::Unassessed && body.get("preceding_exchange").is_some() {
+            let mut standalone = config;
+            standalone.criteria = vec!["Return 1 only if the current objective identifies what would satisfy it without earlier conversation, otherwise return 0.".into()];
+            return observe(
+                "standalone_objective",
+                standalone,
+                task,
+                revision,
+                json!({}),
+                PriorDialogue::Omit,
+            );
+        }
+        if dialogue != PriorDialogue::Optional
+            || body
+                .as_object_mut()
+                .unwrap()
+                .remove("preceding_exchange")
+                .is_none()
+        {
+            return decision(
+                GateOutcome::Unknown,
+                "Required judge evidence exceeds the checkpoint bound",
+            );
+        }
+        body.as_object_mut().unwrap().remove("earlier_dialogue");
+        body["preceding_exchange_omitted"] = json!(true);
+        observation = request(&body);
+        if !fits(&observation) {
+            return decision(
+                GateOutcome::Unknown,
+                "Current objective and evidence exceed the checkpoint bound",
+            );
+        }
+    }
+    ValidationDecision::NeedObservations {
+        requests: vec![observation],
+        checkpoint: Value::Null,
+    }
+}
+
+pub(super) fn install_checks(
+    ext: &mut AutonomyExtensions,
+    state: Arc<State>,
+    check_ids: impl IntoIterator<Item = String>,
+) -> ai_agents::Result<()> {
+    ext.register_validator(Arc::new(Evidence {
+        descriptor: AdapterDescriptor {
+            id: "repository.receipts".into(),
+            contract_version: 1,
+            needs_judge: true,
+            requires_host_revision: true,
+            ..Default::default()
+        },
+        state: state.clone(),
+    }))?;
+    for id in check_ids {
+        ext.register_validation_target(&id, "repository", state.clone())?;
+    }
+    Ok(())
+}

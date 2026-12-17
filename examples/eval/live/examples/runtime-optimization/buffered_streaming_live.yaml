@@ -13,6 +13,7 @@ agent: ../../../../yaml/runtime-optimization/buffered_streaming.yaml
 #
 # Flow: technical context -> buffered triage draft + parallel guard -> technical response only
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   temperature: 0.0
   seed: 1
   timeout_per_turn_ms: 90000

@@ -85,7 +85,7 @@ disambiguation:
     include_user_context: true           # include runtime user context values. default: true
   skip_when:
     - type: social                       # greetings, thanks, goodbyes. uses LLM call
-    - type: answering_agent_question     # user replying to agent's last question. uses LLM call
+    - type: answering_agent_question     # Uses one router decision on the visible previous assistant turn, even without a question mark.
     - type: complete_tool_call           # direct tool invocations like "What is 2+2?". uses LLM call
     - type: short_input
       max_chars: 5                       # messages of 5 chars or fewer. no LLM call
@@ -115,7 +115,7 @@ metadata:
       - "Ambiguous: 'You know what I mean' (implicit_context)"
       - "Clear: 'What is 42 * 17?' (direct tool call)"
       - "Skipped: 'Hello!' (social)"
-      - "Skipped: 'Yes' (answering_agent_question)"
+      - "Follow-up: reply '부산이요' after the agent asks for a city"
       - "Abandon: say 'forget it' during clarification to cancel"
       - "Switch: say something unrelated during clarification to start fresh"
     show_tools: true

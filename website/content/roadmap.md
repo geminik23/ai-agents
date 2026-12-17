@@ -4,64 +4,34 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-This page tracks the released stable v1 foundation, hierarchical LLM routing in v1.1.0, and future directions. Future release assignments remain intentionally unfrozen.
+**Documentation series: 1.2.** Check [platform and host support](@/docs/compatibility.md#task-support-boundaries) or [upgrade from 1.1.2](@/docs/migrating-from-1-1-2.md). For package availability, see [crates.io](https://crates.io/crates/ai-agents).
 
----
+[Highlights](#highlights-of-v1-2) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
 
-## Status Legend
+## Highlights of v1.2
 
-| Status | Meaning |
+| What you can do | Where to start |
 | --- | --- |
-| ✅ Done | Released and available in the stable v1 line |
-| Implemented on main | Implemented maintenance work not yet included in a published release |
-| Current | Active maintenance or implementation focus |
-| Prepared | Implemented and validated locally; publication is a separate step |
-| Planned | Planned, but release target is unassigned |
-| Planned after v1.0 | Planned beyond the stable v1 foundation; exact release unassigned |
-| Planned optional | Optional companion product or workspace; not required for the core runtime |
+| Run a task from YAML, Rust or the CLI. Pause for review, resume with the same limits and check the outcome against evidence. Ordinary chat needs no task profile. | [Task hosting](@/docs/task-autonomy.md) |
+| Review a repository edit and its test results, or place, amend and cancel an order against a demo HTTP API. | [Run the flagship examples](@/docs/verified-workflows.md) |
+| Choose a first-party integration or an existing compatibility backend. Streaming and tool support depend on the request path and model. | [Provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) |
+| Upgrade from 1.1.2. Building the libraries and CLI requires Rust 1.94. | [Migration guide](@/docs/migrating-from-1-1-2.md) |
 
----
+Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
 
 ## Up Next
 
-| Target | Focus | Summary |
-| --- | --- | --- |
-| **Post-v1, unassigned** | Generalized Autonomy Runner | YAML-configured task runs with lifecycle stages, todos, completion gates, validation loops, pause/resume, and task-run events |
-| **Post-v1, unassigned** | Information Lifecycle | Retrieval and evidence contracts, extensible RAG, evidence access policy, and maintenance scheduling implemented in the sequence below |
-| **Post-v1, unassigned** | Python Runtime Bindings | First package scope: YAML loading and validation, chat, streaming, context, sessions, actor memory, relationships, and observability; task-run bindings follow later after the Generalized Autonomy Runner |
+The following directions have no assigned release:
 
-With the stable foundation released, the roadmap focus shifts toward autonomous task runs, the information lifecycle layer for retrieval/evidence/RAG/scoping/background maintenance, Python access to the Rust runtime, external observability integration, realtime/audio interfaces, deeper persistent memory, and richer multi-agent ecosystems.
-
-
----
-
-## Information Lifecycle Sequence
-
-The following four features are separate post-v1 implementation units with no assigned release, but they share one architecture and should be implemented in this order.
-
-```text
-Retrieval & Evidence Layer
-  -> defines EvidenceItem, EvidencePack, Retriever, RetrievalPlanner, query transforms, fusion/rerank hooks, evidence budgets, and ContextAssembler
-
-Knowledge Base / RAG Pipeline
-  -> implements source ingestion, parsing, chunking, contextualization, embeddings, named indexing/retrieval pipelines, KnowledgeRetriever, knowledge_search, and safe refresh
-
-Knowledge Scoping & Evidence Access Policy
-  -> applies source/provenance/persona/role/group/delegation policy to EvidenceItem values before rerank and final context injection
-
-Background Tasks & Runtime Maintenance Scheduling
-  -> schedules knowledge refresh, scope audit, memory dynamics, cache cleanup, observability export, and future autonomy-run triggers through the existing runtime maintenance contract
-```
-
-This sequence replaces the old VectorDB-first framing. Vector search is now one backend inside the Knowledge Base / RAG Pipeline, while Retrieval & Evidence is the shared foundation used by file, web, memory, knowledge, tool, and future graph/hierarchical retrievers.
-
-The Knowledge Base / RAG Pipeline may precede Evidence Access Policy only inside a trusted single-scope deployment where every caller is intentionally allowed to see the same indexed corpus. Source groups, labels, collections, and retrieval routes organize or select content; they are not access control. Multi-tenant, role-, persona-, group-, actor-, or delegation-sensitive deployments must wait for the deny-wins evidence policy and enforce it before reranking and context injection.
+- **Knowledge retrieval:** let agents search local documents or use an existing search service, with control over what conversation context each source receives.
+- **Python bindings:** start with YAML loading, validation, chat and streaming backed by the Rust runtime; task bindings are a later integration.
+- **Observability and realtime interfaces:** explore external trace export and typed audio interfaces without making either a prerequisite for ordinary chat.
 
 ---
 
 ## Feature Catalog
 
-Every planned feature and its current status. Entries are ordered by release target, while the status field keeps the release/version note.
+Done means implemented in the indicated series. Check the support table for prerequisites. Planned work has no promised release date.
 
 | Feature | Description | Status | Notes |
 | --- | --- | --- | --- |
@@ -85,16 +55,14 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **Built-in Tool Expansion** | Safe discovery, repository inspection, diagnostics, interactive questions, session todos, bounded waits, web retrieval primitives, context-aware tool policy, file write/edit, patch review, and controlled validation commands | ✅ Done | rc.16 |
 | **Stable Foundation Release** | Dynamic spawning, orchestration, persona, actor memory, relationship memory, CLI/TUI, runtime optimization, built-in tools, and release hardening | ✅ Done | v1.0.0 |
 | **Hierarchical LLM Routing** | Typed auxiliary role defaults and local aliases across execution, orchestration, memory, spawning, web extraction, and evaluation | ✅ Done | v1.1.0; one-time documented Rust source-compatibility exception |
-| **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, todos, completion gates, validation loops, pause/resume, and task-run event streaming for code, research, support, operations, and workflow agents | Planned after v1.0 | Release unassigned |
-| **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a later integration after the Generalized Autonomy Runner ships, not part of the first Python package scope. | Planned after v1.0 | Release unassigned |
-| **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned after v1.0 | Release unassigned; builds on existing observability and tracing |
-| **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned after v1.0 | Release unassigned |
-| **Retrieval & Evidence Layer** | Unified retrieval/evidence foundation: EvidenceItem, EvidencePack, Retriever trait, retrieval planning, query transforms, fusion/rerank hooks, evidence judging, token budgets, context assembly, and retrieval observability across file, web, memory, knowledge, tool, and future graph/hierarchical sources | Planned after v1.0 | Release unassigned; Information Lifecycle 1/4 |
-| **Knowledge Base / RAG Pipeline** | Extensible source ingestion, parsing, chunking, contextualization, embeddings, named indexing pipelines, named retrieval pipelines, lexical/vector/hybrid indexing, knowledge_search tool, and background-safe refresh returning structured EvidenceItem values instead of direct prompt text | Planned after v1.0 | Release unassigned; Information Lifecycle 2/4 |
-| **Knowledge Scoping & Evidence Access Policy** | Evidence-level access policy for source/provenance/persona/role/group/delegation scoping, deny-wins enforcement, strict/audit modes, violation tracing, and scope-aware retrieval/rerank/injection across knowledge, memory, tools, and agents | Planned after v1.0 | Release unassigned; Information Lifecycle 3/4 |
-| **Background Tasks & Runtime Maintenance Scheduling** | Declarative cron, interval, event, and manual triggers for skills, tools, prompts, runtime maintenance operations, knowledge refresh, scope audit, memory dynamics, cache cleanup, observability export, and future autonomy-run triggers while reusing the existing runtime maintenance queue, flush, and shutdown semantics | Planned after v1.0 | Release unassigned; Information Lifecycle 4/4 |
+| **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, optional todos, completion gates, validation loops, retained pause/resume, composition and task events | ✅ Done | v1.2.0; [support boundaries](@/docs/compatibility.md#task-support-boundaries) |
+| **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a separate future integration, not part of the first Python package scope. | Planned | Release unassigned |
+| **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned | Release unassigned; builds on existing observability and tracing |
+| **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned | Release unassigned |
+| **Context-aware knowledge retrieval** | Local document search and replaceable search providers | Proposed | No release assigned; embedding search planned as an example |
+| **Background Tasks & Runtime Maintenance Scheduling** | Run scheduled reports and event-driven tasks through the existing runtime maintenance queue | Planned | Release unassigned |
 | **Desktop Agent Studio** | Optional desktop app for authoring, validating, running, and inspecting YAML agents | Planned optional | May be skipped, shipped as a separate product, or added as an optional workspace. Repo and license are TBD. Not a v1.0 blocker. |
-| **Episodic Memory** | Structured event records with participants, significance, and source tracking | Planned | Future memory expansion; can later use Retrieval & Evidence for semantic recall |
+| **Episodic Memory** | Structured event records with participants, significance, and source tracking | Planned | Release unassigned |
 | **Conversation Style Modifiers** | LLM-based dynamic tone, formality, and style adaptation | Planned | Should remain separate from core behavior semantics |
 | **Shared Memory** | Group-level shared memory stores with publish/subscribe | Planned | Needs Multi-Agent Orchestration |
 | **Memory Dynamics** | Salience scoring, time-based decay, and context-aware retrieval ranking | Planned | Needs evaluation strategy |
@@ -137,5 +105,7 @@ Every planned feature and its current status. Entries are ordered by release tar
 | **rc.16** | Built-in tool expansion - canonical tool identity, read-only discovery tools, mutation tools with dry-run review, command allowlists, interactive questions, session todos, bounded waits, web retrieval, diagnostics, tool policy enforcement, live example eval suites, and committed fixture files |
 | **v1.0.0** | Stable foundation - frozen public contracts, Rust 1.88 MSRV, strict validation, focused safety hardening, release checks, and synchronized documentation |
 | **v1.1.0** | Hierarchical LLM Routing - auxiliary role aliases with local overrides, validated bindings, child snapshots, and documented Rust API migration |
+| **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
+| **v1.2.0** | Autonomy Runner with reviewed actions and resumable tasks, native provider integrations, workspace diagnostics and two end-to-end examples. [Rust 1.94 and source migration](@/docs/migrating-from-1-1-2.md) |
 
 ---

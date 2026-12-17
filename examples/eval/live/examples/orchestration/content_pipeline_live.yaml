@@ -13,6 +13,7 @@ agent: ../../../../yaml/orchestration/content_pipeline.yaml
 #
 # Flow: request -> writer -> reviewer -> editor -> transition -> done response
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   temperature: 0.0
   seed: 1
   timeout_per_turn_ms: 120000

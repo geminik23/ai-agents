@@ -79,11 +79,12 @@
                 <a href="{{ config.extra.github }}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
             </nav>
         </dialog>
-        <dialog class="site-dialog search-dialog" id="search-dialog" data-site-dialog data-search-index="{{ get_url(path='search_index.en.js') }}" data-search-library="{{ get_url(path='elasticlunr.min.js') }}" aria-labelledby="search-title">
+        <dialog class="site-dialog search-dialog" id="search-dialog" data-site-dialog data-docs="{{ get_url(path='@/docs/_index.md') }}" data-search-index="{{ get_url(path='search_index.en.js') }}" data-search-library="{{ get_url(path='elasticlunr.min.js') }}" aria-labelledby="search-title">
             <div class="dialog-heading"><h2 id="search-title">Search documentation</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close search">×</button></div>
             <label class="sr-only" for="site-search-input">Search by topic, YAML field, or tool name</label>
             <input id="site-search-input" type="search" placeholder="Try tool_security or file_edit…" autocomplete="off" spellcheck="false" autofocus />
             <p id="site-search-status" class="search-status" role="status" aria-live="polite">Search guides, reference, and examples.</p>
+            <p id="search-fallback" hidden>Reopen to retry or <a href="{{ get_url(path='@/docs/_index.md') }}">browse all guides</a>.</p>
             <ul id="site-search-results" class="search-results" aria-label="Search results"></ul>
             <div class="search-help"><span>↑ ↓ navigate</span><span>Enter open</span><span>Esc close</span></div>
         </dialog>

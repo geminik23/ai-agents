@@ -18,7 +18,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":true,"confidence":0.3,"ambiguity_type":"multiple_intents","reasoning":"cancel could mean order or subscription","what_is_unclear":["intent"],"detected_language":"en"}'
         - '{"question":"What would you like to cancel?","options":[{"id":"cancel_order","label":"Cancel an order","description":"Cancel a specific order"},{"id":"cancel_subscription","label":"Cancel subscription","description":"Cancel your subscription"}]}'
 

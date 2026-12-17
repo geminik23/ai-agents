@@ -1,40 +1,53 @@
 {% extends "base.html" %}
-
 {% block content %}
-<div class="container section-padding learning-hub">
-    <header class="learning-header">
-        <p class="page-eyebrow">Define in YAML. Extend in Rust.</p>
-        <h1>{{ section.title }}</h1>
-        <p class="learning-lead">Build an agent. Understand its execution. Verify its behavior.</p>
-        <div class="learning-intro">{{ section.content | safe }}</div>
-    </header>
-    <section class="learning-section" aria-labelledby="start-heading">
-        <div class="learning-section-heading"><span class="learning-step">01</span><div><h2 id="start-heading">Choose your starting point</h2><p>Use a hosted model, your own application, a local model, or a fixed test response.</p></div></div>
-        <div class="learning-start-grid">
-        {% for start in section.extra.starts %}
-            {% set target = get_page(path=start.path) %}
-            <a class="learning-card learning-start-card" href="{{ target.permalink }}#{{ start.anchor }}">
-                <span class="learning-card-label">{{ start.label }}</span><h3>{{ start.title }} <span aria-hidden="true">↗</span></h3><p>{{ start.description }}</p>
-            </a>
-        {% endfor %}
+{% set docs_section = section %}
+{% set start = get_url(path='@/docs/getting-started.md') %}
+<div class="container learning-hub">
+    <h1>{{ section.title }}</h1>
+    <div class="learning-start">
+        <section aria-labelledby="start-heading">
+            <h2 id="start-heading">Run a YAML agent from the CLI</h2>
+            <p>Start in an empty folder. Install with Rust 1.94+ and Cargo. The first chat sends your message to OpenAI and can incur charges.</p>
+            <div class="learning-actions"><a class="btn btn-primary" href="{{ start }}#installation">Install and run →</a><a href="{{ start }}#your-first-agent-rust">Embed in Rust →</a></div>
+            {{ section.content | safe }}
+        </section>
+        <nav aria-labelledby="reference-heading">
+            <h2 id="reference-heading">Quick lookup</h2>
+            <a href="{{ get_url(path='@/docs/yaml-reference.md') }}">YAML reference</a>
+            <a href="{{ get_url(path='@/docs/cli.md') }}">CLI commands</a>
+            <a href="{{ get_url(path='@/docs/rust-api.md') }}">Rust API</a>
+            <a href="{{ get_url(path='@/docs/built-in-tools.md') }}">Built-in tools</a>
+            <a href="{{ get_url(path='@/docs/migrating-from-1-1-2.md') }}">Upgrading from 1.1.x?</a>
+        </nav>
+    </div>
+    <section class="learning-section">
+        <h2>When do you need a task?</h2>
+        <p>YAML selects behavior. The CLI or your Rust app supplies implementations and access. Both paths share the <a href="{{ get_url(path='@/docs/concepts.md') }}#architecture">same runtime</a>.</p>
+        <div class="learning-paths">
+            <p><strong>Chat</strong>Message → model and optional tools → reply<br>One turn can include several calls.</p>
+            <p><strong>Task</strong>Goal → work turn → check evidence and limits<br>Finish, ask, continue or stop. <a href="{{ get_url(path='@/docs/configure-autonomy-task.md') }}">Try a tutor →</a></p>
         </div>
     </section>
-    <section class="learning-section" aria-labelledby="build-heading">
-        <div class="learning-section-heading"><span class="learning-step">02</span><div><h2 id="build-heading">Build the behavior you need</h2><p>Focused guides connect a design choice, a working example, and its execution contract.</p></div></div>
-        <div class="learning-guide-grid">
-        {% for doc in section.pages %}{% set is_learning_guide = doc.extra.learning_guide | default(value=false) %}{% if is_learning_guide %}
-            <a class="learning-card learning-guide-card" href="{{ doc.permalink }}"><h3>{{ doc.title }} <span aria-hidden="true">→</span></h3><p>{{ doc.description }}</p><span class="learning-card-action">Read the guide</span></a>
-        {% endif %}{% endfor %}
-            <a class="learning-card learning-guide-card learning-example-card" href="{{ get_url(path='@/examples/_index.md') }}"><span class="learning-card-label">Put it together</span><h3>Find a working example <span aria-hidden="true">→</span></h3><p>Choose a goal, inspect its YAML, and follow the commands to run and test it.</p><span class="learning-card-action">Explore examples</span></a>
-        </div>
+    <section class="learning-section">
+        <h2 id="build-heading">Learn by changing one thing</h2>
+        <ol class="learning-steps">
+            <li><a href="{{ start }}#your-first-agent-cli">Change the prompt</a>Compare replies to the same question.</li>
+            <li><a href="{{ get_url(path='@/docs/control-execution.md') }}#check-a-calculator-grant">Give it a tool</a>Switch to a source example. Did the calculator run?</li>
+            <li><a href="{{ get_url(path='@/examples/recipe-approve-tools.md') }}#approval-demo-heading">Require approval</a>Compare a recorded HTTP approval and rejection.</li>
+            <li><a href="{{ get_url(path='@/docs/verified-workflows.md') }}">Verify real work</a>Check a changed file, an order or a citation.</li>
+        </ol>
+        <p>Building your own integration? <a href="{{ get_url(path='@/docs/concepts.md') }}#architecture">Decide what belongs in YAML and what needs a host.</a></p>
     </section>
-    <section class="learning-section" aria-labelledby="reference-heading">
-        <div class="learning-section-heading"><span class="learning-step">03</span><div><h2 id="reference-heading">Keep the reference close</h2><p>Look up fields, interfaces, providers, commands, and runtime contracts.</p></div></div>
-        <div class="learning-reference-grid">
-        {% for doc in section.pages %}{% set is_learning_guide = doc.extra.learning_guide | default(value=false) %}{% if not is_learning_guide %}
-            <a class="learning-reference" href="{{ doc.permalink }}"><h3>{{ doc.title }} <span aria-hidden="true">↗</span></h3><p>{{ doc.description }}</p></a>
-        {% endif %}{% endfor %}
-        </div>
-    </section>
+    <section class="learning-section"><h2>All guides and references</h2>{% include "partials/docs-navigation.html" %}</section>
 </div>
+<template id="section-index">
+    {% for doc in section.pages %}
+    <section data-page="{{ doc.title }}">
+        {% if doc.extra.lookup is defined %}
+        {% for entry in doc.extra.lookup %}<span data-anchor="{{ entry.anchor }}" data-terms="{{ entry.terms }}" data-priority="{{ entry.priority | default(value=1) }}">{{ entry.note }}</span>{% endfor %}
+        {% endif %}
+        {{ <docs.headings items={doc.toc} lookup={true} /> }}
+    </section>
+    {% endfor %}
+</template>
 {% endblock content %}

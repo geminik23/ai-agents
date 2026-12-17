@@ -9,7 +9,7 @@ agent: ../../../yaml/disambiguation/disambiguation_basic.yaml
 #     --scenarios examples/eval/mocked/disambiguation/disambiguation_basic_mocked.yaml \
 #     --output target/eval/mocked/disambiguation/disambiguation_basic_mocked
 #
-# Flow: social check (no) -> detection (ambiguous) -> clarification question
+# Flow: social check (false) -> detection (ambiguous) -> clarification question
 settings:
   timeout_per_turn_ms: 5000
   retries: 0
@@ -20,7 +20,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":true,"confidence":0.3,"ambiguity_type":"missing_target","reasoning":"unclear what to send","what_is_unclear":["target"],"detected_language":"en"}'
         - '{"question":"What would you like me to send?","options":[{"id":"report","label":"The report","description":"Send the current report"},{"id":"email","label":"An email","description":"Send an email"}]}'
 

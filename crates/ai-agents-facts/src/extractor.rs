@@ -8,7 +8,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use ai_agents_core::types::{FactCategory, KeyFact};
-use ai_agents_core::{ChatMessage, LLMConfig, LLMProvider, Result, Role};
+use ai_agents_core::{ChatMessage, LLMProvider, Result, Role};
 
 use crate::config::{CategoryDefinition, FactsConfig};
 use crate::dedup::deduplicate_exact;
@@ -16,6 +16,13 @@ use crate::dedup::deduplicate_exact;
 /// Extracts facts from conversation messages using an LLM.
 #[async_trait]
 pub trait FactExtractor: Send + Sync {
+    /// Certifies that all work stays in the caller's task scope and returns every captured provider handle for capability validation.
+    /// None rejects managed participation; deterministic implementations may return an empty list.
+    /// Certified extractors compute fact proposals without hidden mutations or detached effects; the runtime owns subsequent publication.
+    fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
+        None
+    }
+
     /// Extract facts from recent messages, given existing facts for deduplication.
     async fn extract(
         &self,
@@ -225,6 +232,11 @@ impl LLMFactExtractor {
 
 #[async_trait]
 impl FactExtractor for LLMFactExtractor {
+    /// Frozen managed handles preserve per-request admission without replacing the extractor's implementation.
+    fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
+        Some(vec![self.llm.clone()])
+    }
+
     async fn extract(
         &self,
         messages: &[ChatMessage],
@@ -239,17 +251,14 @@ impl FactExtractor for LLMFactExtractor {
         let prompt = self.build_prompt(messages, existing_facts, categories);
 
         let extraction_messages = vec![ChatMessage {
+            provenance: None,
             role: Role::User,
             content: prompt,
             name: None,
             timestamp: None,
         }];
 
-        let config = LLMConfig {
-            temperature: Some(0.1),
-            max_tokens: Some(2048),
-            ..Default::default()
-        };
+        let config = self.llm.auxiliary_config(2048);
 
         let response = self.llm.complete(&extraction_messages, Some(&config)).await;
 
@@ -534,6 +543,24 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn host_settings_facts_request_preserves_absent_sampling() {
+        let mut model = ai_agents_llm::mock::MockLLMProvider::new("facts");
+        model.set_response("[]");
+        let extractor = LLMFactExtractor::new(Arc::new(model.clone()), FactsConfig::default());
+        extractor
+            .extract(&[ChatMessage::user("a fact")], &[], None, &[])
+            .await
+            .unwrap();
+        let calls = model.call_history();
+        assert_eq!(calls.len(), 1);
+        let cfg = calls[0].config.as_ref().unwrap();
+        assert_eq!(
+            (cfg.temperature, cfg.top_p, cfg.max_tokens),
+            (None, None, Some(2048))
+        );
+    }
+
     // Minimal mock LLM for testing parse_response (no actual LLM calls).
     struct MockLLM;
 
@@ -542,7 +569,7 @@ mod tests {
         async fn complete(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            _config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<ai_agents_core::types::LLMResponse, ai_agents_core::LLMError>
         {
             Ok(ai_agents_core::types::LLMResponse::new(
@@ -554,7 +581,7 @@ mod tests {
         async fn complete_stream(
             &self,
             _messages: &[ChatMessage],
-            _config: Option<&LLMConfig>,
+            _config: Option<&ai_agents_core::LLMConfig>,
         ) -> std::result::Result<
             Box<
                 dyn futures::Stream<

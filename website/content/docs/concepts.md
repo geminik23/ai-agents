@@ -1,59 +1,65 @@
 +++
 title = "Concepts"
-weight = 7
+weight = 40
 template = "docs.html"
 description = "Understand the ai-agents Rust runtime: YAML definitions, tools, states, memory, multi-agent coordination, and execution safety."
 
 [extra]
 seo_title = "AI Agent Architecture and Runtime Concepts"
+group = "understand"
 +++
-
-<!--# Concepts-->
-
-The ai-agents framework connects YAML agent definitions to a Rust runtime. This guide explains how tools, state machines, memory, and multi-agent coordination fit together, including the boundaries that govern execution. Each section gives you enough context to understand the big picture - for full configuration details, see the [YAML Reference](@/docs/yaml-reference.md).
-
----
 
 ## Architecture
 
+**What do I change?** Start with the same YAML for the CLI and Rust. A prompt describes the job. The runtime checks whether an action can run; your service knows whether it actually took effect.
 
-The dependency layers flow in one direction:
+| If you want to… | Configure first | When you need a host |
+| --- | --- | --- |
+| Change how the agent replies | [Prompt, states or reusable skills](@/docs/build-behavior.md) | Supply application data that the model cannot infer. |
+| Use a service | [Tool grants and approval](@/docs/control-execution.md), or an existing [MCP server](@/docs/yaml-reference.md#mcp-model-context-protocol) | Install the service, credentials and scope. Connect a [custom tool](@/docs/rust-api.md#custom-tools) when no existing integration fits. |
+| Check a goal | [A task with built-in checks](@/docs/configure-autonomy-task.md) | Supply trusted [domain evidence](@/docs/task-autonomy.md#2-bind-application-meaning-not-a-new-framework-gate) when success depends on business state. |
+
+For example, a model can propose replacing an order line. Even after approval, the service can reject stale terms. [Read the same order again](@/docs/verified-workflows.md#manage-an-order) to see what changed. A scenario that expects rejection can pass without a write.
+
+The CLI and a Rust application can load the same YAML agent. `AgentBuilder` combines the definition with the providers, tools and storage supplied by the host. An evaluation can substitute fixtures at this step and still exercise the same runtime.
+
+<figure class="docs-flow">
+  <picture>
+    <source media="(max-width: 659px)" srcset="/img/diagrams/framework-architecture-narrow.svg" width="320" height="512">
+    <img src="/img/diagrams/framework-architecture.svg" width="660" height="490" alt="The CLI, Rust applications and evaluations use AgentBuilder with host bindings. Ordinary chat and the optional task runner share the same runtime turn and can emit observations.">
+  </picture>
+  <figcaption>Chat and tasks share the same runtime. After a turn, the Autonomy Runner checks whether the task needs more work.</figcaption>
+</figure>
+
+For example, declaring a custom tool in YAML without registering its implementation can prevent the agent from building. Even with the implementation installed, [execution checks](@/docs/control-execution.md#understand-the-execution-boundary) can still prevent a call. See the [YAML Reference](@/docs/yaml-reference.md) for configuration details.
+
+### Where the code lives
+
+These are package responsibilities, not the order of a request:
 
 1. **Core** (`ai-agents-core`) - shared dependency-light types, error types, and trait definitions used across the workspace.
-2. **Feature crates** - each layer builds on core: `ai-agents-llm`, `ai-agents-memory`, `ai-agents-tools`, `ai-agents-state`, `ai-agents-skills`, `ai-agents-context`, `ai-agents-process`, `ai-agents-reasoning`, `ai-agents-recovery`, `ai-agents-hitl`, `ai-agents-hooks`, `ai-agents-disambiguation`, `ai-agents-storage`, `ai-agents-template`, `ai-agents-persona`, `ai-agents-facts`, `ai-agents-relationships`, `ai-agents-observability`, and `ai-agents-eval`.
-3. **Runtime** (`ai-agents-runtime`) - wires every feature crate together into a running agent loop. Also contains the dynamic agent spawner module.
+2. **Feature crates** - each layer builds on core: `ai-agents-llm`, `ai-agents-memory`, `ai-agents-tools`, `ai-agents-state`, `ai-agents-skills`, `ai-agents-context`, `ai-agents-process`, `ai-agents-reasoning`, `ai-agents-recovery`, `ai-agents-hitl`, `ai-agents-hooks`, `ai-agents-disambiguation`, `ai-agents-storage`, `ai-agents-template`, `ai-agents-persona`, `ai-agents-facts`, `ai-agents-relationships` and `ai-agents-observability`.
+3. **Runtime** (`ai-agents-runtime`) - wires execution feature crates into the agent loop and task controller, and owns dynamic spawning. The evaluation crate (`ai-agents-eval`) depends on the runtime, not the other way around.
 4. **Facade** (`ai-agents`) - provides a reviewed, curated user-facing surface for normal embedding and host integration.
 5. **CLI** (`ai-agents-cli`) - a binary crate providing the `ai-agents-cli` command.
 
 Most applications need only `ai-agents`. A few low-level adapter contracts, such as custom web-fetch transport and resolver types or eval-only static provider helpers, intentionally require their owning subcrate; the [Rust API guide](@/docs/rust-api.md) identifies those boundaries.
 
-```yaml
-# Conceptual layer diagram
-layers:
-  facade: ai-agents           # one crate to rule them all
-  runtime: ai-agents-runtime   # orchestrates the agent loop
-  features:
-    - ai-agents-llm
-    - ai-agents-memory
-    - ai-agents-tools
-    - ai-agents-state
-    - ai-agents-skills
-    - ai-agents-context
-    - ai-agents-process
-    - ai-agents-reasoning
-    - ai-agents-recovery
-    - ai-agents-hitl
-    - ai-agents-hooks
-    - ai-agents-disambiguation
-    - ai-agents-storage
-    - ai-agents-template
-    - ai-agents-persona
-    - ai-agents-facts
-    - ai-agents-relationships
-    - ai-agents-observability
-    - ai-agents-eval
-  core: ai-agents-core         # shared traits and types
-```
+## Task execution and events {#development-task-execution-and-events}
+
+The Autonomy Runner tracks a task’s objective, resource usage and completion evidence across turns. Tools, todos and local files are optional. Try [a task that asks about its audience](@/docs/configure-autonomy-task.md) or [review an edit in the Linux CLI](@/docs/verified-workflows.md#repair-a-repository-in-the-linux-cli).
+
+Task events describe execution, validation, progress, human decisions and acknowledged results. A turn response is not task completion, a pending event is not approval authority, and dropping a stream is not cleanup acknowledgement. Default-safe display events are separate from exact host results and recovery data.
+
+A state configured for autonomy takes precedence over skill dispatch. Work already inside a task keeps its owner, cumulative usage and completion conditions. Leaving a state or reaching the last step of a skill does not prove the objective was met.
+
+The [task CLI](@/docs/cli.md#development-task-cli), plain REPL and task-aware TUI use the same controller through a foreground host session. Changing the visible screen does not change who owns a pending operation or which request a reply must answer. See [task event streams](@/docs/rust-api.md#task-event-streams-development-only) for lifetime and privacy rules.
+
+[Task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation) uses that controller and its exact observations, including independent child decisions while an ordinary parent is pending.
+
+Automatic entry begins when a configured state handles input or a semantic router selects an autonomous skill, not when the agent is constructed or a state is merely restored. Prepared input, clarification context, selected definitions and completed effects are retained. Embedded hosts keep the controller alive, read exact pending data through trusted APIs and explicitly resume or stop the same run. In ordinary compositions, a paused automatic child is awaited in the original caller rather than aggregated as a successful response; this does not serialize that ordinary call stack for restart. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only).
+
+Follow [the task hosting and evaluation walkthrough](@/docs/task-autonomy.md) to connect a real domain integration to both an application and its eval suite. It distinguishes workflow movement, model claims, actual effects, eligible evidence and acknowledged task completion.
 
 ---
 
@@ -65,10 +71,10 @@ Support maturity is separate from whether a component is shipped:
 
 | Tier | v1 meaning | Components |
 |---|---|---|
-| **Stable** | Normal v1 SemVer applies; compatibility changes are recorded in the changelog. | Builder and blocking chat, strict YAML, state/skills/process/context, built-in tool authorization, in-memory and compacting memory. |
-| **Supported** | Maintained within documented boundaries; external service quality, availability, scheduling, and operational tuning may evolve. | Streaming, evaluation and observability, provider adapters and MCP, persona, file and SQLite storage, facts and relationships, spawning and orchestration, runtime optimization. |
+| **Stable** | We follow v1 SemVer except for the documented Rust source changes in [1.1.0](@/docs/rust-api.md#auxiliary-routing-migration-1-1) and [1.2.0](@/docs/migrating-from-1-1-2.md#before-upgrading). | Builder and blocking chat, strict YAML, state/skills/process/context, built-in tool authorization, in-memory and compacting memory. |
+| **Supported** | Maintained within documented boundaries; external service quality, availability, scheduling, and operational tuning may evolve. | Streaming, evaluation and observability, provider adapters and MCP, persona, file and SQLite storage, facts and relationships, spawning and orchestration, runtime optimization, and [task execution within its support boundaries](@/docs/compatibility.md#task-support-boundaries). |
 | **Experimental** | Explicitly opt-in; minor releases may make compatibility changes with release notes, without permitting silent data loss or safety bypass. | Redis snapshot storage and Noop storage. |
-| **Future Work** | Not shipped as a usable Rust or YAML contract. | Generalized Autonomy Runner, retrieval/evidence/RAG, generalized background scheduling, Python bindings. |
+| **Future Work** | Not shipped as a usable Rust or YAML contract. | Context-aware knowledge retrieval, generalized background scheduling, Python bindings. |
 
 ---
 
@@ -239,19 +245,33 @@ skills:
 
 ## Tools
 
-Tools give the agent the ability to act - call APIs, read files, inspect repositories, ask the user follow-up questions, keep a todo list, do math, manipulate data, edit files, review patches, and run controlled validation commands. The framework ships with built-in tools such as `calculator`, `datetime`, `echo`, `glob`, `grep`, `file_read`, `file_write`, `file_edit`, `file_list`, `file_info`, `patch`, `copy_path`, `move_path`, `delete_path`, `git_status`, `git_diff`, `diagnostics`, `ask_user`, `todo`, `sleep`, `web_fetch`, `web_search`, `command`, `json`, `http`, `file`, `text`, `template`, `math`, and `random`.
+**Which tools can run?** [Try the calculator](@/docs/control-execution.md#check-a-calculator-grant) or look up [each built-in tool and its prerequisites](@/docs/built-in-tools.md#canonical-inventory). A registered name is not a grant.
 
 For external tools, you can connect any MCP (Model Context Protocol) server. MCP tools support `stdio` transport, startup timeouts, security restrictions, and function-level views that let you expose subsets of an MCP server's capabilities to different states.
 
-Tool availability is explicit and fail-closed. Omitted top-level `tools:` means no LLM-callable tools, and `tools: []` also means no tools. The top-level `tools:` list is the normal maximum grant; live runtime scope and every explicit ancestor or current-state `tools` list are intersected in order and can only narrow the effective grant, never widen it to the full registry. Explicit feature flags such as `spawner.management_tools`, `spawner.orchestration_tools`, and `persona.evolution.allow_llm_evolve` are also grants for their generated tools. Security policies, HITL, recovery, observability, and eval evidence use canonical tool IDs after aliases and display names are resolved. `ask_user` is separate from HITL approval: it asks a preference or clarification question through a host question handler instead of approving a risky action.
+Tool availability is explicit and fail-closed. Omitted top-level `tools:` means no LLM-callable tools, and `tools: []` also means no tools. The top-level `tools:` list is the normal maximum grant; live runtime scope and every explicit ancestor or current-state `tools` list are intersected in order and can only narrow the effective grant, never widen it to the full registry.
 
-LLM `tool_choice` controls provider selection only after that grant is known. Omission keeps the existing prompt-JSON automatic-selection behavior; `auto`, `required`, `{ specific: canonical_id }`, and `none` opt into explicit selection. Required or specific choice can narrow visible tools but cannot register, grant, or authorize one. Native calls and prompt-fallback calls both enter the same shared executor, and unsupported native required/specific selection gets at most one budgeted corrective retry.
+Explicit feature flags such as `spawner.management_tools`, `spawner.orchestration_tools`, and `persona.evolution.allow_llm_evolve` are also grants for their generated tools. Security policies, HITL, recovery, observability, and eval evidence use canonical tool IDs after aliases and display names are resolved. `ask_user` is separate from HITL approval: it asks a preference or clarification question through a host question handler instead of approving a risky action.
+
+`tool_choice` controls how a model selects a tool, not which tools are granted. Omission allows prompt-based selection only on adapters that support it. For example, local Ollama can use prompt JSON, while Ollama Cloud exposes no tools unless you set `tool_choice: auto`. Compare [native and prompt tool selection](@/docs/providers.md#tool-choice-support).
+
+`auto`, `required`, `{ specific: canonical_id }`, and `none` opt into explicit selection. Required or specific choice can narrow visible tools but cannot register, grant, or authorize one. Native calls and prompt-fallback calls both enter the same shared executor, and unsupported native required/specific selection gets at most one budgeted corrective retry.
 
 Some provider-native calls carry opaque replay state in addition to the normalized tool ID and arguments. The first-party Google adapter preserves Gemini `thoughtSignature` values by retaining the original model `Content` and returning it with correlated function results on the next request. Replay state never authorizes or executes a call: the normalized call still passes through the shared executor, and approved argument changes affect only the executed request and evidence rather than rewriting the signed model proposal. Losing speculative branches discard their provider state. Current signed exchanges are protected from partial memory eviction, while corrupted or incomplete active history stops locally without automatically repeating an already executed tool.
 
-The split local-file tools block raw `.git` paths, while `git_status` and `git_diff` expose bounded repository inspection. Filesystem mutation tools execute when `dry_run` is omitted. Set `dry_run: true` to request validation or a preview without applying the mutation. Every actual mutation still requires applicable write policy and either approval or an explicit trusted-policy exemption. Results expose `mutation_performed`, while `created`, `overwritten`, `copied`, `moved`, and `deleted` are true only when that effect occurred. Path policy resolves candidates and configured roots through their nearest existing entries before containment checks. Relative roots remain inside the canonical host-owned workspace, explicit absolute roots authorize their resolved locations, dangling symlinks fail closed, and lexical-or-resolved restriction matching prevents a symlink from weakening deny or approval policy while the checked topology remains unchanged. Recursive copy rejects symlinks and destinations nested under the source, and read-before-write version checks apply when configured. The v1 contract assumes a host-owned workspace without concurrent untrusted external path replacement. Non-concurrency-safe path operations use one conservative shared mutation lock; unbound side effects use a separate shared lock. Parent and spawned runtimes share the lock table, but these controls are not an OS filesystem sandbox. Host-backed `diagnostics`, `command`, and `web_search` availability is checked after initial policy and before HITL. After approval, the runtime resolves the final tool once, requires the resolved implementation to match the reviewed tool, reapplies current argument caps, and rechecks scope, policy, emergency control, provider availability, and approval binding before locking. After lock acquisition, a changed policy, runtime-control, or state generation or a failed atomic rate admission prevents invocation. Cached `web_fetch` responses are reused only when their redirect count satisfies the current effective limit, and cache hits repeat current DNS/IP and URL-policy validation. The default transport disables proxies and connects each request only to addresses that passed its DNS/IP checks. Custom low-level transports must expose each redirect response, honor per-response byte limits, and preserve validated-address and host-egress boundaries. The `command` tool is not a shell: it runs exact allowlisted argv commands inside explicit `working_dirs`, starts from an empty environment, filters env through policy, redacts argv evidence, and bounds output. Missing host support for `diagnostics`, `command`, or `web_search` is rejected before approval and implementation invocation, revalidated during final pre-lock admission, and recorded with `executed: false`. `ask_user` is different: its fallback implementation executes and returns a structured unavailable response, using a configured default when present. See [Built-in Tools](@/docs/built-in-tools.md).
+**File changes.** The split local-file tools block raw `.git` paths, while `git_status` and `git_diff` expose bounded repository inspection. Filesystem mutation tools execute when `dry_run` is omitted. Set `dry_run: true` to request validation or a preview without applying the mutation. Every actual mutation still requires applicable write policy and either approval or an explicit trusted-policy exemption. Results expose `mutation_performed`, while `created`, `overwritten`, `copied`, `moved`, and `deleted` are true only when that effect occurred.
 
-A tool timeout applies to each admitted `Tool::execute` attempt. Security, recovery, and call-classification timeout values are validated against the shared accepted range documented in the YAML Reference. Tool security establishes the baseline, while recovery and classification can only lower it. Initial classification is validated before HITL, and classification recomputed from approved arguments is revalidated before locking and invocation. The effective cap produces the UTC deadline and Tokio timer from one checked duration. HITL and resource-lock waits are outside that timer, retries get independent timers, `command.timeout_ms` separately bounds its direct child process, and eval turn timeout covers the whole turn. None of these layers guarantees rollback of effects already visible outside the runtime. Likewise, `on_tool_start` and `on_tool_complete` describe the shared-executor request lifecycle rather than individual retry invocations or implementation invocation; `ToolExecutionRecord.executed` is authoritative. A failed request finalizes before fallback begins, runtime-control tool cancellation does not start fallback work, and canonical ancestry plus a bounded hop limit prevents recursive fallback cycles from running without bound.
+**Path checks.** Path policy resolves candidates and configured roots through their nearest existing entries before containment checks. Relative roots remain inside the canonical host-owned workspace, explicit absolute roots authorize their resolved locations, dangling symlinks fail closed, and lexical-or-resolved restriction matching prevents a symlink from weakening deny or approval policy while the checked topology remains unchanged. Recursive copy rejects symlinks and destinations nested under the source, and read-before-write version checks apply when configured. The v1 contract assumes a host-owned workspace without concurrent untrusted external path replacement. Non-concurrency-safe path operations use one conservative shared mutation lock; unbound side effects use a separate shared lock. Parent and spawned runtimes share the lock table, but these controls are not an OS filesystem sandbox.
+
+**Before invocation.** Host-backed `diagnostics`, `command`, and `web_search` availability is checked after initial policy and before HITL. After approval, the runtime resolves the final tool once, requires the resolved implementation to match the reviewed tool, reapplies current argument caps, and rechecks scope, policy, emergency control, provider availability, and approval binding before locking. After lock acquisition, a changed policy, runtime-control, or state generation or a failed atomic rate admission prevents invocation.
+
+**Network access.** Cached `web_fetch` responses are reused only when their redirect count satisfies the current effective limit, and cache hits repeat current DNS/IP and URL-policy validation. The default transport disables proxies and connects each request only to addresses that passed its DNS/IP checks. Custom low-level transports must expose each redirect response, honor per-response byte limits, and preserve validated-address and host-egress boundaries.
+
+**Host support.** The `command` tool is not a shell: it runs exact allowlisted argv commands inside explicit `working_dirs`, starts from an empty environment, filters env through policy, redacts argv evidence, and bounds output. Missing host support for `diagnostics`, `command`, or `web_search` is rejected before approval and implementation invocation, revalidated during final pre-lock admission, and recorded with `executed: false`. `ask_user` is different: its fallback implementation executes and returns a structured unavailable response, using a configured default when present. See [Built-in Tools](@/docs/built-in-tools.md).
+
+A tool timeout applies to each admitted `Tool::execute` attempt. Security, recovery, and call-classification timeout values are validated against the shared accepted range documented in the YAML Reference. Tool security establishes the baseline, while recovery and classification can only lower it. Initial classification is validated before HITL, and classification recomputed from approved arguments is revalidated before locking and invocation. The effective cap produces the UTC deadline and Tokio timer from one checked duration.
+
+HITL and resource-lock waits are outside that timer, retries get independent timers, `command.timeout_ms` separately bounds its direct child process, and eval turn timeout covers the whole turn. None of these layers guarantees rollback of effects already visible outside the runtime. Likewise, `on_tool_start` and `on_tool_complete` describe the shared-executor request lifecycle rather than individual retry invocations or implementation invocation; `ToolExecutionRecord.executed` is authoritative. A failed request finalizes before fallback begins, runtime-control tool cancellation does not start fallback work, and canonical ancestry plus a bounded hop limit prevents recursive fallback cycles from running without bound.
 
 ```yaml
 tools:
@@ -321,7 +341,7 @@ process:
 
 Memory controls what the agent remembers across turns. **In-memory** mode keeps a rolling window of recent messages - simple and fast. **Compacting** mode adds auto-summarization: when recent messages reach a threshold, an eligible older prefix is compressed while the requested recent tail stays verbatim. If `max_recent_messages` would leave no useful batch at the threshold, the protected tail is clamped so compression still makes configured batch progress. Compression and other memory mutations are serialized, and snapshots preserve summary accounting.
 
-Token budgeting makes sure memory fits within LLM context limits. You set a total token budget and allocate integer token counts to summaries, recent messages, facts, and relationships. If the budget overflows, the framework either truncates the oldest content or re-summarizes, depending on your chosen strategy.
+Token budgeting allocates estimated token counts to summaries, recent messages, facts, and relationships. Depending on the selected strategy, overflow may truncate older content, re-summarize, or fail. In 1.2, active native batches and older incomplete signed exchanges are protected instead of being silently evicted. Compacted incomplete observations survive later summary merges and allocation as advisory, untrusted data; they do not prove that an external effect did or did not happen. These protections can exceed a soft allocation, and a request that cannot fit the runtime's final estimated hard limit fails. General conversational summaries remain lossy.
 
 Memory is stored in-process during a session. For persistence across sessions, pair memory with a storage backend. File and Redis implement snapshot save/load/list/delete only. SQLite also implements generic session metadata, filtering, expiry cleanup, actor facts, actor relationships, and atomic actor-data deletion. Unsupported operations return a typed capability error rather than an empty result or successful no-op. Redis has backend-native key TTL, but that does not provide the generic metadata or expiry-cleanup capabilities.
 
@@ -351,7 +371,7 @@ memory:
 
 Context provides dynamic data that gets injected into the agent's system prompt at render time. The system prompt is a Jinja2 template, and context values are its variables.
 
-Sources include: **runtime** (passed in by the caller), **builtin** (datetime, session info, agent metadata), **env**, **file**, optional feature-gated **HTTP** JSON sources, and **callback** providers registered by the host. `per_turn` sources resolve during initial setup and again in the first turn's refresh, then once before every later turn. `once` and `per_session` currently resolve during first runtime initialization; `reset()` preserves context, and restoring a session does not automatically invoke a per-session refresh. A fresh runtime can initialize over restored non-runtime values. An already initialized runtime preserves restored `once` and `per_session` values, while the next turn refreshes `per_turn` values. Use explicit refresh or runtime reconstruction when the host needs a new context session boundary.
+Sources include: **runtime** (passed in by the caller), **builtin** (datetime, session info, agent metadata), **env**, **file**, optional feature-gated **HTTP** JSON sources, and **callback** providers registered by the host. Host-bound **instructions** sources use a separate host binding and supported work-request preparation rather than the ordinary context refresh lifecycle. `per_turn` sources resolve during initial setup and again in the first turn's refresh, then once before every later turn. `once` and `per_session` currently resolve during first runtime initialization; `reset()` preserves context, and restoring a session does not automatically invoke a per-session refresh. A fresh runtime can initialize over restored non-runtime values. An already initialized runtime preserves restored `once` and `per_session` values, while the next turn refreshes `per_turn` values. Use explicit refresh or runtime reconstruction when the host needs a new context session boundary.
 
 Context values are available in the system prompt template, in state prompts, and in process pipeline stages. The state machine can also write to context via `on_enter` actions and `extract` blocks. For `type: runtime`, `required: true` checks that the top-level key exists at the start of each turn; a configured `default` counts as present. The example below therefore remains runnable without host injection. Omit `default` to reject a missing key, but use host validation if nested fields or fresh per-turn values must be guaranteed.
 
@@ -405,8 +425,7 @@ llm:
 
 For thinking models, prefer native thinking (`llm.reasoning: true`) over `mode: cot`. A future version will wire `mode: cot` to native thinking when the model supports it, with prompt injection as fallback.
 
-When reasoning is active (cot, react, plan_and_execute, or auto), the iteration loop is capped at the lower of the agent-level `max_iterations` and `reasoning.max_iterations`.
-This keeps the reasoning-specific cap as a tighter limit inside the agent's overall safety cap.
+For ordinary chat, active reasoning uses the lower of agent-level `max_iterations` and `reasoning.max_iterations`, including their existing defaults. Source-aware autonomous task loops apply only limits explicitly declared for the relevant root or replacement reasoning configuration; omitted defaults do not become hidden task caps. A typed specification whose source presence was lost remains conservative unless the host explicitly supplies a task iteration policy. Planning, reflection, context and other structural limits remain separate.
 
 For `plan_and_execute` mode, a plan-level reflection loop retries failed plans.
 When `planning.reflection.enabled` is true and a step fails, the runtime checks `on_step_failure` to decide whether to replan, abort, or skip.
@@ -660,11 +679,27 @@ Concurrent states use `aggregation.vote` to control how individual agent respons
 
 After each orchestration call the runtime stores the full structured result in `context.orchestration`. Subsequent states can reference the data in prompt templates and guard conditions. The object includes a `type` field (`delegate`, `concurrent`, `group_chat`, `pipeline`, or `handoff`) plus type-specific data such as per-agent responses, the full group chat transcript, pipeline stage outputs, handoff chain events, round counts, and timing. Backward-compatible flat keys (`delegation.<id>.last_response`, `concurrent.result`, `group_chat.conclusion`, `pipeline.result`, `handoff.result`) are also set. The same structure is attached to `response.metadata["orchestration"]` for CLI and hook consumers.
 
-For group chat brainstorm and consensus styles, `response.content` contains the full formatted transcript (`[Round N] speaker: message`) rather than only the last speaker's final line. Debate and maker-checker styles are unaffected because they already produce a synthesized conclusion or final draft. Users on the `InMemoryStore` backend should be aware that long transcripts consume a ring-buffer slot; `CompactingMemory` handles overflow via summarization. For the maker-checker style, `on_max_iterations` controls what happens when the review loop hits its limit: `accept_last` uses the final draft as-is, `escalate` forwards to a human or parent agent, and `fail` returns an error.
+For group chat brainstorm and consensus styles, `response.content` contains the full formatted transcript (`[Round N] speaker: message`) rather than only the last speaker's final line. Debate and maker-checker styles are unaffected because they already produce a synthesized conclusion or final draft. Users on the `InMemoryStore` backend should be aware that long transcripts consume a ring-buffer slot; `CompactingMemory` handles overflow via summarization. For the maker-checker style, `on_max_iterations` controls what happens when the review loop hits its limit: `accept_last` uses the final draft as-is, `escalate` returns the draft with termination reason `escalated` for the caller to handle, and `fail` returns an error.
+
+A maker-checker reviewer approves a draft only by returning `APPROVED` alone (ignoring surrounding whitespace and ASCII letter case). Any other reply remains feedback, including “Not approved”. Returning the last draft at the iteration limit is not reviewer approval: the termination reason is `max_iterations`, not `accepted`.
 
 Group chat supports three turn-order methods via `manager.method`. `round_robin` (default) cycles through all participants in declaration order. `random` shuffles each round. `llm_directed` uses the router LLM to pick one speaker at a time after seeing the latest message, capping at `participants.len()` speakers per round for consistent stall detection. `llm_directed` requires a router LLM; the builder returns a config error if none is configured. When `manager.agent` is set to a registry agent id, that agent takes over termination decisions and speaker selection instead of the built-in logic, allowing fully custom orchestration within the group chat loop.
 
-Handoff decisions use structured JSON. The evaluator LLM returns `{"action": "agent_id_or_stay", "confidence": 0.0-1.0, "reason": "..."}`. The runtime parses JSON first (handling markdown code blocks and preamble text), then falls back to fuzzy text matching if JSON extraction fails. This makes handoff robust to variations in LLM output formatting.
+For `llm_directed`, both the speaker model and a configured facilitator must reply with one declared participant ID, spelled exactly as configured. Surrounding whitespace is ignored. With participants `dev` and `devops`, `devops` selects only `devops`; `I choose devops` is an error, not a reason to invoke `dev` or the first participant. A consensus check accepts only `yes` or `no` (trimmed, ASCII case-insensitive). `no` leaves the ordinary round limits in effect. A malformed answer is not a negative vote: the group returns an error without retrying the check or starting another round.
+
+When using `manager_decides` with a registered `manager.agent`, that agent is the conversation facilitator, not a human approver. Its termination reply must be a single JSON object, for example `{"action":"continue","reason":"아직 합의하지 않았습니다"}` or `{"action":"end"}`. Only one exact `continue` or `end` action is accepted; explanation text never controls the loop. Custom managers that previously returned prose, Markdown fences or an embedded JSON example must return the object directly. Invalid output returns an error without a retry or another participant turn. Without a manager agent, the existing stall and round limits still apply.
+
+For handoff, return one decision object such as `{"action":"billing","reason":"請求についての質問"}`. Only `action` selects the destination: `stay` keeps the current agent, and a transfer requires the exact, case-sensitive ID of an available recipient. `reason` and `confidence` are optional metadata, not routing signals. A missing, duplicate or invalid action is an error, not an implicit `stay`; the runtime does not retry the decision or call a recipient on its basis.
+
+The transfer limit counts handoffs, not replies. With `max_handoffs: 1`, A may hand off to B. B still returns its own answer, but the runtime does not ask the evaluator where to go next or emit another transfer event. With a limit of zero, only A answers and the handoff evaluator is never called.
+
+Return the object directly or in a single Markdown fence (unlabelled or `json`). To include a one-line preamble, put `Decision:` on a separate line before the object or fence, as below. Keep other objects and fences out of the preamble. Previously a name in prose, an inline example, or a differently capitalized ID could select a recipient. Migrate such responses to an explicit object instead of relying on extraction from arbitrary text.
+
+```text
+검토 결과입니다.
+Decision:
+{"action":"billing"}
+```
 
 When `auto_spawn` is configured, the builder validates that every agent referenced by an orchestration state (`delegate`, `concurrent`, `group_chat`, `pipeline`, `handoff`) was successfully spawned. Missing agents produce a clear build-time error listing each unresolved reference, the state that needs it, and the orchestration pattern involved.
 

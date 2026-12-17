@@ -1,36 +1,20 @@
 +++
 title = "Documentation"
-description = "Learn to build AI agents with YAML and Rust. Find getting-started guides, configuration and API references, tool policies, and evaluation workflows."
+description = "Run a YAML agent, control its tools, verify a task or embed the same definition in Rust."
 sort_by = "weight"
 template = "docs-index.html"
 transparent = false
 
 [extra]
 seo_title = "Rust AI Agent Framework Documentation"
-[[extra.starts]]
-title = "Run with the CLI"
-label = "YAML first"
-description = "Install the CLI, configure a provider, and start a conversation."
-path = "docs/getting-started.md"
-anchor = "your-first-agent-cli"
-[[extra.starts]]
-title = "Embed in Rust"
-label = "Your application"
-description = "Load the same YAML in a Rust host and extend the runtime with traits."
-path = "docs/getting-started.md"
-anchor = "your-first-agent-rust"
-[[extra.starts]]
-title = "Use a local model"
-label = "Ollama"
-description = "Run a downloaded model locally without a hosted provider API key."
-path = "docs/getting-started.md"
-anchor = "start-with-a-local-model"
-[[extra.starts]]
-title = "Run your first evaluation"
-label = "No API key"
-description = "Exercise the runtime with fixed model responses and inspect the reports."
-path = "docs/getting-started.md"
-anchor = "start-with-a-mocked-evaluation"
+
+[extra.groups]
+start = {label = "Get started", next = "control-execution", action = "Give the agent a tool"}
+build = {label = "Build agents", next = "test-and-observe", action = "Test the behavior"}
+run = {label = "Run & verify", next = "rust-api", action = "Connect your own implementation"}
+understand = {label = "Understand", next = "build-behavior", action = "Choose a building block"}
+reference = {label = "Reference", next = "compatibility", action = "Check host and platform support"}
+upgrade = {label = "Upgrade & support", next = "test-and-observe", action = "Recheck your application"}
 +++
 
-Start with the smallest agent your task needs. Add behavior, execution controls, memory, and collaboration as the application grows. The guides below connect each decision to runnable examples and the full reference.
+**No hosted key?** [Run Ollama locally](@/docs/getting-started.md#start-with-a-local-model) with a model download, or [run a fixed test](@/docs/getting-started.md#start-with-a-mocked-evaluation) from source without a model.

@@ -18,7 +18,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":false,"confidence":0.9,"ambiguity_type":null,"reasoning":"clear balance check","what_is_unclear":[],"detected_language":"ko"}'
         - "check_balance"
       default:

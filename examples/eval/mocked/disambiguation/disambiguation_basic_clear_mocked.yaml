@@ -9,7 +9,7 @@ agent: ../../../yaml/disambiguation/disambiguation_basic.yaml
 #     --scenarios examples/eval/mocked/disambiguation/disambiguation_basic_clear_mocked.yaml \
 #     --output target/eval/mocked/disambiguation/disambiguation_basic_clear_mocked
 #
-# Flow: social check (no) -> detection (clear) -> normal response
+# Flow: social check (false) -> detection (clear) -> normal response
 settings:
   timeout_per_turn_ms: 5000
   retries: 0
@@ -20,7 +20,7 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
+        - "false"
         - '{"is_ambiguous":false,"confidence":0.95,"ambiguity_type":null,"reasoning":"clear request for time","what_is_unclear":[],"detected_language":"en"}'
       default:
         - "The current time is 3:45 PM."

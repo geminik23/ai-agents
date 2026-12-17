@@ -1,0 +1,47 @@
+# Eval host: task-domain-evals
+# A ticket source reference is recorded before clarification; resume must retain it without replay.
+name: Support Question and Ticket Evidence
+agent: ../../../yaml/autonomy/support_resolution.yaml
+settings: {timeout_per_turn_ms: 10000, retries: 0}
+fixtures:
+  approvals: {default: {outcome: reject, reason: Unexpected approval}}
+  llm:
+    mode: mock
+    responses:
+      - '{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}'
+      - '{"tool":"ticket_choice","arguments":{}}'
+      - '{"tool":"ticket_resolve","arguments":{}}'
+      - The actual ticket record is resolved.
+scenarios:
+  - id: typed-answer-resumes-original-ticket-task
+    budget: {max_llm_calls: 4}
+    turns:
+      - input: Resolve this ticket.
+        stream: true
+        assert:
+          all:
+            - task: {status: paused, pending_kind: user_question, counters: {path: llm_attempts, eq: 2}, event_result_parity: true}
+            - tool_called: {id: ticket_source, count: 1, executed: true, success: true}
+            - tool_called:
+                id: ticket_source
+                args_executed: {path: value, eq: 'ticket://request-context'}
+                result_path: {path: sources, eq: ["ticket://request-context"]}
+    steps:
+      - !task
+        operation: {action: resume, response: {kind: answer, value: {answered: true, selected: [yes]}}}
+        assert:
+          all:
+            - task: {status: paused, pending_kind: approval, same_run: true, event_result_parity: true}
+            - tool_called: {id: ticket_choice, count: 1, executed: true, success: true, result_path: {path: selected, eq: [yes]}}
+            - tool_not_called: ticket_resolve
+            - tool_not_called: ticket_escalate
+      - !task
+        operation: {action: resume, response: {kind: approval, decision: {status: approved}}}
+        assert:
+          all:
+            - task: {status: completed, same_run: true, counters: {path: llm_attempts, eq: 4}, checks: [{id: records, outcome: pass}], event_result_parity: true}
+            - tool_called: {id: ticket_resolve, count: 1}
+            - tool_called: {id: ticket_resolve, count: 1, executed: true, success: true, result_path: {path: ticket, eq: resolved}}
+            - tool_called: {id: ticket_resolve, result_path: {path: sources, eq: ['ticket://request-context']}}
+            - tool_not_called: ticket_escalate
+            - response_contains: actual ticket record

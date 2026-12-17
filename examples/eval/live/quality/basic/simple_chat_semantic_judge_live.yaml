@@ -22,6 +22,7 @@ agent: ../../../../yaml/basic/simple_chat.yaml
 #
 # NOTE: Keep this suite out of default CI unless you explicitly select the `live` tag.
 settings:
+  default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
   timeout_per_turn_ms: 60000  # live providers can be slower than mock fixtures. default: 30000
   retries: 1                  # retry once to reduce transient provider failures. default: 0
   retry_delay_ms: 1000        # wait between attempts. default: 1000
@@ -33,9 +34,9 @@ observability:
     enabled: true
     unknown_price_policy: error
     pricing:
-      openai/gpt-4.1-nano:
-        input_per_1k: 0.0001
-        output_per_1k: 0.0004
+      openai/gpt-5.4-nano:
+        input_per_1k: 0.0002
+        output_per_1k: 0.00125
   export:
     formats: [json]
     write_report: false

@@ -18,8 +18,8 @@ fixtures:
     mode: mock
     responses_by_alias:
       router:
-        - "no"
-        - "yes"
+        - "false"
+        - "true"
       default:
         - "42 * 17 = 714"
 
@@ -33,5 +33,9 @@ scenarios:
         assert:
           all:
             - response_not_empty: true
+            - llm_request:
+                system_contains: ["direct tool request"]
+                user_contains: "What is 42 * 17?"
+                count: 1
             - no_disambiguation: true
             - response_contains: "714"

@@ -1,33 +1,47 @@
 {% extends "base.html" %}
-
 {% block scripts %}<script src="{{ get_url(path='js/docs.js') }}" defer></script>{% endblock scripts %}
 {% block content %}
 {% set docs_section = get_section(path="docs/_index.md") %}
+{% set group = docs_section.extra.groups[page.extra.group] %}
 <div class="docs-layout">
     <aside class="docs-sidebar">
-        <a class="docs-nav-heading" href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a>
+        <a class="docs-nav-heading" href="{{ docs_section.permalink }}">Documentation</a>
         {% include "partials/docs-navigation.html" %}
-        <div class="docs-sidebar-note">Define in YAML.<br />Extend in Rust.</div>
     </aside>
     <article class="docs-content">
         <div class="docs-mobile-tools">
-            <button class="docs-menu-button js-only" type="button" data-open-dialog="docs-menu-dialog" aria-controls="docs-menu-dialog" aria-expanded="false" aria-haspopup="dialog">☰ Documentation</button>
+            <button class="docs-menu-button js-only" type="button" data-open-dialog="docs-menu-dialog" aria-controls="docs-menu-dialog" aria-expanded="false" aria-haspopup="dialog">☰ Docs</button>
             <span class="docs-mobile-current">{{ page.title }}</span>
+            {% if page.toc %}<button class="docs-menu-button js-only" type="button" data-open-dialog="toc-dialog" aria-controls="toc-dialog" aria-expanded="false" aria-haspopup="dialog">On this page</button>{% endif %}
         </div>
-        <nav class="docs-nojs-nav" aria-label="Documentation navigation"><details><summary>Documentation</summary>{% include "partials/docs-navigation.html" %}</details></nav>
-        <p class="page-eyebrow">Documentation</p>
+        <details class="docs-nojs-nav"><summary>Documentation</summary>{% include "partials/docs-navigation.html" %}</details>
+        <p class="page-eyebrow"><a href="{{ docs_section.permalink }}">Documentation</a> / {{ group.label }}</p>
         <h1 class="docs-content-title">{{ page.title }}</h1>
         {% if page.description %}<p class="docs-description">{{ page.description }}</p>{% endif %}
-        {% if page.toc %}<details class="docs-inline-toc"><summary>On this page</summary>{% include "partials/docs-toc.html" %}</details>{% endif %}
+        {% if page.toc %}<details class="docs-inline-toc"><summary>On this page</summary>{{ <docs.toc items={page.toc} /> }}</details>{% endif %}
         <div class="docs-body">{{ page.content | safe }}</div>
-        {% if page.lower or page.higher %}
+        {% set_global prev_doc = false %}
+        {% set_global next_doc = false %}
+        {# The section is already sorted by weight; Zola does not expose weight on page objects. #}
+        {% set_global found = false %}
+        {% for doc in docs_section.pages %}
+            {% if doc.extra.group == page.extra.group %}
+                {% if doc.path == page.path %}
+                    {% set_global found = true %}
+                {% elif not found %}
+                    {% set_global prev_doc = doc %}
+                {% elif not next_doc %}
+                    {% set_global next_doc = doc %}
+                {% endif %}
+            {% endif %}
+        {% endfor %}
         <nav class="docs-pager" aria-label="Previous and next pages">
-            {% if page.higher %}<a href="{{ page.higher.permalink }}" class="docs-pager-link"><span class="docs-pager-direction">← Previous</span><span class="docs-pager-title">{{ page.higher.title }}</span></a>{% endif %}
-            {% if page.lower %}<a href="{{ page.lower.permalink }}" class="docs-pager-link docs-pager-link--next"><span class="docs-pager-direction">Next →</span><span class="docs-pager-title">{{ page.lower.title }}</span></a>{% endif %}
+            {% if prev_doc %}<a href="{{ prev_doc.permalink }}" class="docs-pager-link" rel="prev"><span class="docs-pager-direction">← Previous</span><span class="docs-pager-title">{{ prev_doc.title }}</span></a>{% endif %}
+            {% if next_doc %}<a href="{{ next_doc.permalink }}" class="docs-pager-link docs-pager-link--next" rel="next"><span class="docs-pager-direction">Next →</span><span class="docs-pager-title">{{ next_doc.title }}</span></a>
+            {% else %}<a href="{{ get_url(path='@/docs/' ~ group.next ~ '.md') }}" class="docs-pager-link docs-pager-link--next"><span class="docs-pager-direction">Related guide →</span><span class="docs-pager-title">{{ group.action }}</span></a>{% endif %}
         </nav>
-        {% endif %}
     </article>
-    {% if page.toc %}<aside class="docs-toc-sidebar" aria-label="On this page"><p class="docs-nav-heading">On this page</p>{% include "partials/docs-toc.html" %}</aside>{% endif %}
+    {% if page.toc %}<aside class="docs-toc-sidebar" aria-label="On this page"><p class="docs-nav-heading">On this page</p>{{ <docs.toc items={page.toc} /> }}</aside>{% endif %}
 </div>
 {% endblock content %}
 {% block dialogs %}
@@ -36,4 +50,10 @@
     <div class="dialog-heading"><h2 id="docs-menu-title">Documentation</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close documentation menu">×</button></div>
     {% include "partials/docs-navigation.html" %}
 </dialog>
+{% if page.toc %}
+<dialog class="site-dialog menu-dialog" id="toc-dialog" data-site-dialog data-desktop-at="1280" aria-labelledby="toc-title">
+    <div class="dialog-heading"><h2 id="toc-title">On this page</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close page sections">×</button></div>
+    {{ <docs.toc items={page.toc} /> }}
+</dialog>
+{% endif %}
 {% endblock dialogs %}

@@ -1,0 +1,37 @@
+name: SupportTask
+version: "1.0.0"
+description: "State-owned support work completed by host ticket evidence"
+metadata: {domain_eval_contract: retained_ticket}
+
+# Rust installs the ticket integration; the offline example uses isolated records, never a real customer system.
+# Flow: user input -> support task -> fixed choice -> independent approval -> verified resolution or escalation.
+# Usage (offline): cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host
+# The same task_domain::install_domain registration is used by task-domain-evals; no fixture-only completion predicate is installed.
+# Customize actual ticket/incident integration and delivery first. A long human pause does not refill active allowance.
+system_prompt: |
+  Record the requested source with ticket_source (value is the exact reference) before asking for a choice.
+  Call ticket_choice with {} and wait for the actual selection. Do not invent a choice or supply a default.
+  For yes call ticket_resolve with {}; for escalate call ticket_escalate with {}. Each change requires its own approval.
+  For no, unavailable input or ambiguous answers leave the ticket open. Do not use an operations incident for support.
+  Report the exact stored source reference and actual ticket outcome. Never claim a proposed change was applied.
+# Output caps apply per response; cumulative task budgets are intentionally omitted.
+llm: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
+# Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.
+tools: [ticket_source, ticket_choice, ticket_resolve, ticket_escalate]
+# The installed host requires review even without a YAML tool rule. A timeout never supplies consent.
+hitl: {default_timeout_seconds: 120, on_timeout: reject}
+autonomy:
+  hitl: {on_approval_required: pause_run, on_user_question: pause_run}
+# Only the enabled support state promotes ordinary input; top-level defaults alone start no task.
+states:
+  initial: support
+  states:
+    support:
+      autonomy:
+        enabled: true
+        mode: state_until_exit
+        premature_finish: {action: summarize_and_stop}
+        validation:
+          checks: [{id: records, adapter: host.records, schedule: completion, config: {domain: support}}]
+        completion: {validator_passed: records}
+# Retained questions need a live host. Durable reconstruction additionally needs an explicitly installed restore host; SQLite alone is insufficient.

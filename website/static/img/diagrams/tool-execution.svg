@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="508" viewBox="0 0 660 508" role="img" aria-labelledby="title desc">
+  <title id="title">From a tool request to execution evidence</title>
+  <desc id="desc">The shared executor checks access, schema and policy before any required human review. It rechecks the final arguments and locks resources before final admission. A denial, rejection or failed check prevents invocation.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#506475"/></marker>
+    <marker id="deny" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#9a452b"/></marker>
+    <style>
+      text { font: 15px system-ui, sans-serif; fill: #223b4a; text-anchor: middle; }
+      .name { font-size: 17px; font-weight: 650; }
+      .group { font-size: 14px; font-weight: 700; letter-spacing: 1px; text-anchor: start; }
+      .node rect { fill: white; stroke: #96abb8; }
+      .main rect { fill: #233e50; stroke: #233e50; }
+      .main text { fill: white; }
+      .host rect { fill: #fcf1da; stroke: #b79150; }
+      .control rect { fill: #e1f3f0; stroke: #669994; }
+      .edge { fill: none; stroke: #506475; stroke-width: 1.8; marker-end: url(#arrow); }
+      .stop rect { fill: #fff0e9; stroke: #c28368; }
+      .stop text, .reject { fill: #85361b; }
+      .denied { stroke: #9a452b; stroke-dasharray: 5 3; marker-end: url(#deny); }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="658" height="506" rx="12" fill="#f6f8fa" stroke="#bdccd3"/>
+  <g class="node main">
+    <rect x="18" y="14" width="338" height="38" rx="7"/>
+    <text class="name" x="187" y="38">Tool request</text>
+  </g>
+  <path class="edge" d="M187 52V79"/>
+  <g class="node">
+    <rect x="18" y="81" width="338" height="54" rx="7"/>
+    <text class="name" x="187" y="103">Check access</text>
+    <text x="187" y="123">Scope, input schema and policy</text>
+  </g>
+  <path class="edge" d="M187 135V173"/>
+  <text x="263" y="160">Allowed</text>
+  <g class="node host">
+    <rect x="18" y="175" width="338" height="54" rx="7"/>
+    <text class="name" x="187" y="197">Review if required</text>
+    <text x="187" y="217">Approve or modify arguments</text>
+  </g>
+  <path class="edge" d="M187 229V271"/>
+  <text x="270" y="256">Final arguments</text>
+  <g class="node">
+    <rect x="18" y="273" width="338" height="54" rx="7"/>
+    <text class="name" x="187" y="295">Recheck the call</text>
+    <text x="187" y="315">Final inputs, scope and policy</text>
+  </g>
+  <path class="edge" d="M187 327V353"/>
+  <g class="node control">
+    <rect x="18" y="355" width="338" height="54" rx="7"/>
+    <text class="name" x="187" y="377">Lock resources</text>
+    <text x="187" y="397">Final admission while locked</text>
+  </g>
+  <path class="edge" d="M187 409V438"/>
+  <g class="node main">
+    <rect x="18" y="440" width="338" height="54" rx="7"/>
+    <text class="name" x="187" y="462">Invoke implementation</text>
+    <text x="187" y="482">Record execution and outcome</text>
+  </g>
+  <g class="node stop">
+    <rect x="502" y="80" width="140" height="330" rx="7"/>
+    <text class="name" x="572" y="230">Not invoked</text>
+    <text x="572" y="250">Tool body</text>
+    <text x="572" y="270">never runs</text>
+  </g>
+  <path class="edge denied" d="M356 108H500"/>
+  <text class="reject" x="429" y="100">Denied</text>
+  <path class="edge denied" d="M356 202H500"/>
+  <text class="reject" x="429" y="194">Rejected</text>
+  <path class="edge denied" d="M356 300H500"/>
+  <text class="reject" x="429" y="292">Invalid</text>
+  <path class="edge denied" d="M356 382H500"/>
+  <text class="reject" x="429" y="374">Blocked</text>
+</svg>
