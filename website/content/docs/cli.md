@@ -1,35 +1,43 @@
 +++
 title = "CLI Guide"
-weight = 3
+weight = 51
 template = "docs.html"
 description = "Install ai-agents-cli to run YAML agents, validate configuration, and execute evaluation suites from the command line."
 
 [extra]
 seo_title = "AI Agents CLI: Run, Validate, and Evaluate YAML Agents"
+group = "reference"
+lookup = [
+  { anchor = "ask-user-behavior", terms = "ask_user", note = "Question tool: answer a prompt in the CLI.", priority = 3 },
+]
 +++
 
 The `ai-agents-cli` crate runs YAML-defined agents on the ai-agents Rust runtime. Use it to start a conversation, validate an agent configuration, or run evaluation suites from the terminal. For provider setup and your first conversation, follow [Getting Started](@/docs/getting-started.md).
 
 ---
 
+[Start a conversation](#run) · [Use the line prompt](#plain-mode-fallback) · [Run a task](#development-task-cli) · [Work in a Linux repository](#work-in-a-repository) · [Test a scenario](#eval) · [Read task results](#output-cancellation-and-exit)
+
 ## Installation
 
-### From crates.io (recommended)
+Building the CLI requires Rust 1.94 or newer.
+
+### From crates.io
 
 ```sh
-cargo install ai-agents-cli --version 1.1.2
+cargo install ai-agents-cli --version '~1.2' --locked
 ```
 
 ### From source
 
 ```sh
-git clone https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
-cargo build --release
+cargo build --release --locked -p ai-agents-cli
 # binary: target/release/ai-agents-cli
 ```
 
-### Without installing (development)
+### Without installing {#without-installing-development}
 
 ```sh
 cargo run -p ai-agents-cli -- run agent.yaml
@@ -39,14 +47,14 @@ cargo run -p ai-agents-cli -- run agent.yaml
 
 ## Commands
 
-The published CLI provides `run`, `eval` and `validate`. The development checkout additionally provides an unreleased `task` command family:
+The CLI provides the following commands:
 
 | Command    | Description                                      |
 | ---------- | ------------------------------------------------ |
 | `run`      | Load an agent YAML and start an interactive REPL |
 | `eval`     | Run declarative scenario suites against an agent |
 | `validate` | Check a YAML file for errors without starting    |
-| `task` | Development-only task execution and scoped journal management |
+| `task` | Task execution and scoped journal management |
 
 ### `run`
 
@@ -56,11 +64,31 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 #### Work in a repository
 
-On Linux, start the development CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+On Linux, start the 1.2 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
-In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
+In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
-#### Trusted local commands (development Linux CLI)
+The repository validator distinguishes the next safe step from the final outcome. A confirmed missing intermediate failure report stops the objective before another edit or command review. If the result is verified but the requested artifact or exit report is missing, continuation can revise only the answer. A missing repeat check can authorize no more than one matching attempt under the existing approval policy. A low relevance score alone does not prove that only wording is wrong. Configure [rework actions](@/docs/yaml-reference.md#validation-rework) to choose when to ask or stop.
+
+#### Why a passing check may not finish the task
+
+With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
+
+| `reason_code` | What to inspect |
+|---|---|
+| `missing_execution`, `stale_source`, `stale_artifact`, `latest_failed`, `unverified_execution` | Check the requested target, current inputs and actual execution receipt. A previous pass cannot cover a later failure. |
+| `insufficient_attempts` | Compare `targets[].verified` with `required`. Only distinct calls in the most recent requested window count. A failed reproduction is not a second pass on the repaired source. |
+| `failure_report_missing` | The original reply was judged to have omitted a required intermediate report. Later work cannot repair the order of events. |
+| `failure_report_unavailable` | The original reporting obligation or reply could not be established. This is not a confirmed omission. |
+| `artifact_report_missing` | A `fresh_file` check passed, but the reply was judged to be missing requested results. Check which values the agent could actually see. |
+| `exit_report_mismatch` | The answer’s reported exits could not be matched to the observed process results. A verified `exit` target does not certify a test or artifact. |
+| `insufficient_relevance` | The answer scored below the configured threshold even though the preceding evidence checks passed. Compare `relevance.score` with `relevance.threshold` and review the answer against the objective. |
+| `missing_edit`, `missing_check`, `missing_edit_and_check` | A required effect still lacks eligible evidence. An approval or preview does not supply it. |
+| `unresolved`, `checkpoint_limit` | Inspect the stage and reason before deciding whether to clarify the request or reduce the evidence size. |
+
+`targets` describes check or exit obligations. Before the requested count is known, a restricted execution check reports only the latest result and omits `required`. No `relevance` value is recorded when that assessment did not run. `retryable` describes a failed check that can be reassessed with new evidence or a revised answer (`false` for a pass or an already missed intermediate report, `null` for an unknown outcome). It does not grant another turn, authorize a command or make it safe to replay an effect. Keep the entire directory private: other entries can contain source and command output.
+
+#### Trusted local commands (Linux CLI) {#trusted-local-commands-development-linux-cli}
 
 Use this only for code you trust to run as your OS user. From the workspace root, pass the same operator-owned policy file to validation and execution:
 
@@ -81,6 +109,10 @@ A local `command` receipt proves invocation and exit, **not** that the requested
 ```
 
 `checks` is not a program allowlist. Other commands still get a separate review, but do not supply these checks. Choose a trustworthy test runner and a line specific to a passing case, not a generic success banner. For a build, `fresh_file` takes an absolute `path` in a canonical output directory outside the workspace and the exact expected UTF-8 `text` (up to 65,536 bytes). The file must not already match before the command and must still match at validation. Use a fresh output location for repeat builds. Both checks require a complete, untruncated successful exit and unchanged watched source. Put generated files, build targets and caches outside the workspace; in local mode changes inside it invalidate source evidence. Keep external tools, dependencies and outputs under operator control.
+
+When the requested checks include a verified `fresh_file`, a separate managed interpretation checks whether the final reply supplies any results the operator requested. This can add a model call before relevance scoring. It does not forward the operator’s expected text or read the external file into the conversation. If the user needs a summary, have the reviewed program print only the values you intend to share. A missing report is not evidence that the build failed. The diagnostic does not restrict later turns: `continue` can still propose another command. Decline unnecessary writes.
+
+The repository host declines further edits and commands while a failed check is waiting for the controller, before asking you to review a proposal it cannot run. It still checks the actual operands and workspace revision at execution. When a check fails, a managed interpretation request compares that turn’s actual reply with the reporting obligation and observed failures. This can cost an additional model call even without `--results`. Later relevance checks receive the same objective’s report decisions, execution cycles, observed exits and final command requirements. Reporting a failure before editing does not replace an explicit request to report the final exit. Earlier results do not prove that the current files pass.
 
 The repository validator resolves which command outcomes the current objective requires before comparing them with execution records. Asking for two passes requires two distinct passing calls; asking for a test and a guide requires both results. Asking only for the exit status requires an actual invocation and an accurate report, even when the program exits nonzero. A later successful check on edited source can establish a repair. A missing, stale or ambiguous result cannot be supplied by the final relevance judge. These checks do not run commands or authorize retries.
 
@@ -106,9 +138,9 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
-## Development task CLI
+## Task CLI {#development-task-cli}
 
-These commands describe the development tree, not the published 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
+These commands describe version 1.2, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
 
 ```sh
 cargo run -p ai-agents-cli -- task run agent.yaml "Research the requested topic"
@@ -175,6 +207,8 @@ Ordinary composing parents can wait for independently hosted child tasks. Their 
 
 `--json` emits bounded default-redacted task events followed, on normal delivery, by a safe result record containing run ID, revision, status and counters. Exact local questions and necessary review fields go to stderr, not JSON exports; they may contain sensitive data and should not be captured as diagnostics. Raw checkpoints, native history and owner tokens are not exported. Plain output includes the final response and actual task status. Missing measurements remain unavailable rather than zero or Pass.
 
+If a task fails because a confirmed model reply could not be used for validation, plain output says `Reason: Validation returned an invalid result.` The final JSON record for this failure includes `"stop_reason":"validation_invalid_result"` without the raw reply. A low but valid score follows the task’s configured completion policy instead. If the effect is uncertain, inspect the run before taking further action; do not retry based on exit code `1` alone.
+
 | Exit code for `task run` / `task resume` | Meaning |
 | --- | --- |
 | `0` | Completed |
@@ -211,7 +245,7 @@ The development `eval` command also accepts typed `!task` steps and task asserti
 | `-o, --output <DIR>` | Output directory. Default: `./eval_results`. |
 | `-i, --id <ID>` | Run one scenario ID. Repeatable. |
 | `-t, --tags <TAG>` | Run scenarios matching tags. Repeatable. |
-| `--tag-mode <all|any>` | Tag match behavior. Default: `any`. |
+| `--tag-mode <MODE>` | Match `all` or `any` selected tags. Default: `any`. |
 | `--language <LANG>` | Run only scenarios for a language. Repeatable. |
 | `--retries <N>` | Override retry count. |
 | `--timeout <MS>` | Override per-turn timeout in milliseconds. |
@@ -281,8 +315,8 @@ Implementation notes:
 
 | Flag                      | Description                                                  |
 | ------------------------- | ------------------------------------------------------------ |
-| `--stream`                | Stream tokens to the terminal as they arrive                 |
-| `--show-tools`            | Print tool calls and their results                           |
+| `--stream`                | Request [streaming](#streaming) on a supporting backend |
+| `--show-tools`            | Show tool activity; see [how to interpret it](#example-session) |
 | `--show-state`            | Display the current state in the prompt and show transitions |
 | `--show-timing`           | Show elapsed time for each LLM response                     |
 | `--no-builtins`           | Disable built-in REPL slash commands                         |
@@ -410,9 +444,9 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.
 Use `--plain` to skip the TUI and use the traditional line REPL instead.
 
-### Development task TUI
+### Task TUI {#development-task-tui}
 
-This section describes the development checkout, not the published 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
+This section describes version 1.2, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
 
 `F10` toggles the task view: run/revision/status, readable objective/profile/stage, optional canonical todos, historical tri-state validation, domain progress/stagnation/replan observations, file or non-file artifact references, cumulative turn/LLM/tool/command usage with finite or unlimited allowances, and stored active-time/wall-expiry facts. An inherited wall expiry remains visible even without a task wall budget. `Ctrl+Up/Down` selects an observed run, and `Ctrl+PageUp/PageDown` scrolls its details. These are observations, not fresh completion proofs or UI-enforced clocks. Missing measurements remain unavailable, not zero or Pass. Authoritative final answers return to chat; hiding the task view does not cancel execution.
 
@@ -518,7 +552,9 @@ When you type `/` in the input area, a floating completion popup appears above t
 
 ### Streaming
 
-When `--stream` is enabled, provisional tokens appear in real time in the chat area while tool calls and state transitions are displayed as they happen. The finalized response becomes the authoritative stored message, replacing the preview when output processing, reflection, or a committed transition changed the text. If the event stream ends without a final response or terminal error, the CLI and TUI report an incomplete-stream error instead of treating provisional content as completed; the TUI also clears its preview and active tool state. Pressing Esc while a turn is active abandons that turn's local display and clears the spinner, preview, and active tool state. It does not cancel the spawned runtime/provider request, but later events from the abandoned turn are ignored and cannot overwrite or clear a newer turn.
+`--stream` requests streaming; it cannot add streaming to a backend. Avoid `deepseek` and `phind` for both the main stream and its [fallback](@/docs/providers.md#streaming-and-fallback). For blocking chat, omit the flag and make sure `metadata.cli.streaming` is not enabled.
+
+On a streaming text path, provisional tokens appear in the chat area. [Buffered decisions](@/docs/rust-api.md#streaming), including explicit `tool_choice`, can deliver committed text in one chunk. The finalized response becomes the authoritative stored message, replacing the preview when output processing, reflection, or a committed transition changed the text. If the event stream ends without a final response or terminal error, the CLI and TUI report an incomplete-stream error instead of treating provisional content as completed; the TUI also clears its preview and active tool state. Pressing Esc while a turn is active abandons that turn's local display and clears the spinner, preview, and active tool state. It does not cancel the spawned runtime/provider request, but later events from the abandoned turn are ignored and cannot overwrite or clear a newer turn.
 
 ### `ask_user` behavior
 
@@ -556,7 +592,7 @@ echo "hello" | ai-agents-cli run agent.yaml --plain
 
 ## CLI Metadata in YAML
 
-You can bake default CLI settings into the agent YAML itself using the `metadata.cli` block. Command-line flags override these values.
+Set CLI defaults in `metadata.cli`. For example, `--stream` enables streaming, but omitting it does not disable streaming enabled by the file.
 
 ```yaml
 name: DemoAgent
@@ -599,41 +635,20 @@ metadata:
 
 ## Example Session
 
-Here's what a typical REPL session looks like with `--stream --show-tools --show-timing`:
+**Output excerpt · `run` with `--plain --stream --show-tools`.** This run used the [tools example](@/examples/recipe-use-tools.md) with `gpt-5.4-nano`. Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
 
 ```text
-=== Welcome to DemoAgent ===
-Agent: DemoAgent v1.0.0
-
-  Try asking about the weather
-  Type /help for commands
-
-Type '/help' for commands, '/quit' to exit.
-
-You > What's 2 + 2?
-
-Agent: Let me calculate that for you.
-  [Tool: calculator... ✓]
-
-The answer is 4.
-
-  Tools used: calculator
-  (0.8s)
-
-You > /state
-Current state: idle
-
-You > /info
-Agent: DemoAgent v1.0.0
-Description: A helpful demo assistant
-Skills: 2
-State: idle
-
-You > /quit
-Goodbye!
+You > Use the calculator for 24 * 17.
+[Tool: Calculator... ok]
+24 * 17 = **408**.
+Agent (authoritative final): 24 * 17 = **408**.
 ```
 
-When `--show-state` is active, the prompt changes to show the current state:
+Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. A failed result uses `failed:` instead of `ok`.
+
+**`Tools used:` is not proof of success.** Streaming lists calls not already displayed; the non-streaming list can include failed or rejected requests. Check [execution assertions](@/docs/test-and-observe.md#choose-the-evidence-that-proves-the-behavior) and the actual file or service state. A delegated reply can identify the participant with `[Delegated to …]`.
+
+**Illustrative prompts · `--show-state`.** Read the current state in the prompt. A streamed transition can show `none` for an unavailable previous state; that is not proof the conversation had no prior state.
 
 ```text
 [idle] You > start a new task
@@ -648,22 +663,24 @@ When `--show-state` is active, the prompt changes to show the current state:
 
 ## Environment Variables
 
-Every LLM provider reads its API key from an environment variable. Set the one that matches your agent's `llm.provider`:
+Check the credential for each configured [provider and endpoint](@/docs/providers.md#overview). Local Ollama uses no key. Compatible servers can use a dedicated variable named by `api_key_env`. Setting a key does not verify model access.
 
 | Provider          | Environment Variable     |
 | ----------------- | ------------------------ |
 | OpenAI            | `OPENAI_API_KEY`         |
 | Anthropic         | `ANTHROPIC_API_KEY`      |
+| `anthropic-compatible` | Optional via `api_key_env` |
 | Google (Gemini)   | `GOOGLE_API_KEY`         |
 | DeepSeek          | `DEEPSEEK_API_KEY`       |
 | Groq              | `GROQ_API_KEY`           |
 | xAI (Grok)        | `XAI_API_KEY`            |
 | Mistral           | `MISTRAL_API_KEY`        |
 | Cohere            | `COHERE_API_KEY`         |
-| Phind             | `PHIND_API_KEY`          |
+| [Phind (legacy)](@/docs/providers.md#phind) | `PHIND_API_KEY` |
 | OpenRouter        | `OPENROUTER_API_KEY`     |
 | Ollama            | *(none — runs locally)*  |
-| openai-compatible | *(set via `api_key_env` in YAML)* |
+| Ollama Cloud      | `OLLAMA_API_KEY`         |
+| `openai-compatible` | Optional via `api_key_env` |
 
 Example with OpenAI:
 

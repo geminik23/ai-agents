@@ -50,7 +50,7 @@ pub struct EffectiveAutonomyProfile {
     pub settings: AutonomyProfile,
 }
 
-// Merges raw scalar fields only when present, preserving explicit false and empty lists.
+// Preserve omitted scalars, explicit false and empty lists. Rework actions inherit independently.
 fn merge_profile(base: &mut AutonomyProfile, overlay: &AutonomyProfile) -> Result<()> {
     macro_rules! replace {
         ($($field:ident),* $(,)?) => {
@@ -198,6 +198,12 @@ fn merge_profile(base: &mut AutonomyProfile, overlay: &AutonomyProfile) -> Resul
         }
         if incoming.prompt.is_some() {
             target.prompt = incoming.prompt.clone();
+        }
+        if let Some(actions) = &incoming.rework {
+            let current = target.rework.get_or_insert_with(Default::default);
+            current.response = actions.response.or(current.response);
+            current.evidence = actions.evidence.or(current.evidence);
+            current.repair = actions.repair.or(current.repair);
         }
         if incoming.validation_feedback.is_some() {
             target.validation_feedback = incoming.validation_feedback.clone();
@@ -446,7 +452,7 @@ fn validate_validation(config: &ValidationConfig, in_stage: bool) -> Result<()> 
     Ok(())
 }
 
-// Check references after every replacement so a removed check cannot remain a success gate.
+// Check references and effective rework choices after merging, including inherited feedback and continuation limits.
 fn validate_resolved(profile: &AutonomyProfile, scope: AutonomyScope) -> Result<()> {
     validate_raw(profile)?;
     let enabled = profile.enabled.unwrap_or(false);
@@ -541,6 +547,22 @@ fn validate_resolved(profile: &AutonomyProfile, scope: AutonomyScope) -> Result<
                 }
             }
         }
+    }
+    if let Some(policy) = &profile.premature_finish
+        && let Some(actions) = &policy.rework
+        && (policy
+            .validation_feedback
+            .as_ref()
+            .is_some_and(|f| f.enabled)
+            || [actions.response, actions.evidence, actions.repair]
+                .into_iter()
+                .all(|a| a.is_none())
+            || policy.max_continuations == Some(0)
+                && [actions.response, actions.evidence, actions.repair].contains(&Some(
+                    ai_agents_core::autonomy::PrematureFinishAction::Continue,
+                )))
+    {
+        return Err(AgentError::InvalidSpec("rework requires explicit actions, compatible continuation limits and no validation feedback".into()));
     }
     if let Some(policy) = &profile.premature_finish
         && let Some(feedback) = &policy.validation_feedback

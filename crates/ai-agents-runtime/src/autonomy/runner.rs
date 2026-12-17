@@ -1,5 +1,6 @@
 //! Foreground standalone execution using the existing runtime, conditional store and pure decision reducers.
 
+use super::rework::ReworkDisposition;
 use super::*;
 use ai_agents_core::{AgentError, AgentResponse, Result, ToolCancellationToken};
 use serde_json::json;
@@ -468,7 +469,7 @@ impl AutonomyRunner {
                     ai_agents_hitl::ApprovalResult::Timeout,
                 ) => {
                     response = super::suspension::BatchResponse::Approval(
-                        child.task_approval_timeout_result()?,
+                        child.task_approval_timeout_result(group.batch.approvals[0].gate)?,
                     )
                 }
                 super::suspension::BatchResponse::QuestionTimeout => {}
@@ -1448,7 +1449,8 @@ impl AutonomyRunner {
                     ai_agents_hitl::ApprovalResult::Timeout,
                 ) => {
                     result = super::suspension::BatchResponse::Approval(
-                        self.agent.task_approval_timeout_result()?,
+                        self.agent
+                            .task_approval_timeout_result(batch.approvals[0].gate)?,
                     );
                 }
                 super::suspension::BatchResponse::QuestionTimeout => {}
@@ -2012,6 +2014,9 @@ impl AutonomyRunner {
     /// Required stage review and final completion recheck frozen host sources after storage waits; run CAS is not an external-target transaction.
     /// Future erasure isolates retained validation data from nested model-message polling stacks.
     /// Per-schedule prefixes and selected replans resume after committed work without repeating progress or decision accounting.
+    /// Settle acknowledged invalid observations here so controller reentry never treats them as an interrupted interaction.
+    /// Resolve terminal validation policy before capacity or progress can schedule a different continuation.
+    /// Persist the next execution ceiling with its decision before any continuation or guidance can dispatch work.
     #[allow(clippy::too_many_arguments)]
     fn execute<'a>(
         &'a self,
@@ -2517,7 +2522,7 @@ impl AutonomyRunner {
                             continue;
                         }
                         let driver = continuation.as_mut().and_then(|saved| saved.driver.take());
-                        if let Some(driver) = self
+                        let validation = self
                             .validate(
                                 check,
                                 &mut scope,
@@ -2528,8 +2533,18 @@ impl AutonomyRunner {
                                 &journal,
                                 driver,
                             )
-                            .await?
-                        {
+                            .await;
+                        // Only the owned journal ACK sets this stop. Never classify a provider error by its text.
+                        let pending = match validation {
+                            Err(error)
+                                if execution.stop_reason().as_deref()
+                                    == Some("validation_invalid_result") =>
+                            {
+                                return self.finish_execution_error(execution, Err(error)).await;
+                            }
+                            other => other?,
+                        };
+                        if let Some(driver) = pending {
                             let capacity_reason = driver.capacity_reason.clone();
                             *execution.controller.lock() = Some(Box::new(ControllerContinuation {
                                 scope: scope.clone(),
@@ -2709,7 +2724,21 @@ impl AutonomyRunner {
                 }
                 let current = execution.load_owned().await?;
                 let payload: TaskCheckpointPayload = serde_json::from_value(current.payload)?;
-                let decision = checkpoint_decision(
+                let (rework, rework_checks) = bound.rework(&scope, &evidence, &payload);
+                let transition = source == AutonomyTurnSource::ValidationFix
+                    || (lifecycle.current_stage != previous_stage
+                        && lifecycle.current_stage
+                            < profile.settings.lifecycle.as_ref().map_or(0, Vec::len));
+                let policy = profile.settings.premature_finish.as_ref();
+                let continuation_exhausted = policy
+                    .and_then(|p| p.max_continuations)
+                    .or(payload.limits.max_turns)
+                    .is_some_and(|limit| payload.counters.continuations >= u64::from(limit));
+                let disposition = rework
+                    .as_ref()
+                    .and_then(|work| work.disposition(policy, transition, continuation_exhausted));
+                let guidance = disposition == Some(ReworkDisposition::Guidance);
+                let decision = super::lifecycle::decide_with_rework(
                     &profile.settings,
                     &lifecycle,
                     &mut progress,
@@ -2748,6 +2777,7 @@ impl AutonomyRunner {
                             }),
                         interaction_available: self.interaction_available(),
                     },
+                    disposition,
                 )?;
                 // Publish the consumed allowance and selected decision, not the advisory pre-turn values, into the result checkpoint.
                 let consumed_active = execution.consumed_active_millis()?;
@@ -2776,9 +2806,13 @@ impl AutonomyRunner {
                 payload.progress.cycles_without_progress = progress.cycles_without_progress;
                 payload.progress.replans = progress.replans;
                 payload.progress.high_water_marks = serde_json::to_value(&progress)?;
+                let mut record = json!({"scope":scope,"gate":gate,"completion":completion,"validations":evidence.validations.iter().filter(|result| result.identity.cycle == scope.cycle).collect::<Vec<_>>(),"progress":progress.last_delta,"decision":decision});
+                if let Some(work) = &rework {
+                    record["rework"] = json!({"work":work,"checks":rework_checks,"attempts":payload.counters.tool_attempts});
+                }
                 payload.evidence.records.push(TaskEvidenceRecord { run_id: key.run_id.clone(), sequence: scope.cycle,
                     stage: scope.stage.clone(), attempt: None, origin: "controller".into(),
-                    data: json!({"scope":scope,"gate":gate,"completion":completion,"validations":evidence.validations.iter().filter(|result| result.identity.cycle == scope.cycle).collect::<Vec<_>>(),"progress":progress.last_delta,"decision":decision}) });
+                    data: record });
                 Ok(())
             }).await?;
                 // Only the acknowledged controller decision is exported; delivery never selects another intervention.
@@ -2819,6 +2853,10 @@ impl AutonomyRunner {
                             .await;
                     }
                     CheckpointDecision::Limit => {
+                        // A resumed post-validation continuation consumes the same allowance as an immediate one.
+                        if disposition.is_some() {
+                            forced_continuation = disposition == Some(ReworkDisposition::Continue);
+                        }
                         let state = ControllerContinuation::decision(
                             &scope,
                             &lifecycle,
@@ -2838,7 +2876,10 @@ impl AutonomyRunner {
                         } else {
                             "invocation_capacity"
                         };
-                        return Box::pin(self.park_limit(execution, todo, state, reason)).await;
+                        return Box::pin(
+                            self.park_capacity(execution, todo, state, reason, guidance),
+                        )
+                        .await;
                     }
                     CheckpointDecision::Replan => {
                         forced_continuation = false;
@@ -2873,12 +2914,13 @@ impl AutonomyRunner {
                         return Err(TaskRunStorageError::InvalidCheckpoint.into());
                     }
                     CheckpointDecision::Continue => {
-                        if source == AutonomyTurnSource::ValidationFix {
+                        if !guidance && source == AutonomyTurnSource::ValidationFix {
                             forced_continuation = false;
                             instruction = "Required validation failed. Repair the reopened stage without resetting completed effects or resource usage.".into();
                             continue;
                         }
-                        if lifecycle.current_stage != previous_stage
+                        if !guidance
+                            && lifecycle.current_stage != previous_stage
                             && lifecycle.current_stage
                                 < profile.settings.lifecycle.as_ref().map_or(0, Vec::len)
                         {
@@ -2887,12 +2929,21 @@ impl AutonomyRunner {
                             instruction = String::new();
                             continue;
                         }
-                        forced_continuation = progress.handled_sequence != Some(progress.sequence);
-                        let policy = profile.settings.premature_finish.as_ref();
-                        let action = policy
-                            .and_then(|p| p.action)
-                            .unwrap_or(PrematureFinishAction::Continue);
-                        if progress.handled_sequence != Some(progress.sequence) {
+                        // Stagnation's Continue is not permission to skip a classified stop, question or continuation cap.
+                        // Non-continuing interventions and stage transitions have already taken their own branches.
+                        forced_continuation = disposition.is_some()
+                            || progress.handled_sequence != Some(progress.sequence);
+                        let action = match disposition {
+                            Some(ReworkDisposition::Guidance) => PrematureFinishAction::AskUser,
+                            Some(ReworkDisposition::Continue) => PrematureFinishAction::Continue,
+                            Some(ReworkDisposition::Stop(..) | ReworkDisposition::Irreversible) => {
+                                return Err(TaskRunStorageError::InvalidCheckpoint.into());
+                            }
+                            None => policy
+                                .and_then(|p| p.action)
+                                .unwrap_or(PrematureFinishAction::Continue),
+                        };
+                        if forced_continuation {
                             match action {
                                 PrematureFinishAction::SummarizeAndStop => {
                                     return self
@@ -2973,13 +3024,7 @@ impl AutonomyRunner {
                                 }
                                 PrematureFinishAction::Continue => {}
                             }
-                            if policy
-                                .and_then(|p| p.max_continuations)
-                                .or(payload.limits.max_turns)
-                                .is_some_and(|limit| {
-                                    payload.counters.continuations >= u64::from(limit)
-                                })
-                            {
+                            if continuation_exhausted {
                                 return self
                                     .finish(
                                         execution,
@@ -2991,6 +3036,11 @@ impl AutonomyRunner {
                             }
                         }
                         instruction = policy.and_then(|p| p.prompt.clone()).unwrap_or_else(|| "Completion is not proven. Continue the objective using the failed gates and remaining allowance.".into());
+                        match &rework {
+                            Some(ValidationRework::Response) => instruction.push_str(" Revise only the reply using existing evidence. Do not call tools or invent unavailable information."),
+                            Some(ValidationRework::Evidence(_)) => instruction.push_str(" Collect one missing item of evidence only, then return for validation."),
+                            _ => {}
+                        }
                     }
                 }
                 if source != AutonomyTurnSource::ValidationFix {
@@ -3337,11 +3387,12 @@ mod feedback_tests {
     use crate::autonomy::evaluation_tests::{identity, record, scope};
     use serde_json::json;
 
-    // Error normalization cannot erase dispatched or uncertain effects, or turn a storage error into an acknowledged terminal result.
+    // Even a confirmed validation failure cannot override another outstanding effect or a storage error.
     #[tokio::test]
     async fn execution_error_settlement_preserves_recovery_and_storage_custody() {
         for mode in [
             "dispatched",
+            "validation_invalid_result",
             "uncertain",
             "storage",
             "persistence",
@@ -3362,6 +3413,9 @@ mod feedback_tests {
             )
             .unwrap();
             let effect = execution.admit(Some("effect")).await.unwrap();
+            if mode == "validation_invalid_result" {
+                execution.stop(mode);
+            }
             if mode == "uncertain" {
                 execution
                     .settle(&effect, json!({"partial":true}), true)
@@ -3385,8 +3439,13 @@ mod feedback_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            if matches!(mode, "dispatched" | "uncertain") {
-                assert_eq!(result.unwrap().run.status, TaskRunStatus::RecoveryRequired);
+            if matches!(
+                mode,
+                "dispatched" | "uncertain" | "validation_invalid_result"
+            ) {
+                let run = result.unwrap().run;
+                assert_eq!(run.status, TaskRunStatus::RecoveryRequired);
+                assert_eq!(run.stop_reason.as_deref(), Some("uncertain_effect"));
                 assert_eq!(saved.status, TaskRunStatus::RecoveryRequired);
             } else {
                 let error = result.unwrap_err();

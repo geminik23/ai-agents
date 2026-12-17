@@ -78,7 +78,12 @@ scenarios:
                 - context_path:
                     path: player.name
                     eq: "Rowan Pike"
+                # Both the conversation and fact extraction receive Rowan's input.
                 - llm_request:
+                    user_contains: "EMBER-224"
+                    count: 2
+                - llm_request:
+                    system_contains: "You are Guard Elian"
                     user_contains: "EMBER-224"
                     same_request: true
                     count: 1

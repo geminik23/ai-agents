@@ -12,7 +12,7 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-4.1-nano
+  model: gpt-5.4-nano
 
 memory:
   type: in-memory

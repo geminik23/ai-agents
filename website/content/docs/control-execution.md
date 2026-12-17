@@ -5,10 +5,46 @@ template = "docs.html"
 description = "Make tool access explicit, add approval, and inspect what actually executed."
 
 [extra]
-learning_guide = true
+group = "build"
 +++
 
 Tool access is an execution decision. The prompt explains the agent's task, while tool declarations, policy, and human approval determine which operations may proceed. Start with the smallest set of tools needed for the task.
+
+## Check a calculator grant
+
+**Did the calculator run, or did the model just say 408?** Switch from the first chat to the [Tools recipe](@/examples/recipe-use-tools.md). You need a [source checkout](@/docs/getting-started.md#option-3-from-source) and Cargo. The test supplies model responses, not calculator results. It needs no provider key.
+
+**Terminal · repository root (POSIX shell).** Start with a new directory name so you can distinguish all three reports. Copy the agent, not the test. The `--agent` argument selects your copy instead of the suite’s default agent.
+
+```sh
+mkdir calculator-lab
+cp examples/yaml/basic/simple_tools.yaml calculator-lab/agent.yaml
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/allowed
+```
+
+**Observe:** expect one passing scenario. The [suite](https://github.com/geminik23/ai-agents/blob/main/examples/eval/mocked/basic/simple_tools_mocked.yaml) requires one successful calculator execution, the expression `24 * 17`, the result `408.0` and no clock or echo call.
+
+**Change one grant.** In `calculator-lab/agent.yaml`, remove only `- name: calculator` under `tools:`. Leave `datetime`, `echo`, the prompt and the suite untouched. Predict which assertion will fail, then repeat the test:
+
+```sh
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/removed
+```
+
+**Expected failure:** open `calculator-lab/removed/failures.md`. Look for a failed `tool_called` assertion with **0 matching successful executions** instead of 1. A file error, invalid configuration or zero scenarios is not this result. If it still passes, check that `--agent` points to the file you edited.
+
+**Restore and check.** Put the calculator entry back at its original indentation. Run the same check with a fresh destination:
+
+```sh
+cargo run -p ai-agents-cli -- eval --agent calculator-lab/agent.yaml \
+  --scenarios examples/eval/mocked/basic/simple_tools_mocked.yaml \
+  --output calculator-lab/restored
+```
+
+Expect one pass again. Compare the three [reports](@/docs/test-and-observe.md#read-the-reports). A grant lets a live model request a tool; it does not force the model to use it. A correct answer alone cannot establish execution.
 
 ## Declare access before adding approval
 
@@ -35,15 +71,21 @@ Run the complete example from its recipe. With the CLI's interactive approval ha
 
 ## Understand the execution boundary
 
-```text
-Tool request → scope and policy checks → human approval when required
-             → approved arguments checked again → resource lock
-             → final admission → implementation → execution evidence
-```
+An operator approves an HTTP request. While the prompt is open, the host changes its policy to disallow the destination. Can the request still go out on the strength of that approval? No. The [shared runtime](@/docs/concepts.md#architecture) checks the call again before invoking the tool.
 
-The development runtime validates tool arguments against the registered implementation's JSON Schema before approval and checks the final arguments against the live implementation before invocation. Custom tools and MCP tools should publish self-contained input schemas. Local definitions and references are supported. An unresolved reference makes the tool unavailable.
+<figure class="docs-flow">
+  <picture>
+    <source media="(max-width: 659px)" srcset="/img/diagrams/tool-execution-narrow.svg" width="320" height="568">
+    <img src="/img/diagrams/tool-execution.svg" width="660" height="508" alt="The executor checks scope, schema and policy before any required approval. It rechecks final inputs and acquires resource locks for final admission. Automatic denial, human rejection or a failed recheck prevents invocation.">
+  </picture>
+  <figcaption>The dashed paths end before the tool runs. Human approval cannot override an automatic denial, and approval alone is not evidence of execution.</figcaption>
+</figure>
 
-Approval is bound to the reviewed operation. Modified arguments are checked again, and changed state or policy can prevent a call before invocation. Resource locking protects operations that cannot safely run together. These checks matter even when a model repeats a previously approved request.
+The runtime validates tool arguments against the registered implementation's JSON Schema before approval and checks the final arguments against the live implementation before invocation. Custom tools and MCP tools should publish self-contained input schemas. Local definitions and references are supported. An unresolved reference makes the tool unavailable.
+
+A security rule and an explicit tool rule can both ask about the same call. Approving the first does not approve the second. If the first expires while you review the second, the tool cannot start. An interactive terminal may still wait for input; a late `yes` has no authority. At a retained task prompt, use `stop` or `cancel` to end the wait. See [approval deadlines and timeout policy](@/docs/yaml-reference.md#hitl-human-in-the-loop).
+
+Approval is bound to the reviewed operation. If a reviewer edits the arguments, the final values must pass the checks again. The executor holds the necessary resource locks while checking that the runtime, policy and state are still current. An [additional task turn](@/docs/task-autonomy.md#from-an-objective-to-verified-work) does not grant permission to repeat a call.
 
 A tool also needs its host implementation. Tools such as `command`, `diagnostics`, and `web_search` require explicit host support; registering their names in YAML cannot supply that support. The [built-in tool reference](@/docs/built-in-tools.md) describes each tool's requirements.
 

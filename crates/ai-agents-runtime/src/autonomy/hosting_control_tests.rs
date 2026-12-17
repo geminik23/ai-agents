@@ -785,6 +785,7 @@ async fn host_controls_sqlite_views_and_cleanup_use_the_same_scoped_contract() {
 // Projection unwraps framework group envelopes without losing the outer response identity or copying a private batch cursor.
 fn host_controls_nested_question_projection_and_diagnostic_redaction() {
     let batch = BatchApproval {
+        gate: None,
         call_id: "call".into(),
         request_id: "leaf".into(),
         trigger: json!({}),

@@ -146,6 +146,36 @@ fn priced_fixture_storage(
     (provider, runner, store)
 }
 
+// A decoded failure is not a refund, even when the judge supplied no usable score.
+#[tokio::test]
+async fn validation_settlement_keeps_priced_attempts() {
+    for &sqlite in super::continuation_test_support::backends() {
+        let (provider, base, _) = priced_fixture(Some(200_000), false);
+        let agent = base.runtime().clone();
+        let store =
+            super::continuation_test_support::store(agent.info().id, "priced-v1", sqlite).await;
+        let mut config = super::runner_tests::config(2);
+        config.defaults.max_cost_usd = Some(UsdAmount::parse("1.00").unwrap());
+        config.defaults.completion =
+            Some(serde_yaml::from_str("judge: {criteria: [correct]}").unwrap());
+        let host = AutonomyHostCeilings {
+            max_cost_usd: Some(UsdAmount::parse("1.00").unwrap()),
+            ..Default::default()
+        };
+        let runner =
+            AutonomyRunner::try_new(agent, config, host, store, "priced-v1".into()).unwrap();
+        let result = runner.run("objective", None).await.unwrap();
+        assert_eq!(result.run.status, TaskRunStatus::Failed);
+        assert_eq!(
+            result.run.stop_reason.as_deref(),
+            Some("validation_invalid_result")
+        );
+        assert_eq!(result.run.counters.llm_attempts, 2);
+        assert_eq!(result.run.counters.charged_micro_usd, 400_000);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[tokio::test]
 async fn priced_matching_usage_releases_unused_bound_and_persists_identity() {
     let (provider, runner, store) = priced_fixture(Some(200_000), false);
@@ -503,6 +533,50 @@ async fn priced_pinned_schedule_cannot_change_during_run() {
         execution.stop_reason().as_deref(),
         Some("pricing_identity_changed")
     );
+}
+
+// Distinct eligible siblings compete for the same acknowledged evidence slot, not one slot per digest.
+#[tokio::test]
+async fn combined_parallel_evidence_admission_spends_one_attempt() {
+    for sqlite in super::continuation_test_support::backends() {
+        let execution = ledger_backend(None, false, *sqlite).await;
+        let tool = ai_agents_tools::builtin::FileWriteTool::new();
+        let ctx = ToolExecutionContext::test("file_write");
+        let args = [
+            json!({"path":"a","content":"test"}),
+            json!({"path":"b","content":"test"}),
+        ];
+        let work = ValidationRework::Evidence(
+            args.iter()
+                .map(|a| ReworkCall::new("file_write", a).unwrap())
+                .collect(),
+        );
+        execution.update(move |payload| {
+            payload.evidence.records.push(TaskEvidenceRecord {run_id:"ledger".into(),sequence:1,stage:None,attempt:None,origin:"controller".into(),data:json!({"scope":{"objective_revision":payload.objective_revision},"decision":"continue","rework":{"work":work,"checks":["proof"],"attempts":0}})});
+            Ok(())
+        }).await.unwrap();
+        let (left, right) = tokio::join!(
+            execution.admit_tool(&tool, &args[0], &ctx),
+            execution.admit_tool(&tool, &args[1], &ctx)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let (id, _) = left.or(right).unwrap();
+        execution
+            .settle(&id, json!({"success":false}), false)
+            .await
+            .unwrap();
+        assert!(execution.admit_tool(&tool, &args[0], &ctx).await.is_err());
+        assert_eq!(
+            execution
+                .store
+                .load("ledger")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload["counters"]["tool_attempts"],
+            1
+        );
+    }
 }
 
 #[tokio::test]

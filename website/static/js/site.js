@@ -30,7 +30,7 @@
     openers.set(dialog, opener || document.activeElement);
     dialog.showModal();
     syncDialog(dialog);
-    const initialFocus = dialog.querySelector("[autofocus], input, button, a[href]");
+    const initialFocus = dialog.querySelector("[autofocus]") || dialog.querySelector("input, button, a[href]");
     if (initialFocus) initialFocus.focus();
     dialog.dispatchEvent(new CustomEvent("site:dialog-open"));
   }
@@ -158,6 +158,24 @@
     });
   });
 
+  // Only overflowing blocks need a tab stop; long references contain hundreds of blocks.
+  if (window.ResizeObserver) {
+    const scrollable = new ResizeObserver(function (entries) {
+      for (const { target } of entries) {
+        if (target.scrollWidth > target.clientWidth) target.tabIndex = 0;
+        else target.removeAttribute("tabindex");
+      }
+    });
+    document.querySelectorAll("pre, .docs-body table, .page-content table").forEach(node => scrollable.observe(node));
+  }
+
+  // Leave a usable text link if the external badge service is unavailable.
+  document.querySelectorAll(".hero-badges img").forEach(function (image) {
+    function showLabel() { image.replaceWith(image.alt); }
+    if (image.complete && !image.naturalWidth) showLabel();
+    else image.addEventListener("error", showLabel, { once: true });
+  });
+
   document.querySelectorAll("[data-tabs]").forEach(function (group, groupIndex) {
     if (group.dataset.tabsReady) return;
     const list = group.querySelector("[data-tab-list], [role='tablist']");
@@ -174,7 +192,10 @@
         tab.classList.toggle("is-active", item === index);
         panels[item].hidden = item !== index;
       });
-      if (focus) tabs[index].focus();
+      if (focus) {
+        group.dataset.interacted = "true";
+        tabs[index].focus();
+      }
     }
     tabs.forEach(function (tab, index) {
       if (!tab.id) tab.id = "site-tab-" + groupIndex + "-" + index;
@@ -196,6 +217,51 @@
     });
     const initial = tabs.findIndex(function (tab) { return tab.getAttribute("aria-selected") === "true"; });
     select(initial < 0 ? 0 : initial, false);
+
+    // Legacy bookmarks can name a preset inside the chat panel, not just the outer tab.
+    const picker = group.querySelector("#chat-preset");
+    if (picker) {
+      const presets = Array.from(group.querySelectorAll("[data-preset]"));
+      function showPreset() {
+        presets.forEach(preset => { preset.hidden = preset.dataset.preset !== picker.value; });
+      }
+      function followBookmark() {
+        const target = document.getElementById(location.hash.slice(1));
+        if (!target || !group.contains(target)) return;
+        const index = panels.findIndex(panel => panel.contains(target));
+        if (index < 0) return;
+        const preset = target.closest("[data-preset]");
+        if (preset) picker.value = preset.dataset.preset;
+        showPreset();
+        select(index, false);
+        target.scrollIntoView({ block: "nearest" });
+      }
+      picker.closest("label").hidden = false;
+      picker.addEventListener("change", showPreset);
+      showPreset();
+      followBookmark();
+      window.addEventListener("hashchange", followBookmark);
+    }
+  });
+
+  document.querySelectorAll("[data-comparison]").forEach(function (comparison) {
+    const controls = comparison.querySelector(".policy-controls");
+    const summary = comparison.querySelector(".comparison-summary");
+    const original = summary.textContent;
+    controls.hidden = false;
+    controls.addEventListener("click", function (event) {
+      const button = event.target.closest("button[data-highlight]");
+      if (!button) return;
+      controls.querySelectorAll("button").forEach(function (choice) {
+        choice.setAttribute("aria-pressed", String(choice === button));
+      });
+      summary.textContent = original;
+      comparison.querySelectorAll("[data-policy]").forEach(function (record) {
+        const selected = record.dataset.policy === button.dataset.highlight;
+        record.classList.toggle("is-highlighted", selected);
+        if (selected) summary.textContent = "Recorded for " + record.dataset.policy + ": " + record.querySelector("strong").textContent + ". " + original;
+      });
+    });
   });
 
   window.AIAgentsSite = Object.freeze({ openDialog: openDialog });

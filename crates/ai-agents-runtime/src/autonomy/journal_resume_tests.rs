@@ -26,6 +26,7 @@ impl ValidationObservationExecutor for HostedExecutor {
         }
         self.runtime.execute(request, identity).await
     }
+    // This synthetic review is not a tool-policy grant and carries no executor gate.
     fn take_suspension(
         &self,
         request: &ValidationObservationRequest,
@@ -35,6 +36,7 @@ impl ValidationObservationExecutor for HostedExecutor {
         let call = super::authority::observation_tool_request(request, identity)?;
         let request_id = format!("host-review-{}", self.attempts.load(Ordering::SeqCst) - 1);
         let review = super::suspension::BatchApproval {
+            gate: None,
             call_id: call.call_id.clone(),
             request_id: request_id.clone(),
             trigger: serde_json::Value::Null,

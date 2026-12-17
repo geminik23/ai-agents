@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 660 410" role="img" aria-labelledby="title desc">
+  <title id="title">Why answering a question is not enough</title>
+  <desc id="desc">One possible tutor run. The runtime asks the reader and records tool execution. The runner submits the objective, proposed answer and criteria to the judge, then checks both conditions and the limits. The judge is not given a separate copy of the reader’s choice.</desc>
+  <defs>
+    <marker id="tip" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path fill="#ff998d" d="M0 0 9 5 0 10Z"/></marker>
+  </defs>
+  <rect width="660" height="410" fill="#181a1f" rx="12"/>
+  <g stroke="#8793a1" stroke-dasharray="4 5"><path d="M76 48V385 M239 48V385 M415 48V385 M579 48V385"/></g>
+  <g fill="#f6f7f9" font-family="system-ui,sans-serif" font-size="15" text-anchor="middle">
+    <g font-weight="bold" font-size="16"><text x="76" y="33">Reader</text><text x="239" y="33">Runner</text><text x="415" y="33">Runtime</text><text x="579" y="33">Judge</text></g>
+    <g stroke="#ff998d" stroke-width="1.7" fill="none" marker-end="url(#tip)">
+      <path d="M76 82H239"/><path d="M239 120H415"/>
+      <path d="M415 158H76"/><path d="M76 196H415" stroke-dasharray="6 3"/>
+      <path d="M415 234H239" stroke-dasharray="6 3"/><path d="M239 272H579"/>
+      <path d="M579 310H239" stroke-dasharray="6 3"/><path d="M239 382H76" stroke-dasharray="6 3"/>
+    </g>
+    <text x="157" y="73">Goal</text><text x="327" y="111">Work turn</text>
+    <rect x="92" y="131" width="306" height="23" fill="#181a1f"/><text x="245" y="150">ask_user: Who is the reader?</text>
+    <rect x="170" y="168" width="150" height="24" fill="#181a1f"/><text x="245" y="187">Beginner</text>
+    <text x="327" y="225">Reply + tool record</text>
+    <rect x="280" y="244" width="258" height="24" fill="#181a1f"/><text x="409" y="263">Goal + reply + criteria</text>
+    <rect x="310" y="282" width="198" height="24" fill="#181a1f"/><text x="409" y="301">Assessment</text>
+    <rect x="215" y="323" width="340" height="36" rx="6" stroke="#ff998d" fill="#33252a"/><text x="385" y="346">Check both conditions and limits</text>
+    <text x="157" y="373">Task status</text>
+  </g>
+</svg>

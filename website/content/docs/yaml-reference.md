@@ -1,30 +1,51 @@
 +++
 title = "YAML Reference"
-weight = 2
+weight = 50
 template = "docs.html"
 description = "Configure YAML agents in the ai-agents Rust framework: prompts, models, tools, states, memory, and execution policies."
 
 [extra]
 seo_title = "YAML Agent Configuration Reference"
+group = "reference"
+lookup = [
+  { anchor = "profile-fields-defaults-and-merging", terms = "premature_finish.action|max_turns|autonomy.max_turns|autonomy.premature_finish.action", note = "Task work turns, profile limits and the default action when completion is not proven.", priority = 3 },
+  { anchor = "validation-rework", terms = "premature_finish.rework|ask_user", note = "Override the runner policy for a classified failure. This does not approve tools.", priority = 2 },
+  { anchor = "state-definition-states-states-name", terms = "max_turns|states.max_turns|states.states.<name>.max_turns", note = "State transition: states.states.<name>.max_turns with timeout_to.", priority = 2 },
+  { anchor = "tool-security", terms = "tool_security", note = "Restrict or review granted operations.", priority = 2 },
+  { anchor = "tool-choice", terms = "tool_choice", note = "Compare omission, auto, required, specific and none.", priority = 2 },
+]
 +++
 
-<!--# YAML Reference-->
+Start with a [complete minimal file](#complete-minimal-example) or [run your first chat](@/docs/getting-started.md#your-first-agent-cli). Most snippets below are **parts of a file**. Choose the behavior you need; a conversation doesn’t require a task profile.
 
-Define an AI agent in YAML and run it through the ai-agents Rust runtime. This reference documents the configuration fields for prompts, models, tools, states, memory, and execution policies. Each section covers one top-level key, shows its type, default, and a working snippet.
+| I want to… | Go to |
+| --- | --- |
+| Set instructions and a model | [Identity and prompt](#agent-identity) · [LLM configuration](#llm-configuration) · [Providers](@/docs/providers.md) |
+| Change behavior over time | [States](#state-machine) · [Skills](#skills) · [Memory](#memory) · [Storage](#storage) |
+| Control actions | [Grant tools](#tools) · [Restrict access](#tool-security) · [Require review](#hitl-human-in-the-loop) |
+| Check a goal | [Defaults and limits](#profile-fields-defaults-and-merging) · [Validators](#validation-stages-and-progress) · [Completion](#completion-gate-operands) · [Rework](#validation-rework) |
+
+**Validate the file before running it.** Use `ai-agents-cli validate agent.yaml` from the file’s directory.
 
 Fixed framework-owned objects reject unknown fields. Misspelled top-level and nested keys therefore fail parsing instead of being ignored. Documented extension maps remain open where values are intentionally provider- or host-specific, including additional provider options inside an `llm` configuration, structured tool and MCP settings, and custom tool settings under `tool_security.tools.<tool_id>.config`. Because those maps intentionally accept provider or host keys, validation cannot distinguish every extension from a nearby framework-field typo. Mapping keys must be strings, and YAML merge keys (`<<`) are rejected rather than being inconsistently retained inside extension maps.
 
 ---
 
-## Development-only autonomy configuration
+## Autonomy configuration {#development-only-autonomy-configuration}
 
-The development tree accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; development task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
+Version 1.2 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; development task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
 
 ### Profile fields, defaults and merging
 
 For an executable walkthrough, start with [task autonomy from configuration to evaluation](@/docs/task-autonomy.md). Common behavior is YAML-configured; Rust installs providers, tools, domain meaning, actual authority and any requested ceilings. A name in YAML installs none of those capabilities.
 
-Top-level `autonomy` contains flat default profile fields, optional `default_profile`, and a `profiles` map of the same fields. State/skill `autonomy` adds a `profile` selector and inline profile overrides. Profile selection is explicit invocation selection, then the scoped selector, then `default_profile`. Merge order is built-in defaults → top-level defaults → selected profile → state/skill settings → per-run Rust overrides. Numeric resolution then intersects host ceilings; it is not admission or a grant. Explicit Rust task/skill calls accept an invocation `AutonomyProfile` through the additive `*_with_overrides` APIs; the development CLI accepts a strict partial profile file with `task run --overrides FILE`. Raw conflicts are rejected before merging. Invocation overrides cannot lower stage/plan `require_approval` from the selected and scoped profile, and do not change tool grants or policies. The original override survives retained continuation and supported prepared reconstruction; subsequent host limit/objective controls remain separate. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only).
+**Choose a profile.** Top-level `autonomy` contains flat default profile fields, optional `default_profile`, and a `profiles` map of the same fields. State/skill `autonomy` adds a `profile` selector and inline profile overrides. Selection prefers an explicit invocation, then the scoped selector, then `default_profile`.
+
+**Resolve the settings.** Merge order is built-in defaults → top-level defaults → selected profile → state/skill settings → per-run overrides. Numeric resolution then intersects host ceilings; it is not admission or a grant.
+
+For example, a profile may request 8 work turns and a state override 4. An invocation requesting 6 with a host ceiling of 5 can use at most 5. This is a task limit, not the [state’s own `max_turns` transition](#state-definition-states-states-name).
+
+**Override one invocation.** Explicit Rust task/skill calls accept an invocation `AutonomyProfile` through the additive `*_with_overrides` APIs; the development CLI accepts a strict partial profile file with `task run --overrides FILE`. Raw conflicts are rejected before merging. Invocation overrides cannot lower stage/plan `require_approval` from the selected and scoped profile, and do not change tool grants or policies. The original override survives retained continuation and supported prepared reconstruction; subsequent host limit/objective controls remain separate. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only).
 
 | Profile field | Type / resolved default | Contract |
 |---|---|---|
@@ -45,9 +66,9 @@ Top-level `autonomy` contains flat default profile fields, optional `default_pro
 | `validation` | validation mapping / absent | Ordered managed checks and optional built-in shortcuts, described below |
 | `completion` | one gate tree / absent | Only eligible Pass can prove completion; required validation and scope rules still apply |
 | `progress` | progress mapping / built-in evidence observer | Optional domain signals or canonical todo integration, not model self-report |
-| `premature_finish` | policy / `continue` | `action: continue | ask_user | summarize_and_stop | fail`; `max_continuations` defaults to the effective turn allowance or is unbounded when that allowance is absent; optional `validation_feedback` is a separate restricted opt-in described below |
-| `on_limit` | policy / `summarize_and_stop` | `action: summarize_and_stop | fail | ask_user | pause_run`; summaries are deterministic, not unbudgeted model calls |
-| `hitl` | interaction policies / existing review contract | `on_approval_required` and `on_user_question`: `pause_run | reject | auto_if_policy | ask_each_time`; none overrides automatic denial or invents an answer |
+| `premature_finish` | policy / `continue` | `action`: `continue`, `ask_user`, `summarize_and_stop` or `fail`. A classified failure can use [rework](#validation-rework) instead; `max_continuations` defaults to the effective turn allowance or is unbounded when that allowance is absent; optional `validation_feedback` is a separate restricted opt-in described below |
+| `on_limit` | policy / `summarize_and_stop` | `action`: `summarize_and_stop`, `fail`, `ask_user` or `pause_run`; summaries are deterministic, not unbudgeted model calls |
+| `hitl` | interaction policies / existing review contract | `on_approval_required` and `on_user_question`: `pause_run`, `reject`, `auto_if_policy` or `ask_each_time`; none overrides automatic denial or invents an answer |
 | `persistence` | optional mapping / no automatic restart preparation | See flags and host prerequisites below; a journal alone is not reconstruction authority |
 
 `autonomy.restoration_timeout_ms` is an optional positive agent-wide setting for configured restart work, outside the profile mapping. It has no implicit value and cannot be placed in named profiles, state/skill overrides or per-run override files. It bounds each capture/restore/review transaction; the full bound is charged conservatively and does not replace cumulative task settings.
@@ -73,6 +94,31 @@ Diagnostics checks query all severities and apply the configured severity predic
 
 The optional validation shortcuts are `required`, `commands: [string]`, `diagnostics: {enabled, fail_on_error}` and `judge: {enabled, llm, pass_threshold, criteria}`. They do not create separate executors. Prefer named checks when referring to exact IDs, schedules and dependencies.
 
+#### Rework after validation {#validation-rework}
+
+`premature_finish.rework` optionally overrides `action` for work classified by a required host validator. Each field accepts `continue`, `ask_user`, `summarize_and_stop` or `fail`. Omitted fields inherit independently from the surrounding profile and then fall back to `action` (default `continue`). A validator that supplies no classification keeps the existing behavior. Do not combine a rework map with enabled `validation_feedback`.
+
+```yaml
+premature_finish:
+  action: ask_user
+  rework:
+    response: continue
+    evidence: continue
+    repair: ask_user
+```
+
+| Field | What can happen on continuation |
+|---|---|
+| `response` | Revise the reply without calling work tools. Required semantic validation and accounting still run. |
+| `evidence` | Attempt one exact missing operation, then validate again. Other tools, different arguments and additional attempts are blocked. |
+| `repair` | Repair under the existing host permissions, reviews and limits, then revalidate. |
+
+For example, if two required checks each need a different read, `evidence: continue` allows one matching attempt in total, not one per check. The runner validates again before another attempt. A failed read still spends that attempt; retries and fallback tools cannot spend it again.
+
+If the task also runs out of capacity, a terminal `on_limit` policy still ends the run. With a resumable limit, `fail` or `summarize_and_stop` ends rework instead of offering more capacity. With `ask_user`, the host must raise the exhausted limit and the user must answer the guidance question. Replanning cannot replace that answer. Neither step approves a tool.
+
+An adapter can also report an irreversible omission or require clarification. The first ends the objective incomplete. The second cannot automatically continue into tool execution. YAML cannot turn a denial into permission, skip a required check or refill the budget. The action applies at premature finish, not instead of lifecycle transitions or mandatory supervision. See [Rust adapter requirements](@/docs/rust-api.md#validation-rework).
+
 `premature_finish.validation_feedback` is an opt-in disclosure of bounded failed-check output to the next main model request. Use `action: ask_user` with exactly one effectively required `builtin.command` check, a fixed nonempty `host_binding`, and `completion: {validator_passed: <check_id>}`; lifecycle stages, other checks and stagnation policies are rejected for this restricted path. Fields are `check_id`, `enabled` (default `true`), `max_output_chars` (default `2048`, range `1..=4096`) and `max_retries` (default `3`, range `1..=16`, bounded by total forced continuations). An overlay can use `{enabled: false}` to disable inherited feedback. Only an acknowledged, current, actually executed failed check is eligible; rejection, denial, unavailable/unknown/stale evidence or an exhausted allowance falls back to the configured question/stop behavior when encountered before feedback dispatch. A target-revision-bound check can supply feedback only through its actual frozen host revision source, which is rechecked at provider admission and settlement; an unavailable or changed source can stop the request or retain recovery protection. Agents with a state machine and profiles requiring stage/plan supervision are not projected by this path; they retain the question/stop behavior.
 
 Output is sent as untrusted user-role data after context overflow handling, never as a system instruction or approval. The host must treat it as potentially sensitive: enabling the option permits disclosure to the selected provider. Its tail is bounded and reports truncation. A feedback-bearing provider request is one-shot: no automatic provider retry, corrective call or fallback receives that output. Live mutation, owner and selected target checks run through provider admission and settlement; task policies and human approvals still apply independently. If capacity pauses the feedback-bearing provider after its start hook completed, resume retains that hook position and rechecks the original target before claiming the pause. Once feedback has been consumed, later edits and validation use their own current targets. A host revision sample is not a lock or an atomic transaction with an externally mutable workspace.
@@ -81,7 +127,7 @@ A command check's optional `timeout_ms` is part of its exact requested operation
 
 Development command host results may include `execution_state`. Explicit `not_started` or `uncertain` cannot prove a command gate, while legacy missing state retains the existing normal-exit contract. Interrupted/ambiguous legacy host results use the existing uncertain-effect protection. This reporting does not grant or renew a call; see [command host migration](@/docs/rust-api.md#command-execution-state-development-only).
 
-Each lifecycle stage has required `id`; optional `instruction`, `completion`, `commands`, `validation`, `suggested_tools`, `required_before_tools`, `retry_on_failure`, `on_failure_stage`, and `max_fix_cycles`. Stages are required by default. Suggested tools do not grant them; required-before-tool constraints are enforced. Repair targets must name an existing earlier stage and their cycle allowance is bounded. A passing task gate cannot skip required validation/review stages. This is ordered lifecycle control, not a DAG language.
+Each lifecycle stage has required `id`; optional `instruction`, `completion`, `commands`, `validation`, `suggested_tools`, `required_before_tools`, `retry_on_failure`, `on_failure_stage`, and `max_fix_cycles`. Stages are required by default. Suggested tools do not grant access. Until a stage completes, `required_before_tools` blocks review of the listed tools as well as their execution. The restriction applies to a canonical tool ID, not individual operations in its arguments. Completing the stage does not itself approve a call. Repair targets must name an existing earlier stage and their cycle allowance is bounded. A passing task gate cannot skip required validation/review stages. This is ordered lifecycle control, not a DAG language. A Rust host can additionally require a [specific retained choice and separate approval](@/docs/rust-api.md#reviewed-choices). Omitting a stage or changing profiles cannot remove that host restriction.
 
 `progress` supports `adapter` (default `builtin.evidence`), `contract_version` (default `1`), adapter `config`, optional canonical `todo_tool`, `require_todos`, `require_active_todo`, `enforce_for_tools`, `auto_create_todo_prompt`, and positive `max_open_todos`. Todos are not required when these policies/gates do not request them. Built-in evidence signals select `id`, upstream `validator`, typed `path` and comparison such as `increase` or `change`. High-water marks and bounded observed fingerprints prevent duplicate/oscillating observations from becoming new progress.
 
@@ -134,7 +180,7 @@ For profiles supplied explicitly to the development Rust runner, `premature_fini
 
 For the explicit Rust runner, checks execute in declaration order within `each_cycle`, stage-owned `stage_end`, and `completion` boundaries. Required task-completion checks do not block earlier stages; optional failed or unknown alternatives do not waive separate required checks. A retained pause resumes its exact schedule prefix or selected planner attempt. `hitl.on_approval_required` and `hitl.on_user_question` accept `pause_run`, `reject`, `auto_if_policy`, and `ask_each_time`: restrictive policies never approve a request that still needs a human or fabricate a question answer. `ask_each_time` retains human questions/required approvals and adds stage-boundary review when selected for approvals. Explicit required supervision remains required; a restrictive profile stops incomplete instead of auto-approving it. `on_limit.action: fail` returns `Failed` for a controller capacity stop without an extra summary call. Persistence settings also apply to automatic entries when `AutomaticTaskOptions` installs the compatible store and actual restore host; omission uses retained volatile hosting. See [controller scheduling and profiles](@/docs/rust-api.md#standalone-controller-scheduling-and-profiles-development-only).
 
-For the explicit development runner, retained approval/question responses preserve their original request deadline through preparation and final admission, and approvals retain the actual reviewed implementation/control/state binding. An expired approval timeout uses the actual pending child's `hitl.on_timeout`, not a coordinating validator's policy, and its disposition applies only to that original request. Approved command replacements cannot satisfy the original `command_exit` validation; selected skills retain their original state generation across awaited execution and response finishing. Automatic state/skill entries consume the same execution guards; these constraints add no YAML fields. See [guarded standalone execution](@/docs/rust-api.md#guarded-standalone-execution-development-only).
+For the explicit development runner, retained approval/question responses preserve their original request deadline through preparation and final admission, and approvals retain the actual reviewed implementation/control/state binding. An expired approval uses the actual pending child's [timeout rules](#hitl-human-in-the-loop), not a coordinating validator's policy, and its disposition applies only to that original request. Approved command replacements cannot satisfy the original `command_exit` validation; selected skills retain their original state generation across awaited execution and response finishing. Automatic state/skill entries consume the same execution guards; these constraints add no YAML fields. See [guarded standalone execution](@/docs/rust-api.md#guarded-standalone-execution-development-only).
 
 Existing routing, pipeline, concurrent, handoff and group-chat declarations can also be used inside the explicitly invoked development Rust task runner. Repeated same-runtime slots retain distinct operations, generated children share the coordinating run, and partial-failure/aggregation settings keep their existing meaning through retained pauses. Automatic state/skill entry consumes these existing composition paths without adding another executor or changing their failure policies. The separate explicit Rust reconstruction API can resume a prepared safe pause using installed host bindings; a stored topology or YAML declaration alone is not executable authority. Opted-in persistence flags prepare safe restart points, and configured CLI startup and the explicit Rust API select a unique compatible checkpoint; neither consumes pending decisions nor starts execution merely by constructing or restoring an agent. See [explicit safe-pause reconstruction](@/docs/rust-api.md#explicit-safe-pause-reconstruction-development-only). See [retained composition and ownership](@/docs/rust-api.md#guarded-standalone-execution-development-only).
 
@@ -347,7 +393,7 @@ The simplest form: one LLM for everything. Use `llm` as a flat object.
 | `temperature` | `f32` | omitted for OpenAI, explicit Messages, Messages-compatible and Ollama Cloud, `0.7` for default Anthropic and existing compatible/legacy paths | Sampling temperature. Explicit values follow the selected endpoint and model. |
 | `max_tokens` | `u32` | provider default when omitted; required for Anthropic and Messages-compatible generation | Maximum output tokens. Decisions accepts no output limit. |
 | `top_p` | `f32` | `null` | Nucleus sampling |
-| `base_url` | `string` | `null` | API endpoint override (required for `openai-compatible`) |
+| `base_url` | `string` | `null` | API base where supported. Required for `openai-compatible` and `anthropic-compatible`. |
 | `api_key_env` | `string` | `null` | Env var holding the API key (overrides provider default) |
 | `timeout_seconds` | `u64` | `null` | Request timeout in seconds |
 | `reasoning` | `bool` | `null` | Enable extended thinking / reasoning mode |
@@ -355,14 +401,14 @@ The simplest form: one LLM for everything. Use `llm` as a flat object.
 | `protocol` | `string` | omitted | OpenAI defaults to Chat and also accepts `responses` for generation or `decisions` for routing. OpenAI-compatible uses Chat. Anthropic and Messages-compatible use Messages. |
 | `provider_options` | object | omitted | Chat request extensions, OpenRouter `provider` and `reasoning`, Responses `reasoning`, Messages `thinking` / `output_config.effort`, or native Ollama options. Conflicts and reserved fields are rejected. |
 | `reasoning_budget_tokens` | `u32` | `null` | Max token budget for reasoning |
-| `function_calling` | `bool` | `null` | Override `supports(FunctionCalling)`; `false` disables native tool selection and `true` opts an OpenAI-compatible server into it |
-| `tool_choice` | `auto`, `required`, `none`, or `{ specific: ID }` | `null` | Opt in to native or runtime-enforced tool selection; omission preserves the legacy prompt protocol |
+| `function_calling` | `bool` | `null` | `false` disables native selection; `true` opts compatible Chat or Messages endpoints into native selection where supported. |
+| `tool_choice` | `auto`, `required`, `none`, or `{ specific: ID }` | `null` | [Tool selection](#tool-choice) depends on the preset. Omission exposes no tools on Ollama Cloud. |
 | `vision` | `bool` | `null` | Override `supports(Vision)` for this provider |
 | `json_mode` | `bool` | `null` | Override `supports(JsonMode)` for this provider |
 | `num_ctx` | `u32` | `null` | Local Ollama context window declaration, currently omitted from chat requests |
 | `keep_alive` | `string` or `number` | `null` | Local Ollama keep-alive declaration, currently omitted from chat requests |
 | `num_gpu` | `i32` | `null` | Local Ollama GPU layer declaration, currently omitted from chat requests |
-| `declared_pricing` | object | `null` | Development-only, host-audited priced capability for the explicit Rust task API; omitted means no built-in hard-priced binding |
+| `declared_pricing` | object | `null` | Host-audited priced capability for the explicit Rust task API; omitted means no built-in hard-priced binding |
 | *(any other key)* | | | Captured as a provider extra. Transmission depends on the selected backend. |
 
 ```yaml
@@ -373,7 +419,7 @@ llm:
   max_tokens: 4000
 ```
 
-Capability override fields (`function_calling`, `vision`, `json_mode`) are not sent as model parameters. They control framework capability checks; `function_calling: false` also disables native tool selection, while `function_calling: true` opts an OpenAI-compatible server into the native path. The GPT-6.2 OpenAI Chat models require Responses for native tools. [Chat model and option support](@/docs/providers.md#first-party-chat-completions-development)
+Capability overrides (`function_calling`, `vision`, `json_mode`) inform framework checks, not model parameters. They cannot implement a missing native operation. Check the [adapter’s tool-choice support](@/docs/providers.md#tool-choice-support). The GPT-6.2 OpenAI Chat models require Responses for native tools. [Chat model and option support](@/docs/providers.md#first-party-chat-completions-development)
 
 For a local Ollama daemon, move a legacy `num_ctx` declaration to `provider_options.options.num_ctx` to send it on the wire. Model retention uses `provider_options.keep_alive`. [Local Ollama option mappings and YAML example](@/docs/providers.md#migrating-local-ollama-options)
 
@@ -411,7 +457,7 @@ llm:
   json_mode: true
 ```
 
-### Declared pricing (development only)
+### Declared pricing {#declared-pricing-development-only}
 
 A provider's optional `declared_pricing` object prepares a hard-priced capability; it does not enable YAML task execution. Its model/endpoint and server-enforced token ceilings must be verified by the trusted host, and prices must conservatively cover every supported billable token class. This is separate from floating-point `observability.cost` estimates. See the [provider/request-class inventory](@/docs/providers.md#declared-priced-task-capabilities-development-only) before selecting an adapter.
 
@@ -455,21 +501,15 @@ This object is host configuration, not model-supplied authority: model-generated
 
 `tool_choice` is opt-in and never grants a tool. Provider-visible schemas are derived only from the current top-level grant and any state-level narrowing, and every returned call still passes through registry resolution, policy, HITL, final admission, resource locking, rate admission, execution, and evidence.
 
-The default shown as `null` means that no tool-choice policy is configured. It does not mean `tool_choice: none`.
-
-| YAML | Meaning |
+| `tool_choice` | Meaning for this provider decision |
 |---|---|
-| field omitted | Preserve the existing prompt-JSON automatic-selection protocol |
-| `tool_choice: null` | Same as omission; no explicit tool-choice policy |
-| `tool_choice: none` | Explicitly disable tool definitions, tool prompt instructions, and tool-call parsing for this provider decision |
+| Omitted or `null` | No explicit policy. Use prompt JSON where allowed. Ollama Cloud exposes no tools in this case. |
+| `auto` | Let the model select from granted tools. Use native selection when supported, otherwise prompt selection where allowed. |
+| `required` | Require at least one effective tool call. |
+| `{ specific: ID }` | Require the named canonical ID, which must already be in the effective grant. |
+| `none` | Expose no tool definitions or instructions and do not parse model text as a call. |
 
-`auto` is also not the default. It explicitly opts into provider-native automatic selection where supported, with prompt fallback elsewhere.
-
-- omitted or `null`: preserve the existing prompt-JSON automatic-selection protocol;
-- `auto`: expose the effective tools and allow the provider to decide whether to call one;
-- `required`: require at least one effective tool call;
-- `{ specific: ID }`: require the named canonical ID, which must already be inside the effective grant;
-- `none`: expose no ordinary tool schema or prompt protocol for that decision and do not parse model text as a tool call.
+**Local and Cloud Ollama differ.** Local `ollama` uses prompt tools. `ollama-cloud` requires explicit `auto` for tools, allows at most one call per response and rejects `required` and `specific`. It never treats tool-shaped text as a request. See [tool choice by preset](@/docs/providers.md#tool-choice-support).
 
 ```yaml
 llm:
@@ -492,7 +532,7 @@ tools:
   - random
 ```
 
-OpenAI, Anthropic, and OpenRouter offer native `auto`, `required`, and `specific` selection subject to the selected protocol and model. Google currently enables native `auto` only; its `required` and `specific` choices retain one bounded prompt corrective retry. OpenAI-compatible servers use native selection only with `function_calling: true`. Other and custom providers use prompt fallback unless they implement the additive native request methods. `none` is enforced by the runtime without exposing definitions or prompt instructions. A second non-compliant prompt response fails the turn.
+These OpenAI examples require a compatible model and protocol. Google supports native `auto` only. When the runtime enforces `required` or `specific` through prompt JSON, a second non-compliant response fails the turn after one corrective retry.
 
 First-party Messages checks native choice against the selected model and thinking mode. Messages-compatible uses native tools after explicit `function_calling: true`. See [Messages configuration](@/docs/providers.md#first-party-messages-development).
 
@@ -590,26 +630,28 @@ Hierarchy child session snapshots store the already-loaded skill definitions inl
 
 ### Supported Providers
 
-| Provider | `provider` value | API Key Env Var | Notes |
+The `provider` field selects a preset. The table shows default framework paths, not a guarantee of model access. Compatibility backends use the external `llm` crate. Check [request paths and legacy options](@/docs/providers.md#provider-support-in-1-2-development) and [streaming fallback limits](@/docs/providers.md#streaming-and-fallback) before switching.
+
+| Provider | `provider` value | API key variable | Default path and limits |
 |----------|-----------------|-----------------|-------|
-| OpenAI | `openai` | `OPENAI_API_KEY` | GPT models |
-| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | Claude models |
-| Messages-compatible | `anthropic-compatible` | Optional via `api_key_env` | Explicit Messages base URL |
-| Google | `google` | `GOOGLE_API_KEY` | Gemini models |
-| Groq | `groq` | `GROQ_API_KEY` | Fast inference |
-| DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | |
-| xAI | `xai` | `XAI_API_KEY` | Grok models |
-| Mistral | `mistral` | `MISTRAL_API_KEY` | |
-| Cohere | `cohere` | `COHERE_API_KEY` | |
-| Phind | `phind` | `PHIND_API_KEY` | |
-| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | Multi-provider gateway |
-| Ollama | `ollama` | - | Local models, no key needed |
-| Ollama Cloud | `ollama-cloud` | `OLLAMA_API_KEY` | Native text and opt-in single-tool calls |
-| OpenAI-Compatible | `openai-compatible` | via `api_key_env` | Any server speaking the OpenAI protocol |
+| OpenAI | `openai` | `OPENAI_API_KEY` | First-party Chat SDK |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | First-party Messages SDK; positive `max_tokens` required |
+| Messages-compatible | `anthropic-compatible` | Optional via `api_key_env` | First-party Messages SDK; explicit base URL and positive `max_tokens` required |
+| Google | `google` | `GOOGLE_API_KEY` | First-party GenerateContent adapter |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | First-party gateway SDK |
+| Ollama | `ollama` | None | First-party local SDK; prompt tools |
+| Ollama Cloud | `ollama-cloud` | `OLLAMA_API_KEY` | First-party Cloud SDK; opt-in single-tool calls |
+| OpenAI-compatible | `openai-compatible` | Optional via `api_key_env` | First-party Chat SDK; explicit base URL required |
+| Groq | `groq` | `GROQ_API_KEY` | Compatibility backend |
+| DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | Compatibility backend; blocking only |
+| xAI | `xai` | `XAI_API_KEY` | Compatibility backend; search parameters omitted in streams |
+| Mistral | `mistral` | `MISTRAL_API_KEY` | Compatibility backend |
+| Cohere | `cohere` | `COHERE_API_KEY` | Compatibility backend |
+| Phind | `phind` | `PHIND_API_KEY` | Compatibility backend; no streaming, hosted availability unverified |
 
 ### `openai-compatible` Example
 
-Connect to any OpenAI-compatible server (LM Studio, vLLM, TGI, LocalAI, Ollama `/v1`):
+For a server implementing the required Chat Completions operations (such as LM Studio, vLLM, TGI, LocalAI or Ollama `/v1`), set the API base explicitly:
 
 ```yaml
 # Each YAML document below is a separate alternative.
@@ -1432,7 +1474,7 @@ context:
     name: weather_provider
 ```
 
-### `type: instructions` (development only)
+### `type: instructions` {#type-instructions-development-only}
 
 Declares an advisory instruction source whose actual provider must be installed by the Rust host. Omission preserves existing behavior. The name is not filesystem authority, and a missing provider fails supported work requests rather than silently dropping instructions.
 
@@ -1545,7 +1587,7 @@ memory:
 
 When `max_recent_messages < compress_threshold`, the requested recent tail is preserved and only the older eligible prefix is summarized. When the requested tail is at least the threshold, the runtime clamps it to `compress_threshold - min(max(summarize_batch_size, 1), compress_threshold)` so compression still makes batch progress. With the defaults `50 / 30 / 10`, the effective protected tail is 20 and each threshold cycle summarizes 10 messages. Compression, add, restore, clear, snapshot, and eviction operations are serialized so a summarizer cannot remove a stale message prefix. Snapshots preserve the rolling summary, summarized-message count, and structured observations of incomplete signed native exchanges.
 
-In the development tree, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
+In 1.2, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
 
 ### `token_budget`
 
@@ -2174,7 +2216,9 @@ For `on_failure: { action: fallback, fallback_tool: ... }`, the failed request f
 
 ## Tool Security
 
-The `tool_security` block enforces safety constraints after registration, grant, and scope resolution. Host-backed `command`, `diagnostics`, and `web_search` availability is checked after initial policy and before HITL, then checked again before invocation. Security can restrict, deny, require approval, or mark a granted tool unavailable, but it does not grant access to tools omitted from top-level `tools:`.
+The `tool_security` block enforces safety constraints after registration, grant, and scope resolution. [Try removing one grant](@/docs/control-execution.md#check-a-calculator-grant) before adding approval rules.
+
+Host-backed `command`, `diagnostics`, and `web_search` availability is checked after initial policy and before HITL, then checked again before invocation. Security can restrict, deny, require approval, or mark a granted tool unavailable, but it does not grant access to tools omitted from top-level `tools:`.
 
 | Detail | Value |
 |--------|-------|
@@ -2364,6 +2408,10 @@ hitl:
   default_timeout_seconds: 120
   on_timeout: reject
 ```
+
+Each mandatory tool confirmation requested by security policy, call classification or a host validation binding uses `default_timeout_seconds`. It cannot be approved by silence: `on_timeout: approve` acts as rejection for these mandatory checks, `reject` rejects and `error` returns an error. A separate configured tool check uses its own `timeout_seconds` if set; configured tool and condition checks keep their own timeout disposition. One review does not satisfy the next.
+
+The runtime starts each deadline when it issues the request, not when a prompt appears. Human approval must remain valid through dispatch. Waiting for another review or a lock, resuming and restoring do not extend it. A late approval or edit is not a timeout decision. This is distinct from a tool's execution timeout and does not roll back work already started.
 
 ### Per-Tool Approval - `hitl.tools.<name>`
 
@@ -3066,7 +3114,7 @@ Background facts and relationship updates use actor-scoped ordering. Freshness w
 
 ### `streaming`
 
-Stream LLM tokens to the user in real time instead of waiting for the full response.
+Token streaming requires a backend that implements it. Check [streaming and fallback](@/docs/providers.md#streaming-and-fallback) for both model aliases. This configuration cannot enable streaming on the DeepSeek or Phind compatibility backends.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -3082,7 +3130,7 @@ streaming:
 
 > **Note:** Content chunks can reach a streaming consumer before output processing, reflection, or transition replacement completes. `chat_stream_events()` exposes the processed authoritative response as its final event, but final processing does not retroactively sanitize provisional chunks that were already displayed. When a post-response transition fires with regeneration disabled, the already-streamed content is the committed content and is not emitted again. Configured LLM retry and `on_failure` fallback apply when the main stream is opened; a provider failure after the first visible delta ends the stream with an error instead of retrying. Rejected input (`process.input` validation) finalizes the turn as a normal response in both blocking and streaming execution. Turns with reflection `enabled: true` or `auto`, or with `reasoning.mode: cot` or `react`, buffer the main response and emit it as one content chunk so provisional output matches the committed content; plain turns keep token-level streaming.
 
-`metadata.cli.streaming: true` selects streaming for the CLI, and `--stream` overrides that frontend preference. A Rust host can call legacy `chat_stream()` for the existing chunk-plus-`Done` contract or `chat_stream_events()` for provisional chunks followed by one authoritative `Final(AgentResponse)`. The CLI, TUI, and streamed eval turns use the complete event stream so final content, metadata, and committed tool-call records remain available.
+`metadata.cli.streaming: true` selects streaming for the CLI. `--stream` turns it on; omitting that flag does not turn off a YAML preference. A Rust host can call legacy `chat_stream()` for the existing chunk-plus-`Done` contract or `chat_stream_events()` for provisional chunks followed by one authoritative `Final(AgentResponse)`. The CLI, TUI, and streamed eval turns use the complete event stream so final content, metadata, and committed tool-call records remain available.
 
 ### `parallel_tools`
 
@@ -3105,7 +3153,7 @@ parallel_tools:
 
 MCP tools are declared inline in the `tools` list (not as a separate top-level block). See the [Tools section](#mcp-tool) for the full syntax.
 
-In the development checkout, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
+In 1.2, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
 
 ### Quick Reference
 
@@ -3847,7 +3895,7 @@ Privacy note: `redact_outputs: true` stores `[redacted]` for input, response, an
 
 ## Complete Minimal Example
 
-The smallest valid agent YAML:
+**agent.yaml · complete chat example.** [Check and run it](@/docs/getting-started.md#your-first-agent-cli) with OpenAI, or [select a different provider](@/docs/providers.md).
 
 ```yaml
 name: MinimalAgent

@@ -96,7 +96,8 @@ pub(crate) async fn scope_response_admission<F: Future>(
 }
 
 /// Receipt consumption must find the same eagerly installed live binding, even if current approval gates changed.
-pub(crate) fn bind_response(request_id: &str, call_id: &str) -> Result<()> {
+/// Returns whether this exact live receipt carries a timeout disposition, never a fresh human response.
+pub(crate) fn bind_response(request_id: &str, call_id: &str) -> Result<bool> {
     let admission = RESPONSE_ADMISSION
         .try_with(Clone::clone)
         .map_err(|_| TaskRunStorageError::InvalidCheckpoint)?;
@@ -112,7 +113,8 @@ pub(crate) fn bind_response(request_id: &str, call_id: &str) -> Result<()> {
     }) {
         admission.missing.store(true, Ordering::Release);
     }
-    admission.validate()
+    admission.validate()?;
+    Ok(binding.is_some_and(|binding| binding.timeout_disposition.load(Ordering::Acquire)))
 }
 
 /// A stale response stops further model work as well as its pending body; otherwise a denial could be followed by a fabricated completion.

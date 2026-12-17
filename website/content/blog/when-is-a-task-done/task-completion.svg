@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="876" height="266" viewBox="0 0 876 266" role="img" aria-labelledby="title desc">
+  <title id="title">How the Coding Agent checks a repair</title>
+  <desc id="desc">The repository validator compares a model reply with records from authorized tool execution. The Autonomy Runner uses the check result to finish or ask for guidance. Continuing returns to the work turn, not directly to a tool.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#556d79"/></marker>
+    <marker id="retry" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#257576"/></marker>
+    <style>
+      text { font: 15px system-ui, sans-serif; fill: #243e4b; }
+      .owner { font-size: 13px; font-weight: 650; letter-spacing: 1px; }
+      .name { font-size: 16px; font-weight: 650; }
+      .edge { fill: none; stroke: #556d79; stroke-width: 1.6; marker-end: url(#arrow); }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="874" height="264" rx="10" fill="#f5f7f8" stroke="#bfccd0"/>
+  <path d="M747 70V29H116V68" fill="none" stroke="#257576" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#retry)"/>
+  <rect x="332" y="17" width="198" height="24" fill="#f5f7f8"/><text x="431" y="34" text-anchor="middle" style="fill:#1e6666">continue: next work turn</text>
+  <g>
+    <rect x="22" y="70" width="214" height="64" rx="6" fill="#233e50"/>
+    <text class="owner" x="37" y="94" style="fill:#c7dbe3">FRAMEWORK</text>
+    <text class="name" x="37" y="119" style="fill:white">Runtime work turn</text>
+    <path class="edge" d="M236 107H342"/><text x="290" y="96" text-anchor="middle">Model reply</text>
+    <path class="edge" d="M50 134V177"/><text x="63" y="160">Tool request</text>
+    <rect x="22" y="179" width="214" height="64" rx="6" fill="white" stroke="#93a7b1"/>
+    <text x="37" y="206" style="font-weight:650">Shared tool executor</text>
+    <text x="37" y="229">Policy and approvals</text>
+    <path class="edge" d="M236 213H290V178H342"/>
+    <text x="251" y="238">Edit and test records</text>
+  </g>
+  <g>
+    <rect x="344" y="70" width="210" height="138" rx="6" fill="#f9f0dd" stroke="#b79150"/>
+    <text class="owner" x="360" y="97" style="fill:#79551f">REPOSITORY HOST</text>
+    <text x="360" y="127" style="font: bold 15px monospace">repository.receipts</text>
+    <path d="M360 140H538" stroke="#d9c699"/>
+    <text x="360" y="165">Verify the edit and test</text>
+    <text x="360" y="187">on the current source.</text>
+  </g>
+  <path class="edge" d="M554 143H653"/><text x="605" y="131" text-anchor="middle"><tspan font-family="monospace">work</tspan> result</text>
+  <g>
+    <rect x="655" y="70" width="199" height="138" rx="6" fill="#e4f1f0" stroke="#729e9e"/>
+    <text class="owner" x="671" y="97" style="fill:#245f61">FRAMEWORK</text>
+    <text class="name" x="671" y="127">Autonomy Runner</text>
+    <path d="M671 140H838" stroke="#a1c1c0"/>
+    <text x="671" y="165">Pass: may finish</text>
+    <text x="671" y="187">If not: ask or continue</text>
+  </g>
+</svg>

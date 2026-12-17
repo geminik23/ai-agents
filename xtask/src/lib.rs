@@ -244,7 +244,14 @@ fn validate_versions(root: &Path, drift: &mut Vec<DriftItem>) -> Result<VersionR
         .ok_or_else(|| anyhow!("Cargo.toml is missing workspace.package.version"))?;
     let website_version = section_value(&website, "extra", "version")
         .ok_or_else(|| anyhow!("website/config.toml is missing extra.version"))?;
-    let cargo_status = release_status(&cargo_version).to_string();
+    let package = semver::Version::parse(&cargo_version).context("invalid workspace version")?;
+    // Stable guides track a release series; a prerelease must not look like a stable release.
+    let expected = if package.pre.is_empty() {
+        format!("{}.{}", package.major, package.minor)
+    } else {
+        cargo_version.clone()
+    };
+    let cargo_status = release_status(&expected).to_string();
     let website_status = release_status(&website_version).to_string();
     let readme_status_line = readme
         .lines()
@@ -253,14 +260,13 @@ fn validate_versions(root: &Path, drift: &mut Vec<DriftItem>) -> Result<VersionR
         .trim()
         .to_string();
 
-    if cargo_version != website_version {
+    if expected != website_version {
         push_drift(
             drift,
             "version.website",
             "website/config.toml",
             format!(
-                "website version '{}' does not match workspace version '{}'",
-                website_version, cargo_version
+                "website version '{website_version}' does not match documentation version '{expected}'"
             ),
         );
     }
@@ -283,12 +289,20 @@ fn validate_versions(root: &Path, drift: &mut Vec<DriftItem>) -> Result<VersionR
             "README status line is missing".to_string(),
         );
     } else {
-        if !readme_status_line.contains(&cargo_version) {
+        let token = readme_status_line
+            .strip_prefix("> Status:")
+            .and_then(|text| text.split_whitespace().next())
+            .unwrap_or_default();
+        let version = token
+            .strip_prefix("**")
+            .and_then(|t| t.strip_suffix("**"))
+            .unwrap_or(token);
+        if version != expected {
             push_drift(
                 drift,
                 "version.readme",
                 "README.md",
-                format!("README status does not contain workspace version '{cargo_version}'"),
+                format!("README status must start with documentation version '{expected}'"),
             );
         }
         if cargo_status == "stable"
@@ -1353,6 +1367,63 @@ mod tests {
             std::env::temp_dir().join(format!("xtask-{name}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn documentation_versions_follow_stable_series_and_exact_prereleases() {
+        let root = temporary_directory("doc-versions");
+        fs::create_dir(root.join("website")).unwrap();
+        for (package, site, readme, expected_drift) in [
+            ("1.2.0", "1.2", "1.2", vec![]),
+            ("1.2.1", "1.2", "1.2", vec![]),
+            (
+                "1.2.1",
+                "1.1",
+                "1.20",
+                vec!["version.website", "version.readme"],
+            ),
+            (
+                "2.0.0",
+                "1.0",
+                "1.0",
+                vec!["version.website", "version.readme"],
+            ),
+            (
+                "1.2.1",
+                "1.2.1",
+                "1.2.1",
+                vec!["version.website", "version.readme"],
+            ),
+            ("1.3.0-rc.2", "1.3.0-rc.2", "1.3.0-rc.2", vec![]),
+            (
+                "1.3.0-rc.2",
+                "1.3",
+                "1.3",
+                vec!["version.website", "status.website", "version.readme"],
+            ),
+        ] {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!("[workspace.package]\nversion = \"{package}\""),
+            )
+            .unwrap();
+            fs::write(
+                root.join("website/config.toml"),
+                format!("[extra]\nversion = \"{site}\""),
+            )
+            .unwrap();
+            fs::write(root.join("README.md"), format!("> Status: **{readme}**")).unwrap();
+            let mut drift = Vec::new();
+            let report = validate_versions(&root, &mut drift).unwrap();
+            assert_eq!(report.cargo_version, package);
+            assert_eq!(report.website_version, site);
+            assert_eq!(
+                drift.iter().map(|d| d.code.as_str()).collect::<Vec<_>>(),
+                expected_drift,
+                "{package}, {site}, {readme}"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -1,6 +1,7 @@
 {% extends "base.html" %}
-
 {% block content %}
+{% set start = get_url(path='@/docs/getting-started.md') %}
+{% set work = get_url(path='@/docs/verified-workflows.md') %}
 <div class="home-page">
     <section class="hero hero-agents" aria-labelledby="hero-heading">
         {% include "partials/hero-background.html" %}
@@ -8,173 +9,100 @@
             <div class="hero-project-meta">
                 <p class="hero-product-type"><span>Rust-native</span> agent framework</p>
                 <div class="hero-badges" aria-label="Project links">
-                    <a href="{{ config.extra.crates_io }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/v/ai-agents?style=flat-square&amp;color=c93632" alt="Published crates.io version" /></a>
-                    <a href="{{ config.extra.docs_rs }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/docsrs/ai-agents?style=flat-square&amp;label=docs.rs" alt="Rust API documentation on docs.rs" /></a>
-                    <a href="{{ config.extra.github }}/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/l/ai-agents?style=flat-square" alt="Apache-2.0 license" /></a>
+                    <a href="{{ config.extra.crates_io }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/v/ai-agents?style=flat-square&amp;color=c93632" alt="crates.io" title="Published crates.io version" /></a>
+                    <a href="{{ config.extra.docs_rs }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/docsrs/ai-agents?style=flat-square&amp;label=docs.rs" alt="docs.rs" title="Rust API documentation on docs.rs" /></a>
+                    <a href="{{ config.extra.github }}/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/l/ai-agents?style=flat-square" alt="Apache 2.0" title="Apache-2.0 license" /></a>
                 </div>
             </div>
             <div class="hero-intro">
-                <div class="hero-copy"><h1 class="hero-heading" id="hero-heading">One YAML =<br />Any Agent.</h1></div>
+                <div class="hero-copy"><h1 class="hero-heading" id="hero-heading">One YAML =<br>Any Agent.</h1></div>
                 <div class="hero-message">
-                    <p class="hero-subtitle">Define behavior in YAML. Run it with the CLI, or connect your own tools and data in Rust.</p>
+                    <p class="hero-subtitle">Define behavior in YAML. Control how tools run. Test what your agent does.</p>
+                    <p class="hero-description">Start with a conversation and grow into stateful workflows, reusable skills, and collaborating agents - on the same Rust runtime.</p>
                     <div class="hero-actions">
-                        <a href="{{ get_url(path='@/docs/getting-started.md') }}#your-first-agent-cli" class="btn btn-primary">Build your first agent <span aria-hidden="true">→</span></a>
-                        <a href="#coding-and-order" class="btn btn-outline">See Coding &amp; Order agents <span aria-hidden="true">↓</span></a>
+                        <a href="{{ start }}#installation" class="btn btn-primary">Run your first agent →</a>
+                        <a href="#coding-and-order" class="btn btn-outline">Compare policies ↓</a>
                     </div>
                 </div>
             </div>
             {% include "partials/agent-demo.html" %}
-            <div class="hero-install-bar"><div><span>Published CLI</span><code>cargo install ai-agents-cli</code></div><p>Rust 1.88+ · <a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider</a></p></div>
+            <div class="hero-install-bar">
+                <div><span>Install the CLI</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
+                <p>Rust 1.94+ · <a href="{{ start }}#your-first-agent-rust">Embed the same YAML in Rust →</a></p>
+            </div>
         </div>
     </section>
-
-    {% include "partials/agent-growth.html" %}
 
     <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
         <div class="container">
             <div class="home-section-intro">
-                <p class="home-eyebrow">Development checkout · Agent workflows</p>
-                <h2 class="section-heading" id="cases-heading">Put the pieces to work.</h2>
-                <p class="section-subtitle">The model proposes an action. The framework enforces the selected policy. Check the repository or the shop to see what actually changed.</p>
+                <p class="home-eyebrow" id="coding-agent">Policy comparison / Coding agent</p>
+                <h2 class="section-heading" id="cases-heading">The test failed. What happens next?</h2>
+                <p class="section-subtitle">“Check the regression and repair the failure.” In both copies the agent reports the first failure and tries to finish without proving a repair.</p>
             </div>
-            <article class="workflow-run" aria-labelledby="coding-agent">
-                <header><p class="home-eyebrow">01 / Repository repair · Mock model, real edits and tests</p>
-                    <h3 id="coding-agent">Coding Agent</h3>
-                    <p class="run-request">“Check the regression and repair the failure.”</p>
-                </header>
-                <p>The first test fails. Keep the repository and request the same; change just <code>premature_finish.action</code> in YAML.</p>
-                <div class="run-contrast">
-                    <div><h4><code>action: ask_user</code></h4><p>The agent asks how to proceed. The operator stops at the prompt.</p><strong>0 edits after the failed check</strong></div>
-                    <div><h4><code>action: continue</code></h4><p>The agent reads the file, requests approval to edit, then requests approval to rerun the test.</p><strong>1 edit · new test passed</strong></div>
+            <article class="workflow-run" data-comparison>
+                <p><strong>Recorded comparison</strong> · Fixed model replies, real local tests and edits. Same starting files, one different YAML setting: <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#profile-fields-defaults-and-merging"><code>premature_finish.action</code></a>.</p>
+                <div class="policy-controls" role="group" aria-label="Highlight recorded outcomes" hidden>
+                    <span>Highlight</span>
+                    <button type="button" aria-pressed="true" data-highlight="both">Both</button>
+                    <button type="button" aria-pressed="false" data-highlight="ask_user">ask_user</button>
+                    <button type="button" aria-pressed="false" data-highlight="continue">continue</button>
                 </div>
-                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#coding-what-happens-after-a-test-fails">Reproduce both runs with the Linux CLI →</a>
-            </article>
-            <article class="workflow-run" aria-labelledby="order-resolution-agent">
-                <header><p class="home-eyebrow">02 / Customer orders · Live model · In-memory order API</p>
-                    <h3 id="order-resolution-agent">Order Resolution Agent</h3>
-                    <p class="run-request">“What’s in stock? Order two of those. Can I change the second item?”</p>
-                </header>
-                <p>Stay in the same CLI conversation to place, look up, change or cancel your order. The local demo API tracks prices, stock and order lines in memory. No database is needed. No payments or shipments are made.</p>
                 <div class="run-contrast">
-                    <div><h4>Ask about a change</h4><p>Inspect the current order or compare a replacement. A quote is not a reservation.</p><strong>No change to the order</strong></div>
-                    <div><h4>Approve a write</h4><p>Review the specific order, item and amount. If the offer is still valid, the agent reads back the changed order. If the offer is stale, nothing is applied and the agent checks the latest shop data instead.</p><strong>Same order ID · independently checked state</strong></div>
+                    <div data-policy="ask_user">
+                        <h3><code>action: ask_user</code></h3>
+                        <p>The runner asks for guidance. The operator chooses to stop.</p>
+                        <strong>0 edits · no new test</strong>
+                    </div>
+                    <div data-policy="continue">
+                        <h3><code>action: continue</code></h3>
+                        <p>The runner allows another work turn. The operator approves the edit and the new test separately.</p>
+                        <strong>1 edit · new test passed</strong>
+                    </div>
                 </div>
-                <a class="home-text-link" href="{{ get_url(path='@/docs/verified-workflows.md') }}#manage-an-order">Run the conversational Order Agent →</a>
+                <p class="comparison-summary" role="status">Highlighting a record does not run code. Neither policy approves a tool or guarantees a fix.</p>
+                <div class="repair-links">
+                    <a class="home-text-link" href="{{ work }}#repair-a-repository-in-the-linux-cli">Try it with a model on Linux →</a>
+                    <a href="{{ work }}#coding-what-happens-after-a-test-fails">Reproduce the recording (1de6775 · no key)</a>
+                </div>
             </article>
-            <p class="home-case-note"><strong>Research Agent:</strong> Same source catalog, different question. <a href="{{ get_url(path='@/docs/verified-workflows.md') }}#research-change-the-question-not-the-corpus">Compare price and SMS coverage →</a></p>
-            <p class="home-case-note"><a href="{{ get_url(path='@/examples/_index.md') }}">Browse all examples, including support, memory and routing →</a></p>
+            <p class="home-case-note">Working with a service instead? <a href="#order-resolution-agent">Check an order after approval ↓</a></p>
         </div>
     </section>
-
-    <section class="home-values home-section" aria-labelledby="values-heading">
+    {% include "partials/agent-growth.html" %}
+    <section class="home-section" aria-labelledby="values-heading">
         <div class="container">
-            <div class="home-section-intro"><p class="home-eyebrow">From definition to evidence</p><h2 class="section-heading" id="values-heading">Build behavior you can inspect.</h2></div>
+            <div class="home-section-intro"><p class="home-eyebrow">Workflows</p><h2 class="section-heading" id="values-heading">What counts as proof?</h2></div>
             <div class="home-value-grid">
-                <div class="home-value"><span class="home-number" aria-hidden="true">01</span><h3>Declare the behavior</h3><p>Keep prompts, states, skills, and context together in YAML. Add Rust integrations when your application needs them.</p><a class="home-text-link" href="{{ get_url(path='@/docs/yaml-reference.md') }}">YAML reference <span aria-hidden="true">→</span></a></div>
-                <div class="home-value"><span class="home-number" aria-hidden="true">02</span><h3>Control execution</h3><p>Grant tools explicitly, narrow their scope, and configure policies and human approvals for your workflow.</p><a class="home-text-link" href="{{ get_url(path='@/docs/concepts.md') }}#safety">Execution and safety <span aria-hidden="true">→</span></a></div>
-                <div class="home-value"><span class="home-number" aria-hidden="true">03</span><h3>Check the result</h3><p>Use deterministic mocked evaluations for regressions, execution records for tool evidence, and observability for latency and cost.</p><a class="home-text-link" href="{{ get_url(path='@/docs/evaluation.md') }}">Evaluation guide <span aria-hidden="true">→</span></a></div>
+                <div class="home-value"><h3>Repair a repository</h3><p>Compare the diff with the request. Check that the tests passed on the changed source.</p><p>Linux · source checkout · bubblewrap · paid model</p><a class="home-text-link" href="{{ work }}#repair-a-repository-in-the-linux-cli">Inspect a repair →</a></div>
+                <div class="home-value" id="order-resolution-agent"><h3>Change a demo order</h3><p>A quote is not a write. Review the exact change, then read the same order ID again. No real payment or shipping.</p><p>Source checkout · Python 3.11+ · MCP · paid model</p><a class="home-text-link" href="{{ work }}#manage-an-order">Start the shop →</a></div>
+                <div class="home-value"><h3>Compare cited sources</h3><p>Ask about price, then SMS. Check the citations against fresh catalog reads. An unknown fee is not zero.</p><p>Rust host · pinned source · fixed checks</p><a class="home-text-link" href="{{ work }}#research-change-the-question-not-the-corpus">Compare the questions →</a></div>
             </div>
+            <p id="cta-heading"><a class="home-text-link" href="{{ get_url(path='@/examples/_index.md') }}">Browse all workflows and recipes →</a></p>
         </div>
     </section>
-
-    <section class="home-section" aria-labelledby="paths-heading">
-        <div class="container">
-            <div class="home-section-intro"><p class="home-eyebrow">Choose a starting point</p><h2 class="section-heading" id="paths-heading">Start where you are.</h2><p class="section-subtitle">A configuration file, a Rust application, a local model, or a deterministic test.</p></div>
-            <div class="home-paths">
-                <a class="home-path" href="{{ get_url(path='@/docs/getting-started.md') }}#your-first-agent-cli"><span>01 / CLI</span><h3>Run your first YAML →</h3><p>Configure a provider and start a conversation in the terminal.</p></a>
-                <a class="home-path" href="{{ get_url(path='@/docs/getting-started.md') }}#your-first-agent-rust"><span>02 / Rust</span><h3>Embed in your app →</h3><p>Use the same runtime with your own tools, storage, and hooks.</p></a>
-                <a class="home-path" href="{{ get_url(path='@/examples/recipe-local-chat.md') }}"><span>03 / Local</span><h3>Use a local model →</h3><p>Connect Ollama and run a downloaded model on your machine.</p></a>
-                <a class="home-path" href="{{ get_url(path='@/docs/getting-started.md') }}#start-with-a-mocked-evaluation"><span>04 / No API key</span><h3>Test the runtime →</h3><p>Run fixed model responses and check the execution evidence.</p></a>
-            </div>
-        </div>
-    </section>
-
-    <section class="home-section" aria-labelledby="roles-heading">
-        <div class="container home-role-feature">
-            <div><p class="home-eyebrow">Models by responsibility</p><h2 class="section-heading" id="roles-heading">One response model.<br />Specialists for the supporting work.</h2><p class="experience-lead">Use a fast alias for detection, another for state decisions, and a local override when one operation needs something different.</p><a class="home-text-link" href="{{ get_url(path='@/explore/roles.md') }}">Try the role selection explorer <span aria-hidden="true">→</span></a></div>
-            <div><ol class="home-role-preview" aria-label="Auxiliary model selection priority"><li><span>01 · Local override</span><code>precise ← selected</code></li><li><span>02 · Role leaf</span><code>process.detect</code></li><li><span>03 · Group default</span><code>process.default</code></li><li><span>04 · Router default</span><code>router.default</code></li><li><span>05 · Main alias</span><code>llm.default</code></li></ol><p class="experience-note">The first configured alias wins. An invalid alias is a configuration error.</p></div>
-        </div>
-    </section>
-
     <section class="quickstart home-section" id="quickstart" aria-labelledby="quickstart-heading">
-        <div class="quickstart-inner container">
-            <div class="home-section-intro"><p class="home-eyebrow">Choose your entry point</p><h2 class="section-heading" id="quickstart-heading">Run from YAML. Embed in Rust.</h2><p class="section-subtitle">Use the CLI, load a YAML definition in your app, or construct an agent with Rust APIs.</p></div>
-            <p class="quickstart-setup"><a href="{{ get_url(path='@/docs/getting-started.md') }}">Configure your provider and credentials</a> before running these examples.</p>
-            <div data-tabs class="quickstart-methods">
-                <div class="quickstart-tabs" role="tablist" aria-label="Quick start methods">
-                    <button type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="tab-cli" id="btn-cli">CLI</button>
-                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-yaml" id="btn-yaml">YAML + Rust</button>
-                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-api" id="btn-api">Rust API</button>
-                </div>
-                <div class="tab-panel" role="tabpanel" id="tab-cli" aria-labelledby="btn-cli" tabindex="0">
-                    <h3 class="quickstart-method-heading">From the CLI</h3>
-                    <p>Save the configuration below as <code>agent.yaml</code>.</p>
-                    <div class="code-window"><div class="code-window-header"><span class="code-window-title">agent.yaml</span></div><pre class="code-block"><code class="language-yaml"><span class="code-key">name</span>: <span class="code-string">MyAgent</span>
-<span class="code-key">system_prompt</span>: <span class="code-string">"You are a helpful assistant."</span>
-<span class="code-key">llm</span>:
-  <span class="code-key">provider</span>: <span class="code-string">openai</span>
-  <span class="code-key">model</span>: <span class="code-string">gpt-5.4-nano</span></code></pre></div>
-                    <p>Then start an interactive conversation.</p>
-                    <pre class="code-block code-block--terminal"><code>ai-agents-cli run agent.yaml</code></pre>
-                    <a class="home-text-link" href="{{ get_url(path='@/docs/cli.md') }}">CLI guide <span aria-hidden="true">→</span></a>
-                </div>
-                <div class="tab-panel" role="tabpanel" id="tab-yaml" aria-labelledby="btn-yaml" tabindex="0">
-                    <h3 class="quickstart-method-heading">From YAML + Rust</h3>
-                    <p>Load the same <code>agent.yaml</code> through the builder chain used by the CLI.</p>
-                    <div class="code-window"><div class="code-window-header"><span class="code-window-title">main.rs</span></div><pre class="code-block"><code class="language-rust"><span class="code-keyword">use</span> ai_agents::{Agent, AgentBuilder};
-
-<span class="code-attribute">#[tokio::main]</span>
-<span class="code-keyword">async fn</span> <span class="code-fn">main</span>() -> ai_agents::Result&lt;()&gt; {
-    <span class="code-keyword">let</span> agent = AgentBuilder::from_yaml_file(<span class="code-string">"agent.yaml"</span>)?
-        .auto_configure_llms()?
-        .auto_configure_features()?
-        .auto_configure_mcp().await?
-        .auto_configure_spawner().await?
-        .build()?;
-
-    <span class="code-keyword">let</span> response = agent.chat(<span class="code-string">"Hello!"</span>).<span class="code-keyword">await</span>?;
-    println!(<span class="code-string">"{}"</span>, response.content);
-    Ok(())
-}</code></pre></div>
-                    <a class="home-text-link" href="{{ get_url(path='@/docs/getting-started.md') }}">Dependencies and setup <span aria-hidden="true">→</span></a>
-                </div>
-                <div class="tab-panel" role="tabpanel" id="tab-api" aria-labelledby="btn-api" tabindex="0">
-                    <h3 class="quickstart-method-heading">From the Rust API</h3>
-                    <p>Provide an LLM implementation and configure the agent directly.</p>
-                    <div class="code-window"><div class="code-window-header"><span class="code-window-title">main.rs</span></div><pre class="code-block"><code class="language-rust"><span class="code-keyword">use</span> ai_agents::{Agent, AgentBuilder, UnifiedLLMProvider, ProviderType};
-<span class="code-keyword">use</span> std::sync::Arc;
-
-<span class="code-attribute">#[tokio::main]</span>
-<span class="code-keyword">async fn</span> <span class="code-fn">main</span>() -> ai_agents::Result&lt;()&gt; {
-    <span class="code-keyword">let</span> llm = UnifiedLLMProvider::from_env(
-        ProviderType::OpenAI, <span class="code-string">"gpt-5.4-nano"</span>
-    )?;
-
-    <span class="code-keyword">let</span> agent = AgentBuilder::new()
-        .system_prompt(<span class="code-string">"You are a helpful assistant."</span>)
-        .llm(Arc::new(llm))
-        .build()?;
-
-    <span class="code-keyword">let</span> response = agent.chat(<span class="code-string">"Hello!"</span>).<span class="code-keyword">await</span>?;
-    println!(<span class="code-string">"{}"</span>, response.content);
-    Ok(())
-}</code></pre></div>
-                    <a class="home-text-link" href="{{ get_url(path='@/docs/rust-api.md') }}">Rust embedding guide <span aria-hidden="true">→</span></a>
-                </div>
+        <div class="container">
+            <p class="home-eyebrow" id="paths-heading">Choose a starting point</p>
+            <h2 class="section-heading" id="quickstart-heading">Run from YAML. Embed in Rust.</h2>
+            <div class="home-paths">
+                <a class="home-path" id="tab-cli" href="{{ start }}#your-first-agent-cli"><span id="btn-cli">CLI</span><h3>Start a chat →</h3><p>Install, save a file and validate it before calling a model.</p></a>
+                <a class="home-path" id="tab-yaml" href="{{ start }}#your-first-agent-rust"><span id="btn-yaml">YAML + Rust</span><h3>Embed an agent →</h3><p>Load the same definition with AgentBuilder.</p></a>
+                <a class="home-path" href="{{ start }}#start-with-a-local-model"><span>Local model</span><h3>Connect Ollama →</h3><p>Use a downloaded model on your machine.</p></a>
+                <a class="home-path" href="{{ start }}#start-with-a-mocked-evaluation"><span>No model</span><h3>Run a fixed test →</h3><p>Use a source checkout and Cargo. No provider key needed.</p></a>
             </div>
+            <p id="tab-api">Prefer code? <a id="btn-api" href="{{ get_url(path='@/docs/rust-api.md') }}#agentbuilder">Build directly with the Rust API →</a></p>
         </div>
     </section>
-
     <section class="providers home-section" id="providers" aria-labelledby="providers-heading">
         <div class="container">
-            <div class="home-section-intro"><p class="home-eyebrow">Providers and integrations</p><h2 class="section-heading" id="providers-heading">Use the models that fit your app.</h2><p class="section-subtitle">Configure hosted providers, run local models, and connect MCP tools through the same framework.</p></div>
-            <ul class="provider-list" aria-label="Provider examples"><li class="provider-badge">OpenAI</li><li class="provider-badge">Anthropic</li><li class="provider-badge">Google</li><li class="provider-badge">Ollama</li><li class="provider-badge">OpenRouter</li><li class="provider-badge">OpenAI-compatible</li></ul>
-            <div class="provider-links"><a class="home-text-link" href="{{ get_url(path='@/docs/providers.md') }}">Provider setup and capabilities <span aria-hidden="true">→</span></a><a class="home-text-link" href="{{ get_url(path='@/docs/built-in-tools.md') }}">Tools and host integrations <span aria-hidden="true">→</span></a></div>
+            <h2 id="providers-heading" class="section-heading">Connect models and tools</h2>
+            <div class="provider-links">
+                <a href="{{ get_url(path='@/docs/providers.md') }}">Hosted and local providers →</a>
+                <a id="roles-heading" href="{{ get_url(path='@/explore/roles.md') }}">Explore model selection →</a>
+                <a href="{{ get_url(path='@/docs/built-in-tools.md') }}">Tools and host requirements →</a>
+            </div>
         </div>
-    </section>
-
-    <section class="cta" aria-labelledby="cta-heading">
-        <div class="container"><div class="cta-inner"><div><p class="home-eyebrow">Your next agent starts here</p><h2 class="cta-heading" id="cta-heading">Start small. Make the behavior your own.</h2><p class="cta-subtitle">Follow the setup guide, then choose an example to build on.</p></div><div class="cta-actions"><a href="{{ get_url(path='@/docs/getting-started.md') }}" class="btn btn-primary">Get Started <span aria-hidden="true">→</span></a><a href="{{ get_url(path='@/examples/_index.md') }}" class="btn btn-outline">Explore Examples</a></div></div></div>
     </section>
 </div>
 {% endblock content %}

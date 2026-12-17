@@ -173,7 +173,7 @@ impl RuntimeAgent {
                 .scope(
                     guards.effect_custody.clone(),
                     Box::pin(self.run_tool_with_retries(
-                        &record.canonical_id,
+                        None, // The original message was already dispatched.
                         tool,
                         record.executed_arguments.clone(),
                         context,

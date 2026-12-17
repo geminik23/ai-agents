@@ -27,7 +27,7 @@ llms:
     model: gpt-4.1-mini
   router:
     provider: openai
-    model: gpt-4.1-nano
+    model: gpt-5.4-nano
 
 llm:
   default: default

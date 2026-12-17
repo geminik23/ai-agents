@@ -47,6 +47,7 @@ async fn ad_final_tool_last_proof_rechecks_cancellation() {
                 json!({}),
                 context,
                 RuntimeAgent::validated_tool_timeout(10_000).unwrap(),
+                None,
             ),
         ),
     )

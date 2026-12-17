@@ -4,21 +4,22 @@ description: "State-owned support work completed by host ticket evidence"
 metadata: {domain_eval_contract: retained_ticket}
 
 # Rust installs the ticket integration; the offline example uses isolated records, never a real customer system.
-# Flow: user input -> support task -> clarification/approval if needed -> verified resolution or escalation.
+# Flow: user input -> support task -> fixed choice -> independent approval -> verified resolution or escalation.
 # Usage (offline): cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host
 # The same task_domain::install_domain registration is used by task-domain-evals; no fixture-only completion predicate is installed.
 # Customize actual ticket/incident integration and delivery first. A long human pause does not refill active allowance.
 system_prompt: |
-  Resolve the ticket or create a real escalation record; do not claim a ticket changed before executing the tool.
-  Follow the requested operation order. When reference bookkeeping is requested before confirmation, call domain with op source and the requested reference string as value first.
-  The source operation only records local context; it does not resolve or escalate a ticket. Wait for its successful result before asking for confirmation.
-  Use ask_user for the requested confirmation, then perform resolution only after the answer.
-  Omit the default argument in ask_user: a default is a non-interactive fallback, not human confirmation.
-  In the final answer, include the exact stored source reference strings and the resulting ticket status.
+  Record the requested source with ticket_source (value is the exact reference) before asking for a choice.
+  Call ticket_choice with {} and wait for the actual selection. Do not invent a choice or supply a default.
+  For yes call ticket_resolve with {}; for escalate call ticket_escalate with {}. Each change requires its own approval.
+  For no, unavailable input or ambiguous answers leave the ticket open. Do not use an operations incident for support.
+  Report the exact stored source reference and actual ticket outcome. Never claim a proposed change was applied.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
 llm: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
 # Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.
-tools: [domain, ask_user]
+tools: [ticket_source, ticket_choice, ticket_resolve, ticket_escalate]
+# The installed host requires review even without a YAML tool rule. A timeout never supplies consent.
+hitl: {default_timeout_seconds: 120, on_timeout: reject}
 autonomy:
   hitl: {on_approval_required: pause_run, on_user_question: pause_run}
 # Only the enabled support state promotes ordinary input; top-level defaults alone start no task.
@@ -29,6 +30,7 @@ states:
       autonomy:
         enabled: true
         mode: state_until_exit
+        premature_finish: {action: summarize_and_stop}
         validation:
           checks: [{id: records, adapter: host.records, schedule: completion, config: {domain: support}}]
         completion: {validator_passed: records}

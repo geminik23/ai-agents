@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="576" viewBox="0 0 320 576" role="img" aria-labelledby="title desc">
+  <title id="title">How one task continues across work turns and pauses</title>
+  <desc id="desc">The runner uses the task policy and host evidence to evaluate a work turn. It can continue or replan, wait for a reply and resume the same task, or return a terminal result. Usage stays with the run.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#506475"/></marker>
+    <marker id="return" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 8 4 0 8Z" fill="#096c68"/></marker>
+    <style>
+      text { font: 15px system-ui, sans-serif; fill: #223b4a; text-anchor: middle; }
+      .name { font-size: 17px; font-weight: 650; }
+      .group { font-size: 14px; font-weight: 700; letter-spacing: 1px; text-anchor: start; }
+      .node rect { fill: white; stroke: #96abb8; }
+      .main rect { fill: #233e50; stroke: #233e50; }
+      .main text { fill: white; }
+      .host rect { fill: #fcf1da; stroke: #b79150; }
+      .control rect { fill: #e1f3f0; stroke: #669994; }
+      .edge { fill: none; stroke: #506475; stroke-width: 1.8; marker-end: url(#arrow); }
+      .loop { stroke: #096c68; stroke-dasharray: 6 4; marker-end: url(#return); }
+      .resume { fill: #096c68; }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="318" height="574" rx="12" fill="#f6f8fa" stroke="#bdccd3"/>
+  <g class="node">
+    <rect x="12" y="12" width="142" height="56" rx="7"/>
+    <text class="name" x="83" y="35">YAML</text>
+    <text x="83" y="55">Task policy</text>
+  </g>
+  <g class="node host">
+    <rect x="166" y="12" width="142" height="56" rx="7"/>
+    <text class="name" x="237" y="35">Host</text>
+    <text x="237" y="55">Checks, limits</text>
+  </g>
+  <rect x="10" y="95" width="300" height="412" rx="10" fill="#eaf0f4" stroke="#adbfcc"/>
+  <text class="group" x="22" y="118">TASK RUN</text>
+  <path class="edge" d="M83 68V93"/>
+  <path class="edge" d="M237 68V93"/>
+  <text x="160" y="143">Objective and usage carry over</text>
+  <g class="node main">
+    <rect x="48" y="162" width="248" height="54" rx="7"/>
+    <text class="name" x="172" y="184">Runtime work turn</text>
+    <text x="172" y="204">Model and tools</text>
+  </g>
+  <path class="edge" d="M172 216V263"/>
+  <text x="240" y="244">Evidence</text>
+  <g class="node control">
+    <rect x="48" y="265" width="248" height="72" rx="7"/>
+    <text class="name" x="172" y="286">Autonomy Runner</text>
+    <text x="172" y="306">Check progress, gates</text>
+    <text x="172" y="326">and limits</text>
+  </g>
+  <path class="edge loop" d="M48 306H26V191H46"/>
+  <text class="resume" x="96" y="236">Continue</text>
+  <text class="resume" x="96" y="254">or replan</text>
+  <path class="edge" d="M158 337V416"/>
+  <text x="110" y="388">Request</text>
+  <path class="edge loop" d="M270 418V339"/>
+  <text class="resume" x="226" y="388">Reply</text>
+  <g class="node host">
+    <rect x="86" y="418" width="210" height="64" rx="7"/>
+    <text class="name" x="191" y="445">Retained pause</text>
+    <text x="191" y="465">Question or review</text>
+  </g>
+  <path class="edge" d="M60 337V529"/>
+  <g class="node">
+    <rect x="10" y="531" width="300" height="34" rx="7"/>
+    <text class="name" x="160" y="553">Complete or stop</text>
+  </g>
+</svg>

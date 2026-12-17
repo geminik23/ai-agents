@@ -131,6 +131,11 @@ impl Policy {
 }
 
 impl Check {
+    // Whether the result is an external file is a property of the policy, not its current existence.
+    pub(super) fn checks_artifact(&self) -> bool {
+        matches!(self.evidence, Proof::FreshFile { .. })
+    }
+
     // External artifacts are not watched workspace inputs. Track replacement even with identical content.
     pub fn artifact_version(&self) -> Option<(u64, u64, i64, i64)> {
         let Proof::FreshFile { path, .. } = &self.evidence else {

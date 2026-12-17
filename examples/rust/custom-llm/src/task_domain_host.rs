@@ -1,5 +1,5 @@
 // Embed a YAML support task using the same domain installation as task-domain-evals.
-// Flow: YAML -> installed domain bindings -> actual question -> exact response -> verified ticket -> safe display.
+// Flow: YAML -> installed domain bindings -> actual question -> exact response -> separate approval -> verified ticket -> safe display.
 // Run offline from the repository root: cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host
 // Replace the provider and Records implementation for your host; keep typed decisions and actual domain validation.
 
@@ -49,9 +49,9 @@ impl LLMProvider for Provider {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let provider = Provider(Mutex::new(VecDeque::from([
-        r#"{"tool":"domain","arguments":{"op":"source","value":"ticket://request-context"}}"#,
-        r#"{"tool":"ask_user","arguments":{"question":"Confirm resolution","options":["yes"]}}"#,
-        r#"{"tool":"domain","arguments":{"op":"resolve"}}"#,
+        r#"{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}"#,
+        r#"{"tool":"ticket_choice","arguments":{}}"#,
+        r#"{"tool":"ticket_resolve","arguments":{}}"#,
         "The actual ticket record is resolved.",
     ])));
     // The integration is runtime-only; this application does not load an eval suite or use an eval-specific task controller.
@@ -79,7 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runner = agent
         .automatic_task_runner()
         .ok_or("missing same live runner")?;
-    let done = runner
+    let selected = runner
         .resume(
             &paused.run.key.run_id,
             paused.run.revision,
@@ -89,6 +89,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
+    assert_eq!(selected.run.status, TaskRunStatus::Paused);
+    assert_eq!(paused.run.key, selected.run.key);
+    assert!(selected.run.revision > paused.run.revision);
+    let review = agent
+        .task_interaction(&selected.run.key.run_id, selected.run.revision)
+        .await?
+        .ok_or("missing ticket approval")?;
+    // Approve only this fixture's fixed proposal, never an arbitrary model request.
+    assert!(
+        matches!(&review.prompt,TaskHostPrompt::Approval{trigger,..} if trigger["name"]=="ticket_resolve")
+    );
+    let done = runner
+        .resume(
+            &selected.run.key.run_id,
+            selected.run.revision,
+            TaskResumeInput::Approval {
+                request_id: review.request_id,
+                result: ai_agents::hitl::ApprovalResult::Approved,
+            },
+        )
+        .await?;
+    assert!(done.run.revision > selected.run.revision);
     assert_eq!(done.run.status, TaskRunStatus::Completed);
     assert_eq!(done.run.key, paused.run.key);
     assert_eq!(done.run.counters.llm_attempts, 4);
@@ -102,11 +124,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .evidence
         .tool_calls
         .iter()
-        .filter(|entry| entry.record.canonical_id == "domain" && entry.record.executed)
+        .filter(|entry| {
+            matches!(
+                entry.record.canonical_id.as_str(),
+                "ticket_source" | "ticket_resolve"
+            ) && entry.record.executed
+        })
         .collect();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0].record.executed_arguments["op"], "source");
-    assert_eq!(records[1].record.executed_arguments["op"], "resolve");
+    assert_eq!(records[0].record.canonical_id, "ticket_source");
+    assert_eq!(records[1].record.canonical_id, "ticket_resolve");
     let resolved: serde_json::Value = serde_json::from_str(&records[1].record.output)?;
     assert_eq!(resolved["ticket"], "resolved");
     assert_eq!(

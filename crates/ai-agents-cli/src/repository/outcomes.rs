@@ -41,16 +41,80 @@ pub(super) struct Attempt<'a> {
     pub argv: Value,
     pub cwd: &'a Value,
     pub check: Option<String>,
-    pub verified: bool,
+    pub status: Receipt,
     pub exit: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receipt {
+    Verified,
+    StaleSource,
+    StaleArtifact,
+    Unavailable,
+    Failed,
+}
+
+impl Receipt {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Verified => "satisfied",
+            Self::StaleSource => "stale_source",
+            Self::StaleArtifact => "stale_artifact",
+            Self::Unavailable => "unverified_execution",
+            Self::Failed => "latest_failed",
+        }
+    }
+}
+
+// A process exit can satisfy a reporting request without proving a test or an artifact.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TargetKind {
+    Check,
+    Exit {
+        success_required: bool,
+        report_required: bool,
+    },
+}
+
+// A target is diagnostic evidence, not a grant or a substitute for the original request.
+#[derive(Debug, Serialize)]
+pub(super) struct Target {
+    #[serde(flatten)]
+    kind: TargetKind,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub required: Option<usize>,
+    pub verified: usize,
+    #[serde(skip)]
+    pub latest_receipt: Option<Receipt>,
+    pub reason_code: &'static str,
+}
+
+impl Target {
+    // The restricted repair gate runs before the model has interpreted the requested count.
+    pub fn latest(id: &str, status: Receipt) -> Self {
+        Self {
+            kind: TargetKind::Check,
+            id: id.to_owned(),
+            required: None,
+            verified: usize::from(status == Receipt::Verified),
+            latest_receipt: Some(status),
+            reason_code: status.code(),
+        }
+    }
+
+    pub fn satisfied(&self) -> bool {
+        self.required == Some(self.verified)
+    }
+}
+
 impl Requirements {
-    pub fn matches(
+    pub fn assess(
         &self,
         checks: &BTreeMap<String, Value>,
         attempts: &mut [Attempt<'_>],
-    ) -> Option<bool> {
+    ) -> Option<Vec<Target>> {
         if !self.resolved {
             return None;
         }
@@ -72,14 +136,17 @@ impl Requirements {
             }
         }
         attempts.sort_by_key(|a| a.sequence);
+        let mut assessments = Vec::new();
         for requirement in &self.commands {
-            let (count, candidates): (usize, Vec<_>) = match requirement {
+            let (kind, id, count, candidates): (_, _, _, Vec<_>) = match requirement {
                 Required::Check { id, count } => (
+                    TargetKind::Check,
+                    id.clone(),
                     *count,
                     attempts
                         .iter()
                         .filter(|a| a.check.as_deref() == Some(id.as_str()))
-                        .map(|a| (a.call, a.verified))
+                        .map(|a| (a.call, a.status))
                         .collect(),
                 ),
                 Required::Exit {
@@ -87,16 +154,34 @@ impl Requirements {
                     cwd,
                     count,
                     success,
-                    ..
+                    report,
                 } => {
                     let args = json!(argv);
                     let cwd = json!(cwd);
                     (
+                        TargetKind::Exit {
+                            success_required: *success,
+                            report_required: *report,
+                        },
+                        evidence::restricted_check_id(&cwd, &args, ""),
                         *count,
                         attempts
                             .iter()
                             .filter(|a| a.argv == args && *a.cwd == cwd)
-                            .map(|a| (a.call, a.exit.is_some_and(|e| !success || e == 0)))
+                            .map(|a| {
+                                (
+                                    a.call,
+                                    match a.exit {
+                                        Some(0) => Receipt::Verified,
+                                        Some(_) if !success => Receipt::Verified,
+                                        Some(_) => Receipt::Failed,
+                                        None if a.status == Receipt::StaleSource => {
+                                            Receipt::StaleSource
+                                        }
+                                        None => Receipt::Unavailable,
+                                    },
+                                )
+                            })
                             .collect(),
                     )
                 }
@@ -110,11 +195,25 @@ impl Requirements {
                 .filter(|(call, _)| seen.insert(*call))
                 .take(count)
                 .collect();
-            if latest.len() != count || latest.iter().any(|(_, ok)| !ok) {
-                return Some(false);
-            }
+            let verified = latest
+                .iter()
+                .filter(|(_, status)| *status == Receipt::Verified)
+                .count();
+            let reason_code = match latest.first() {
+                None => "missing_execution",
+                Some((_, Receipt::Verified)) if verified < count => "insufficient_attempts",
+                Some((_, status)) => status.code(),
+            };
+            assessments.push(Target {
+                kind,
+                id,
+                required: Some(count),
+                verified,
+                latest_receipt: latest.first().map(|(_, status)| *status),
+                reason_code,
+            });
         }
-        Some(true)
+        Some(assessments)
     }
 
     // Extract claims from the answer without disclosing the expected exit values to the interpreter.
@@ -231,7 +330,14 @@ pub(super) fn resolve(
         json
     } else {
         let mut config = config.clone();
-        config.criteria = vec![r#"Describe ALL command outcomes required NOW by the operator, not operations merely discussed, proposed or already performed. Earlier dialogue only resolves references. Return {"resolved":true,"commands":[...]}. Use [] if no command outcome is requested. Use {"kind":"check","id":ID,"count":N} for a requested passing check on the current inputs, or {"kind":"exit","argv":[...],"cwd":ABSOLUTE_DIRECTORY,"count":N,"success":BOOL,"report":BOOL} for a process result. Candidate IDs identify exact targets; their presence does not mean they were requested or passed. An unknown required target stays unresolved; never omit it or substitute a different target. Set report:true when the exit status must be reported in the answer. Use success:false for truthful exit reporting regardless of status; true only for a requested successful exit. Do not substitute exit success for a test or artifact. Each entry describes the latest N distinct requested invocations, normally 1. Include all conjuncts, not every available check. Resolve exact operands from the objective and authorized context; if not resolvable return {"resolved":false,"commands":[]}."#.into()];
+        // The retained contract describes the requested final state, not the sequence of intermediate turns.
+        config.criteria = vec![
+            "Separate the procedure from the final state before extracting targets. A conditional instruction to report a failure and end that turn belongs to that earlier turn. It is not a requested process outcome. Extract only final command outcomes; do not turn earlier actions into additional commands or reports.".into(),
+            "Identify ALL command outcomes required for the CURRENT objective to be complete. Earlier dialogue only resolves references. Exclude operations merely discussed or proposed. Keep a requested final condition even if work toward it has already happened.".into(),
+            r#"Return {"resolved":true,"commands":[...]}. Use [] if no command outcome is requested. Include all conjuncts, not every available check. Candidate IDs identify exact targets; their presence does not mean they were requested or passed. If any required target or operand cannot be resolved from the objective and authorized context, return {"resolved":false,"commands":[]}; never omit or substitute a target."#.into(),
+            r#"Use {"kind":"check","id":ID,"count":N} for a requested passing test or verified artifact on current inputs, even when the operator spells out the command. A process exit cannot replace this check. Count distinct required passes on the final inputs, normally one. Reproducing a failure before a repair does not add another required pass. Preserve explicit requests for multiple passes."#.into(),
+            r#"Use {"kind":"exit","argv":[...],"cwd":ABSOLUTE_DIRECTORY,"count":N,"success":BOOL,"report":BOOL} for a requested process result. Set success:true for a required successful exit and false when any exit is acceptable. Set report:true only when the final answer must report exit status. An intermediate failure report does not require the final answer to repeat an exit code. If both a passing check and an explicit final exit report are required, include both."#.into(),
+        ];
         let mut context = json!({"workspace":root,"checks":checks.values().collect::<Vec<_>>()});
         if referenced {
             if let Some((user, assistant)) = task.previous_exchange() {
@@ -276,29 +382,37 @@ mod tests {
         let attempt = |sequence, call, verified| Attempt {
             sequence,
             call,
-            verified,
+            status: if verified {
+                Receipt::Verified
+            } else {
+                Receipt::Failed
+            },
             argv: Value::Null,
             cwd: &Value::Null,
             check: Some("selected".into()),
             exit: None,
         };
-        assert_eq!(
-            requirements.matches(
+        let duplicate = requirements
+            .assess(
                 &checks,
-                &mut [attempt(2, "same", true), attempt(1, "same", true)]
-            ),
-            Some(false)
-        );
-        assert_eq!(
-            requirements.matches(
+                &mut [attempt(2, "same", true), attempt(1, "same", true)],
+            )
+            .unwrap();
+        assert_eq!(duplicate[0].reason_code, "insufficient_attempts");
+        assert_eq!(duplicate[0].verified, 1);
+        assert!(!duplicate[0].satisfied());
+        let failure = requirements
+            .assess(
                 &checks,
                 &mut [
                     attempt(3, "later", false),
                     attempt(1, "first", true),
-                    attempt(2, "second", true)
-                ]
-            ),
-            Some(false)
-        );
+                    attempt(2, "second", true),
+                ],
+            )
+            .unwrap();
+        assert_eq!(failure[0].reason_code, "latest_failed");
+        assert_eq!(failure[0].verified, 1);
+        assert!(!failure[0].satisfied());
     }
 }

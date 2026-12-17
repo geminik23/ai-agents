@@ -195,6 +195,8 @@ mod progress;
 #[cfg(test)]
 mod registry_tests;
 mod replanning;
+mod rework;
+pub use rework::{ReworkCall, ValidationRework};
 pub(crate) mod response;
 #[cfg(test)]
 mod rg_tests;

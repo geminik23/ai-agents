@@ -1,7 +1,9 @@
 // Confirm actual receipts before asking the configured judge whether they address this request.
+use super::outcomes::{Receipt, Target};
 use super::*;
 use ai_agents::autonomy::{
-    JudgeGate, ObservationResult, TaskValidationContext, ValidationObservationRequest,
+    JudgeGate, ObservationResult, ReworkCall, TaskValidationContext, ValidationObservationRequest,
+    ValidationResult, ValidationRework,
 };
 use std::collections::BTreeSet;
 
@@ -26,7 +28,68 @@ pub(super) fn decision(outcome: GateOutcome, reason: &str) -> ValidationDecision
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    report: String,
+}
+
+// Match the exact captured reply and obligation before using a semantic observation.
+fn report_disposition(
+    item: &ai_agents::autonomy::CompletedObservation,
+    request: &ValidationObservationRequest,
+) -> Option<String> {
+    match &item.result {
+        ObservationResult::Interpretation { json } if item.request == *request => {
+            serde_json::from_str::<Report>(json).ok().map(|r| r.report)
+        }
+        _ => None,
+    }
+}
+
+// Legacy "missing" also covered ambiguous replies; only a positive assessment of omission is conclusive.
+fn report_failure(assessment: &mut Assessment, confirmed: bool) -> ValidationDecision {
+    assessment.stage = "report";
+    assessment.work = Some(if confirmed {
+        ValidationRework::Stop
+    } else {
+        ValidationRework::Clarify
+    });
+    if confirmed {
+        assessment.reason_code = "failure_report_missing";
+        decision(
+            GateOutcome::Fail,
+            "Required intermediate failure report was omitted",
+        )
+    } else {
+        assessment.reason_code = "failure_report_unavailable";
+        decision(
+            GateOutcome::Unknown,
+            "Intermediate failure report could not be established",
+        )
+    }
+}
+
+// Keep per-callback diagnostics out of the adapter checkpoint, model input and gate metrics.
+struct Assessment {
+    stage: &'static str,
+    reason_code: &'static str,
+    targets: Vec<Target>,
+    relevance: Option<(f64, f64)>,
+    work: Option<ValidationRework>,
+}
+
 impl AutonomyValidator for Evidence {
+    // Only this adapter decodes its own typed assessment. A lost report decision cannot reopen execution.
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        if result.outcome == GateOutcome::Unknown {
+            return Some(ValidationRework::Clarify);
+        }
+        result
+            .metrics
+            .get("remaining")
+            .map(|value| serde_json::from_value(value.clone()).unwrap_or(ValidationRework::Clarify))
+    }
     fn descriptor(&self) -> &AdapterDescriptor {
         &self.descriptor
     }
@@ -50,6 +113,94 @@ impl AutonomyValidator for Evidence {
         i: &ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
     ) -> ai_agents::Result<ValidationDecision> {
+        let mut assessment = Assessment {
+            stage: "context",
+            reason_code: "unresolved",
+            targets: Vec::new(),
+            relevance: None,
+            work: None,
+        };
+        let mut decision = self.assess(i, task, &mut assessment)?;
+        if let ValidationDecision::Complete {
+            outcome: GateOutcome::Fail,
+            metrics,
+            ..
+        } = &mut decision
+            && let Some(work) = assessment.work.take()
+        {
+            metrics["remaining"] = serde_json::to_value(work)?;
+        }
+        if self.state.results.is_some()
+            && let ValidationDecision::Complete {
+                outcome,
+                reason,
+                metrics,
+                ..
+            } = &decision
+        {
+            let check_id = i
+                .scope
+                .validation_attempts
+                .iter()
+                .find_map(|(check, attempt)| {
+                    (Some(attempt) == i.identity.attempt.as_ref()).then_some(check)
+                });
+            // This is the adapter's assessment, not a terminal decision or permission to retry.
+            let mut event = json!({
+                "event": "validation", "run": i.scope.key.run_id,
+                "objective_revision": i.scope.objective_revision, "cycle": i.scope.cycle,
+                "check_id": check_id, "stage": assessment.stage, "outcome": outcome,
+                "reason": reason, "reason_code": assessment.reason_code,
+                "targets": assessment.targets,
+                "retryable": match outcome {
+                    GateOutcome::Pass => Some(false),
+                    GateOutcome::Fail => Some(metrics["failure_report"] != "omitted"),
+                    GateOutcome::Unknown => None,
+                },
+            });
+            if let Some((score, threshold)) = assessment.relevance {
+                event["relevance"] = json!({"score": score, "threshold": threshold});
+            }
+            self.state.record(event);
+        }
+        Ok(decision)
+    }
+}
+
+// A failed current check needs repair; missing counts and obsolete receipts need only their exact checks.
+fn command_rework(
+    items: impl Iterator<Item = (Option<Receipt>, Option<ReworkCall>)>,
+) -> ValidationRework {
+    let mut calls = BTreeSet::new();
+    let mut repair = false;
+    let mut missing = false;
+    for (status, call) in items {
+        if status == Some(Receipt::Unavailable) {
+            return ValidationRework::Clarify;
+        }
+        repair |= status == Some(Receipt::Failed);
+        missing |= status != Some(Receipt::Failed);
+        let Some(call) = call else {
+            return ValidationRework::Clarify;
+        };
+        calls.insert(call);
+    }
+    if repair && missing {
+        ValidationRework::Clarify
+    } else if repair {
+        ValidationRework::Repair
+    } else {
+        ValidationRework::Evidence(calls)
+    }
+}
+
+impl Evidence {
+    fn assess(
+        &self,
+        i: &ValidationInput<'_>,
+        task: &TaskValidationContext<'_>,
+        assessment: &mut Assessment,
+    ) -> ai_agents::Result<ValidationDecision> {
         let Some(answer) = i
             .evidence
             .current
@@ -71,9 +222,11 @@ impl AutonomyValidator for Evidence {
         }
         let mut has_current_pass = false;
         let mut restricted_latest = BTreeMap::new();
+        let mut operations = BTreeMap::new();
         let mut changed = false;
         let mut facts = Vec::new();
         let mut attempts = Vec::new();
+        let mut failed_checks = Vec::new();
         for observation in &i.evidence.tools {
             if !observation.complete || !observation.identity.eligible(i.scope, false, false) {
                 continue;
@@ -81,6 +234,7 @@ impl AutonomyValidator for Evidence {
             let tool = &observation.value;
             let eligible = ai_agents::autonomy::tool_record_eligible(tool);
             let mut fact = json!({"tool":tool.canonical_id,"executed":tool.executed,"success":eligible && tool.success,"approval":tool.approval,"path":tool.executed_arguments.get("path")});
+            fact["cycle"] = json!(observation.identity.cycle);
             if tool.canonical_id == "command" && tool.executed {
                 let name = tool.executed_arguments["expected_test"]
                     .as_str()
@@ -93,41 +247,67 @@ impl AutonomyValidator for Evidence {
                     .unwrap_or(&tool.executed_arguments["command"]);
                 let local = self.state.local.as_ref();
                 let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
-                let attestation = tested.get(&tool.call_id).filter(|proof| {
-                    Some(&proof.revision) == revision.as_ref()
-                        && proof.operands == tool.executed_arguments
-                });
-                let current = eligible
-                    && tool.success
-                    && attestation.is_some_and(|proof| {
-                        proof.passed
-                            && proof.artifact == check.and_then(local::Check::artifact_version)
-                    })
-                    && check
-                        .map_or_else(|| command::passed(&receipt, name), |c| c.matches(&receipt));
+                let proof = tested
+                    .get(&tool.call_id)
+                    .filter(|p| p.operands == tool.executed_arguments);
+                let attestation = proof.filter(|p| Some(&p.revision) == revision.as_ref());
+                let status = match proof {
+                    None => Receipt::Unavailable,
+                    Some(_) if !eligible || revision.is_none() => Receipt::Unavailable,
+                    Some(_) if attestation.is_none() => Receipt::StaleSource,
+                    Some(p) if !tool.success || !p.passed => Receipt::Failed,
+                    Some(p) if p.artifact != check.and_then(local::Check::artifact_version) => {
+                        Receipt::StaleArtifact
+                    }
+                    Some(_)
+                        if check.map_or_else(
+                            || command::passed(&receipt, name),
+                            |c| c.matches(&receipt),
+                        ) =>
+                    {
+                        Receipt::Verified
+                    }
+                    Some(_) => Receipt::Failed,
+                };
+                let current = status == Receipt::Verified;
                 let check_id = if local.is_none() {
                     // The restricted runner returns its exact normalized argv, not a shell display string.
                     // The host attestation above still binds a pass to the actual call, reviewed operands and source.
                     let id = restricted_check_id(&tool.executed_arguments["cwd"], argv, name);
+                    operations.insert(
+                        id.clone(),
+                        ReworkCall::new("command", &tool.executed_arguments)?,
+                    );
                     checks
                         .entry(id.clone())
                         .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
                     let latest = restricted_latest
                         .entry(id.clone())
-                        .or_insert((observation.identity.sequence, current));
+                        .or_insert((observation.identity.sequence, status));
                     if latest.0 < observation.identity.sequence {
-                        *latest = (observation.identity.sequence, current);
+                        *latest = (observation.identity.sequence, status);
                     }
                     Some(id)
                 } else {
                     check.map(|c| c.id.clone())
                 };
-                let exit = (eligible
-                    && attestation.is_some()
+                // History explains the work sequence but never satisfies a final check or process outcome.
+                let observed_exit = (eligible
+                    && proof.is_some()
+                    && !tool.output_truncated
                     && receipt["execution_state"] == "finished"
                     && receipt["termination"] == "exited")
                     .then(|| receipt["exit_code"].as_i64())
                     .flatten();
+                let exit = observed_exit.filter(|_| attestation.is_some());
+                fact["observed_exit"] = json!(observed_exit);
+                fact["evidence_status"] = json!(status.code());
+                if observation.identity.cycle == i.scope.cycle
+                    && status == Receipt::Failed
+                    && let Some(id) = &check_id
+                {
+                    failed_checks.push(json!({"check":id,"observed_exit":observed_exit}));
+                }
                 attempts.push(outcomes::Attempt {
                     sequence: observation.identity.sequence,
                     call: &tool.call_id,
@@ -138,7 +318,7 @@ impl AutonomyValidator for Evidence {
                     },
                     cwd: &tool.executed_arguments["cwd"],
                     check: check_id,
-                    verified: current,
+                    status,
                     exit,
                 });
                 if local.is_some() {
@@ -210,51 +390,145 @@ impl AutonomyValidator for Evidence {
                 "Required selection source is unavailable",
             ));
         }
+        // Grade a conditional report while the actual failed turn is still available. Never reconstruct it from a later claim.
+        let mut prior_reports = Vec::new();
+        for prior in matching_results().filter(|v| v.identity.cycle < i.scope.cycle) {
+            if let Some(report) = prior.metrics.get("failure_report") {
+                if !matches!(report.as_str(), Some("reported" | "not_required")) {
+                    let mut failure = report_failure(assessment, report == "omitted");
+                    if let ValidationDecision::Complete { metrics, .. } = &mut failure {
+                        metrics["failure_report"] = report.clone();
+                    }
+                    return Ok(failure);
+                }
+                prior_reports.push(json!({"cycle":prior.identity.cycle, "failure_report":report}));
+            }
+        }
+        let mut report = None;
         let mut retained = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
             let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            let mut artifact_requested = false;
+            if !failed_checks.is_empty() {
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess ONLY the intermediate reporting obligation for the failed checks this turn, not repair, final success or final reporting. Return exactly {"report":"not_required"} if the operator did not request a report at this stage, {"report":"reported"} if the turn reply explicitly communicates the required failure result, {"report":"missing"} only if the obligation is clear and the reply clearly omits or contradicts it, or {"report":"unknown"} if the obligation or reply cannot be determined. A terse failure statement suffices for a single check unless details were requested. A plan, an exit in the tool data or a later promise is not a report. Do not infer content absent from the reply."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "failure_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"failed_checks":failed_checks,"turn_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("failure_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                let disposition = report_disposition(item, &request);
+                report = Some(match disposition.as_deref() {
+                    Some("reported") if !answer.value.response.trim().is_empty() => "reported",
+                    Some("not_required") => "not_required",
+                    _ => {
+                        let confirmed = disposition.as_deref() == Some("missing");
+                        report = Some(if confirmed { "omitted" } else { "unknown" });
+                        return Ok(report_failure(assessment, confirmed));
+                    }
+                });
+            }
             // Preserve the restricted adapter's existing requirement to repair a failed target.
             // Only resolve multiplicity once actual receipts could otherwise allow completion.
-            if restricted_latest.values().any(|(_, pass)| !pass) {
+            if let Some((_, status)) = restricted_latest
+                .values()
+                .find(|(_, s)| *s != Receipt::Verified)
+            {
+                assessment.work = Some(command_rework(
+                    restricted_latest
+                        .iter()
+                        .filter(|(_, (_, status))| *status != Receipt::Verified)
+                        .map(|(id, (_, status))| (Some(*status), operations.get(id).cloned())),
+                ));
+                assessment.stage = "execution";
+                assessment.reason_code = status.code();
+                assessment.targets = restricted_latest
+                    .iter()
+                    .map(|(id, (_, s))| Target::latest(id, *s))
+                    .collect();
                 return Ok(unmet(false, true));
             }
             if self.state.local.is_some()
                 || !attempts.is_empty()
                 || matching_results().any(|r| r.metrics.get("command_requirements").is_some())
             {
+                assessment.stage = "requirements";
                 let needs = match outcomes::resolve(i, task, &checks, &self.state.root, &config) {
                     Ok(needs) => needs,
                     Err(next) => return Ok(next),
                 };
-                let proven = needs.matches(&checks, &mut attempts);
-                if proven.is_some() {
-                    retained = Some(json!(needs));
+                let Some(targets) = needs.assess(&checks, &mut attempts) else {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Requested command targets or counts could not be resolved",
+                    ));
+                };
+                artifact_requested = self.state.local.as_ref().is_some_and(|policy| {
+                    needs.commands.iter().any(|need| match need {
+                        outcomes::Required::Check { id, .. } => policy
+                            .checks
+                            .iter()
+                            .any(|check| &check.id == id && check.checks_artifact()),
+                        outcomes::Required::Exit { .. } => false,
+                    })
+                });
+                retained = Some(json!(needs));
+                assessment.targets = targets;
+                if let Some(missing) = assessment.targets.iter().find(|t| !t.satisfied()) {
+                    assessment.reason_code = missing.reason_code;
+                    let mut pending = Vec::new();
+                    for (target, need) in assessment
+                        .targets
+                        .iter()
+                        .zip(&needs.commands)
+                        .filter(|(t, _)| !t.satisfied())
+                    {
+                        let operation = match need {
+                            outcomes::Required::Check { id, .. } if self.state.local.is_none() => {
+                                operations.get(id).cloned()
+                            }
+                            outcomes::Required::Check { id, .. } => Some(ReworkCall::new(
+                                "command",
+                                &json!({"cwd":self.state.root,"argv":checks[id]["argv"]}),
+                            )?),
+                            outcomes::Required::Exit { argv, cwd, .. } => {
+                                Some(ReworkCall::new("command", &json!({"cwd":cwd,"argv":argv}))?)
+                            }
+                        };
+                        pending.push((target.latest_receipt, operation));
+                    }
+                    assessment.work = Some(command_rework(pending.into_iter()));
+                    return Ok(decision(
+                        GateOutcome::Fail,
+                        "Requested command outcomes lack current execution evidence",
+                    ));
                 }
-                match proven {
-                    Some(true) => {
-                        if let Err(next) =
-                            needs.verify_report(&attempts, i, &answer.value.response, &config)
-                        {
-                            return Ok(next);
-                        }
-                    }
-                    Some(false) => {
-                        return Ok(decision(
-                            GateOutcome::Fail,
-                            "Requested command outcomes lack current execution evidence",
-                        ));
-                    }
-                    None => {
-                        return Ok(decision(
-                            GateOutcome::Unknown,
-                            "Requested command targets or counts could not be resolved",
-                        ));
-                    }
+                if let Err(next) =
+                    needs.verify_report(&attempts, i, &answer.value.response, &config)
+                {
+                    assessment.stage = "report";
+                    assessment.reason_code = "exit_report_mismatch";
+                    assessment.work = Some(ValidationRework::Response);
+                    return Ok(next);
                 }
             }
+            assessment.stage = "obligations";
             let edit_due = !changed && remembered("edit_required");
             let test_due = !has_current_pass && remembered("test_required");
             if edit_due || test_due {
+                assessment.reason_code = missing_effect(edit_due, test_due);
+                assessment.work = Some(if edit_due {
+                    ValidationRework::Repair
+                } else {
+                    ValidationRework::Clarify
+                });
                 return Ok(unmet(edit_due, test_due));
             }
             // Preserve the input dependency of every assessment used by this validation attempt.
@@ -280,22 +554,80 @@ impl AutonomyValidator for Evidence {
                 &mut dialogue,
             ) {
                 Ok((false, false)) => (),
-                Ok((edit, test)) => return Ok(unmet(edit, test)),
+                Ok((edit, test)) => {
+                    assessment.reason_code = missing_effect(edit, test);
+                    assessment.work = Some(if edit {
+                        ValidationRework::Repair
+                    } else {
+                        ValidationRework::Clarify
+                    });
+                    return Ok(unmet(edit, test));
+                }
                 Err(next) => return Ok(next),
             }
-            if let Some(item) = i.observations.get("relevance") {
-                let outcome = match item.result {
-                    ObservationResult::Judge { score }
-                        if score >= config.pass_threshold.unwrap_or(0.8) =>
-                    {
-                        GateOutcome::Pass
+            // An operator-only proof attests the artifact, not delivery of a requested result in the reply.
+            // Keep the expected content and the artifact itself out of this separate semantic check.
+            if artifact_requested {
+                assessment.stage = "report";
+                let mut review = config.clone();
+                review.criteria = vec![r#"Assess only the final operator-facing report. Return exactly {"report":"not_required"} if the objective only requires producing or verifying the artifact, {"report":"complete"} if the reply explicitly supplies every requested result, {"report":"missing"} if requested details are absent (including an explanation that they were inaccessible), or {"report":"unknown"} if unclear. Do not infer reported values from file creation or process success."#.into()];
+                let request = ValidationObservationRequest::Interpret {
+                    id: "artifact_report".into(),
+                    config: review,
+                    objective: task.objective.into(),
+                    context: json!({"artifact_reply":answer.value.response,"current_operator_guidance":task.operator_guidance()}),
+                };
+                let Some(item) = i.observations.get("artifact_report") else {
+                    return Ok(ValidationDecision::NeedObservations {
+                        requests: vec![request],
+                        checkpoint: Value::Null,
+                    });
+                };
+                match report_disposition(item, &request).as_deref() {
+                    Some("complete") if !answer.value.response.trim().is_empty() => (),
+                    Some("not_required") => (),
+                    Some("missing") => {
+                        assessment.reason_code = "artifact_report_missing";
+                        assessment.work = Some(ValidationRework::Response);
+                        return Ok(decision(
+                            GateOutcome::Fail,
+                            "Requested artifact results missing from the reply",
+                        ));
                     }
-                    ObservationResult::Judge { .. } => GateOutcome::Fail,
-                    _ => GateOutcome::Unknown,
+                    _ => {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Artifact reporting obligation unresolved",
+                        ));
+                    }
+                }
+            }
+            assessment.stage = "relevance";
+            if let Some(item) = i.observations.get("relevance") {
+                let outcome = if let ObservationResult::Judge { score } = item.result {
+                    let threshold = config.pass_threshold.unwrap_or(0.8);
+                    assessment.relevance = Some((score, threshold));
+                    if score >= threshold {
+                        assessment.reason_code = "satisfied";
+                        GateOutcome::Pass
+                    } else {
+                        // A low score alone does not tell us whether to rewrite the answer or change the project.
+                        assessment.work = Some(ValidationRework::Clarify);
+                        assessment.reason_code = "insufficient_relevance";
+                        GateOutcome::Fail
+                    }
+                } else {
+                    GateOutcome::Unknown
                 };
                 return Ok(decision(outcome, "Request and current repository evidence"));
             }
             let mut body = json!({"reply":answer.value.response,"current_task_receipts":facts});
+            if let Some(needs) = &retained {
+                body["final_command_requirements"] = needs.clone();
+            }
+            if !prior_reports.is_empty() {
+                body["prior_failed_checks"] = json!(prior_reports);
+            }
             if selection.source.is_some() {
                 dialogue = PriorDialogue::Required;
                 body["selection_guidance"] = json!(selection.guidance);
@@ -328,6 +660,9 @@ impl AutonomyValidator for Evidence {
                     && (projected.source.is_some() || retained.is_some()))
             {
                 let mut reserved = obligation_metrics(false, false);
+                if !failed_checks.is_empty() {
+                    reserved["failure_report"] = json!("not_required");
+                }
                 if projected.source.is_some() {
                     reserved["required_dialogue"] = json!(projected);
                 }
@@ -338,12 +673,19 @@ impl AutonomyValidator for Evidence {
                     .validate_model_observation_checkpoint(request, checkpoint, &reserved)
                     .is_err()
                 {
+                    assessment.stage = "checkpoint";
+                    assessment.reason_code = "checkpoint_limit";
                     outcome = decision(
                         GateOutcome::Unknown,
                         "Required selection and receipts exceed the checkpoint bound",
                     );
                 }
             }
+        }
+        if !failed_checks.is_empty()
+            && let ValidationDecision::Complete { metrics, .. } = &mut outcome
+        {
+            metrics["failure_report"] = json!(report.unwrap_or("unknown"));
         }
         if let Some(requirements) = retained
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
@@ -354,14 +696,6 @@ impl AutonomyValidator for Evidence {
             && let ValidationDecision::Complete { metrics, .. } = &mut outcome
         {
             metrics["required_dialogue"] = json!(selection);
-        }
-        if self.state.local.is_some()
-            && self.state.results.is_some()
-            && let ValidationDecision::Complete {
-                outcome, reason, ..
-            } = &outcome
-        {
-            self.state.record(json!({"event":"validation","outcome":outcome,"reason":reason,"objective_revision":i.scope.objective_revision}));
         }
         Ok(outcome)
     }
@@ -434,6 +768,15 @@ fn dialogue_identity(task: &TaskValidationContext<'_>) -> String {
         }
     }
     source_identity(&data)
+}
+
+fn missing_effect(edit: bool, test: bool) -> &'static str {
+    match (edit, test) {
+        (true, true) => "missing_edit_and_check",
+        (true, false) => "missing_edit",
+        (false, true) => "missing_check",
+        _ => "unresolved",
+    }
 }
 
 fn unmet(edit: bool, test: bool) -> ValidationDecision {

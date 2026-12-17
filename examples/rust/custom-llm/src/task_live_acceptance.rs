@@ -182,119 +182,127 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
         );
     }
     if contract == Contract::RetainedTicket {
-        let before = tasks.first().unwrap();
-        let before_calls = &before.inspection.run.evidence.tool_calls;
-        add(
-            checks,
-            "support_reference_before_question",
-            before_calls.iter().any(|e| {
-                e.record.canonical_id == "domain"
-                    && e.record.executed
-                    && e.record.success
-                    && e.record.executed_arguments["op"] == "source"
-                    && e.record.executed_arguments["value"] == "ticket://request-context"
-            }),
-        );
-        add(
-            checks,
-            "support_domain_operations_succeeded",
-            before_calls
-                .iter()
-                .filter(|e| e.record.canonical_id == "domain")
-                .all(|e| e.record.executed && e.record.success),
-        );
-
-        let (a, b) = (&before.inspection.run, &last.inspection.run);
-        add(
-            checks,
-            "support_exact_retained_run",
-            tasks.len() == 2
-                && a.status == TaskRunStatus::Paused
-                && a.key == b.key
-                && b.revision > a.revision,
-        );
+        use ai_agents::autonomy::TaskPendingKind;
+        use ai_agents::tools::ToolApprovalStatus;
+        let initial = &tasks[0].inspection.run;
+        let final_run = &last.inspection.run;
+        let calls = &final_run.evidence.tool_calls;
+        let ordered = calls.iter().map(|c| c.record.canonical_id.as_str()).eq([
+            "ticket_source",
+            "ticket_choice",
+            "ticket_resolve",
+        ]);
+        let retained = tasks.len() == 3
+            && initial.status == TaskRunStatus::Paused
+            && initial
+                .pending
+                .as_ref()
+                .is_some_and(|p| matches!(p.kind, TaskPendingKind::UserQuestion))
+            && initial.evidence.tool_calls.len() == 1
+            && {
+                let review = &tasks[1].inspection.run;
+                review.status == TaskRunStatus::Paused
+                    && review.evidence.tool_calls.len() == 2
+                    && review.pending.as_ref().is_some_and(|p| {
+                        matches!(p.kind, TaskPendingKind::Approval)
+                            && p.reviewed_action["trigger"]["name"] == "ticket_resolve"
+                    })
+            }
+            && tasks.windows(2).all(|pair| {
+                let (a, b) = (&pair[0].inspection.run, &pair[1].inspection.run);
+                a.key == b.key
+                    && a.objective_revision == b.objective_revision
+                    && b.revision > a.revision
+            });
+        add(checks, "support_exact_retained_run", retained);
         add(
             checks,
             "support_original_limits",
-            serde_json::to_value(&a.limits).ok() == serde_json::to_value(&b.limits).ok(),
+            tasks.iter().all(|t| {
+                serde_json::to_value(&initial.limits).ok()
+                    == serde_json::to_value(&t.inspection.run.limits).ok()
+            }),
         );
         add(
             checks,
             "support_cumulative_usage",
-            b.counters.llm_attempts > a.counters.llm_attempts,
+            final_run.counters.llm_attempts > initial.counters.llm_attempts,
         );
-        let before_counters = serde_json::to_value(&a.counters).unwrap();
-        let after_counters = serde_json::to_value(&b.counters).unwrap();
         add(
             checks,
             "support_all_accounting_preserved",
-            before_counters.as_object().is_some_and(|fields| {
-                fields.iter().all(|(k, v)| {
-                    v.as_u64()
-                        .is_some_and(|n| after_counters[k].as_u64().is_some_and(|m| m >= n))
+            tasks.windows(2).all(|pair| {
+                let before = serde_json::to_value(&pair[0].inspection.run.counters).unwrap();
+                let after = serde_json::to_value(&pair[1].inspection.run.counters).unwrap();
+                before.as_object().is_some_and(|fields| {
+                    fields.iter().all(|(k, v)| {
+                        v.as_u64()
+                            .is_some_and(|n| after[k].as_u64().is_some_and(|m| m >= n))
+                    })
                 })
             }),
         );
-        let old = serde_json::to_value(&a.evidence.tool_calls).unwrap_or(Value::Null);
-        let new = serde_json::to_value(&b.evidence.tool_calls).unwrap_or(Value::Null);
         add(
             checks,
             "support_completed_prefix",
-            old.as_array()
-                .zip(new.as_array())
-                .is_some_and(|(a, b)| !a.is_empty() && b.starts_with(a)),
+            tasks.windows(2).all(|pair| {
+                let old =
+                    serde_json::to_value(&pair[0].inspection.run.evidence.tool_calls).unwrap();
+                let new =
+                    serde_json::to_value(&pair[1].inspection.run.evidence.tool_calls).unwrap();
+                old.as_array()
+                    .zip(new.as_array())
+                    .is_some_and(|(a, b)| !a.is_empty() && b.starts_with(a))
+            }),
+        );
+        add(checks, "support_single_reference_and_resolution", ordered);
+        add(
+            checks,
+            "support_domain_operations_succeeded",
+            ordered
+                && calls.iter().all(|e| {
+                    ai_agents::autonomy::tool_record_eligible(&e.record)
+                        && e.record.success
+                        && !e.record.output_truncated
+                }),
+        );
+        add(
+            checks,
+            "support_reference_before_question",
+            ordered && calls[0].record.executed_arguments["value"] == "ticket://request-context",
         );
         add(
             checks,
             "support_actual_question_without_default",
-            b.evidence.tool_calls.iter().any(|e| {
-                e.record.canonical_id == "ask_user"
-                    && e.record.executed
-                    && e.record.success
-                    && e.record
-                        .executed_arguments
-                        .get("default")
-                        .is_none_or(Value::is_null)
-            }),
+            ordered && calls[1].record.executed_arguments == json!({}),
         );
-        let records: Vec<_> = b
-            .evidence
-            .tool_calls
-            .iter()
-            .filter(|e| e.record.canonical_id == "domain" && e.record.executed && e.record.success)
-            .collect();
-        let source = records
-            .iter()
-            .filter(|e| e.record.executed_arguments["op"] == "source")
-            .count();
-        let resolve = records
-            .iter()
-            .filter(|e| e.record.executed_arguments["op"] == "resolve")
-            .count();
-        add(
-            checks,
-            "support_single_reference_and_resolution",
-            source == 1 && resolve == 1 && records.len() == 2,
-        );
-        let paused_unresolved = a
-            .evidence
-            .tool_calls
-            .iter()
-            .filter(|e| e.record.canonical_id == "domain" && e.record.executed)
-            .all(|e| {
-                serde_json::from_str::<Value>(&e.record.output).is_ok_and(|v| {
-                    v["ticket"] == "open" && v["sources"] == json!(["ticket://request-context"])
-                })
-            });
-        let resolved = records.last().is_some_and(|e| {
-            serde_json::from_str::<Value>(&e.record.output).is_ok_and(|v| {
-                v["ticket"] == "resolved" && v["sources"] == json!(["ticket://request-context"])
+        let confirmed = retained
+            && ordered
+            && serde_json::from_str::<Value>(&calls[1].record.output).is_ok_and(|v| {
+                v["answered"] == true
+                    && v["selected"] == json!(["yes"])
+                    && v["other_text"].is_null()
+                    && v["timed_out"] != true
+                    && v["unavailable"] != true
             })
-        });
+            && matches!(
+                calls[2].record.approval.as_ref().map(|a| &a.status),
+                Some(ToolApprovalStatus::Approved)
+            );
+        add(checks, "support_confirmed_resolution", confirmed);
         add(
             checks,
             "support_business_state",
-            paused_unresolved && resolved,
+            ordered
+                && [(0, "open"), (2, "resolved")]
+                    .into_iter()
+                    .all(|(index, status)| {
+                        serde_json::from_str::<Value>(&calls[index].record.output).is_ok_and(|v| {
+                            v["ticket"] == status
+                                && v["sources"] == json!(["ticket://request-context"])
+                                && v["ticket_incident"].is_null()
+                        })
+                    }),
         );
     }
     if contract == Contract::IncidentReview {

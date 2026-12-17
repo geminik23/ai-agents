@@ -5,7 +5,7 @@ template = "docs.html"
 description = "Choose states, skills, context, and processing steps for your agent's job."
 
 [extra]
-learning_guide = true
+group = "build"
 +++
 
 An agent can begin with a system prompt and a model. Add structure when different requests need different instructions, tools, or sequences of work. The same YAML can run in the CLI or through `AgentBuilder` in a Rust application.
@@ -21,6 +21,14 @@ An agent can begin with a system prompt and a model. Add structure when differen
 | Choose a model for a supporting operation | LLM role routing | Which configured provider alias handles that operation |
 
 Keep the first version small enough to test. A state is useful when the current phase matters across turns; a skill is useful when a request should invoke a repeatable procedure. They can work together.
+
+| Follow the request | State: support conversation | Skill: math helper |
+| --- | --- | --- |
+| Entry | A message reaches the current phase. | A matching trigger selects a procedure. |
+| Action | Greeting → technical support if the condition matches. | Request → allowed calculator step → result. |
+| Next message | The phase remains active until a transition. | An unrelated request can take the normal chat path. |
+
+These are two different examples. The first has no tool grant. The second needs both a skill file and permission to use its tool.
 
 ## Separate a conversation into states
 

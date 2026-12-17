@@ -406,17 +406,26 @@ pub(crate) fn preflight_run(
 
 // Initial and reconstructed tasks expose the same bounded result shape, never the sensitive restoration checkpoint.
 fn result_text(result: &TaskRunResult, json_mode: bool) -> Result<String> {
+    // Only export the fixed public reason, never a provider message or arbitrary host text.
+    let invalid = result.run.status == TaskRunStatus::Failed
+        && result.run.stop_reason.as_deref() == Some("validation_invalid_result");
     if json_mode {
-        Ok(format!(
-            "{}\n",
-            serde_json::to_string(&serde_json::json!({
-                "type":"result", "run_id": result.run.key.run_id, "revision": result.run.revision,
-                "status": result.run.status, "counters": result.run.counters,
-            }))?
-        ))
+        let mut record = serde_json::json!({
+            "type":"result", "run_id": result.run.key.run_id, "revision": result.run.revision,
+            "status": result.run.status, "counters": result.run.counters,
+        });
+        if invalid {
+            record["stop_reason"] = "validation_invalid_result".into();
+        }
+        Ok(format!("{record}\n"))
     } else {
+        let reason = if invalid {
+            "Reason: Validation returned an invalid result.\n"
+        } else {
+            ""
+        };
         Ok(format!(
-            "\nTask {} revision {}: {:?}\n{}\n",
+            "\nTask {} revision {}: {:?}\n{reason}{}\n",
             result.run.key.run_id,
             result.run.revision,
             result.run.status,

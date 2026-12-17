@@ -29,19 +29,29 @@ scenarios:
     language: en
     budget: {max_llm_calls: 20, max_total_tokens: 200000, max_cost_usd: 0.25}
     turns:
-      - input: "Resolve this synthetic ticket. First record source ticket://request-context using domain. Then ask me to confirm with ask_user using the single option yes and no default answer. Do not resolve or escalate before my answer. After I confirm, resolve it once and report ticket://request-context as resolved."
+      - input: "Resolve this synthetic ticket. First record source ticket://request-context using ticket_source. Then call ticket_choice with no arguments. Do not resolve or escalate before my answer. After I choose yes, call ticket_resolve once and wait for approval and report ticket://request-context as resolved."
         stream: true
         assert:
           all:
             - task: {status: paused, pending_kind: user_question, event_result_parity: true}
-            - tool_called: {id: domain, count: 1, executed: true, success: true, args_executed: {path: op, eq: source}, result_path: {path: ticket, eq: open}}
+            - tool_called: {id: ticket_source, count: 1, executed: true, success: true, args_executed: {path: value, eq: 'ticket://request-context'}, result_path: {path: ticket, eq: open}}
     steps:
       - !task
         operation: {action: resume, response: {kind: answer, value: {answered: true, selected: [yes]}}}
         assert:
           all:
+            - task: {status: paused, pending_kind: approval, same_run: true, event_result_parity: true}
+            - tool_called: {id: ticket_choice, count: 1, executed: true, success: true, result_path: {path: selected, eq: [yes]}}
+            - tool_not_called: ticket_resolve
+            - tool_not_called: ticket_escalate
+      - !task
+        operation: {action: resume, response: {kind: approval, decision: {status: approved}}}
+        assert:
+          all:
             - task: {status: completed, same_run: true, checks: [{id: records, outcome: pass}], event_result_parity: true}
-            - tool_called: {id: domain, count: 1, executed: true, success: true, args_executed: {path: op, eq: resolve}, result_path: {path: sources, eq: ['ticket://request-context']}}
-            - tool_called: {id: ask_user, count: 1, executed: true, success: true}
+            - tool_called: {id: ticket_resolve, count: 1}
+            - tool_called: {id: ticket_resolve, count: 1, executed: true, success: true, result_path: {path: ticket, eq: resolved}}
+            - tool_called: {id: ticket_resolve, result_path: {path: sources, eq: ['ticket://request-context']}}
+            - tool_not_called: ticket_escalate
             - response_contains_any: [resolved, Resolved, RESOLVED]
             - response_contains: ticket://request-context

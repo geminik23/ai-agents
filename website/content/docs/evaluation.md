@@ -1,11 +1,16 @@
 +++
 title = "Evaluation"
-weight = 4
+weight = 54
 template = "docs.html"
 description = "Run YAML and JSONL scenario suites with fixtures, assertions, judges, and CI reports."
+
+[extra]
+group = "reference"
 +++
 
 Evaluation lets you test an agent through the normal runtime path. A suite is a separate YAML or JSONL file that describes inputs, fixtures, assertions, retries, and output reports.
+
+**First run:** [try a no-key suite](#quick-start-no-api-key) → [open the report](#which-file-should-i-open-first) → [interpret assertions](#understanding-assertion-results). To check a real effect, [change one calculator grant](@/docs/control-execution.md#check-a-calculator-grant).
 
 Use evaluation for:
 
@@ -28,15 +33,17 @@ agent.yaml
 
 ---
 
-## Development task evaluation foundation
+## Task evaluation foundation {#development-task-evaluation-foundation}
 
-The development checkout supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
+Version 1.2 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
 
 Run the current no-key task suites from the repository root:
 
 ```sh
 sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
 ```
+
+A retained question and a tool approval are distinct operations. In `support_resolution_live.yaml`, the first resume answers the question and must pause again without applying the change. The second resume approves the selected action. Check the run identity, increased revision, preserved calls and actual tool result rather than equating approval with success.
 
 The helper uses the normal CLI for stock integrations. A fixed `# Eval host: task-domain-evals` marker selects the repository's Rust host example for suites that require named domain validators, progress adapters or explicit host ceilings. That binary calls the same `EvalRunner::from_file(...).with_host(...)`; the marker cannot select an arbitrary program or grant tool authority. For example:
 
@@ -133,17 +140,17 @@ Rust `EvalHost::configure` installs domain tools/adapters before construction fr
 
 Sequential steps support returned foreground pauses and task-owned coordinating composition; typed foreground interactions service independent child questions while their ordinary parent is pending. Neither mechanism restores arbitrary parent call stacks or certifies production restart environments. Mocked LLMs alone do not isolate tools or storage, and eval host code remains trusted integration code, not an OS sandbox.
 
-### Development report and Rust migration
+### Report and Rust migration {#development-report-and-rust-migration}
 
-Development reports now use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
+1.2 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
 Suite observability now aggregates de-duplicated retained post-cursor events across observed turns/attempts, rather than returning only the last report. It is measured observed data, not proof of complete billing or execution authority; dropped/conflicting observations remain explicit. `observed_task_*` metrics use the latest observed revision per distinct run and do not sum cumulative resume snapshots twice or imply later cleanup state.
 
-Schema 3 adds `Scenario.interactions` and `TurnResult.interactions`; initialize them with empty vectors when migrating older Rust literals. `TaskInteractionResult` separates operation errors, capture errors and acknowledged task snapshots. Actual provider-boundary request capture now includes scripted skill and validator calls rather than only ordinary chat hook notifications; rejected pre-dispatch budget requests are not dispatched provider records. Exact captured requests remain assertion-only. Configuration checks validate the new script without constructing providers.
+See [migrating evaluations and reports](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for Rust literal and match changes. `TaskInteractionResult` separates operation errors, capture errors and acknowledged task snapshots. Actual provider-boundary request capture now includes scripted skill and validator calls rather than only ordinary chat hook notifications; rejected pre-dispatch budget requests are not dispatched provider records. Exact captured requests remain assertion-only. Configuration checks validate the new script without constructing providers.
 
-Affected earlier Rust literals include `Assertion.task`, `TurnEvidence.task`, `TurnResult.task`, `TurnObservabilityEvidence.events`, and `FixturesConfig.files`; use constructors/defaults where available. `ScenarioStep` adds `Task`, `ToolExecutionSource` adds `Task`, and observation `EventType` adds `TaskLifecycle`; update exhaustive matches. Controller validation records use the `task` source label. Model-requested tools still use `llm` even while admitted inside a task; task ownership does not rewrite invocation origin. Existing JSONL compatibility rows remain chat-only: explicit `task` or `steps` fields now reject instead of being ignored, while unrelated legacy compatibility fields remain tolerated. YAML remains strict. See [task inspection and eval hosts](@/docs/rust-api.md#task-evaluation-inspection-development-only).
+Controller validation records use the `task` source label. Model-requested tools still use `llm` even while admitted inside a task; task ownership does not rewrite invocation origin. Existing JSONL compatibility rows remain chat-only: explicit `task`, `steps` or `interactions` fields now reject instead of being ignored, while unrelated legacy compatibility fields remain tolerated. YAML remains strict. See [task inspection and eval hosts](@/docs/rust-api.md#task-evaluation-inspection-development-only).
 
-## Development choice routing in evals
+## Choice routing in evals {#development-choice-routing-in-evals}
 
 The scenario registry keeps a declared choice-only alias available for role lookup in mock, replay, record and real modes. Other aliases run with their configured fixtures and scenario budgets. A route with one valid candidate can select locally. A multi-candidate route bound to Decisions returns a tool error before any HTTP request, text fixture consumption or child dispatch. [Provider configuration](@/docs/providers.md#openai-decisions-development)
 
@@ -157,7 +164,7 @@ Assert exact structural outcomes and provider calls where available, not merely 
 
 ## Quick start: no API key
 
-The fastest eval suite uses a mocked LLM response. This tests the runner, agent build path, assertions, and report generation without calling a provider.
+From a [source checkout](@/docs/getting-started.md#option-3-from-source), run the following command at the repository root. You need Cargo and Rust 1.94+; initial compilation may download dependencies. Use a fresh output directory. This suite uses a mocked LLM response. This tests the runner, agent build path, assertions, and report generation without calling a provider.
 
 ```sh
 cargo run -p ai-agents-cli -- eval \
@@ -169,7 +176,7 @@ cargo run -p ai-agents-cli -- eval \
 Expected output summary:
 
 ```text
-Eval complete: 1/1 passed, 0 failed, 0 skipped.
+Eval complete: 1/1 passed, 0 failed, 0 skipped. Output: target/eval/mocked/basic/simple_chat_mocked
 ```
 
 The runner writes:
@@ -1212,7 +1219,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-The development checkout emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See the development migration notes above before changing report consumers.
+Version 1.2 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a small allowlisted projection of the public HITL mocked eval report.
+"""Publish small allowlisted projections of public mocked eval reports.
 
 Run the suite with the current checkout first. Full eval evidence is intentionally
 not serialized by the runtime; this walkthrough presents verified assertions and
@@ -16,10 +16,49 @@ ROOT = Path(__file__).resolve().parents[2]
 SUITE = "examples/eval/mocked/hitl/hitl_basic_mocked.yaml"
 AGENT = "examples/yaml/hitl/hitl_basic.yaml"
 DESTINATION = ROOT / "website/catalog/execution-demo.json"
+CALCULATOR = ROOT / "website/catalog/calculator-demo.json"
+TOOLS_SUITE = "examples/eval/mocked/basic/simple_tools_mocked.yaml"
+TOOLS_AGENT = "examples/yaml/basic/simple_tools.yaml"
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def calculator_example():
+    # The public suite fixes the expression; string arguments are redacted in reports.
+    return {
+        "mode": "mock", "tool": "calculator", "expression": "24 * 17",
+        "question": "What is 24 * 17?", "result": 408.0,
+        "source_agent": TOOLS_AGENT, "agent_sha256": digest(ROOT / TOOLS_AGENT),
+        "source_suite": TOOLS_SUITE, "suite_sha256": digest(ROOT / TOOLS_SUITE),
+    }
+
+
+def capture_calculator(report_path):
+    """Verify the execution and result assertions, not just the model's answer."""
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    example = calculator_example()
+    if (ROOT / report["agent"]).resolve() != ROOT / TOOLS_AGENT or report["suite"] != "Simple Tools Mocked Eval":
+        raise ValueError("Expected the public tools example and suite")
+    if (report["total"], report["passed"], report["failed"], report["skipped"]) != (1, 1, 0, 0):
+        raise ValueError("Expected exactly one passing calculator scenario")
+    scenario, = report["scenarios"]
+    attempt, = scenario["attempts"]
+    turn, = attempt["turns"]
+    checks = turn["assertion_results"]
+    if (scenario["id"] != "simple-tools-calculates-exact-result" or scenario["status"] != "passed"
+            or not turn["response_present"] or not all(check["passed"] for check in checks)):
+        raise ValueError("Expected a passing calculator scenario")
+    calls = [check["expected"] for check in checks if check["assertion"] == "tool_called" and check["actual"] == 1]
+    if not (any(c.get("count") == 1 and c.get("executed") is True and c.get("success") is True for c in calls)
+            and any(c.get("args_executed") for c in calls)
+            and any((c.get("result_path") or {}).get("eq") == example["result"] for c in calls)):
+        raise ValueError("Missing calculator execution, input or result evidence")
+    example["source_revision"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    example["report_sha256"] = digest(report_path)
+    CALCULATOR.write_text(json.dumps(example, indent=2) + "\n", encoding="utf-8")
+    print("Captured calculator check")
 
 
 def capture(report_path):
@@ -72,6 +111,11 @@ def capture(report_path):
 
 def check():
     """Keep recorded evidence tied to the public fixture and agent it documents."""
+    tools = json.loads(CALCULATOR.read_text(encoding="utf-8"))
+    expected = calculator_example()
+    if (set(tools) != set(expected) | {"source_revision", "report_sha256"}
+            or any(tools[key] != value for key, value in expected.items())):
+        raise ValueError("Calculator demo changed; review the public scenario and recapture the check")
     artifact = json.loads(DESTINATION.read_text(encoding="utf-8"))
     if artifact["mode"] != "mock" or artifact["source_suite"] != SUITE or artifact["source_agent"] != AGENT:
         raise ValueError("Unexpected execution demo provenance")
@@ -88,11 +132,15 @@ def check():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path, nargs="?", help="summary.json from the public HITL mocked suite")
+    parser.add_argument("--calculator", action="store_true", help="Capture Simple Tools instead of HITL")
     parser.add_argument("--check", action="store_true", help="Verify the recorded public source hashes without executing an agent")
     args = parser.parse_args()
     if args.check:
         check()
     elif args.report:
-        capture(args.report)
+        if args.calculator:
+            capture_calculator(args.report)
+        else:
+            capture(args.report)
     else:
         parser.error("provide a report or --check")

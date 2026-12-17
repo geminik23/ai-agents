@@ -1,11 +1,11 @@
 +++
 title = "Test and Observe"
-weight = 24
+weight = 31
 template = "docs.html"
 description = "Turn expected behavior into scenarios and read the execution evidence."
 
 [extra]
-learning_guide = true
+group = "run"
 +++
 
 An agent's reply is only part of its behavior. Test the state it entered, the tools it executed, the approval decision it received, and the memory it persisted. Evaluation runs the normal builder and runtime with declared inputs, fixtures, and assertions.
@@ -41,6 +41,18 @@ Agent YAML + suite → fixtures → runtime turn → evidence → assertions →
 A tool-shaped answer does not prove a tool executed. Likewise, an approval event does not prove final admission succeeded. Pair the decision with execution evidence when verifying an operation.
 
 Mocking the LLM does not automatically mock tools. Suites that must avoid side effects should also declare the required tool or transport fixtures. The [approval recipe](@/examples/recipe-approve-tools.md) links a suite covering approval, rejection, and timeout with fixed responses and tool fixtures.
+
+### Why does a rejected request pass the test?
+
+Compare the [three recorded decisions at the top of the approval recipe](@/examples/recipe-approve-tools.md). The model, approval handler and HTTP response are fixtures in this check. Selecting a record does not send a request.
+
+| Fixture decision | Observed execution | Why the scenario can pass |
+| --- | --- | --- |
+| Approve | Final checks allow the HTTP fixture to run. | The response and execution match the assertions. |
+| Reject | `executed: false` | The test requires no invocation. |
+| Time out | The policy rejects; `executed: false`. | The raw timeout and effective rejection are both expected. |
+
+Change the expected execution to `true` for the rejection and the assertion would fail. For a hands-on contrast, [remove and restore a calculator grant](@/docs/control-execution.md#check-a-calculator-grant).
 
 ## Read the reports
 

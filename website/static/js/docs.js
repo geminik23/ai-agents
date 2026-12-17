@@ -35,9 +35,11 @@
     headingLinks.get(heading).forEach(function (link) {
       link.setAttribute("aria-current", "location");
       link.classList.add("is-active");
-      const group = link.closest(".docs-toc-children");
-      const parentLink = group && group.parentElement.querySelector(":scope > a");
-      if (parentLink) parentLink.classList.add("is-active-ancestor");
+      let group = link.closest(".docs-toc-children");
+      while (group) {
+        group.parentElement.querySelector(":scope > a").classList.add("is-active-ancestor");
+        group = group.parentElement.closest(".docs-toc-children");
+      }
     });
     // A reader's disclosure choices remain theirs; highlighting never closes or opens TOC details.
   }
@@ -45,7 +47,8 @@
   function update() {
     scheduled = false;
     const header = document.querySelector(".site-header");
-    const threshold = (header ? header.getBoundingClientRect().bottom : 64) + 32;
+    const tools = document.querySelector(".docs-mobile-tools");
+    const threshold = Math.max(header.getBoundingClientRect().bottom, tools.getBoundingClientRect().bottom) + 32;
     let current = headings[0];
     headings.forEach(function (heading) {
       if (heading.getBoundingClientRect().top <= threshold) current = heading;
@@ -59,7 +62,29 @@
   }
   window.addEventListener("scroll", schedule, { passive: true });
   window.addEventListener("resize", schedule);
-  window.addEventListener("hashchange", schedule);
+  // Reveal a direct destination once. Scrolling alone never overrides disclosure choices.
+  function reveal() {
+    let id;
+    try { id = decodeURIComponent(location.hash.slice(1)); } catch (_) { return; }
+    const target = document.getElementById(id);
+    if (!headingLinks.has(target)) return;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    headingLinks.get(target).forEach(function (link) {
+      let group = link.closest(".docs-toc-children");
+      while (group) {
+        group.open = true;
+        group = group.parentElement.closest(".docs-toc-children");
+      }
+    });
+    mark(target);
+  }
+  window.addEventListener("hashchange", reveal);
+  document.addEventListener("click", function (event) {
+    const link = event.target.closest("a[href]");
+    if (link && link.href === location.href && !event.ctrlKey && !event.metaKey && !event.shiftKey) requestAnimationFrame(reveal);
+  });
+  reveal();
   window.addEventListener("load", schedule);
   update();
 })();

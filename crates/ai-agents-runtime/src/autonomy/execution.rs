@@ -384,6 +384,129 @@ impl RunExecution {
         self.acknowledged.read().clone()
     }
 
+    // Read only the last acknowledged controller decision; serialized IDs never add to the caller's grants.
+    pub(crate) fn rework_allows(
+        &self,
+        agent: &crate::RuntimeAgent,
+        tool: &str,
+        args: &Value,
+        dispatched: bool,
+    ) -> bool {
+        let snapshot = self.acknowledged.read();
+        let payload = &snapshot.payload;
+        let Some(records) = payload["evidence"]["records"].as_array() else {
+            return false;
+        };
+        let Some(goal) = payload["objective_revision"].as_u64() else {
+            return false;
+        };
+        let Some((scope, value)) = super::rework::restriction(
+            records
+                .iter()
+                .filter(|r| r["origin"] == "controller")
+                .map(|r| &r["data"]),
+            goal,
+        ) else {
+            return true;
+        };
+        if !payload["counters"]["tool_attempts"]
+            .as_u64()
+            .is_some_and(|attempts| super::rework::permits(value, attempts, tool, args, dispatched))
+            || super::current_child_operation().is_some()
+            || snapshot.cancel_requested
+            || self.owner.check().is_err()
+        {
+            return false;
+        }
+        // Sample host sources outside the journal lock. An earlier approval cannot renew a stale evidence target.
+        let evidence_scope = if value["work"].get("evidence").is_some() {
+            let Ok(scope) = serde_json::from_value::<EvaluationScope>(scope.clone()) else {
+                return false;
+            };
+            if scope.key != snapshot.key {
+                return false;
+            }
+            Some(scope)
+        } else {
+            None
+        };
+        drop(snapshot);
+        agent
+            .captured_task_owner()
+            .is_some_and(|owner| Arc::ptr_eq(&owner, &self.owner))
+            && evidence_scope.is_none_or(|scope| {
+                agent
+                    .autonomy_extensions()
+                    .ensure_targets_current(&scope)
+                    .is_ok()
+            })
+    }
+
+    // Return only the unique acknowledged retained answer from the live coordinator's current goal.
+    // A second question is ambiguous even when its result failed. Never fall back to an earlier positive answer.
+    pub(crate) fn retained_choice(
+        &self,
+        question: &str,
+        registry: u64,
+    ) -> Option<(Value, String, Value)> {
+        let snapshot = self.acknowledged.read();
+        if snapshot.cancel_requested
+            || snapshot.owner_token.as_deref() != Some(&self.owner_token)
+            || self.stop_reason().is_some()
+            || self.owner.check().is_err()
+        {
+            return None;
+        }
+        let goal = snapshot.payload.get("objective_revision")?.as_u64()?;
+        let mut answer = None;
+        for item in snapshot
+            .payload
+            .get("evidence")?
+            .get("tool_calls")?
+            .as_array()?
+        {
+            if item["record"]["canonical_id"] != question {
+                continue;
+            }
+            let capture: TaskToolEvidence = serde_json::from_value(item.clone()).ok()?;
+            let record = capture.record;
+            let identity: EvidenceIdentity =
+                serde_json::from_value(record.metadata.get("_task_identity")?.clone()).ok()?;
+            if identity.objective_revision != goal {
+                continue;
+            }
+            if answer.is_some()
+                || identity.key != snapshot.key
+                || capture.run_id != self.run_id
+                || capture.origin != "shared_executor"
+                || capture.sequence != identity.sequence
+                || record.metadata.get("_task_runtime_id")?.as_str()? != snapshot.key.agent_id
+                || !record.metadata.get("_task_child_operation")?.is_null()
+                || record.registry_version != registry
+                || !tool_record_eligible(&record)
+                || !record.success
+                || record.output_truncated
+            {
+                return None;
+            }
+            let digest = record.metadata.get("_task_retained_question")?.clone();
+            let response: ai_agents_tools::QuestionResponse =
+                serde_json::from_str(&record.output).ok()?;
+            let [choice] = response.selected.as_slice() else {
+                return None;
+            };
+            if !response.answered
+                || response.unavailable
+                || response.timed_out
+                || response.other_text.is_some()
+            {
+                return None;
+            }
+            answer = Some((record.executed_arguments, choice.clone(), digest));
+        }
+        answer
+    }
+
     /// Copies a lifecycle decision before later executor admission; it can only narrow grants.
     pub(crate) fn set_lifecycle(&self, profile: &AutonomyProfile, state: &LifecycleState) {
         *self.lifecycle.write() = (profile.clone(), state.clone());
@@ -710,7 +833,7 @@ impl RunExecution {
 
     /// Persisted marker and final checks precede dispatch; an exact-cap result is allowed to complete.
     pub(crate) async fn admit(&self, tool: Option<&str>) -> Result<String> {
-        Box::pin(self.admit_resources(tool, None, None)).await
+        Box::pin(self.admit_resources(tool, None, None, None)).await
     }
 
     /// Footprints are computed from the actual implementation and approved arguments while existing executor locks are held.
@@ -766,6 +889,7 @@ impl RunExecution {
         };
         let id = Box::pin(self.admit_resources(
             Some(&ctx.canonical_id),
+            Some(args),
             None,
             footprint.as_ref().map(|prepared| &prepared.footprint),
         ))
@@ -773,11 +897,13 @@ impl RunExecution {
         Ok((id, footprint))
     }
 
+    /// Commit a restricted evidence attempt under the same serial guard as its cumulative counter.
     /// Atomic commitment includes settled charges and every outstanding conservative upper bound or target union.
     /// Live witnesses distinguish a pure resource refusal from any acknowledged admission; only the former can suspend without uncertain execution.
     async fn admit_resources(
         &self,
         tool: Option<&str>,
+        args: Option<&Value>,
         priced: Option<ProviderCostBound>,
         footprint: Option<&ToolWriteFootprint>,
     ) -> Result<String> {
@@ -875,6 +1001,21 @@ impl RunExecution {
                 });
             }
             if let Some(tool) = tool {
+                if let Some((_, value)) = super::rework::restriction(
+                    payload
+                        .evidence
+                        .records
+                        .iter()
+                        .filter(|r| r.origin == "controller")
+                        .map(|r| &r.data),
+                    payload.objective_revision,
+                ) && !args.is_some_and(|a| {
+                    super::rework::permits(value, payload.counters.tool_attempts, tool, a, false)
+                }) {
+                    return Err(AgentError::Tool(
+                        "task rework does not allow this operation".into(),
+                    ));
+                }
                 if !self.allows_tool(tool) {
                     return Err(AgentError::Tool("autonomy lifecycle denies tool".into()));
                 }
@@ -938,7 +1079,7 @@ impl RunExecution {
             Ok(())
         })
         .await?;
-        super::invocation::capacity_admitted();
+        super::invocation::capacity_admitted(&id);
         // Reload under serialization so a sibling settlement cannot turn an owned revision into a spurious conflict.
         let admission_check = {
             let _serial = self.serial.lock().await;
@@ -1372,7 +1513,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
         &self,
         bound: Option<ProviderCostBound>,
     ) -> std::result::Result<String, LLMError> {
-        self.admit_resources(None, bound, None)
+        self.admit_resources(None, None, bound, None)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))
     }
@@ -1384,16 +1525,22 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     fn requires_priced_llm(&self) -> bool {
         self.limits.max_micro_usd.is_some()
     }
-    /// Matching settlement shares the same conditional revision and serialization as all invocation evidence.
+    /// Only a response with an acknowledged ledger write can support a subsequent decoder failure.
+    /// A returned transport error still consumes its original allowance without proving receipt.
     async fn settle_priced_llm(
         &self,
         id: &str,
         result: Value,
         settlement: Option<ProviderCostSettlement>,
     ) -> std::result::Result<(), LLMError> {
+        let received = result.get("response").is_some_and(Value::is_object);
         self.settle_with_cost(id, result, false, settlement)
             .await
-            .map_err(|error| LLMError::Other(error.to_string()))
+            .map_err(|error| LLMError::Other(error.to_string()))?;
+        if received {
+            super::invocation::response_acknowledged(id);
+        }
+        Ok(())
     }
     /// Store failure is an execution failure, never a model success that bypasses the journal.
     async fn settle_llm(&self, id: &str, result: Value) -> std::result::Result<(), LLMError> {
