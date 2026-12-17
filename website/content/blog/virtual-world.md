@@ -115,6 +115,6 @@ And that is why this framework looks the way it does.
 
 If you want to try it:
 
-- [Get started](@/docs/getting-started.md) - install and run your first agent in under a minute
+- [Get started](@/docs/getting-started.md#installation) - install and run your first agent
 - [Browse examples](@/examples/_index.md) - from simple chatbots to multi-agent orchestration
 - [GitHub](https://github.com/geminik23/ai-agents) - the code, the issues, and the roadmap

@@ -592,7 +592,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/orchestration/team_coordinator.y
 
 ### `yaml/autonomy/`
 
-Development-only task profiles use the existing controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. These examples do not complete the whole task product or install default production restart hosting.
+The 1.2 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
 
 | File | Description |
 |------|-------------|
@@ -602,7 +602,6 @@ Development-only task profiles use the existing controller, not a coding-specifi
 | `artifact_generation.yaml` | Actual isolated file creation, repair and managed content validation with an explicit one-path host ceiling; Rust domain host required |
 | `report_records.yaml` | Current task report write plus a separate stored shape check; Rust domain host required |
 | `code_fix.yaml` | Actual isolated discovery/read/edit with fixture-backed command and diagnostics checks; no real shell execution in its mocked suite |
-
 | `ops_remediation.yaml` | Required remediation/verification/review stages and actual escalation evidence; Rust domain host required |
 | `world_state.yaml` | Host revision-bound world predicate, not response claims; Rust domain host required |
 | `tool_free_analysis.yaml` | Iterative analysis with semantic judge feedback and one shared call allowance; no tools or todos |

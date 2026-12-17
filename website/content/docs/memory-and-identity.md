@@ -5,7 +5,7 @@ template = "docs.html"
 description = "Separate conversation history, saved sessions, actor facts, and relationships."
 
 [extra]
-learning_guide = true
+group = "build"
 +++
 
 Decide what must survive before choosing a memory feature. Recent messages, a saved conversation, and a returning person's preferences have different owners and lifetimes.
@@ -54,6 +54,14 @@ Facts describe what the agent knows about an actor. Relationships describe how i
 The evaluator proposes bounded updates; the runtime validates and clamps those updates. Relationship values can inform prompts and configured conditions. They do not replace authentication or application authorization.
 
 ## Test with a fresh runtime
+
+Compare independent runs, keeping the agent ID and storage backend fixed. Start a new runtime for each column. Do not load a conversation snapshot for the actor-isolation check.
+
+| Saved by actor A | Fresh runtime for A | Fresh runtime for B |
+| --- | --- | --- |
+| Only in-memory messages | Empty window | Empty window |
+| Session snapshot | Conversation only after an authorized load | No automatic recall; the host must authorize snapshot access |
+| Stored actor facts or relationship | Read A’s records from a supporting store | Read B’s own records, never A’s by default |
 
 To prove durable memory, save the relevant data, rebuild the runtime with the same storage and actor identity, and ask a question that depends on it. Repeat with another actor and verify isolation. The [evaluation reference](@/docs/evaluation.md) includes fixtures and assertions for facts, relationships, and session persistence.
 

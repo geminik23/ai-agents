@@ -1,11 +1,16 @@
 +++
 title = "Evaluation"
-weight = 4
+weight = 54
 template = "docs.html"
 description = "Run YAML and JSONL scenario suites with fixtures, assertions, judges, and CI reports."
+
+[extra]
+group = "reference"
 +++
 
 Evaluation lets you test an agent through the normal runtime path. A suite is a separate YAML or JSONL file that describes inputs, fixtures, assertions, retries, and output reports.
+
+**First run:** [try a no-key suite](#quick-start-no-api-key) → [open the report](#which-file-should-i-open-first) → [interpret assertions](#understanding-assertion-results). To check a real effect, [change one calculator grant](@/docs/control-execution.md#check-a-calculator-grant).
 
 Use evaluation for:
 
@@ -159,7 +164,7 @@ Assert exact structural outcomes and provider calls where available, not merely 
 
 ## Quick start: no API key
 
-The fastest eval suite uses a mocked LLM response. This tests the runner, agent build path, assertions, and report generation without calling a provider.
+From a [source checkout](@/docs/getting-started.md#option-3-from-source), run the following command at the repository root. You need Cargo and Rust 1.94+; initial compilation may download dependencies. Use a fresh output directory. This suite uses a mocked LLM response. This tests the runner, agent build path, assertions, and report generation without calling a provider.
 
 ```sh
 cargo run -p ai-agents-cli -- eval \
@@ -171,7 +176,7 @@ cargo run -p ai-agents-cli -- eval \
 Expected output summary:
 
 ```text
-Eval complete: 1/1 passed, 0 failed, 0 skipped.
+Eval complete: 1/1 passed, 0 failed, 0 skipped. Output: target/eval/mocked/basic/simple_chat_mocked
 ```
 
 The runner writes:

@@ -1,14 +1,18 @@
-<nav class="docs-toc-nav" data-toc aria-label="Page sections">
-    <ul class="docs-toc-list">
-        {% for item in page.toc %}
-        <li>
-            <a href="{{ item.permalink }}">{{ item.title }}</a>
-            {% if item.children %}
-            <details class="docs-toc-children"><summary aria-label="Subsections of {{ item.title }}">Subsections <span aria-hidden="true">⌄</span></summary><ul>
-                {% for child in item.children %}<li><a href="{{ child.permalink }}">{{ child.title }}</a></li>{% endfor %}
-            </ul></details>
-            {% endif %}
-        </li>
-        {% endfor %}
-    </ul>
-</nav>
+{% component docs.headings(items, lookup=false) %}
+<ul{% if not lookup %} class="docs-toc-list"{% endif %}>
+    {% for item in items %}
+    <li>
+        <a href="{{ item.permalink }}">{{ item.title }}</a>
+        {% if item.children %}
+            {% if not lookup %}<details class="docs-toc-children"><summary aria-label="Subsections of {{ item.title }}">Subsections <span aria-hidden="true">⌄</span></summary>{% endif %}
+            {{ <docs.headings items={item.children} lookup={lookup} /> }}
+            {% if not lookup %}</details>{% endif %}
+        {% endif %}
+    </li>
+    {% endfor %}
+</ul>
+{% endcomponent %}
+
+{% component docs.toc(items) %}
+<nav class="docs-toc-nav" data-toc aria-label="Page sections">{{ <docs.headings items={items} /> }}</nav>
+{% endcomponent %}

@@ -1,8 +1,11 @@
 +++
 title = "Support and compatibility"
-weight = 15
+weight = 60
 template = "docs.html"
 description = "Understand the 1.2 task support boundaries for hosts, storage, platforms and prepared restart."
+
+[extra]
+group = "upgrade"
 +++
 
 Upgrading an existing application? See [Migrating from 1.1.2 to 1.2](@/docs/migrating-from-1-1-2.md) before updating your lockfile.
@@ -20,7 +23,7 @@ The 1.2 support contract includes the task APIs and behaviors listed below as su
 
 A task continues, pauses or finishes according to configured completion evidence and host decisions. YAML describes common behavior, profiles, stages and policy; Rust integrations supply application services and domain evidence. Research, support, operations, reports, code and tool-free analysis use the same controller. A particular profile does not make tools, filesystem access, todos or SQLite mandatory for every task.
 
-| Development surface | Available behavior | Required host contract or limitation |
+| 1.2 surface | Available behavior | Required host contract or limitation |
 |---|---|---|
 | Ordinary chat and streaming | Existing conversation, state and skill paths | Omitted or disabled autonomy preserves ordinary execution |
 | Explicit task and skill invocation | Named profiles and per-run overrides through Rust and CLI | Required reviews and host ceilings remain effective; overrides belong to that run |
@@ -41,7 +44,7 @@ See [task hosting](@/docs/task-autonomy.md), [YAML configuration](@/docs/yaml-re
 
 ## Provider migration for 1.2
 
-See [model settings](@/docs/migrating-from-1-1-2.md#model-settings) for changes to omitted values and [provider support](@/docs/providers.md#provider-support-in-1-2-development) for protocol, retry and raw client limits.
+The 1.2 SDK does not replace every external backend. Check the [framework, direct SDK and raw Rust paths](@/docs/providers.md#provider-support-in-1-2-development) and [omitted model settings](@/docs/migrating-from-1-1-2.md#model-settings). For streaming, check both the main and [fallback provider](@/docs/providers.md#streaming-and-fallback); do not rely on the capability flag alone for DeepSeek or Phind.
 
 ## Rust migration from 1.1.2
 

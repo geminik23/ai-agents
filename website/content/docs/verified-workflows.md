@@ -1,13 +1,20 @@
 +++
 title = "Run the flagship examples"
-weight = 15
+weight = 30
 template = "docs.html"
 description = "Manage an order, repair a repository in the Linux CLI, or compare sources. Check the result independently of the model’s answer."
 [extra]
-learning_guide = true
+group = "run"
+lookup = [
+  { anchor = "repair-a-repository-in-the-linux-cli", terms = "coding|repair", note = "Inspect a diff and rerun a test on Linux.", priority = 2 },
+  { anchor = "manage-an-order", terms = "order|shop", note = "Check the same order ID after approval or rejection.", priority = 2 },
+  { anchor = "research-change-the-question-not-the-corpus", terms = "research|corpus", note = "Compare cited sources with a Rust host.", priority = 2 },
+]
 +++
 
-For the Coding Agent, choose [an interactive repair with your model](#repair-a-repository-in-the-linux-cli) or [the scripted developer regression without a model key](#coding-what-happens-after-a-test-fails).
+**Try it yourself · 1.2 checkout.** [Manage a demo order](#manage-an-order), [repair a repository on Linux](#repair-a-repository-in-the-linux-cli) or [compare cited sources with a Rust host](#follow-a-reference-in-the-current-source-checkout). The supplied live configurations send data to a model provider and may incur charges.
+
+**Reproduce a comparison · pinned checkout.** The [scripted repair](#coding-what-happens-after-a-test-fails) and [fixed catalog checks](#research-change-the-question-not-the-corpus) need no model key. The optional live research session is separate.
 
 ## Manage an order
 
@@ -32,7 +39,11 @@ If you started the shop with a different `--session-dir`, use the absolute path 
 cargo run -p ai-agents-cli -- run examples/rust/order-resolution/agent.yaml --plain
 ```
 
-Ask for a catalog, order two different items, inspect the new order, replace one line, and cancel it. Approve only the exact changes you want. A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
+Ask for a catalog, order two different items and inspect the new order. Note its ID, lines and total. Request a replacement, decline that write and ask to read the same ID again. Check that the original lines are still there.
+
+Request a fresh proposal. Approve only the exact change you want. Compare the new lines and total with a fresh read of the same ID, then try a separately reviewed cancellation. If a response is lost, look up the proposal receipt before doing anything else. Don’t resubmit to find out what happened.
+
+A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
 
 **Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 
@@ -208,11 +219,30 @@ Look for Cedar and an **unspecified** extra SMS fee. Check the cited source IDs 
 
 Each task must establish its own reads. In a shared conversation the model may answer from earlier context without calling the catalog again. Those earlier reads don’t count. `Incomplete` with `no_progress` and zero tool attempts means the new task didn’t collect fresh evidence. A normal REPL exit doesn’t mean the task succeeded. If you see `RecoveryRequired`, stop and inspect the run before attempting more work.
 
-
 ### Follow a reference in the current source checkout
+
+**Switch back to the 1.2 checkout root**, not the pinned lab. Use Cargo and the companion Rust host, not the standard CLI alone. First validate the local declaration without constructing a provider:
+
+```sh
+cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-live -- --agent examples/yaml/autonomy/research_corpus_task.yaml --dry-config-check
+```
+
+For a live session set `OPENAI_API_KEY`. The question, relevant prior objective, clarifications and synthetic catalog data can go to OpenAI. Model and validation requests can incur charges; this example adds no cumulative spending ceiling. The tool only reads the local catalog.
+
+```sh
+cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-live -- --agent examples/yaml/autonomy/research_corpus_task.yaml --real-llm
+```
 
 Unlike the historical checkout above, the current host checks the comparison scope and whether the question depends on an earlier operator constraint before scoring a comparison. A claim about all eligible services needs a fresh read of every catalog entry. For a narrower comparison try `Compare only Aster and Birch by price and notification features.` This can add a paid model request per assessment. The model resolving the reference can receive the previous operator objective and the current clarification if available. Previous answers and reads are not evidence for a new comparison.
 
-In one session, start with the price question above. After a completed comparison, try `/task run --profile research Of the services within the budget I just gave, which offers SMS, and what fees remain unknown?` Neither service within $40 lists SMS. Cedar’s base price is $70 and its SMS surcharge is unknown. With an $80 budget its base price fits, but you still cannot conclude that the total fits.
+At `You >`, enter `/task run --profile research Compare prices for a 40 USD budget.` Keep this session open. After a completed comparison, try `/task run --profile research Of the services within the budget I just gave, which offers SMS, and what fees remain unknown?` Neither service within $40 lists SMS. Cedar’s base price is $70 and its SMS surcharge is unknown. With an $80 budget its base price fits, but you still cannot conclude that the total fits.
 
-If the host cannot resolve the reference, give the amount explicitly in a new question. This also works without prior context. Inspect the new reads and status: even with explicit constraints a model may not retrieve enough sources or produce a valid comparison.
+**If the follow-up stops with `Incomplete` and `validation_needs_input`**, don’t assume the host recovered the earlier budget. Start a new task with the constraint explicit. This can incur another charge.
+
+**At `You >`**
+
+```text
+/task run --profile research Which services with a base price of at most 40 USD per month offer SMS, and what fees remain unknown? Compare all catalog entries.
+```
+
+Compare the cited IDs and fields with the catalog and check the task status. Earlier reads do not prove new coverage. Even with explicit constraints a model may not retrieve enough sources or produce a valid comparison. Type `/quit` when finished. See [which reads count](@/docs/task-autonomy.md#provider-backed-examples).

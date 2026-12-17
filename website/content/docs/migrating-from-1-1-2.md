@@ -1,8 +1,11 @@
 +++
 title = "Migrating from 1.1.2 to 1.2"
-weight = 16
+weight = 61
 template = "docs.html"
 description = "Check model defaults, update Rust callers and verify existing agents, reports and saved conversations on 1.2."
+
+[extra]
+group = "upgrade"
 +++
 
 **You can keep using ordinary chat.** You do not need an `autonomy` section, a task profile or a new database. Check your model settings even if your YAML still validates: an omitted `max_tokens` used to give the agent a limit of 2,000. With OpenAI Chat the provider now chooses the limit; with Anthropic you must supply one.
@@ -67,6 +70,8 @@ If only the ceiling matters, add only `max_tokens`. Previously saved numeric val
 | [Local Ollama](@/docs/providers.md#migrating-local-ollama-options) | Legacy top-level sampling and output settings did not reach the daemon. To send them, use `provider_options.options.temperature` and `provider_options.options.num_predict` instead of duplicating the old keys. |
 
 Ollama Cloud also leaves unspecified sampling and output options to the provider. For other providers, check the [provider matrix](@/docs/providers.md#provider-support-in-1-2-development). If you use a custom endpoint, verify the credential source for that destination. A valid declaration alone does not show that an adapter transmits an output limit.
+
+Check the [tool-choice matrix](@/docs/providers.md#tool-choice-support) when changing endpoints. In particular, switching from local Ollama to Ollama Cloud requires `tool_choice: auto` to expose granted tools. Review [streaming fallback](@/docs/providers.md#streaming-and-fallback) separately: the DeepSeek and Phind compatibility backends do not support it.
 
 The ordinary interactive command remains `ai-agents-cli run agent.yaml`. Test with non-sensitive input and isolated services: a live run can send data to the configured provider, incur charges and execute permitted tools. Compare a familiar response and any required tool results. If you later opt into tasks, a successful REPL exit does not mean a task completed. Check its [reported status](@/docs/cli.md#development-task-cli).
 

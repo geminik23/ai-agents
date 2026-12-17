@@ -1,8 +1,14 @@
 +++
 title = "Your first autonomous task"
-weight = 13
+weight = 11
 template = "docs.html"
 description = "Build a tutor that asks who the reader is before explaining database checkpoints. Run it from the CLI and see what counts as finished."
+
+[extra]
+group = "start"
+lookup = [
+  { anchor = "should-the-agent-keep-working", terms = "ask_user|tutor|first task", note = "First task: require a successful question and a graded explanation.", priority = 2 },
+]
 +++
 
 ## Should the agent keep working?
@@ -12,6 +18,19 @@ A beginner and a database operator ask the same question: “What is a database 
 An ordinary chat can ask that question. A **task** lets you make the question part of the completion rule. Even a well-written explanation cannot finish this task if the agent skipped the question tool.
 
 You’ll use the [1.2 CLI](@/docs/getting-started.md#option-1-cli-only-fastest), one YAML file and a terminal. Start in an empty directory. You don’t need a database or a source checkout.
+
+**Two checks, one goal.** The question tool must succeed **and** the explanation must pass a model review. This is a different file from the homepage’s chat-only Tutor.
+
+<figure class="docs-flow tutor-flow">
+  <img src="/img/diagrams/first-task.svg" width="660" height="410" alt="The runtime asks the reader, then returns an answer and tool record. The runner evaluates the answer against criteria and checks both conditions within the task limits.">
+  <ol>
+    <li><strong>Reader:</strong> request an explanation and answer the question.</li>
+    <li><strong>Runtime:</strong> record the tool result and produce a reply.</li>
+    <li><strong>Judge:</strong> grade the proposed reply against the criteria.</li>
+    <li><strong>Runner:</strong> check both conditions and the remaining limits.</li>
+  </ol>
+  <figcaption>One possible path, not terminal output. Solid arrows request work; dashed arrows return results. The judge sees the objective, proposed answer and criteria, not a separate copy of your selection.</figcaption>
+</figure>
 
 ## Save the agent
 
@@ -96,9 +115,17 @@ The two entries under `completion.all` must both pass:
 1. **Did the tool run?** `tool_called` requires at least one successful execution of `ask_user`. Printing a question as ordinary text doesn’t count.
 2. **Does the answer meet the criteria?** `validator_passed: explanation` refers to the check named `explanation`. The built-in judge grades the proposed answer against the two criteria. A score of at least `0.8` passes.
 
-The judge sees the answer and criteria, not a separate copy of your selection. Compare the stated audience with what you actually chose. `Completed` means the configured checks passed, not that every fact or the audience choice was independently verified.
+**Read the events, not just the reply.** Look for `ToolCompleted` with `executed: true` and `success: true`, and `ValidationCompleted` with `outcome: pass` in this single-tool, single-check example. The public events protect identifiers and do not print the judge’s numeric score. `0.8` is the configured threshold. The [JSON result](@/docs/cli.md#output-cancellation-and-exit) gives status and counters rather than the full explanation.
 
-If the agent tries to finish too early, `premature_finish.action: continue` lets the runner start another work turn toward the same objective. It doesn’t grant new permissions. A first answer can pass immediately; a question and reply alone don’t imply a second work turn.
+| If you observe… | How to interpret it |
+| --- | --- |
+| A question in the text but no successful tool execution | The question condition is unmet, even if the explanation passes. |
+| A successful question but a valid grade below the threshold | Another work turn is possible within the limits. |
+| An invalid judge result | This is not a low grade. Inspect the failure reason before retrying. |
+
+**Check the audience yourself.** Compare the stated audience with what you actually chose. `Completed` means the configured checks passed, not that every fact or the audience choice was independently verified.
+
+If the agent tries to finish too early, [`premature_finish.action: continue`](@/docs/yaml-reference.md#profile-fields-defaults-and-merging) lets the runner start another work turn toward the same objective. It doesn’t grant new permissions. A first answer can pass immediately; a question and reply alone don’t imply a second work turn.
 
 ## Change only the audience
 

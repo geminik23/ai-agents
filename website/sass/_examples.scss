@@ -11,7 +11,7 @@
 .examples-catalog-link { display: inline-block; font-weight: 600; }
 .examples-filters {
   display: grid;
-  grid-template-columns: minmax(180px, 1.6fr) repeat(3, minmax(130px, 1fr)) auto;
+  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr)) auto;
   gap: .8rem;
   align-items: end;
   padding: 1.2rem;
@@ -21,10 +21,11 @@
   label { display: grid; gap: .4rem; min-width: 0; font-size: .85rem; font-weight: 600; }
   input, select {
     width: 100%; min-width: 0; min-height: 44px;
-    border: 1px solid var(--border-strong); border-radius: 6px;
+    border: 1px solid var(--input-border); border-radius: 6px;
     padding: .65rem; color: var(--text); background: var(--bg);
     font: inherit;
   }
+  input::placeholder { color: var(--text-muted); }
   button { min-height: 44px; white-space: nowrap; }
 }
 .examples-count { margin: 1rem 0; color: var(--text-muted); font-size: .9rem; }
@@ -33,10 +34,10 @@
   min-width: 0; display: flex; flex-direction: column;
   padding: 1.5rem; border: 1px solid var(--border); border-radius: 12px;
   background: var(--bg-surface);
-  h2 { font-size: 1.2rem; line-height: 1.4; }
-  h2 a { color: var(--text-heading); }
-  h2 a:hover { color: var(--link-hover); }
-  h2 a span { color: var(--link); }
+  h3 { font-size: 1.2rem; line-height: 1.4; }
+  h3 a { color: var(--text-heading); }
+  h3 a:hover { color: var(--link-hover); }
+  h3 a span { color: var(--link); }
   p { font-size: .95rem; }
   .example-goal { font-size: .75rem; }
   &:focus-within { border-color: var(--accent-text); }
@@ -74,4 +75,28 @@
   .examples-grid, .examples-filters { grid-template-columns: minmax(0, 1fr); }
   .examples-filters button { width: 100%; }
   .example-card { padding: 1.25rem; }
+}
+
+.workflow-entry {
+  display: grid; grid-template-columns: 1fr 1fr 1.1fr; gap: 1.5rem;
+  padding: 1.35rem 0; border-top: 1px solid var(--border);
+  h3 { font-size: 1.15rem; margin-bottom: .5rem; }
+  p { font-size: .94rem; margin: 0; }
+  strong { display: block; font-size: .8rem; color: var(--text-muted); }
+  [data-setup] { color: var(--text-muted); font-size: .85rem; }
+  [data-setup] + [data-setup] { margin-top: .65rem; }
+  [data-setup] a { font-weight: 600; }
+}
+[data-example-group] + [data-example-group] { margin-top: 3rem; }
+.examples-empty a { display: inline-block; margin: .75rem; }
+@media (max-width: 767px) {
+  .workflow-entry { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+  .workflow-entry strong { display: inline; margin-right: .5rem; }
+  .examples-shell { padding-top: 1.5rem; }
+  .examples-header h1 { font-size: 1.75rem; }
+  .examples-header { margin-bottom: 1rem; }
+}
+@media (max-width: 600px) {
+  .examples-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: .75rem; }
+  .examples-filters button { grid-column: auto; padding-inline: .3rem; font-size: .85rem; white-space: normal; }
 }
