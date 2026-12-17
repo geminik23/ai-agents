@@ -585,6 +585,7 @@ impl RuntimeAgent {
                         let mut receipts = batch.authorized.clone();
                         if let BatchResponse::Approval(result) = &response {
                             receipts.push(BatchAuthorization {
+                                gate: pending.gate,
                                 request_id: pending.request_id.clone(),
                                 call_id: pending.call_id.clone(),
                                 trigger: pending.trigger.clone(),

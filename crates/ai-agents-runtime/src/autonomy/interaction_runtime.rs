@@ -116,6 +116,7 @@ impl RuntimeAgent {
             results: Vec::new(),
             appended: 0,
             approvals: vec![BatchApproval {
+                gate: None,
                 call_id: id,
                 request_id: request_id.clone(),
                 trigger,

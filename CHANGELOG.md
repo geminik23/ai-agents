@@ -3,6 +3,8 @@
 ## 1.2.0 - 2026-12-12
 
 ### Added
+- Task rework: choose separate responses to missing evidence, needed repairs and incomplete answers without repeating verified work
+- Task choices: let a Rust host require a matching answer in the current objective before requesting separate approval for a tool
 - Order agent: place, inspect, amend and cancel test-shop orders with separate approvals and refreshed shop data when a review becomes stale
 - Homepage walkthroughs: compare repository repair policies, and verify which sources answered a research question
 - Workspace execution: explicitly opt into reviewed local commands and verify each requested process exit, named test or fresh artifact without requiring a Rust toolchain
@@ -65,7 +67,9 @@
 ### Changed
 - Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/migrating-from-1-1-2/
 - SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
-- Research comparison: evaluate the active task question against the synthetic documents actually read, rather than a fixed sample question
+- Research comparison: check that current reads cover the services named in the active question before scoring the answer
+- Task approvals: skip review requests for tools blocked by incomplete lifecycle stages
+- Repository reports: distinguish omitted intermediate reports from inconclusive assessments and check requested final results separately from fresh file creation
 - Domain example evaluations: select checks from the recipe so renaming a scenario cannot disable its acceptance report
 - Host tools: independent tools no longer require built-in services by name; fixed validation and approvals remain bound to their actual implementation
 - Tool registration: explicit duplicate tools fail agent construction instead of silently using the first implementation
@@ -117,6 +121,10 @@
 - Rust configuration compatibility: typed autonomy fields, validation driver bounds and objective-bound todo identities require affected struct literals to be updated; these development additions are not the published stable API
 
 ### Fixed
+- Tool approval: apply the default deadline to mandatory confirmations without allowing timeout approval to bypass them
+- Research example: check the budget source and require full current coverage for catalog-wide comparisons
+- Domain examples: require a matching ticket decision and action for completion, and reject reports left over from another task
+- Repository CLI: distinguish intermediate failure reports from final command requirements and avoid prompting for edits already blocked by a failed check
 - Task validation: distinguish invalid model replies from low scores and uncertain calls without repeating completed work
 - Task CLI: let settled foreground operations exit when storage inspection takes longer than the display refresh interval
 - CLI REPL: keep foreground session state out of caller poll frames to prevent stack exhaustion in nested task validation

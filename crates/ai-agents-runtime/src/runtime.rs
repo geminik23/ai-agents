@@ -1,3 +1,4 @@
+use crate::autonomy::{approval_clock, suspension::ToolGate};
 use async_trait::async_trait;
 use futures::stream::{Stream, StreamExt};
 use parking_lot::RwLock;
@@ -6962,12 +6963,15 @@ impl RuntimeAgent {
     /// An ineligible acknowledged result cannot retry, fall back or supply completion credit, but its consumption and actual result remain auditable.
     /// A returned uncertainty marker keeps effect custody even when the tool future itself completed.
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
+    /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
+    /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
         args: Value,
         mut ctx: ToolExecutionContext,
         timeout: ValidatedToolTimeout,
+        approval_deadline: Option<Instant>,
     ) -> Result<(ToolResult, bool, bool, bool, bool)> {
         if ai_agents_llm::current_invocation_bounds()
             .is_some_and(|bounds| bounds.remaining().is_zero())
@@ -7095,6 +7099,7 @@ impl RuntimeAgent {
         // It is not a grant and reconstruction cannot turn its serialized identity into live authority.
         ctx.admitted_write_footprint = admitted_footprint;
         if crate::autonomy::response::check_response_admission().is_err()
+            || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
             || ai_agents_llm::validate_invocation_evidence().is_err()
             || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
             || footprint_changed
@@ -7146,7 +7151,12 @@ impl RuntimeAgent {
             message_invocation,
             async move {
                 // Final synchronous host checks may consume time without yielding to the driver's timeout monitor.
-                if crate::autonomy::response::check_response_admission().is_err()
+                if dispatch_execution
+                    .as_ref()
+                    .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, true))
+                    || !self.choice_allows(&ctx.canonical_id, &args)
+                    || crate::autonomy::response::check_response_admission().is_err()
+                    || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
                     || ai_agents_llm::validate_invocation_evidence().is_err()
                     || self.runtime_control.emergency_deny.load(Ordering::SeqCst)
                     || ctx.cancellation.is_cancelled()
@@ -7211,7 +7221,9 @@ impl RuntimeAgent {
                     // A tool may report unfinished cleanup after returning; this can only narrow eligibility and retain effect custody.
                     let effect_uncertain = invoked.load(Ordering::SeqCst) && result.has_uncertain_effect();
                     // Preserve the actual returned effect separately from its eligibility; a late ACK cannot renew this invocation.
-                    let result_eligible = crate::autonomy::invocation::check_dispatched_invocation().is_ok()
+                    let expired_before_body = !invoked.load(Ordering::SeqCst)
+                        && approval_deadline.is_some_and(|at| approval_clock::now() >= at);
+                    let result_eligible = !expired_before_body && crate::autonomy::invocation::check_dispatched_invocation().is_ok()
                         && !self.runtime_control.emergency_deny.load(Ordering::SeqCst)
                         && (!managed || crate::autonomy::invocation_clock::now() < invocation_deadline);
                     if let (Some(execution), Some(attempt)) = (&execution, &attempt) {
@@ -7334,9 +7346,11 @@ impl RuntimeAgent {
     /// Tool failure details can contain authorized file text and are not copied into retry logs.
     ///
     /// Hooks and `ToolExecutionRecord` finalization remain request-level and occur once after this retry loop returns.
+    /// Direct approval is checked before each new effect, never against an already returned result.
+    /// A spent evidence slot ends retries with the actual failed receipt, not an admission error that hides it.
     async fn run_tool_with_retries(
         &self,
-        canonical_id: &str,
+        approval_deadline: Option<Instant>,
         tool: Arc<dyn ai_agents_core::Tool>,
         args: Value,
         ctx: ToolExecutionContext,
@@ -7368,15 +7382,23 @@ impl RuntimeAgent {
                     args.clone(),
                     ctx.clone(),
                     timeout,
+                    approval_deadline,
                 ))
                 .await?
             };
             invoked |= attempt_invoked;
-            if !eligible || result.success || timed_out || cancelled || attempts >= max_retries {
+            if !eligible
+                || result.success
+                || timed_out
+                || cancelled
+                || attempts >= max_retries
+                || crate::autonomy::current_execution()
+                    .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, false))
+            {
                 return Ok((result, timed_out, cancelled, invoked, eligible));
             }
             attempts += 1;
-            warn!(tool = %canonical_id, attempt = attempts, "Retrying failed tool call");
+            warn!(tool = %ctx.canonical_id, attempt = attempts, "Retrying failed tool call");
         }
     }
 
@@ -7507,7 +7529,44 @@ impl RuntimeAgent {
         }
     }
 
+    // An installed prerequisite narrows all entry paths, even when an invocation omits the recipe's lifecycle.
+    // Only the original coordinator may use the acknowledged choice; child and unrelated chat calls cannot inherit it.
+    fn choice_allows(&self, tool: &str, args: &Value) -> bool {
+        let Some(rule) = self.autonomy_extensions().reviewed_choices.get(tool) else {
+            return true;
+        };
+        let Some(run) = crate::autonomy::current_execution() else {
+            return false;
+        };
+        if !run.is_coordinator(&self.info.id)
+            || crate::autonomy::current_child_operation().is_some()
+            || !self
+                .captured_task_owner()
+                .is_some_and(|owner| Arc::ptr_eq(&owner, &run.owner))
+        {
+            return false;
+        }
+        let Some((input, choice, digest)) =
+            run.retained_choice(&rule.question, self.tools.version())
+        else {
+            return false;
+        };
+        let Some(source) = self
+            .tools
+            .get(&rule.question)
+            .filter(|t| t.id() == rule.question)
+        else {
+            return false;
+        };
+        let Ok(Some(prompt)) = source.task_question(&input) else {
+            return false;
+        };
+        crate::autonomy::suspension::choice_digest(&prompt, &choice).as_ref() == Some(&digest)
+            && (rule.check)(&prompt, &choice, args)
+    }
+
     // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
+    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
     // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
     // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
     // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
@@ -7734,6 +7793,8 @@ impl RuntimeAgent {
         if let Some(binding) = crate::autonomy::validation_metadata(&request) {
             metadata.insert("host_validation".into(), binding);
         }
+        // Each direct human response remains necessary through dispatch, including while a later gate waits.
+        let mut approval_deadline = None;
         let mut approval_record = Some(ToolApprovalRecord {
             status: ToolApprovalStatus::NotRequired,
             reason: None,
@@ -7779,14 +7840,39 @@ impl RuntimeAgent {
         }
         security_result =
             Self::check_tool_input(security_result, resolved.tool.as_ref(), &executed_arguments);
-        if crate::autonomy::validation_requires_approval(&request)
+        if !security_result.is_blocked()
+            && crate::autonomy::current_execution().is_some_and(|run| {
+                !run.rework_allows(self, &canonical_id, &executed_arguments, false)
+            })
+        {
+            security_result = SecurityCheckResult::Block {
+                reason: "Current validation does not permit this operation".into(),
+            };
+        }
+        let reviewed_choice = self
+            .autonomy_extensions()
+            .reviewed_choices
+            .contains_key(&canonical_id);
+        if reviewed_choice
+            && !security_result.is_blocked()
+            && !self.choice_allows(&canonical_id, &executed_arguments)
+        {
+            security_result = SecurityCheckResult::Block {
+                reason: "Current task choice does not permit this operation".into(),
+            };
+        }
+        if (reviewed_choice || crate::autonomy::validation_requires_approval(&request))
             && matches!(
                 security_result,
                 SecurityCheckResult::Allow | SecurityCheckResult::Warn { .. }
             )
         {
             security_result = SecurityCheckResult::RequireConfirmation {
-                message: "Host validation binding requires approval".into(),
+                message: if reviewed_choice {
+                    format!("Approve {canonical_id} for the selected proposal?")
+                } else {
+                    "Host validation binding requires approval".into()
+                },
             };
         }
         match &security_result {
@@ -7865,7 +7951,12 @@ impl RuntimeAgent {
                     None,
                 );
                 match self
-                    .request_bound_approval(check_result, Some(&tool_review()))
+                    .request_bound_approval(
+                        check_result,
+                        Some(&tool_review()),
+                        ToolGate::Mandatory,
+                        &mut approval_deadline,
+                    )
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -8012,7 +8103,12 @@ impl RuntimeAgent {
                 None,
             );
             match self
-                .request_bound_approval(check_result, Some(&tool_review()))
+                .request_bound_approval(
+                    check_result,
+                    Some(&tool_review()),
+                    ToolGate::Mandatory,
+                    &mut approval_deadline,
+                )
                 .await?
             {
                 ApprovalResult::Approved => {
@@ -8133,7 +8229,12 @@ impl RuntimeAgent {
                 .await?;
             if check_result.is_required() {
                 match self
-                    .request_bound_approval(check_result, Some(&tool_review()))
+                    .request_bound_approval(
+                        check_result,
+                        Some(&tool_review()),
+                        ToolGate::Configured,
+                        &mut approval_deadline,
+                    )
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -8251,7 +8352,12 @@ impl RuntimeAgent {
                 .await?;
             if condition_check.is_required() {
                 match self
-                    .request_bound_approval(condition_check, Some(&tool_review()))
+                    .request_bound_approval(
+                        condition_check,
+                        Some(&tool_review()),
+                        ToolGate::Configured,
+                        &mut approval_deadline,
+                    )
                     .await?
                 {
                     ApprovalResult::Approved => {
@@ -8370,18 +8476,18 @@ impl RuntimeAgent {
         let binding_security_result = security_engine
             .validate_tool_execution_with_bindings(&canonical_id, &executed_arguments, &bindings)
             .await?;
-        let approval_confirmation_required =
-            crate::autonomy::validation_requires_approval(&request)
-                || matches!(
-                    binding_security_result,
-                    SecurityCheckResult::RequireConfirmation { .. }
+        let approval_confirmation_required = reviewed_choice
+            || crate::autonomy::validation_requires_approval(&request)
+            || matches!(
+                binding_security_result,
+                SecurityCheckResult::RequireConfirmation { .. }
+            )
+            || security_engine
+                .classification_approval_message(
+                    &canonical_id,
+                    &resolved.tool.classify_call(&executed_arguments),
                 )
-                || security_engine
-                    .classification_approval_message(
-                        &canonical_id,
-                        &resolved.tool.classify_call(&executed_arguments),
-                    )
-                    .is_some();
+                .is_some();
         let approval_binding = approval_record.as_ref().and_then(|record| {
             matches!(
                 record.status,
@@ -8683,7 +8789,23 @@ impl RuntimeAgent {
             }
             SecurityCheckResult::Allow | SecurityCheckResult::RequireConfirmation { .. } => {}
         }
-        let final_confirmation_required = crate::autonomy::validation_requires_approval(&request)
+        if !self.choice_allows(&canonical_id, &final_arguments)
+            || crate::autonomy::current_execution()
+                .is_some_and(|run| !run.rework_allows(self, &canonical_id, &final_arguments, false))
+        {
+            let reason = "Task prerequisites do not permit final arguments".to_owned();
+            let record = final_denial(
+                canonical_id,
+                reason.clone(),
+                ToolPolicyDecisionRecord::deny(reason),
+                metadata,
+                versions,
+            );
+            self.finish_tool_record(&record).await;
+            return Ok(record);
+        }
+        let final_confirmation_required = reviewed_choice
+            || crate::autonomy::validation_requires_approval(&request)
             || matches!(
                 final_security_result,
                 SecurityCheckResult::RequireConfirmation { .. }
@@ -8760,21 +8882,34 @@ impl RuntimeAgent {
         }
         // Park validated questions before locks and atomic rate admission, which belong only to an actual invocation.
         // The answer is bound to final approved arguments and is consumed only after resumed authorization succeeds.
+        let mut choice_digest = None;
         if let Some(execution) = crate::autonomy::current_execution()
             && execution.pauses_question(&self.info.id)
             && let Some(question) = resolved.tool.task_question(&final_arguments)?
-            && !crate::autonomy::suspension::has_resumed_question(
-                &request.call_id,
-                &final_arguments,
-            )
         {
-            let id = execution.park_question(
-                &self.info.id,
-                &request.call_id,
-                &final_arguments,
-                question,
-            )?;
-            return Err(AgentError::TaskSuspended(id));
+            if crate::autonomy::suspension::has_resumed_question(&request.call_id, &final_arguments)
+            {
+                if self
+                    .autonomy_extensions()
+                    .reviewed_choices
+                    .values()
+                    .any(|rule| rule.question == canonical_id)
+                {
+                    choice_digest = crate::autonomy::suspension::resumed_choice_digest(
+                        &request.call_id,
+                        &final_arguments,
+                        &question,
+                    );
+                }
+            } else {
+                let id = execution.park_question(
+                    &self.info.id,
+                    &request.call_id,
+                    &final_arguments,
+                    question,
+                )?;
+                return Err(AgentError::TaskSuspended(id));
+            }
         }
 
         //
@@ -8804,6 +8939,20 @@ impl RuntimeAgent {
         // The lock-held admission is the last authority boundary. Runtime, policy, and state generations must still match before the one atomic rate admission.
         // Updates after admission apply to later calls, while emergency cancellation remains live for this call.
         //
+        // Time spent in later reviews and conflict queues cannot renew direct consent or consume a rate slot after expiry.
+        if approval_deadline.is_some_and(|at| approval_clock::now() >= at) {
+            let reason = "Approval expired before final admission".to_owned();
+            let record = final_denial(
+                canonical_id,
+                reason.clone(),
+                ToolPolicyDecisionRecord::deny(reason),
+                metadata,
+                versions,
+            );
+            self.finish_tool_record_after_resource_guards(resource_guards, &record)
+                .await;
+            return Ok(record);
+        }
         let admission = self.admit_tool_execution(
             versions.runtime_control,
             versions.policy,
@@ -8898,7 +9047,7 @@ impl RuntimeAgent {
                 Box::pin(ai_agents_llm::scope_invocation_evidence(
                     backend.iter().map(|b| b.guard.clone()).collect(),
                     Box::pin(self.run_tool_with_retries(
-                        &canonical_id,
+                        approval_deadline,
                         backend.map_or_else(|| resolved.tool.clone(), |b| b.tool),
                         executed_arguments.clone(),
                         tool_context,
@@ -8957,6 +9106,16 @@ impl RuntimeAgent {
             output_truncated,
             versions,
         );
+        record.metadata.remove("_task_retained_question");
+        if invoked
+            && eligible
+            && record.success
+            && let Some(digest) = choice_digest
+        {
+            record
+                .metadata
+                .insert("_task_retained_question".into(), digest);
+        }
         // Do not promote an independent tool's self-reported JSON or metadata to typed host evidence.
         record.metadata.remove("_fixed_host_operation");
         if invoked
@@ -16596,18 +16755,32 @@ Respond in JSON format:
     /// Explicit reject/policy-only task profiles cannot satisfy a still-required human approval, including during resumed work.
     /// Parking pins the actually reviewed tool and control/state generations on the live owner rather than recreating authority from a receipt.
     async fn request_hitl_approval(&self, check_result: HITLCheckResult) -> Result<ApprovalResult> {
-        Box::pin(self.request_bound_approval(check_result, None)).await
+        Box::pin(self.request_bound_approval(check_result, None, ToolGate::Configured, &mut None))
+            .await
     }
 
-    // Tool calls supply their original live review. Non-tool interactions have separate owners and cannot mint a tool pause.
+    // Do not solicit consent for a tool still blocked by a prerequisite. Admission rechecks the live stage after review.
+    // Only configured reviews may approve by timeout. Real human consent expires even after handler return.
+    // Parked requests retain their original clocks through the owner instead of starting a new direct wait.
     async fn request_bound_approval(
         &self,
         check_result: HITLCheckResult,
         tool_review: Option<&RetainedToolReview>,
+        gate: ToolGate,
+        approval_deadline: &mut Option<Instant>,
     ) -> Result<ApprovalResult> {
-        let Some(request) = check_result.into_request() else {
+        let Some(mut request) = check_result.into_request() else {
             return Ok(ApprovalResult::Approved);
         };
+
+        if let Some(review) = tool_review
+            && crate::autonomy::current_execution()
+                .is_some_and(|run| !run.allows_tool(review.tool.id()))
+        {
+            return Ok(ApprovalResult::Rejected {
+                reason: Some("Task lifecycle prerequisite is not satisfied".into()),
+            });
+        }
 
         // Profile auto-if-policy never approves a request that the current policy/HITL boundary still requires a human to review.
         if crate::autonomy::current_execution().is_some_and(|execution| {
@@ -16623,7 +16796,10 @@ Respond in JSON format:
                 reason: Some("Task profile does not authorize required human approval".into()),
             });
         }
-        if let Some(result) = crate::autonomy::suspension::take_resumed_approval(&request)? {
+        if gate == ToolGate::Mandatory {
+            request.timeout = self.task_review_timeout();
+        }
+        if let Some(result) = crate::autonomy::suspension::take_resumed_approval(&request, gate)? {
             return Ok(result);
         }
         if let Some(execution) = crate::autonomy::current_execution()
@@ -16632,14 +16808,30 @@ Respond in JSON format:
             let review = tool_review.ok_or_else(|| {
                 AgentError::Config("tool approval cannot park without its original review".into())
             })?;
-            let id = execution.park_approval(&self.info.id, &request, Arc::new(review.clone()))?;
+            let id =
+                execution.park_approval(&self.info.id, &request, gate, Arc::new(review.clone()))?;
             return Err(AgentError::TaskSuspended(id));
         }
+        let deadline = if tool_review.is_some() {
+            request
+                .timeout
+                .map(|duration| {
+                    approval_clock::now()
+                        .checked_add(duration)
+                        .ok_or_else(|| AgentError::Config("approval deadline overflow".into()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
         self.hooks.on_approval_requested(&request).await;
+        let timeout = deadline
+            .map(|at| at.saturating_duration_since(approval_clock::now()))
+            .or(request.timeout);
 
-        let timeout = request.timeout;
-
-        let raw_result = if let Some(execution) = crate::autonomy::current_execution() {
+        let raw_result = if timeout == Some(Duration::ZERO) && tool_review.is_some() {
+            ApprovalResult::Timeout
+        } else if let Some(execution) = crate::autonomy::current_execution() {
             let duration = match (timeout, execution.remaining_duration()) {
                 (Some(request), Some(run)) => Some(request.min(run)),
                 (request, run) => request.or(run),
@@ -16689,8 +16881,27 @@ Respond in JSON format:
             .on_approval_result(&request.id, &raw_result)
             .await;
 
+        // A blocking handler can outlive Tokio's timer. A late yes is not an explicit timeout disposition.
+        let stopped = tool_review.is_some()
+            && crate::autonomy::current_execution().is_some_and(|execution| {
+                ai_agents_core::autonomy::InvocationAdmission::execution_stopped(execution.as_ref())
+                    || execution.remaining_duration().is_some_and(|d| d.is_zero())
+            });
+        let late = matches!(
+            raw_result,
+            ApprovalResult::Approved | ApprovalResult::Modified { .. }
+        ) && deadline.is_some_and(|at| approval_clock::now() >= at);
         let (outcome, effective_result): (ApprovalResolvedOutcome, Result<ApprovalResult>) =
             match &raw_result {
+                _ if late || stopped => {
+                    let reason = Some("Approval expired or task stopped".to_owned());
+                    (
+                        ApprovalResolvedOutcome::Rejected {
+                            reason: reason.clone(),
+                        },
+                        Ok(ApprovalResult::Rejected { reason }),
+                    )
+                }
                 ApprovalResult::Approved => (
                     ApprovalResolvedOutcome::Approved,
                     Ok(ApprovalResult::Approved),
@@ -16714,11 +16925,11 @@ Respond in JSON format:
                 ApprovalResult::Timeout => {
                     if let Some(ref engine) = self.hitl_engine {
                         match engine.config().on_timeout {
-                            TimeoutAction::Approve => (
+                            TimeoutAction::Approve if gate == ToolGate::Configured => (
                                 ApprovalResolvedOutcome::Approved,
                                 Ok(ApprovalResult::Approved),
                             ),
-                            TimeoutAction::Reject => {
+                            TimeoutAction::Reject | TimeoutAction::Approve => {
                                 let reason = Some("Timeout".to_string());
                                 (
                                     ApprovalResolvedOutcome::Rejected {
@@ -16753,6 +16964,14 @@ Respond in JSON format:
             .on_approval_resolved(&request, &raw_result, &outcome)
             .await;
 
+        if let Some(at) = deadline
+            && matches!(
+                raw_result,
+                ApprovalResult::Approved | ApprovalResult::Modified { .. }
+            )
+        {
+            *approval_deadline = Some(approval_deadline.map_or(at, |old| old.min(at)));
+        }
         effective_result
     }
 
@@ -22970,6 +23189,117 @@ spawner:
             ]
         );
         assert!(!target.exists());
+    }
+
+    // A timely yes cannot be spent after another writer held the conflict lock past expiry.
+    #[tokio::test]
+    async fn mandatory_approval_deadline_includes_lock_wait() {
+        let locks = new_tool_resource_locks();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = Arc::new(CountingApprovalHandler {
+            calls: Default::default(),
+        });
+        let agent = AgentBuilder::new()
+            .system_prompt("test")
+            .llm(Arc::new(mock_with_response("done")))
+            .tool(Arc::new(LockedWriteTool {
+                active: Default::default(),
+                max_active: peak.clone(),
+            }))
+            .tool_security(ToolSecurityEngine::new(approval_security_config(true)))
+            .hitl_engine(HITLEngine::new(ai_agents_hitl::HITLConfig {
+                default_timeout_seconds: 1,
+                ..Default::default()
+            }))
+            .approval_handler(handler.clone())
+            .build()
+            .unwrap()
+            .with_shared_resource_locks(locks.clone());
+        let held = agent
+            .acquire_tool_resource_locks(&["path-mutation:global".into()])
+            .await
+            .unwrap();
+        let call = agent.invoke_tool(ToolExecutionRequest::new(
+            "blocked",
+            "locked_write",
+            serde_json::json!({"path":"./test.txt"}),
+            ToolCallSource::Manual,
+        ));
+        let release = async {
+            wait_for_resource_lock_strong_count(&locks, 2).await;
+            assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+            tokio::time::sleep(Duration::from_millis(1050)).await;
+            drop(held);
+        };
+        let (result, _) = tokio::join!(call, release);
+        let record = result.unwrap();
+        assert!(!record.executed);
+        assert!(record.output.contains("expired"));
+        assert_eq!(peak.load(Ordering::SeqCst), 0);
+    }
+
+    // Mandatory security confirmation cannot inherit the configured tool's automatic timeout approval.
+    #[tokio::test]
+    async fn mandatory_approval_deadline_rejects_handler_timeout() {
+        use std::sync::atomic::AtomicUsize;
+        for (action, result) in [
+            (TimeoutAction::Reject, ApprovalResult::Timeout),
+            (TimeoutAction::Error, ApprovalResult::Timeout),
+            (TimeoutAction::Approve, ApprovalResult::Timeout),
+            (TimeoutAction::Approve, ApprovalResult::Approved),
+            (
+                TimeoutAction::Approve,
+                ApprovalResult::Modified {
+                    changes: HashMap::new(),
+                },
+            ),
+        ] {
+            let error = matches!(action, TimeoutAction::Error);
+            let peak = Arc::new(AtomicUsize::new(0));
+            let agent = AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(mock_with_response("done")))
+                .tool(Arc::new(LockedWriteTool {
+                    active: Arc::new(AtomicUsize::new(0)),
+                    max_active: peak.clone(),
+                }))
+                .tool_security(ToolSecurityEngine::new(approval_security_config(true)))
+                .hitl_engine(HITLEngine::new(ai_agents_hitl::HITLConfig {
+                    default_timeout_seconds: 1,
+                    on_timeout: action,
+                    ..Default::default()
+                }))
+                .approval_handler(Arc::new(ai_agents_hitl::CallbackHandler::new(
+                    move |request| {
+                        assert_eq!(request.timeout, Some(std::time::Duration::from_secs(1)));
+                        if !matches!(result, ApprovalResult::Timeout) {
+                            std::thread::sleep(std::time::Duration::from_millis(1050));
+                        }
+                        result.clone()
+                    },
+                )))
+                .build()
+                .unwrap();
+            let record = agent
+                .invoke_tool(ToolExecutionRequest::new(
+                    "deadline",
+                    "locked_write",
+                    serde_json::json!({"path":"./test.txt"}),
+                    ToolCallSource::Manual,
+                ))
+                .await;
+            if error {
+                assert!(
+                    record
+                        .unwrap_err()
+                        .to_string()
+                        .contains("HITL approval timeout")
+                );
+            } else {
+                assert!(!record.unwrap().executed);
+            }
+            assert_eq!(peak.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

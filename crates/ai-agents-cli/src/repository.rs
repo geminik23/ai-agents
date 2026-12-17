@@ -313,12 +313,45 @@ impl std::ops::Deref for RepositoryImplementation {
     }
 }
 
+const RETURN_TO_CONTROLLER: &str =
+    "Return the failed test to the task controller before further work";
+
+// A failed command closes only the current turn. This denial can never enable a fixed host operation.
+#[derive(Debug)]
+struct ClosedTurn;
+impl ai_agents_core::autonomy::TaskFinalAdmission for ClosedTurn {
+    fn validate(&self) -> ai_agents::Result<()> {
+        Err(ai_agents::AgentError::Other(RETURN_TO_CONTROLLER.into()))
+    }
+}
+
 struct RepositoryTool {
     inner: RepositoryImplementation,
     state: Arc<State>,
 }
 #[async_trait]
 impl Tool for RepositoryTool {
+    // Reject already unavailable effects before prompting. A racing failure is still checked in execute.
+    fn bind_host_operation(&self) -> Option<ai_agents_core::HostToolBinding> {
+        let RepositoryImplementation::Tool(inner) = &self.inner else {
+            return None;
+        };
+        if !matches!(self.id(), "command" | "file_edit" | "file_write")
+            || !*self.state.awaiting_validation.lock().unwrap()
+        {
+            return None;
+        }
+        Some(ai_agents_core::HostToolBinding {
+            operation: "repository.closed_turn",
+            tool: Arc::new(Self {
+                inner: RepositoryImplementation::Tool(inner.clone()),
+                state: self.state.clone(),
+            }),
+            guard: Arc::new(ClosedTurn),
+            unavailable: RETURN_TO_CONTROLLER,
+        })
+    }
+
     fn id(&self) -> &str {
         self.inner.id()
     }
@@ -461,9 +494,7 @@ impl Tool for RepositoryTool {
         }
         let mutation = matches!(id, "file_edit" | "file_write");
         if (mutation || id == "command") && *self.state.awaiting_validation.lock().unwrap() {
-            return ToolResult::error(
-                "Return the failed test to the task controller before further work",
-            );
+            return ToolResult::error(RETURN_TO_CONTROLLER);
         }
         if (mutation || id == "command") && !self.state.exact_review(id, &args) {
             return ToolResult::error(

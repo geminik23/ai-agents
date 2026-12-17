@@ -361,6 +361,18 @@ fn default_feedback_retries() -> u32 {
     3
 }
 
+/// Optional per-obligation handling. An action never expands the validator's permitted operations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReworkPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<PrematureFinishAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<PrematureFinishAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<PrematureFinishAction>,
+}
+
 /// Bounded response when gates reject a proposed final answer.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -375,6 +387,8 @@ pub struct PrematureFinishConfig {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_feedback: Option<ValidationFeedbackConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework: Option<ReworkPolicy>,
 }
 
 /// Action when another managed invocation is unavailable.

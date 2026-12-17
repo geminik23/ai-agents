@@ -58,6 +58,7 @@ name = "ai-agents-cli"
 version = "1.2.0"
 dependencies = [
  "ai-agents",
+ "ai-agents-core",
  "ai-agents-eval",
  "ai-agents-llm",
  "anyhow",

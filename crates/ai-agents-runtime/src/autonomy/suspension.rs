@@ -111,6 +111,9 @@ impl TaskLoopState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchApproval {
+    // Older receipts and non-tool reviews have no gate. Never invent a fresh expiry for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<ToolGate>,
     pub call_id: String,
     pub request_id: String,
     pub trigger: Value,
@@ -120,6 +123,14 @@ pub(crate) struct BatchApproval {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub question: Option<Value>,
+}
+
+// The executor chooses the gate, never the handler, trigger payload or displayed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolGate {
+    Mandatory,
+    Configured,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -174,6 +185,9 @@ impl TaskExecutorCursor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchAuthorization {
+    // Older receipts and non-tool reviews have no gate. Never invent a fresh expiry for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<ToolGate>,
     pub request_id: String,
     pub call_id: String,
     pub trigger: Value,
@@ -648,7 +662,10 @@ pub(crate) async fn scope_resumed_approval<F: Future>(
 }
 
 /// Returns a bound response only for the exact action rechecked by the executor; changed actions require new approval.
-pub(crate) fn take_resumed_approval(request: &ApprovalRequest) -> Result<Option<ApprovalResult>> {
+pub(crate) fn take_resumed_approval(
+    request: &ApprovalRequest,
+    gate: ToolGate,
+) -> Result<Option<ApprovalResult>> {
     let call = TASK_REQUEST
         .try_with(|request| request.call_id.clone())
         .ok();
@@ -661,6 +678,7 @@ pub(crate) fn take_resumed_approval(request: &ApprovalRequest) -> Result<Option<
                 .iter()
                 .position(|authorization| {
                     Some(&authorization.call_id) == call.as_ref()
+                        && authorization.gate.is_none_or(|saved| saved == gate)
                         && authorization.trigger == trigger
                         && authorization.context == context
                 })
@@ -669,7 +687,18 @@ pub(crate) fn take_resumed_approval(request: &ApprovalRequest) -> Result<Option<
         .ok()
         .flatten();
     if let Some(authorization) = &authorization {
-        super::response::bind_response(&authorization.request_id, &authorization.call_id)?;
+        let timed_out =
+            super::response::bind_response(&authorization.request_id, &authorization.call_id)?;
+        // Legacy receipts have no origin. In particular a timeout disposition is never human consent.
+        if gate == ToolGate::Mandatory
+            && matches!(
+                authorization.result,
+                ApprovalResult::Approved | ApprovalResult::Modified { .. }
+            )
+            && timed_out
+        {
+            return Err(AgentError::HITLTimeout);
+        }
     }
     Ok(authorization.map(|authorization| authorization.result))
 }
@@ -729,6 +758,55 @@ pub(crate) fn has_resumed_question(call_id: &str, args: &Value) -> bool {
                 })
         })
         .unwrap_or(false)
+}
+
+// Hash only a real retained single choice. Do not copy private prompt text into record metadata.
+pub(crate) fn choice_digest(prompt: &Value, choice: &str) -> Option<Value> {
+    use sha2::{Digest, Sha256};
+    let question: ai_agents_tools::QuestionRequest = serde_json::from_value(prompt.clone()).ok()?;
+    if question.default.is_some()
+        || question.multi_select
+        || choice.trim().is_empty()
+        || question
+            .options
+            .iter()
+            .filter(|option| option.as_str() == choice)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(Value::String(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&(prompt, choice)).ok()?)
+    )))
+}
+
+// Capture the validated host response before consumption. A successful tool-shaped fallback is not that response.
+pub(crate) fn resumed_choice_digest(call: &str, args: &Value, prompt: &Value) -> Option<Value> {
+    RESUMED_QUESTION
+        .try_with(|slot| {
+            let slot = slot.borrow();
+            let (_, id, reviewed, answer) = slot.as_ref()?;
+            if id != call || reviewed != args {
+                return None;
+            }
+            let response: ai_agents_tools::QuestionResponse =
+                serde_json::from_value(answer.clone()).ok()?;
+            let [choice] = response.selected.as_slice() else {
+                return None;
+            };
+            if !response.answered
+                || response.unavailable
+                || response.timed_out
+                || response.other_text.is_some()
+            {
+                return None;
+            }
+            choice_digest(prompt, choice)
+        })
+        .ok()
+        .flatten()
 }
 
 /// A sibling or changed argument set cannot consume another question's response.
@@ -800,6 +878,7 @@ impl RunExecution {
             .entry(runtime_id.into())
             .or_default()
             .push(BatchApproval {
+                gate: None,
                 call_id: ctx.call_id.clone(),
                 request_id: request_id.clone(),
                 trigger: json!({"capacity":limit}),
@@ -900,6 +979,7 @@ impl RunExecution {
             .entry(runtime_id.into())
             .or_default()
             .push(BatchApproval {
+                gate: None,
                 call_id: call_id.into(),
                 request_id: request_id.clone(),
                 trigger: Value::Null,
@@ -946,6 +1026,7 @@ impl RunExecution {
         &self,
         runtime_id: &str,
         request: &ApprovalRequest,
+        gate: ToolGate,
         review: std::sync::Arc<dyn TaskFinalAdmission>,
     ) -> Result<String> {
         if let Err(error) = review.validate() {
@@ -990,6 +1071,7 @@ impl RunExecution {
             }),
         );
         let approval = BatchApproval {
+            gate: Some(gate),
             question: None,
             expires_at,
             call_id,

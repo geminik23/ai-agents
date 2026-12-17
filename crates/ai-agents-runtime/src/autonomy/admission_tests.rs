@@ -535,6 +535,50 @@ async fn priced_pinned_schedule_cannot_change_during_run() {
     );
 }
 
+// Distinct eligible siblings compete for the same acknowledged evidence slot, not one slot per digest.
+#[tokio::test]
+async fn combined_parallel_evidence_admission_spends_one_attempt() {
+    for sqlite in super::continuation_test_support::backends() {
+        let execution = ledger_backend(None, false, *sqlite).await;
+        let tool = ai_agents_tools::builtin::FileWriteTool::new();
+        let ctx = ToolExecutionContext::test("file_write");
+        let args = [
+            json!({"path":"a","content":"test"}),
+            json!({"path":"b","content":"test"}),
+        ];
+        let work = ValidationRework::Evidence(
+            args.iter()
+                .map(|a| ReworkCall::new("file_write", a).unwrap())
+                .collect(),
+        );
+        execution.update(move |payload| {
+            payload.evidence.records.push(TaskEvidenceRecord {run_id:"ledger".into(),sequence:1,stage:None,attempt:None,origin:"controller".into(),data:json!({"scope":{"objective_revision":payload.objective_revision},"decision":"continue","rework":{"work":work,"checks":["proof"],"attempts":0}})});
+            Ok(())
+        }).await.unwrap();
+        let (left, right) = tokio::join!(
+            execution.admit_tool(&tool, &args[0], &ctx),
+            execution.admit_tool(&tool, &args[1], &ctx)
+        );
+        assert_ne!(left.is_ok(), right.is_ok());
+        let (id, _) = left.or(right).unwrap();
+        execution
+            .settle(&id, json!({"success":false}), false)
+            .await
+            .unwrap();
+        assert!(execution.admit_tool(&tool, &args[0], &ctx).await.is_err());
+        assert_eq!(
+            execution
+                .store
+                .load("ledger")
+                .await
+                .unwrap()
+                .unwrap()
+                .payload["counters"]["tool_attempts"],
+            1
+        );
+    }
+}
+
 #[tokio::test]
 async fn write_union_reuses_targets_and_retains_uncertain_effects() {
     let execution = ledger(Some(1), false).await;

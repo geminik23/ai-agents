@@ -668,14 +668,21 @@ impl RuntimeAgent {
             .map(|hitl| std::time::Duration::from_secs(hitl.config().default_timeout_seconds))
     }
 
-    /// Applies the configured ordinary timeout policy only after the acknowledged request deadline has expired.
-    pub(crate) fn task_approval_timeout_result(&self) -> Result<ApprovalResult> {
+    /// Only configured gates can grant timeout consent. A mandatory check can fail or reject, never auto-approve.
+    pub(crate) fn task_approval_timeout_result(
+        &self,
+        gate: Option<crate::autonomy::suspension::ToolGate>,
+    ) -> Result<ApprovalResult> {
         match self
             .hitl_engine
             .as_ref()
             .map(|engine| &engine.config().on_timeout)
         {
-            Some(TimeoutAction::Approve) => Ok(ApprovalResult::Approved),
+            Some(TimeoutAction::Approve)
+                if gate != Some(crate::autonomy::suspension::ToolGate::Mandatory) =>
+            {
+                Ok(ApprovalResult::Approved)
+            }
             Some(TimeoutAction::Error) => Err(AgentError::HITLTimeout),
             _ => Ok(ApprovalResult::Rejected {
                 reason: Some("Timeout".into()),
@@ -844,6 +851,7 @@ impl RuntimeAgent {
                         batch
                             .authorized
                             .push(crate::autonomy::suspension::BatchAuthorization {
+                                gate: approval.gate,
                                 request_id: approval.request_id.clone(),
                                 call_id: approval.call_id.clone(),
                                 trigger: approval.trigger,

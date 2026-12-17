@@ -591,6 +591,7 @@ impl RunExecution {
             .entry(runtime_id.into())
             .or_default()
             .push(suspension::BatchApproval {
+                gate: None,
                 call_id: state.record.call_id,
                 request_id: frame.id.clone(),
                 trigger: Value::Null,

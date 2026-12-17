@@ -115,3 +115,67 @@ async fn restoration_timeout_approved_first_gate_then_second_gate_requires_its_o
         );
     }
 }
+
+// A fresh restoration review must not turn a mandatory gate into configured timeout consent.
+#[tokio::test]
+async fn restoration_mandatory_approval_deadline_never_auto_approves() {
+    for &sqlite in crate::autonomy::continuation_test_support::backends() {
+        let build = || fixture_gates(false, false, false, false, false, Some(30), true);
+        let (agent, _, _, _, _, provider) = build();
+        let store = crate::autonomy::continuation_test_support::store(
+            agent.info().id,
+            "pause-test.v1",
+            sqlite,
+        )
+        .await;
+        let runner = AutonomyRunner::try_new(
+            agent.clone(),
+            task_config(),
+            Default::default(),
+            store.clone(),
+            "pause-test.v1".into(),
+        )
+        .unwrap();
+        let calls = Arc::new(parking_lot::Mutex::new(None));
+        let witness = calls.clone();
+        let host = RebuildHost::new(
+            "policy.v1",
+            &FreshRuntime::new(agent.clone(), vec![provider]),
+            Box::new(move || {
+                let (agent, _, _, first, _, provider) = build();
+                *witness.lock() = Some(first);
+                Box::pin(async move { FreshRuntime::new(agent, vec![provider]) })
+            }),
+        );
+        let initial = runner.run("objective", None).await.unwrap();
+        drop(agent);
+        let (restored, paused) = restore(
+            runner,
+            store,
+            &initial.run,
+            task_config(),
+            "pause-test.v1",
+            host,
+        )
+        .await;
+        let clock = invocation_clock::ManualClock::new(std::time::Duration::ZERO);
+        clock.advance_to(clock.now() + std::time::Duration::from_secs(31));
+        let result = approval_clock::MANUAL
+            .scope(
+                clock,
+                restored.resume(
+                    &paused.run.key.run_id,
+                    paused.run.revision,
+                    TaskResumeInput::Approval {
+                        request_id: paused.run.pending.unwrap().id,
+                        result: ai_agents_hitl::ApprovalResult::Timeout,
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.run.status, TaskRunStatus::Paused);
+        assert_ne!(result.run.status, TaskRunStatus::Completed);
+        assert_eq!(calls.lock().as_ref().unwrap().load(Ordering::SeqCst), 0);
+    }
+}

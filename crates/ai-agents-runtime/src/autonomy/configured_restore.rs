@@ -94,6 +94,8 @@ pub struct ConfiguredTaskRestoreHost {
     questions: Option<Arc<dyn ai_agents_tools::QuestionHandler>>,
     components: Option<Arc<dyn TaskRestoreComponents>>,
     clock: Arc<Mutex<Option<TaskUtcEvidence>>>,
+    #[cfg(test)]
+    pub(super) test_clock: Option<fn() -> Result<TaskUtcEvidence>>,
     ceilings: AutonomyHostCeilings,
     component_identity: Option<(String, u32)>,
 }
@@ -174,6 +176,8 @@ impl ConfiguredTaskRestoreHost {
             questions: None,
             components: None,
             clock: Default::default(),
+            #[cfg(test)]
+            test_clock: None,
             ceilings: Default::default(),
             component_identity: None,
         })
@@ -227,7 +231,12 @@ impl ConfiguredTaskRestoreHost {
     // Serialize fresh OS observations so concurrent callers cannot reorder clock evidence; stored bounds never substitute for a new sample.
     fn sample_clock(&self, previous: Option<&TaskUtcEvidence>) -> Result<TaskUtcEvidence> {
         let mut last = self.clock.lock();
-        let mut sample = SystemTaskClock::sample()?;
+        // Only unit-test hosts can explicitly inject a sample. Native failure never triggers a fallback.
+        #[cfg(test)]
+        let read = self.test_clock.unwrap_or(SystemTaskClock::sample);
+        #[cfg(not(test))]
+        let read = SystemTaskClock::sample;
+        let mut sample = read()?;
         // Check the fresh interval before widening either upper bound, so one historical bound cannot hide rollback against the other.
         if let Some(previous) = previous {
             sample.validate_after(previous)?;

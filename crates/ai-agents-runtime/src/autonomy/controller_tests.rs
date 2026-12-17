@@ -336,7 +336,13 @@ fn fixture_replies(
     configure(&mut extensions);
     let provider = super::runner_tests::RecordingProvider::new(replies);
     let yaml = "name: Observation\nsystem_prompt: test\ntools: [probe, ask_user, mutate, fail_probe]\nerror_recovery:\n  tools:\n    fail_probe:\n      max_retries: 0\n      on_failure:\n        action: fallback\n        fallback_tool: probe\nhitl:\n  tools:\n    probe:\n      require_approval: true\n";
-    let yaml = if mode == "fallback_question" {
+    // Opposite timeout results on the same probe distinguish mandatory host consent from configured HITL.
+    let yaml = if mode == "host" {
+        yaml.replace(
+            "hitl:\n",
+            "hitl:\n  default_timeout_seconds: 10\n  on_timeout: approve\n",
+        )
+    } else if mode == "fallback_question" {
         yaml.replace("fallback_tool: probe", "fallback_tool: ask_user")
     } else if mode == "external_tool_free" {
         yaml.replace("tools: [probe, ask_user, mutate, fail_probe]", "tools: []")

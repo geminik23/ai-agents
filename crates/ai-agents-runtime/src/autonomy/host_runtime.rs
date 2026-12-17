@@ -850,7 +850,7 @@ impl AutonomyRunner {
                     if !expired {
                         return Err(AgentError::HITLTimeout);
                     }
-                    result = self.agent.task_approval_timeout_result()?;
+                    result = self.agent.task_approval_timeout_result(None)?;
                 } else if expired {
                     return Err(AgentError::HITLTimeout);
                 }

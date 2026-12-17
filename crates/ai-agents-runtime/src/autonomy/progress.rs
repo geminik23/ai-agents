@@ -376,7 +376,21 @@ impl ProgressState {
         complete: bool,
         interaction_available: bool,
     ) -> Result<Option<StagnationAction>> {
-        if complete || self.handled_sequence == Some(self.sequence) {
+        if complete {
+            return Ok(None);
+        }
+        self.stagnation_with_guidance(policy, interaction_available, false)
+    }
+
+    // A pending guidance requirement cannot be replaced by an automatic planner attempt.
+    // Preserve stop/fail interventions and charge only replans that will actually run.
+    pub(super) fn stagnation_with_guidance(
+        &mut self,
+        policy: Option<&StagnationConfig>,
+        interaction_available: bool,
+        guidance: bool,
+    ) -> Result<Option<StagnationAction>> {
+        if self.handled_sequence == Some(self.sequence) {
             return Ok(None);
         }
         let Some(policy) = policy else {
@@ -399,6 +413,9 @@ impl ProgressState {
                     "replan exhaustion cannot request another replan".into(),
                 ));
             }
+        }
+        if guidance && action == StagnationAction::Replan {
+            return Ok(None);
         }
         if action == StagnationAction::AskUser && !interaction_available {
             action = policy.on_unavailable.ok_or_else(|| {

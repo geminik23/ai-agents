@@ -197,6 +197,7 @@ impl RuntimeAgent {
 
     /// Hashes framework-owned prepared behavior; opaque providers/tools/services additionally require the installed host binding contract.
     /// Only the digest is persisted, not raw policy configuration or credentials.
+    /// A reviewed operation must not lose its prerequisite on restart, even when both tools still exist.
     pub(crate) fn task_restore_configuration(&self) -> Result<String> {
         let safety = self.runtime_safety_snapshot();
         let providers: BTreeMap<_, _> = self
@@ -222,6 +223,14 @@ impl RuntimeAgent {
             "disambiguation":self.disambiguation_manager.as_ref().map(|manager| manager.config()),
             "actor_memory":self.actor_memory_config,"facts":self.facts_config,
         });
+        let choices = &self.autonomy_extensions().reviewed_choices;
+        if !choices.is_empty() {
+            let bindings: BTreeMap<_, _> = choices
+                .iter()
+                .map(|(id, rule)| (id, &rule.question))
+                .collect();
+            value["reviewed_choices"] = serde_json::to_value(bindings)?;
+        }
         // Instruction declarations participate only when opted in; the restore host still binds the actual live source.
         let instruction_sources = self.context_manager.instruction_source_bindings();
         if !instruction_sources.is_empty() {

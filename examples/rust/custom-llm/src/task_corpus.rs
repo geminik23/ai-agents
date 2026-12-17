@@ -118,6 +118,75 @@ struct CorpusConfig {
     question: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReferenceDecision {
+    reference: Reference,
+    scope: ComparisonScope,
+    budget: BudgetSource,
+    #[serde(default)]
+    selected: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ComparisonScope {
+    Catalog,
+    Selection,
+    Sample,
+}
+
+// Resolve names extracted from the request, never from the answer or the set already read.
+// Extra reads are allowed: a later cycle can repair a wrong selection without erasing its history.
+impl ReferenceDecision {
+    fn required_sources(&self, catalog: &Value) -> Option<BTreeSet<String>> {
+        let docs = catalog.as_array()?;
+        match self.scope {
+            ComparisonScope::Catalog if self.selected.is_empty() => docs
+                .iter()
+                .map(|d| d["id"].as_str().map(str::to_owned))
+                .collect(),
+            ComparisonScope::Sample if self.selected.is_empty() => Some(BTreeSet::new()),
+            ComparisonScope::Selection if (2..=docs.len()).contains(&self.selected.len()) => {
+                let mut ids = BTreeSet::new();
+                for name in &self.selected {
+                    let mut matches = docs.iter().filter(|doc| {
+                        let title = doc["title"].as_str().unwrap_or_default();
+                        doc["id"] == *name
+                            || title.eq_ignore_ascii_case(name)
+                            || title
+                                .strip_suffix(" alerts")
+                                .is_some_and(|short| short.eq_ignore_ascii_case(name))
+                    });
+                    let id = matches.next()?["id"].as_str()?;
+                    if matches.next().is_some() || !ids.insert(id.to_owned()) {
+                        return None;
+                    }
+                }
+                Some(ids)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BudgetSource {
+    None,
+    Current,
+    Prior,
+    Missing,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reference {
+    Independent,
+    Prior,
+    Missing,
+}
+
 pub struct CorpusValidator {
     descriptor: AdapterDescriptor,
     corpus: Arc<Corpus>,
@@ -177,6 +246,18 @@ pub(crate) fn factual_answer(answer: &Value, read: &BTreeSet<String>) -> bool {
             .all(|k| answer[k].as_str().is_some_and(|s| !s.trim().is_empty()))
 }
 impl AutonomyValidator for CorpusValidator {
+    // Only a verified missing set can permit further catalog reads. Scores do not grant tool access.
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        if result.outcome == GateOutcome::Unknown {
+            return Some(ValidationRework::Clarify);
+        }
+        Some(match result.metrics.get("missing_reads") {
+            Some(value) => serde_json::from_value(value.clone())
+                .map(ValidationRework::Evidence)
+                .unwrap_or(ValidationRework::Clarify),
+            None => ValidationRework::Response,
+        })
+    }
     fn descriptor(&self) -> &AdapterDescriptor {
         &self.descriptor
     }
@@ -204,14 +285,14 @@ impl AutonomyValidator for CorpusValidator {
         input: &ValidationInput<'_>,
         task: &TaskValidationContext<'_>,
     ) -> Result<ValidationDecision> {
-        self.evaluate_for(input, Some(task.objective))
+        self.evaluate_for(input, Some(task))
     }
 }
 impl CorpusValidator {
     fn evaluate_for(
         &self,
         input: &ValidationInput<'_>,
-        objective: Option<&str>,
+        task: Option<&TaskValidationContext<'_>>,
     ) -> Result<ValidationDecision> {
         let receipts = self.corpus.read.lock().unwrap().clone();
         let Some(current) = input
@@ -255,17 +336,10 @@ impl CorpusValidator {
             .collect();
         // Only receipts matched to this run and objective can contribute; earlier REPL tasks never supply credit.
         let read = observed;
-        if !factual_answer(&answer, &read) {
-            return Ok(decision(
-                GateOutcome::Fail,
-                read.len(),
-                0.0,
-                "cite every distinct document read, using at least two sources and exact values for any reported source fields; include comparison and uncertainty",
-            ));
-        }
         let config: CorpusConfig = serde_json::from_value(input.config.clone())
             .map_err(|e| AgentError::Config(e.to_string()))?;
-        let objective = objective
+        let objective = task
+            .map(|t| t.objective)
             .or(config.question.as_deref())
             .filter(|q| !q.trim().is_empty())
             .ok_or_else(|| {
@@ -280,14 +354,158 @@ impl CorpusValidator {
             .filter(|d| read.contains(d["id"].as_str().unwrap()))
             .cloned()
             .collect();
+        // Prior operator constraints can resolve references, but neither old answers nor old reads are sources.
+        let data = json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION});
+        let mut judge_objective = objective.to_owned();
+        if let Some(task) = task {
+            let prior = task.previous_exchange().map(|(goal, _)| goal);
+            let guidance = task.operator_guidance();
+            // A fluent candidate can supply a plausible but invented constraint. Resolve the question without it.
+            let lookup = ValidationObservationRequest::Interpret {
+                id: "reference".into(),
+                config: JudgeGate {
+                    llm: Some(config.llm.clone()), pass_threshold: None,
+                    criteria: vec![
+                        r#"Extract requirements only, without answering. Return exactly one JSON object: {"reference":"independent|prior|missing","scope":"catalog|selection|sample","budget":"none|current|prior|missing","selected":[]}. Choose one value per classification."#.into(),
+                        "A reference to a previous user constraint requires the actual value in prior_operator_objective. Use missing if absent or ambiguous. Use prior for a comparison of old and new limits even when the new limit is explicit. Otherwise current values override old ones. An unrelated new question is independent.".into(),
+                        "For budget, use none ONLY when the question does not require a spending limit. Use current for an explicit amount in the question or clarification, prior for an earlier amount needed now, and missing if the amount is required but unavailable. An implicit earlier budget is never a request to ignore price.".into(),
+                        "Choose scope by the set the operator asked to compare, not the subset you predict will qualify. Default to catalog, including price, feature or eligibility questions without named alternatives. A constraint is not a selection. Use selection ONLY if you can list at least two distinct requested service names or IDs in selected. Use sample only for an explicitly unrestricted sample. For catalog and sample return selected: []. The catalog itself is not a prior user constraint.".into(),
+                    ],
+                },
+                objective: objective.to_owned(),
+                context: json!({"prior_operator_objective":prior,"current_operator_guidance":guidance}),
+            };
+            let Some(item) = input.observations.get("reference") else {
+                if task
+                    .validate_model_observation_checkpoint(
+                        &lookup,
+                        &Value::Null,
+                        &json!({"unique": read.len(), "score": 0.0}),
+                    )
+                    .is_err()
+                {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        read.len(),
+                        0.0,
+                        "reference exceeds checkpoint bound",
+                    ));
+                }
+                return Ok(ValidationDecision::NeedObservations {
+                    requests: vec![lookup],
+                    checkpoint: Value::Null,
+                });
+            };
+
+            let reference = match &item.result {
+                ObservationResult::Interpretation { json } if item.request == lookup => {
+                    serde_json::from_str::<ReferenceDecision>(json).ok()
+                }
+                _ => None,
+            };
+            let Some(requirements) = reference else {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "comparison requirements unavailable",
+                ));
+            };
+            if matches!(requirements.reference, Reference::Missing)
+                || matches!(requirements.budget, BudgetSource::Missing)
+            {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "required question reference unavailable",
+                ));
+            }
+            if matches!(requirements.reference, Reference::Prior)
+                || matches!(requirements.budget, BudgetSource::Prior)
+            {
+                let Some(goal) = prior else {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        read.len(),
+                        0.0,
+                        "prior constraint unavailable",
+                    ));
+                };
+                judge_objective = format!(
+                    "Prior operator objective (reference only): {goal}\nCurrent question: {objective}"
+                );
+            }
+            let Some(required) = requirements.required_sources(&documents()) else {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "requested sources unavailable or ambiguous",
+                ));
+            };
+            let required = if required.is_empty() && read.len() < 2 {
+                // An unrestricted sample can use any unseen catalog entry until it has two distinct sources.
+                documents()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|doc| doc["id"].as_str().unwrap().to_owned())
+                    .collect()
+            } else {
+                required
+            };
+            if !required.is_subset(&read) {
+                let mut missing = required
+                    .difference(&read)
+                    .map(|id| ReworkCall::new("research_catalog", &json!({"op":"read","id":id})))
+                    .collect::<Result<Vec<_>>>()?;
+                // Discovery can be necessary before the first read. An earlier task's list is not current evidence.
+                if read.is_empty()
+                    && !input.evidence.tools.iter().any(|entry| {
+                        let record = &entry.value;
+                        entry.complete
+                            && entry.identity.eligible(input.scope, false, false)
+                            && record.canonical_id == "research_catalog"
+                            && record.executed_arguments == json!({"op":"list"})
+                            && tool_record_eligible(record)
+                            && record.success
+                            && !record.output_truncated
+                    })
+                {
+                    missing.push(ReworkCall::new("research_catalog", &json!({"op":"list"}))?);
+                }
+                return Ok(ValidationDecision::Complete {
+                    outcome: GateOutcome::Fail,
+                    reason: "comparison needs current reads of every requested source".into(),
+                    metrics: json!({"unique":read.len(),"score":0.0,"missing_reads":missing}),
+                    evidence_refs: vec![],
+                });
+            }
+            if let Some(guidance) = guidance {
+                judge_objective.push_str(&format!("\nCurrent operator clarification: {guidance}"));
+            }
+        }
+        // Coverage is independent of the reply. A malformed answer may still need missing reads first.
+        if !factual_answer(&answer, &read) {
+            return Ok(decision(
+                GateOutcome::Fail,
+                read.len(),
+                0.0,
+                "cite every distinct document read, using at least two sources and exact values for any reported source fields; include comparison and uncertainty",
+            ));
+        }
         let request = ValidationObservationRequest::Judge {
             id: "comparison".into(),
             config: JudgeGate {
                 llm: Some(config.llm), pass_threshold: Some(config.pass_threshold),
-                criteria: vec!["Assess the comparison against the supplied objective in any language. Does it address the requested priorities and trade-offs using the retrieved documents, distinguish unknown facts from established facts, and avoid unsupported claims?".into()],
+                criteria: vec![
+                    "Read the operator constraints in the objective before the candidate. Determine the eligible alternatives from retrieved_sources yourself, then check whether the answer includes an ineligible alternative or excludes an eligible one. A contradiction of a constraint, a missing necessary reference or an invented fact fails the entire answer: return {\"overall_score\":0.0}.".into(),
+                    "Reject internally contradictory conclusions, including a wrong change from the prior eligible set. An unknown surcharge cannot make an already unaffordable base price affordable. Do not infer an absent limit from the proposed answer. Assess the requested priorities, trade-offs and uncertainty in any language. Distinguish known base costs from unknown extras. A supported negative conclusion can be correct. Return a JSON object with overall_score, never a bare number.".into(),
+                ],
             },
-            response: json!({"candidate":answer,"retrieved_sources":docs,"version":VERSION}).to_string(),
-            objective: objective.to_owned(),
+            response: data.to_string(),
+            objective: judge_objective,
         };
         if let Some(observation) = input.observations.get("comparison") {
             // A fixed standalone input can change independently of a task driver. Never reuse a score for another comparison.
@@ -315,7 +533,27 @@ impl CorpusValidator {
                 },
                 read.len(),
                 score,
-                "grounded comparison",
+                if score >= config.pass_threshold {
+                    "grounded comparison"
+                } else {
+                    "comparison below required score"
+                },
+            ));
+        }
+        // Never silently drop a constraint to fit the journal or dispatch a result that cannot be acknowledged.
+        if task.is_some_and(|t| {
+            t.validate_judge_checkpoint(
+                &request,
+                &Value::Null,
+                &json!({"unique": read.len(), "score": f64::MIN_POSITIVE}),
+            )
+            .is_err()
+        }) {
+            return Ok(decision(
+                GateOutcome::Unknown,
+                read.len(),
+                0.0,
+                "comparison context exceeds checkpoint bound",
             ));
         }
         Ok(ValidationDecision::NeedObservations {

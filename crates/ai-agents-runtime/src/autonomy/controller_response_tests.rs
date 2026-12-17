@@ -233,3 +233,43 @@ async fn controller_wrong_response_kind_and_question_shape_reject_before_claim()
             .unwrap();
     }
 }
+
+// Even when a tool allows timeout approval, its host prerequisite requires affirmative consent.
+#[tokio::test]
+async fn mandatory_approval_deadline_blocks_expired_host_consent() {
+    let clock = invocation_clock::ManualClock::new(std::time::Duration::ZERO);
+    approval_clock::MANUAL
+        .scope(clock.clone(), async {
+            let f = fixture("host");
+            let paused = f.runner.run("objective", None).await.unwrap();
+            let id = paused.run.pending.as_ref().unwrap().id.clone();
+            let resume = |result| {
+                f.runner.resume(
+                    &paused.run.key.run_id,
+                    paused.run.revision,
+                    TaskResumeInput::Approval {
+                        request_id: id.clone(),
+                        result,
+                    },
+                )
+            };
+            assert!(
+                resume(ai_agents_hitl::ApprovalResult::Timeout)
+                    .await
+                    .is_err()
+            );
+            clock.advance_to(clock.now() + std::time::Duration::from_secs(10));
+            assert!(
+                resume(ai_agents_hitl::ApprovalResult::Approved)
+                    .await
+                    .is_err()
+            );
+            let denied = resume(ai_agents_hitl::ApprovalResult::Timeout)
+                .await
+                .unwrap();
+            assert_ne!(denied.run.status, TaskRunStatus::Completed);
+            assert_ne!(denied.run.status, TaskRunStatus::Paused);
+            assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+        })
+        .await;
+}

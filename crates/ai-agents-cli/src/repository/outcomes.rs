@@ -86,6 +86,8 @@ pub(super) struct Target {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<usize>,
     pub verified: usize,
+    #[serde(skip)]
+    pub latest_receipt: Option<Receipt>,
     pub reason_code: &'static str,
 }
 
@@ -97,6 +99,7 @@ impl Target {
             id: id.to_owned(),
             required: None,
             verified: usize::from(status == Receipt::Verified),
+            latest_receipt: Some(status),
             reason_code: status.code(),
         }
     }
@@ -206,6 +209,7 @@ impl Requirements {
                 id,
                 required: Some(count),
                 verified,
+                latest_receipt: latest.first().map(|(_, status)| *status),
                 reason_code,
             });
         }
@@ -328,6 +332,7 @@ pub(super) fn resolve(
         let mut config = config.clone();
         // The retained contract describes the requested final state, not the sequence of intermediate turns.
         config.criteria = vec![
+            "Separate the procedure from the final state before extracting targets. A conditional instruction to report a failure and end that turn belongs to that earlier turn. It is not a requested process outcome. Extract only final command outcomes; do not turn earlier actions into additional commands or reports.".into(),
             "Identify ALL command outcomes required for the CURRENT objective to be complete. Earlier dialogue only resolves references. Exclude operations merely discussed or proposed. Keep a requested final condition even if work toward it has already happened.".into(),
             r#"Return {"resolved":true,"commands":[...]}. Use [] if no command outcome is requested. Include all conjuncts, not every available check. Candidate IDs identify exact targets; their presence does not mean they were requested or passed. If any required target or operand cannot be resolved from the objective and authorized context, return {"resolved":false,"commands":[]}; never omit or substitute a target."#.into(),
             r#"Use {"kind":"check","id":ID,"count":N} for a requested passing test or verified artifact on current inputs, even when the operator spells out the command. A process exit cannot replace this check. Count distinct required passes on the final inputs, normally one. Reproducing a failure before a repair does not add another required pass. Preserve explicit requests for multiple passes."#.into(),

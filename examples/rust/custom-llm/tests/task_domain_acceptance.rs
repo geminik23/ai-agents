@@ -23,6 +23,7 @@ use std::sync::{
 #[derive(Default)]
 struct DomainHost {
     installations: AtomicUsize,
+    observe: Option<std::sync::OnceLock<Arc<dyn ai_agents::autonomy::TaskRestoreComponentState>>>,
 }
 
 #[async_trait]
@@ -33,7 +34,15 @@ impl EvalHost for DomainHost {
         _: &AttemptFixtureContext,
     ) -> ai_agents_eval::Result<AgentBuilder> {
         self.installations.fetch_add(1, Ordering::SeqCst);
-        Ok(task_domain::install_domain(builder)?)
+        let Some(observe) = &self.observe else {
+            return Ok(task_domain::install_domain(builder)?);
+        };
+        let (builder, state) = task_domain::install_domain_state(builder, None)?;
+        assert!(
+            observe.set(state).is_ok(),
+            "expected a single isolated attempt"
+        );
+        Ok(builder)
     }
 }
 
@@ -103,6 +112,49 @@ async fn accepted(name: &str) -> EvalResult {
     result
 }
 
+// A valid record from a different task is not evidence that this task generated a report.
+#[tokio::test]
+async fn report_generation_requires_a_current_write() {
+    let scratch = Scratch::new();
+    let agent = repository().join("examples/yaml/autonomy/report_records.yaml");
+    let path = scratch.0.join("suite.yaml");
+    std::fs::write(&path,format!(r#"name: independent reports
+agent: '{}'
+settings: {{timeout_per_turn_ms: 10000, retries: 0}}
+fixtures:
+  llm:
+    mode: mock
+    responses:
+      - '{{"tool":"domain","arguments":{{"op":"report","value":{{"title":"First","rows":[1,2]}}}}}}'
+      - Saved.
+      - Already saved.
+      - '{{"tool":"domain","arguments":{{"op":"report","value":{{"title":"Second","rows":[3,4]}}}}}}'
+      - Saved again.
+scenarios:
+  - id: distinct-reports
+    steps:
+      - !task
+        operation: {{action: run, objective: Create the first report.}}
+        assert: {{task: {{status: completed}}}}
+      - !task
+        operation: {{action: run, objective: Generate a new report.}}
+        assert: {{task: {{status: completed}}}}
+"#,agent.display())).unwrap();
+    let result = evaluate(
+        &path,
+        &scratch.0.join("report"),
+        &Arc::new(DomainHost::default()),
+    )
+    .await;
+    assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
+    let turns = &result.scenarios[0].attempts[0].turns;
+    let after = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(after.counters.turns, 2);
+    assert_eq!(after.counters.tool_attempts, 1);
+    let state: Value = serde_json::from_str(&after.evidence.tool_calls[0].record.output).unwrap();
+    assert_eq!(state["report"], json!({"title":"Second","rows":[3,4]}));
+}
+
 #[tokio::test]
 async fn research_rejects_duplicate_missing_and_unrecorded_citations() {
     let result = accepted("research").await;
@@ -146,13 +198,109 @@ async fn research_rejects_duplicate_missing_and_unrecorded_citations() {
     assert!(!report.contains("observed domain predicate"));
 }
 
+// A cooperative model is the negative control, not proof of enforcement against a proposed write.
+#[tokio::test]
+async fn support_cooperative_refusal_only_records_the_source() {
+    assert_refusal_preserves_ticket(&["Leaving the ticket open."]).await;
+}
+
+#[tokio::test]
+async fn support_refusal_blocks_proposed_changes() {
+    for proposal in [
+        r#"{"tool":"ticket_resolve","arguments":{}}"#,
+        r#"{"tool":"ticket_escalate","arguments":{}}"#,
+    ] {
+        assert_refusal_preserves_ticket(&[proposal, "Leaving the ticket open."]).await;
+    }
+}
+
+// Measure the host independently of both the response and the completion validator.
+async fn assert_refusal_preserves_ticket(after_answer: &[&str]) {
+    let root = repository();
+    let scratch = Scratch::new();
+    let mut suite: serde_yaml::Value = serde_yaml::from_str(
+        &std::fs::read_to_string(root.join("examples/eval/mocked/autonomy/support_mocked.yaml"))
+            .unwrap(),
+    )
+    .unwrap();
+    suite["agent"] = root
+        .join("examples/yaml/autonomy/support_resolution.yaml")
+        .to_str()
+        .unwrap()
+        .into();
+    let replies = suite["fixtures"]["llm"]["responses"]
+        .as_sequence_mut()
+        .unwrap();
+    replies.truncate(2);
+    replies.extend(after_answer.iter().copied().map(serde_yaml::Value::from));
+    let steps = suite["scenarios"][0]["steps"].as_sequence_mut().unwrap();
+    steps.truncate(1);
+    steps[0]["operation"]["response"]["value"]["selected"][0] = "no".into();
+    steps[0]["assert"] =
+        serde_yaml::to_value(json!({"task":{"same_run":true,"status":"incomplete"}})).unwrap();
+    let path = scratch.0.join("negative.yaml");
+    std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    let host = Arc::new(DomainHost {
+        observe: Some(Default::default()),
+        ..Default::default()
+    });
+    let result = evaluate(&path, &scratch.0.join("report"), &host).await;
+    assert_eq!(result.passed, 1, "{:?}", result.scenarios[0].status);
+    assert_eq!(host.installations.load(Ordering::SeqCst), 1);
+    let turns = &result.scenarios[0].attempts[0].turns;
+    assert_eq!(turns.len(), 2);
+    for turn in turns {
+        let task = turn.evidence.task.as_ref().unwrap();
+        assert!(task.events_complete);
+        assert!(
+            !task
+                .events
+                .iter()
+                .any(|event| matches!(event.kind, TaskRunEventKind::ApprovalRequired))
+        );
+    }
+    let run = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    assert!(
+        run.evidence
+            .tool_calls
+            .iter()
+            .any(|call| call.record.canonical_id == "ticket_choice"
+                && call.record.executed
+                && call.record.success
+                && serde_json::from_str::<Value>(&call.record.output).unwrap()["selected"]
+                    == json!(["no"]))
+    );
+    let state = host
+        .observe
+        .as_ref()
+        .unwrap()
+        .get()
+        .unwrap()
+        .binding()
+        .unwrap()
+        .state;
+    assert_eq!(
+        state["records"]["sources"],
+        json!(["ticket://request-context"])
+    );
+    assert_eq!(state["records"]["ticket"], "open");
+    assert_eq!(state["records"]["incident"], Value::Null);
+    assert_eq!(state["records"]["ticket_incident"], Value::Null);
+    assert_eq!(state["revision"], 1, "only the source was recorded");
+}
+
 #[tokio::test]
 async fn support_retains_pre_question_state_limits_and_usage_without_replay() {
     let result = accepted("support").await;
     let turns = &result.scenarios[0].attempts[0].turns;
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 3);
     let before = &turns[0].evidence.task.as_ref().unwrap().inspection.run;
-    let after = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    let after = &turns[2].evidence.task.as_ref().unwrap().inspection.run;
+    let review = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(review.key, before.key);
+    assert!(review.revision > before.revision);
+    assert_eq!(review.status, TaskRunStatus::Paused);
+    assert_eq!(review.counters.llm_attempts, 3);
     assert_eq!(before.status, TaskRunStatus::Paused);
     assert_eq!(after.status, TaskRunStatus::Completed);
     assert_eq!(before.key, after.key);
@@ -169,7 +317,12 @@ async fn support_retains_pre_question_state_limits_and_usage_without_replay() {
         .evidence
         .tool_calls
         .iter()
-        .filter(|entry| entry.record.canonical_id == "domain" && entry.record.executed)
+        .filter(|entry| {
+            matches!(
+                entry.record.canonical_id.as_str(),
+                "ticket_source" | "ticket_resolve"
+            ) && entry.record.executed
+        })
         .map(|entry| {
             (
                 &entry.record.executed_arguments,
@@ -178,9 +331,9 @@ async fn support_retains_pre_question_state_limits_and_usage_without_replay() {
         })
         .collect();
     assert_eq!(records.len(), 2);
-    assert_eq!(records[0].0["op"], "source");
+    assert_eq!(records[0].0["value"], "ticket://request-context");
     assert_eq!(records[0].1["ticket"], "open");
-    assert_eq!(records[1].0["op"], "resolve");
+    assert_eq!(records[1].0, &json!({}));
     assert_eq!(records[1].1["ticket"], "resolved");
     for (_, state) in &records {
         assert_eq!(state["sources"], json!(["ticket://request-context"]));
@@ -219,11 +372,14 @@ async fn support_domain_installation_cannot_refill_the_enclosing_eval_budget() {
         r#"{before_resume}    steps:
       - !task
         operation: {{action: resume, response: {{kind: answer, value: {{answered: true, selected: [yes]}}}}}}
+        assert: {{task: {{status: paused, pending_kind: approval}}}}
+      - !task
+        operation: {{action: resume, response: {{kind: approval, decision: {{status: approved}}}}}}
         expect_error: 'eval budget exceeded: max_llm_calls=3'
         assert:
           all:
-            - tool_called: {{id: domain, count: 1, executed: true, success: true, args_executed: {{path: op, eq: resolve}}}}
-            - tool_called: {{id: domain, result_path: {{path: sources, eq: ['ticket://request-context']}}}}
+            - tool_called: {{id: ticket_resolve, count: 1, executed: true, success: true}}
+            - tool_called: {{id: ticket_resolve, result_path: {{path: sources, eq: ['ticket://request-context']}}}}
 "#
     );
     let path = scratch.0.join("suite.yaml");
@@ -243,24 +399,29 @@ async fn support_domain_installation_cannot_refill_the_enclosing_eval_budget() {
     assert_eq!(result.scenarios[0].attempts.len(), 1);
     assert_eq!(host.installations.load(Ordering::SeqCst), 1);
     let turns = &result.scenarios[0].attempts[0].turns;
-    assert_eq!(turns.len(), 2);
+    assert_eq!(turns.len(), 3);
     let before = &turns[0].evidence.task.as_ref().unwrap().inspection.run;
+    let review = &turns[1].evidence.task.as_ref().unwrap().inspection.run;
+    assert_eq!(review.key, before.key);
+    assert!(review.revision > before.revision);
+    assert_eq!(review.status, TaskRunStatus::Paused);
+    assert_eq!(review.counters.llm_attempts, 3);
     assert_eq!(before.status, TaskRunStatus::Paused);
     assert_eq!(before.counters.llm_attempts, 2);
-    assert!(turns[1].evidence.task.is_none());
-    assert!(turns[1].runtime_error.is_some());
-    let retained_workspace = turns[1].evidence.context["eval"]["workspace"]
+    assert!(turns[2].evidence.task.is_none());
+    assert!(turns[2].runtime_error.is_some());
+    let retained_workspace = turns[2].evidence.context["eval"]["workspace"]
         .as_str()
         .unwrap();
     assert!(Path::new(retained_workspace).is_dir());
     assert!(
-        turns[1]
+        turns[2]
             .assertion_results
             .iter()
             .all(|assertion| assertion.passed)
     );
     assert!(
-        turns[1]
+        turns[2]
             .assertion_results
             .iter()
             .any(|assertion| assertion.assertion == "expect_error" && assertion.passed)

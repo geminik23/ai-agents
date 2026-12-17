@@ -127,6 +127,8 @@ In a fallible host function, change `let old = agent.remove_context("draft");` t
 
 ### Extension implementations
 
+Review [HITL timeouts](@/docs/yaml-reference.md#hitl-human-in-the-loop) before upgrading. The default deadline now also covers mandatory tool confirmations. A slow approval handler can no longer authorize a tool after expiry. `on_timeout: approve` is not a way to skip mandatory security, classification or host checks.
+
 Ordinary implementations of `LLMProvider`, `Memory`, `Tool`, `AgentStorage`, `AgentHooks` and `ApprovalHandler` can keep their required methods. Check the types they construct against the table above. Check custom `Tool::input_schema()` against actual arguments, including optional fields and local references. The runtime [validates before approval and rechecks final arguments](@/docs/control-execution.md). Register each tool only once.
 
 Task participation is separate. Snapshot support alone does not grant `TaskRuns`. Do not advertise capabilities unless your implementation preserves the required state, provenance and accounting.
@@ -169,6 +171,10 @@ With `sqlite`, run `cargo tree -i libsqlite3-sys` in your application. The backe
 If an older lockfile blocks resolution, update SQLx and the native dependency together. For example, the framework’s previous lockfile also needed `cargo update -p sqlx -p libsqlite3-sys -p futures-core`. Review your own dependency graph before using that command. If another crate requires an incompatible native SQLite version, update that crate too. Cargo needs one native SQLite library.
 
 Reading a conversation does not resume a task. If you used a development build with paused tasks, see [checkpoint and restart requirements](@/docs/compatibility.md#yaml-stored-data-and-reports) before changing binaries or configuration.
+
+If you adapted the development support example, install the matching Rust host and update the recipe and driver together. Replace the combined ticket operation with `ticket_source`, `ticket_choice`, `ticket_resolve` and `ticket_escalate`. After answering the question, handle a new approval request before expecting completion. Do not reuse a pending request from the old example. Ordinary chat and hosts that do not register [reviewed choices](@/docs/rust-api.md#reviewed-choices) require no new settings.
+
+If you used the development task API, add `rework: None` to exhaustive `PrematureFinishConfig` literals. Existing validators need not implement `rework`. The repository and synthetic research adapters now restrict what a continuation may execute; see [rework after validation](@/docs/yaml-reference.md#validation-rework).
 
 ## Verify the upgrade
 

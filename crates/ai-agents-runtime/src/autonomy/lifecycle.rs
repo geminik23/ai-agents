@@ -1,8 +1,8 @@
 //! Pure lifecycle and checkpoint decision reducers; execution remains owned by the forthcoming runner.
 
-use super::{GateOutcome, ProgressState};
+use super::{GateOutcome, ProgressState, rework::ReworkDisposition};
 use ai_agents_core::autonomy::{
-    AutonomyProfile, ExecutionStrategy, StagnationAction, TaskRunStatus,
+    AutonomyProfile, ExecutionStrategy, LimitAction, StagnationAction, TaskRunStatus,
 };
 use ai_agents_core::{AgentError, Result};
 use serde::{Deserialize, Serialize};
@@ -193,6 +193,18 @@ pub fn checkpoint_decision(
     progress: &mut ProgressState,
     input: &DecisionInputs,
 ) -> Result<CheckpointDecision> {
+    decide_with_rework(profile, lifecycle, progress, input, None)
+}
+
+// Apply the acknowledged validator disposition before reserving a replan or parking for more capacity.
+// The public reducer has no validator binding and keeps its original decision order.
+pub(super) fn decide_with_rework(
+    profile: &AutonomyProfile,
+    lifecycle: &LifecycleState,
+    progress: &mut ProgressState,
+    input: &DecisionInputs,
+    disposition: Option<ReworkDisposition>,
+) -> Result<CheckpointDecision> {
     if progress.decided_sequence == Some(progress.sequence)
         && !input.uncertain_effect
         && !input.cancel_requested
@@ -203,7 +215,7 @@ pub fn checkpoint_decision(
             "checkpoint decision already selected".into(),
         ));
     }
-    let decision = select_checkpoint_decision(profile, lifecycle, progress, input)?;
+    let decision = select_checkpoint_decision(profile, lifecycle, progress, input, disposition)?;
     if decision != CheckpointDecision::Wait {
         progress.decided_sequence = Some(progress.sequence);
     }
@@ -216,6 +228,7 @@ fn select_checkpoint_decision(
     lifecycle: &LifecycleState,
     progress: &mut ProgressState,
     input: &DecisionInputs,
+    disposition: Option<ReworkDisposition>,
 ) -> Result<CheckpointDecision> {
     let terminal = |status, reason: &str| CheckpointDecision::Terminal {
         status,
@@ -249,6 +262,24 @@ fn select_checkpoint_decision(
     if input.scope_ended {
         return Ok(terminal(TaskRunStatus::Incomplete, "scope_ended"));
     }
+    if disposition == Some(ReworkDisposition::Irreversible) {
+        return Ok(terminal(
+            TaskRunStatus::Incomplete,
+            "required_procedure_violated",
+        ));
+    }
+    // A final capacity stop already rules out further work. Only a resumable limit can bypass a disposition.
+    if !input.additional_work_capacity
+        && !matches!(
+            profile.on_limit.as_ref().and_then(|p| p.action),
+            Some(LimitAction::PauseRun | LimitAction::AskUser)
+        )
+    {
+        return Ok(CheckpointDecision::Limit);
+    }
+    if let Some(ReworkDisposition::Stop(status, reason)) = disposition {
+        return Ok(terminal(status, reason));
+    }
     if !input.additional_work_capacity {
         return Ok(CheckpointDecision::Limit);
     }
@@ -256,7 +287,11 @@ fn select_checkpoint_decision(
         .progress
         .as_ref()
         .and_then(|p| p.stagnation.as_ref());
-    if let Some(action) = progress.stagnation(policy, false, input.interaction_available)? {
+    if let Some(action) = progress.stagnation_with_guidance(
+        policy,
+        input.interaction_available,
+        disposition == Some(ReworkDisposition::Guidance),
+    )? {
         return Ok(match action {
             StagnationAction::Replan => CheckpointDecision::Replan,
             StagnationAction::AskUser => CheckpointDecision::AskUser,
