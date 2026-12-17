@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.2.0 - 2026-12-12
+## 1.2.0 - 2026-12-17
+
+- Upgrade notice: 1.2 breaks Rust source compatibility, including some Stable APIs, and requires Rust 1.94 or newer. Preserve your working lockfile and upgrade all framework crates together: https://ai-agents.rs/docs/migrating-from-1-1-2/
 
 ### Added
 - Task rework: choose separate responses to missing evidence, needed repairs and incomplete answers without repeating verified work
@@ -65,7 +67,6 @@
 - Task validation: development-only tri-state checks, tool/fallback/child observation continuation and external signals preserve post-turn controller progress; fixed host permits and single logical journal charges survive re-pause, without adding a second executor or inferring completion from unavailable evidence
 
 ### Changed
-- Rust upgrades: building the libraries and CLI requires Rust 1.94 or newer, and some 1.1.x applications need source changes to public type usage. See https://ai-agents.rs/docs/migrating-from-1-1-2/
 - SQLite storage: use a patched bundled SQLite for WAL databases without requiring a system installation
 - Research comparison: check that current reads cover the services named in the active question before scoring the answer
 - Task approvals: skip review requests for tools blocked by incomplete lifecycle stages

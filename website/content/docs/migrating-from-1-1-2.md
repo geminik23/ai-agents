@@ -21,14 +21,18 @@ group = "upgrade"
 
 Building the CLI or libraries now requires **Rust 1.94 or newer**, up from 1.88, even without SQLite. Update your build and CI toolchains. Running a prebuilt CLI does not require Rust.
 
-**1.2 includes Rust source-breaking changes.** A Cargo requirement such as `ai-agents = "1.1"` already allows 1.2. Save your working manifest and lockfile before resolving dependencies. In your application, update `ai-agents` and every `ai-agents-*` crate you depend on directly to the 1.2 series together. Keep the features you use. For example, in an app that uses only the facade:
+**1.2.0 breaks Rust source compatibility, including some Stable APIs.** This is an exception to the usual v1 SemVer guarantee. A Cargo requirement such as `ai-agents = "1.1"` already allows 1.2.
+
+**Before you switch**, preserve your working application source, manifests and `Cargo.lock` together. Use `cargo build --locked` to reproduce that build. Pinning just the facade to `=1.1.2` does not pin its dependencies: the published 1.1.2 crates use requirements such as `^1.1.2`, which allow 1.2. A fresh resolution or partial update can mix incompatible versions. For example, the old memory crate constructs messages without the new `provenance` field.
+
+**When you switch**, wait until all required packages are available on crates.io. Update `ai-agents` and every `ai-agents-*` crate you depend on directly to the 1.2 series together. Keep the features you use. For example, in an app that uses only the facade:
 
 ```toml
 [dependencies]
 ai-agents = "~1.2"
 ```
 
-Run `cargo tree` in the application and review its `Cargo.lock` diff. Check that the framework packages resolve to 1.2.x. Build with the features you deploy: a workspace build that includes the CLI can enable features your app never selected.
+Run `cargo tree` in the application and review its `Cargo.lock` diff. Check that all framework packages resolve to 1.2.x. If a dependency still requires 1.1.x, upgrade that dependency too or restore your previous application and lockfile. Mixed 1.1/1.2 builds are not supported. Build with the features you deploy: a workspace build that includes the CLI can enable features your app never selected.
 
 ## YAML and the CLI
 
@@ -43,12 +47,12 @@ Look for `ai-agents-cli 1.2.x` and `Valid agent spec`. The version on the second
 
 ### Model settings
 
-Check both `llm` and each named entry under `llms`. For example, this 1.1.2 declaration relied on defaults:
+Check both `llm` and each named entry under `llms`, including routers and fallbacks. Confirm that the provider still accepts requests for your model. For example, this 1.1.2 declaration relied on defaults:
 
 ```yaml
 llm:
   provider: openai
-  model: gpt-4.1-nano
+  model: gpt-4.1-mini
 ```
 
 Leave it unchanged to use the provider’s sampling and output defaults. To keep the former sampling value and output ceiling on this model, make both explicit:
@@ -56,7 +60,7 @@ Leave it unchanged to use the provider’s sampling and output defaults. To keep
 ```yaml
 llm:
   provider: openai
-  model: gpt-4.1-nano
+  model: gpt-4.1-mini
   temperature: 0.7
   max_tokens: 2000
 ```

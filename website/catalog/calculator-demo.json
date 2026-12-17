@@ -5,9 +5,9 @@
   "question": "What is 24 * 17?",
   "result": 408.0,
   "source_agent": "examples/yaml/basic/simple_tools.yaml",
-  "agent_sha256": "a6af6c235b9da2f8faa67b4603c0ff17458bfb96e85b414a0f825836b09a1ebc",
+  "agent_sha256": "dacd8bb16fa04a6b474266f7ceee27ca41745adea0ae73ad961de4ced266659c",
   "source_suite": "examples/eval/mocked/basic/simple_tools_mocked.yaml",
   "suite_sha256": "67797b586aac5092bb2c81492df234f1fe920a09c6bdfd1557614ed266463ba4",
-  "source_revision": "e272677df96a1596a0648cdc3c564350e909c710",
-  "report_sha256": "e760da864f5c1b3ad985d82604afe664cbbfb1b4d313d943ef393223a2ec0646"
+  "source_revision": "df3e43c6ed9ccfb4a85bf0ef21ca471be587bf7b",
+  "report_sha256": "0f5566fc1e273c423e16f73f470c39793a07c6af167af321dc84468ab52646f7"
 }

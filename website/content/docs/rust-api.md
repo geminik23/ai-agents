@@ -83,6 +83,12 @@ Custom providers used for autonomous tasks must explicitly implement `ContextPro
 
 Rust consumers matching every `ContextSource` variant must handle `Instructions`. `SkillExecutionCursor` struct literals must include `prepared_prompt: None`; older serialized cursors without it still deserialize. The new defaulted skill-observer method preserves existing observer implementations. Treat source text, trusted hooks and exact checkpoints as potentially sensitive.
 
+## Rust source compatibility (1.2)
+
+Version 1.2.0 is a separate exception to the usual v1 SemVer guarantee, including for Stable APIs. Even hosts that never enable tasks may need to update state and skill declarations, message and memory literals, or code that changes runtime context. Handle errors from those changes: a running task may own the state you tried to modify.
+
+Before resolving dependencies, [preserve your working lockfile and upgrade the framework crates together](@/docs/migrating-from-1-1-2.md#before-upgrading). See [Rust migration examples](@/docs/migrating-from-1-1-2.md#rust-applications) for optional model settings, exhaustive matches and fallible calls.
+
 ## Auxiliary routing migration (1.1)
 
 Version 1.1.0 introduces hierarchical routing with an explicitly approved, one-time Rust source-compatibility exception. This is not an ordinarily source-compatible SemVer minor. The following migration applies to Rust consumers moving from 1.0.x; scalar YAML selection retains legacy behavior.

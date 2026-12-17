@@ -9,7 +9,7 @@
 
 > Status: **1.2**
 >
-> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Some public Rust types have source-breaking changes, including optional model settings. Read the [migration guide](https://ai-agents.rs/docs/migrating-from-1-1-2/) before updating your lockfile.
+> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. This release breaks Rust source compatibility even for some Stable APIs. Keep a copy of your working `Cargo.lock` and [upgrade all framework crates together](https://ai-agents.rs/docs/migrating-from-1-1-2/).
 
 ## What can you build?
 

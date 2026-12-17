@@ -1,6 +1,6 @@
 +++
 title = "AI Agents v1.2: When One Turn Isn’t Enough"
-date = 2026-12-12
+date = 2026-12-17
 description = "Follow a code repair, a support ticket, and a shop order to see when the Autonomy Runner should carry a task forward and when the next move belongs to the user."
 template = "blog-page.html"
 [taxonomies]

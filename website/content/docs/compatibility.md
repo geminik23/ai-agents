@@ -48,7 +48,7 @@ The 1.2 SDK does not replace every external backend. Check the [framework, direc
 
 ## Rust migration from 1.1.2
 
-1.2 contains source-breaking changes. See [Rust applications](@/docs/migrating-from-1-1-2.md#rust-applications) for declarations, exhaustive matches and fallible runtime mutations.
+1.2.0 is an exception to the v1 SemVer guarantee for Rust source compatibility. Some Stable APIs changed even for applications that use only ordinary chat. [Check dependency resolution before upgrading](@/docs/migrating-from-1-1-2.md#before-upgrading), then see [Rust applications](@/docs/migrating-from-1-1-2.md#rust-applications) for declarations, exhaustive matches and fallible runtime mutations.
 
 ### Embedded TUI channels
 
