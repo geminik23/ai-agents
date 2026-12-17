@@ -1,3 +1,5 @@
+#[path = "combined_policy_tests.rs"]
+mod combined_policy_tests;
 #[path = "restoration_response_tests.rs"]
 mod restoration_tests;
 use super::*;
@@ -764,6 +766,136 @@ fn fixture_gates(
     )
     .unwrap();
     (agent, runner, store, first, second, provider)
+}
+
+// A real answer to a different question, a changed proposal and an unrelated argument are not execution authority.
+#[tokio::test]
+async fn reviewed_choice_binds_the_prompt_arguments_and_live_target() {
+    use ai_agents_hitl::ApprovalResult;
+    use std::sync::atomic::AtomicBool;
+    for mode in [
+        "unrelated",
+        "wrong",
+        "stale",
+        "modified",
+        "timeout",
+        "approved",
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(AtomicBool::new(true));
+        let target = current.clone();
+        let mut extensions = AutonomyExtensions::builtins();
+        extensions
+            .register_reviewed_choice("second", "ask_user", move |prompt, choice, args| {
+                prompt["question"] == "Select a format"
+                    && choice == "csv"
+                    && args == &json!({"format":"csv"})
+                    && target.load(Ordering::Acquire)
+            })
+            .unwrap();
+        assert!(
+            extensions
+                .register_reviewed_choice("second", "ask_user", |_, _, _| true)
+                .is_err()
+        );
+        let prompt = if mode == "unrelated" {
+            "Which input?"
+        } else {
+            "Select a format"
+        };
+        let format = if mode == "wrong" { "text" } else { "csv" };
+        let question = json!({"tool":"ask_user", "arguments":{
+            "question":prompt, "options":["csv","text"], "allow_other":false
+        }})
+        .to_string();
+        let action = json!({"tool":"second","arguments":{"format":format}}).to_string();
+        let provider = super::runner_tests::RecordingProvider::new(&[&question, &action, "done"]);
+        let yaml = "name: Export
+system_prompt: test
+tools: [ask_user, second]
+hitl: {on_timeout: approve, default_timeout_seconds: 60}
+autonomy:
+  enabled: true
+  hitl: {on_user_question: pause_run, on_approval_required: pause_run}
+  premature_finish: {action: summarize_and_stop}
+  completion: {tool_called: {id: second, executed: true, success: true}}";
+        let yaml = if mode == "timeout" {
+            yaml.replace("seconds: 60", "seconds: 0")
+        } else {
+            yaml.to_owned()
+        };
+        let agent = crate::AgentBuilder::from_yaml(&yaml)
+            .unwrap()
+            .auto_configure_features()
+            .unwrap()
+            .llm(provider)
+            .tool(Arc::new(Probe {
+                id: "second",
+                calls: calls.clone(),
+            }))
+            .autonomy_extensions(extensions)
+            .build_task_host()
+            .await
+            .unwrap();
+        let first = agent.run_task("Export the table", None).await.unwrap().run;
+        let id = &first.key.run_id;
+        let selected = agent
+            .resume_task(
+                id,
+                first.revision,
+                TaskResumeInput::UserAnswer {
+                    request_id: first.pending.unwrap().id,
+                    answer: json!({"answered":true,"selected":["csv"]}),
+                },
+            )
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        if matches!(mode, "wrong" | "unrelated") {
+            assert_eq!(selected.status, TaskRunStatus::Incomplete);
+            assert!(selected.pending.is_none());
+            continue;
+        }
+        let pending = selected.pending.unwrap();
+        assert!(matches!(pending.kind, TaskPendingKind::Approval));
+        current.store(mode != "stale", Ordering::Release);
+        let result = if mode == "timeout" {
+            ApprovalResult::Timeout
+        } else if mode == "modified" {
+            ApprovalResult::Modified {
+                changes: [("format".into(), json!("text"))].into_iter().collect(),
+            }
+        } else {
+            ApprovalResult::Approved
+        };
+        let done = agent
+            .resume_task(
+                id,
+                selected.revision,
+                TaskResumeInput::Approval {
+                    request_id: pending.id,
+                    result,
+                },
+            )
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(
+            done.status,
+            if mode == "timeout" {
+                TaskRunStatus::Failed
+            } else if mode == "approved" {
+                TaskRunStatus::Completed
+            } else {
+                TaskRunStatus::Incomplete
+            }
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            usize::from(mode == "approved")
+        );
+    }
 }
 
 // A pending review must describe an admissible operation, not a way around a missing prerequisite.

@@ -21,7 +21,7 @@ This guide covers version **1.2**, including task APIs introduced since 1.1.2. A
   <figcaption>The dashed arrows show two ways to keep working. Continuing starts another turn. A reply can resume a paused turn. Both keep the task’s accumulated usage.</figcaption>
 </figure>
 
-The diagram shows a completion decision. A question or [tool review](@/docs/control-execution.md#understand-the-execution-boundary) can also interrupt a turn before it produces a reply. In the [offline support example](#3-run-a-real-domain-round-trip-offline), the host answers a pending question without repeating the ticket lookup. [Restarting in a new process](#configured-process-restart) requires a separately prepared pause.
+The diagram shows a completion decision. A question or [tool review](@/docs/control-execution.md#understand-the-execution-boundary) can also interrupt a turn before it produces a reply. In the [offline support example](#3-run-a-real-domain-round-trip-offline), the host answers a pending question and reviews the selected change without repeating the source record. [Restarting in a new process](#configured-process-restart) requires a separately prepared pause.
 
 Explicit task/skill invocations can supply a partial profile through Rust `*_with_overrides` methods or CLI `task run --overrides FILE`. It follows named/scoped settings, preserves required reviews and host ceilings, and remains bound to the same run through continuation and supported reconstruction. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only) and [CLI usage](@/docs/cli.md#development-task-cli).
 
@@ -76,7 +76,7 @@ A support gate such as `completion: {validator_passed: records}` is meaningful o
 
 `examples/rust/custom-llm/src/task_domain.rs` is a runtime-only integration module shared by the application and eval examples. Its `install_domain(builder)` installs:
 
-- a tool that updates actual isolated records and their revision;
+- separate source, choice, resolution and escalation tools for one isolated ticket, plus independent operations records;
 - strict named/versioned validators and a progress adapter;
 - exact host target revision services;
 - a content validator that requests authorized `file_read` observations instead of reading ambient files inside its callback;
@@ -103,9 +103,9 @@ If you already have a compatible examples lock, keep it and skip the update. Now
 cargo +1.97.0 run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-host --locked --offline
 ```
 
-Look for `summary.status` set to `completed` and `counters.llm_attempts` set to `4` in the final JSON. The host checks that the same run paused after two attempts and finished after four. It also verifies that the original ticket reference survived, each domain operation ran once and the limits stayed unchanged.
+Look for `summary.status` set to `completed` and `counters.llm_attempts` set to `4` in the final JSON. The host checks that the same run paused after two attempts for the question, paused after three for approval and finished after four. It also verifies that the original ticket reference survived, each domain operation ran once and the limits stayed unchanged.
 
-The example loads `support_resolution.yaml`, installs the domain module and uses a finite offline provider. It supplies the answer to a typed question and completes only after the ticket validator passes. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
+The example loads `support_resolution.yaml`, installs the domain module and uses a finite offline provider. It supplies a typed choice and then approves only the matching resolution request. The ticket validator still has to pass. It opens no socket and uses no customer system or provider credentials. Fixed replies prove this protocol, not live answer quality.
 
 For a normal application, configure providers/features first, install your domain before final construction, declare whether you can service responses, and retain the runtime/runner across pauses. `build_task_host().await` prepares configured task-capable storage; it does not start an objective or install production restart support.
 
@@ -166,7 +166,7 @@ sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
 
 `task-domain-evals` calls `EvalRunner::with_host`. Its `EvalHost::configure` delegates to the same `install_domain`, preserving the eval-provided providers, budgets, hooks, workspace and policies. New attempts/resets install fresh isolated domain state; resume retains the current state and task. To add a domain, use your own executable with the same public traits. Do not modify the repository helper or add a core gate variant. The helper's fixed marker selects only this repository-owned binary; it is not a dynamic program/plugin loader.
 
-The research fixture verifies deduplicated recorded source IDs and rejects missing or unrecorded citations before accepting the matching answer; it does not authenticate web sources or measure real research quality. The support scenario checks pre-question state and cumulative usage across resume for a single synthetic ticket. Its validator requires one explicit choice followed by one matching action in the same objective: `yes` for resolution or `escalate` for an incident. With `no`, a default, or no matching action, the example stops incomplete. This is a completion check, not write authorization. A model that ignores the answer can still change the isolated record before validation. Protect real writes at the service or tool boundary.
+The research fixture verifies deduplicated recorded source IDs and rejects missing or unrecorded citations before accepting the matching answer; it does not authenticate web sources or measure real research quality. The support scenario checks one synthetic ticket across two pauses. `ticket_source` records context without changing the ticket version. The host fixes the target and choices in `ticket_choice`: `yes` selects `ticket_resolve`, `escalate` selects `ticket_escalate`, and `no` permits neither. A missing or mismatched choice blocks even the change review. A matching answer still requires separate approval. The service consumes the open version under a lock and the validator checks the actual outcome. A generic `ask_user` reply is not write authorization. See the [Rust host contract](@/docs/rust-api.md#reviewed-choices).
 
 `report_records.yaml` requires a successful write on the current task and objective whose input and receipt match the stored report. A string title and two numeric rows validate shape, not the accuracy of a calculation. Verify business totals separately. A previous task’s record is not proof of a new write.
 
@@ -183,6 +183,12 @@ Use `!task` for explicit run/skill/control steps and returned foreground pauses.
 Use the shared `task-domain-live --agent PATH --dry-config-check` binary to validate declarations and registered adapter configuration without constructing providers. `--real-llm` explicitly starts the provider-backed CLI; it requires credentials and incurs cost. Research uses `/task run --profile research OBJECTIVE`, operations/tool-free use `/task run OBJECTIVE`, and support enters through ordinary state-owned input. The executable honors YAML provider settings and adds no cumulative task ceilings or price schedule. Omitted task-loop limits remain omitted through `PreparedAgentSpec`; explicit user limits remain effective. Main/judge output caps in these examples are 16,384/8,192 tokens per response. Evaluation calls/tokens/cost/time budgets belong to the separate eval suites. This is not a production restart host.
 
 The live helper's `autonomy` category dispatches the four reviewed suites to the fixed domain eval binary. Its real mode requires explicit authorization. Detailed acceptance checks retained support state and ordered operations stages using exact in-memory evidence, while exported `acceptance.json` identifies the selected contract and check outcomes, not raw evidence. The example host selects checks before running from the recipe’s `metadata.domain_eval_contract`, independently of scenario labels and mock/live mode. Both the standard suite and detailed acceptance must pass. Dry checking validates local declarations, not provider access or executable runtime capabilities. See the [examples catalog](@/examples/_index.md) for commands and limitations.
+
+### What may happen after a failed check?
+
+A failed comparison may need another document or just a corrected answer. In `research_corpus_task.yaml`, the host resolves the requested set before grading the reply, even when the reply is malformed. With no current reads or catalog listing it can allow initial discovery. Once the list is available, only a missing read can run. Each attempt returns to validation. Once the sources are present, revising the reply cannot trigger another lookup. An unavailable reference is not a reason to assume a budget.
+
+For a contrast on the same host, change `premature_finish.rework.evidence` from `continue` to `summarize_and_stop`. A missing document now stops the task; an answer-only correction can still continue. [Rework policies](@/docs/yaml-reference.md#validation-rework) never replace the host's evidence or approval checks.
 
 ## 6. Read results without overclaiming
 

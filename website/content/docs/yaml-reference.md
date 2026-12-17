@@ -73,6 +73,31 @@ Diagnostics checks query all severities and apply the configured severity predic
 
 The optional validation shortcuts are `required`, `commands: [string]`, `diagnostics: {enabled, fail_on_error}` and `judge: {enabled, llm, pass_threshold, criteria}`. They do not create separate executors. Prefer named checks when referring to exact IDs, schedules and dependencies.
 
+#### Rework after validation {#validation-rework}
+
+`premature_finish.rework` optionally overrides `action` for work classified by a required host validator. Each field accepts `continue`, `ask_user`, `summarize_and_stop` or `fail`. Omitted fields inherit independently from the surrounding profile and then fall back to `action` (default `continue`). A validator that supplies no classification keeps the existing behavior. Do not combine a rework map with enabled `validation_feedback`.
+
+```yaml
+premature_finish:
+  action: ask_user
+  rework:
+    response: continue
+    evidence: continue
+    repair: ask_user
+```
+
+| Field | What can happen on continuation |
+|---|---|
+| `response` | Revise the reply without calling work tools. Required semantic validation and accounting still run. |
+| `evidence` | Attempt one exact missing operation, then validate again. Other tools, different arguments and additional attempts are blocked. |
+| `repair` | Repair under the existing host permissions, reviews and limits, then revalidate. |
+
+For example, if two required checks each need a different read, `evidence: continue` allows one matching attempt in total, not one per check. The runner validates again before another attempt. A failed read still spends that attempt; retries and fallback tools cannot spend it again.
+
+If the task also runs out of capacity, a terminal `on_limit` policy still ends the run. With a resumable limit, `fail` or `summarize_and_stop` ends rework instead of offering more capacity. With `ask_user`, the host must raise the exhausted limit and the user must answer the guidance question. Replanning cannot replace that answer. Neither step approves a tool.
+
+An adapter can also report an irreversible omission or require clarification. The first ends the objective incomplete. The second cannot automatically continue into tool execution. YAML cannot turn a denial into permission, skip a required check or refill the budget. The action applies at premature finish, not instead of lifecycle transitions or mandatory supervision. See [Rust adapter requirements](@/docs/rust-api.md#validation-rework).
+
 `premature_finish.validation_feedback` is an opt-in disclosure of bounded failed-check output to the next main model request. Use `action: ask_user` with exactly one effectively required `builtin.command` check, a fixed nonempty `host_binding`, and `completion: {validator_passed: <check_id>}`; lifecycle stages, other checks and stagnation policies are rejected for this restricted path. Fields are `check_id`, `enabled` (default `true`), `max_output_chars` (default `2048`, range `1..=4096`) and `max_retries` (default `3`, range `1..=16`, bounded by total forced continuations). An overlay can use `{enabled: false}` to disable inherited feedback. Only an acknowledged, current, actually executed failed check is eligible; rejection, denial, unavailable/unknown/stale evidence or an exhausted allowance falls back to the configured question/stop behavior when encountered before feedback dispatch. A target-revision-bound check can supply feedback only through its actual frozen host revision source, which is rechecked at provider admission and settlement; an unavailable or changed source can stop the request or retain recovery protection. Agents with a state machine and profiles requiring stage/plan supervision are not projected by this path; they retain the question/stop behavior.
 
 Output is sent as untrusted user-role data after context overflow handling, never as a system instruction or approval. The host must treat it as potentially sensitive: enabling the option permits disclosure to the selected provider. Its tail is bounded and reports truncation. A feedback-bearing provider request is one-shot: no automatic provider retry, corrective call or fallback receives that output. Live mutation, owner and selected target checks run through provider admission and settlement; task policies and human approvals still apply independently. If capacity pauses the feedback-bearing provider after its start hook completed, resume retains that hook position and rechecks the original target before claiming the pause. Once feedback has been consumed, later edits and validation use their own current targets. A host revision sample is not a lock or an atomic transaction with an externally mutable workspace.
@@ -81,7 +106,7 @@ A command check's optional `timeout_ms` is part of its exact requested operation
 
 Development command host results may include `execution_state`. Explicit `not_started` or `uncertain` cannot prove a command gate, while legacy missing state retains the existing normal-exit contract. Interrupted/ambiguous legacy host results use the existing uncertain-effect protection. This reporting does not grant or renew a call; see [command host migration](@/docs/rust-api.md#command-execution-state-development-only).
 
-Each lifecycle stage has required `id`; optional `instruction`, `completion`, `commands`, `validation`, `suggested_tools`, `required_before_tools`, `retry_on_failure`, `on_failure_stage`, and `max_fix_cycles`. Stages are required by default. Suggested tools do not grant access. Until a stage completes, `required_before_tools` blocks review of the listed tools as well as their execution. The restriction applies to a canonical tool ID, not individual operations in its arguments. Completing the stage does not itself approve a call. Repair targets must name an existing earlier stage and their cycle allowance is bounded. A passing task gate cannot skip required validation/review stages. This is ordered lifecycle control, not a DAG language.
+Each lifecycle stage has required `id`; optional `instruction`, `completion`, `commands`, `validation`, `suggested_tools`, `required_before_tools`, `retry_on_failure`, `on_failure_stage`, and `max_fix_cycles`. Stages are required by default. Suggested tools do not grant access. Until a stage completes, `required_before_tools` blocks review of the listed tools as well as their execution. The restriction applies to a canonical tool ID, not individual operations in its arguments. Completing the stage does not itself approve a call. Repair targets must name an existing earlier stage and their cycle allowance is bounded. A passing task gate cannot skip required validation/review stages. This is ordered lifecycle control, not a DAG language. A Rust host can additionally require a [specific retained choice and separate approval](@/docs/rust-api.md#reviewed-choices). Omitting a stage or changing profiles cannot remove that host restriction.
 
 `progress` supports `adapter` (default `builtin.evidence`), `contract_version` (default `1`), adapter `config`, optional canonical `todo_tool`, `require_todos`, `require_active_todo`, `enforce_for_tools`, `auto_create_todo_prompt`, and positive `max_open_todos`. Todos are not required when these policies/gates do not request them. Built-in evidence signals select `id`, upstream `validator`, typed `path` and comparison such as `increase` or `change`. High-water marks and bounded observed fingerprints prevent duplicate/oscillating observations from becoming new progress.
 

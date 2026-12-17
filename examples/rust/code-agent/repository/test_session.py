@@ -790,6 +790,34 @@ class RepositorySession(unittest.TestCase):
                 self.assertEqual(events[-1]["task"]["status"], "failed" if code else "completed")
                 self.assertEqual(sum(e["event"] == "test" for e in events), 1)
 
+    def test_rework_policy_restricts_missing_evidence_before_review(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        objective = "Check the document twice. Report the result."
+        argv = [sys.executable, "-c", "print('verified')"]
+        check = {"id": "document", "argv": argv, "evidence": {"type": "stdout_line", "line": "verified"}}
+        self.outcomes[objective] = [{"kind": "check", "id": "document", "count": 2}]
+        run = ("command", {"argv": argv, "cwd": str(self.root)})
+        wrong = ("command", {"argv": [sys.executable, "-c", "print('other')"], "cwd": str(self.root)})
+        retry = [wrong, self.edit, run, run, "Verified twice."]
+        for action in ("continue", "summarize_and_stop"):
+            continuing = action == "continue"
+            events, _ = self.session(
+                [run, "Once.", *retry],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (2 if continuing else 1),
+                label=action, trusted_policy={"checks": [check]},
+                configure=lambda s: s.replace("on_unavailable: stop", "on_unavailable: stop, rework: {evidence: " + action + "}"),
+                unused_replies=() if continuing else retry,
+            )
+            self.assertEqual(events[-1]["task"]["status"], "completed" if continuing else "incomplete")
+            self.assertEqual(sum(e["event"] == "review" for e in events), 2 if continuing else 1)
+            self.assertEqual(sum(e["event"] == "test" for e in events), 2 if continuing else 1)
+            self.assertFalse(any(e["event"] in ("command", "mutation") for e in events))
+            if continuing:
+                self.assertEqual(sum(e["event"] == "tool" and not e["executed"] for e in events), 3)
+
     def test_verified_artifact_is_not_the_requested_report(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
             self.skipTest("requires standard CLI")
@@ -825,11 +853,12 @@ class RepositorySession(unittest.TestCase):
         )
         policy["checks"][0]["evidence"]["text"] = "result: 77"
         events, _ = self.session(
-            [("command", {"argv": argv, "cwd": str(self.root)}), "Cannot read the result.", "The result is 77."],
+            [("command", {"argv": argv, "cwd": str(self.root)}), "Cannot read the result.", ("command", {"argv": argv, "cwd": str(self.root)}), self.edit, "The result is 77."],
             [("You > ", objective), ("Reply > ", "yes")],
             trusted_policy=policy, action="continue", label="revised-report",
         )
         self.assertEqual(output.read_text(), "result: 77")
+        self.assertEqual([e["tool"] for e in events if e["event"] == "tool" and not e["executed"]], ["command", "file_edit"])
         self.assertEqual([e["reason_code"] for e in events if e["event"] == "validation"], ["artifact_report_missing", "satisfied"])
         self.assertEqual(sum(e["event"] == "review" for e in events), 1)
         self.assertEqual(sum(e["event"] == "test" for e in events), 1)
@@ -2609,14 +2638,19 @@ class RepositorySession(unittest.TestCase):
     def test_missing_intermediate_report_cannot_be_replaced_by_later_claim(self):
         events, requests = self.session(
             [self.command, "No report.", self.read, self.edit, self.command, "I reported the failure. Verified."],
-            [("You > ", "Report the failure before repairing and verifying.")] + [("Reply > ", "yes")] * 3,
+            [("You > ", "Report the failure before repairing and verifying."), ("Reply > ", "yes")],
+            unused_replies=[self.read, self.edit, self.command, "I reported the failure. Verified."],
             action="continue",
             configure=lambda s: s.replace("        mode: state_until_exit", "        mode: state_until_exit\n        max_turns: 2"),
         )
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
         self.assertFalse(judge_inputs(requests))
         decisions = [e for e in events if e["event"] == "validation"]
-        self.assertEqual([(e["reason_code"], e["retryable"]) for e in decisions], [("failure_report_missing", False)] * 2)
+        self.assertEqual([(e["reason_code"], e["retryable"]) for e in decisions], [("failure_report_missing", False)])
+        self.assertEqual(events[-1]["task"]["status"], "incomplete")
+        self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+        self.assertEqual(sum(e["event"] == "test" for e in events), 1)
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
 
     def test_ambiguous_intermediate_report_is_not_a_confirmed_violation(self):
         events, requests = self.session(

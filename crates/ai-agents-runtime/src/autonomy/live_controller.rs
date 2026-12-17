@@ -340,6 +340,19 @@ impl AutonomyRunner {
         state: ControllerContinuation,
         reason: &str,
     ) -> Result<TaskRunResult> {
+        self.park_capacity(execution, todo, state, reason, false)
+            .await
+    }
+
+    // A capacity increase is not guidance. Retain both requirements in the existing limit-bound question.
+    pub(super) async fn park_capacity(
+        &self,
+        execution: &Arc<RunExecution>,
+        todo: Option<&RunTodoAdapter>,
+        state: ControllerContinuation,
+        reason: &str,
+        guidance: bool,
+    ) -> Result<TaskRunResult> {
         let snapshot = execution.load_owned().await?;
         let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload)?;
         let action = payload
@@ -441,9 +454,14 @@ impl AutonomyRunner {
             },
             skill,
         };
-        if action == LimitAction::AskUser {
+        if action == LimitAction::AskUser || guidance {
+            let question = if guidance {
+                " Provide guidance for the unmet validation requirement before continuing."
+            } else {
+                ""
+            };
             Box::pin(self.park_question(execution, todo, state, "limit_reached",
-                format!("The task needs more capacity ({reason}). The host may revise limits within its ceilings, stop or cancel. An answer alone does not increase capacity."), Some(limit))).await
+                format!("The task needs more capacity ({reason}). The host may revise limits within its ceilings, stop or cancel. An answer alone does not increase capacity.{question}"), Some(limit))).await
         } else if !self.interaction_delivery {
             if let Some(driver) = &state.driver {
                 execution

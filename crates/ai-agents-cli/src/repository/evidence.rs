@@ -2,7 +2,8 @@
 use super::outcomes::{Receipt, Target};
 use super::*;
 use ai_agents::autonomy::{
-    JudgeGate, ObservationResult, TaskValidationContext, ValidationObservationRequest,
+    JudgeGate, ObservationResult, ReworkCall, TaskValidationContext, ValidationObservationRequest,
+    ValidationResult, ValidationRework,
 };
 use std::collections::BTreeSet;
 
@@ -49,6 +50,11 @@ fn report_disposition(
 // Legacy "missing" also covered ambiguous replies; only a positive assessment of omission is conclusive.
 fn report_failure(assessment: &mut Assessment, confirmed: bool) -> ValidationDecision {
     assessment.stage = "report";
+    assessment.work = Some(if confirmed {
+        ValidationRework::Stop
+    } else {
+        ValidationRework::Clarify
+    });
     if confirmed {
         assessment.reason_code = "failure_report_missing";
         decision(
@@ -70,9 +76,20 @@ struct Assessment {
     reason_code: &'static str,
     targets: Vec<Target>,
     relevance: Option<(f64, f64)>,
+    work: Option<ValidationRework>,
 }
 
 impl AutonomyValidator for Evidence {
+    // Only this adapter decodes its own typed assessment. A lost report decision cannot reopen execution.
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        if result.outcome == GateOutcome::Unknown {
+            return Some(ValidationRework::Clarify);
+        }
+        result
+            .metrics
+            .get("remaining")
+            .map(|value| serde_json::from_value(value.clone()).unwrap_or(ValidationRework::Clarify))
+    }
     fn descriptor(&self) -> &AdapterDescriptor {
         &self.descriptor
     }
@@ -101,8 +118,18 @@ impl AutonomyValidator for Evidence {
             reason_code: "unresolved",
             targets: Vec::new(),
             relevance: None,
+            work: None,
         };
-        let decision = self.assess(i, task, &mut assessment)?;
+        let mut decision = self.assess(i, task, &mut assessment)?;
+        if let ValidationDecision::Complete {
+            outcome: GateOutcome::Fail,
+            metrics,
+            ..
+        } = &mut decision
+            && let Some(work) = assessment.work.take()
+        {
+            metrics["remaining"] = serde_json::to_value(work)?;
+        }
         if self.state.results.is_some()
             && let ValidationDecision::Complete {
                 outcome,
@@ -140,6 +167,33 @@ impl AutonomyValidator for Evidence {
     }
 }
 
+// A failed current check needs repair; missing counts and obsolete receipts need only their exact checks.
+fn command_rework(
+    items: impl Iterator<Item = (Option<Receipt>, Option<ReworkCall>)>,
+) -> ValidationRework {
+    let mut calls = BTreeSet::new();
+    let mut repair = false;
+    let mut missing = false;
+    for (status, call) in items {
+        if status == Some(Receipt::Unavailable) {
+            return ValidationRework::Clarify;
+        }
+        repair |= status == Some(Receipt::Failed);
+        missing |= status != Some(Receipt::Failed);
+        let Some(call) = call else {
+            return ValidationRework::Clarify;
+        };
+        calls.insert(call);
+    }
+    if repair && missing {
+        ValidationRework::Clarify
+    } else if repair {
+        ValidationRework::Repair
+    } else {
+        ValidationRework::Evidence(calls)
+    }
+}
+
 impl Evidence {
     fn assess(
         &self,
@@ -168,6 +222,7 @@ impl Evidence {
         }
         let mut has_current_pass = false;
         let mut restricted_latest = BTreeMap::new();
+        let mut operations = BTreeMap::new();
         let mut changed = false;
         let mut facts = Vec::new();
         let mut attempts = Vec::new();
@@ -219,6 +274,10 @@ impl Evidence {
                     // The restricted runner returns its exact normalized argv, not a shell display string.
                     // The host attestation above still binds a pass to the actual call, reviewed operands and source.
                     let id = restricted_check_id(&tool.executed_arguments["cwd"], argv, name);
+                    operations.insert(
+                        id.clone(),
+                        ReworkCall::new("command", &tool.executed_arguments)?,
+                    );
                     checks
                         .entry(id.clone())
                         .or_insert_with(|| json!({"id":id,"argv":argv,"expected_test":name}));
@@ -382,6 +441,12 @@ impl Evidence {
                 .values()
                 .find(|(_, s)| *s != Receipt::Verified)
             {
+                assessment.work = Some(command_rework(
+                    restricted_latest
+                        .iter()
+                        .filter(|(_, (_, status))| *status != Receipt::Verified)
+                        .map(|(id, (_, status))| (Some(*status), operations.get(id).cloned())),
+                ));
                 assessment.stage = "execution";
                 assessment.reason_code = status.code();
                 assessment.targets = restricted_latest
@@ -418,6 +483,28 @@ impl Evidence {
                 assessment.targets = targets;
                 if let Some(missing) = assessment.targets.iter().find(|t| !t.satisfied()) {
                     assessment.reason_code = missing.reason_code;
+                    let mut pending = Vec::new();
+                    for (target, need) in assessment
+                        .targets
+                        .iter()
+                        .zip(&needs.commands)
+                        .filter(|(t, _)| !t.satisfied())
+                    {
+                        let operation = match need {
+                            outcomes::Required::Check { id, .. } if self.state.local.is_none() => {
+                                operations.get(id).cloned()
+                            }
+                            outcomes::Required::Check { id, .. } => Some(ReworkCall::new(
+                                "command",
+                                &json!({"cwd":self.state.root,"argv":checks[id]["argv"]}),
+                            )?),
+                            outcomes::Required::Exit { argv, cwd, .. } => {
+                                Some(ReworkCall::new("command", &json!({"cwd":cwd,"argv":argv}))?)
+                            }
+                        };
+                        pending.push((target.latest_receipt, operation));
+                    }
+                    assessment.work = Some(command_rework(pending.into_iter()));
                     return Ok(decision(
                         GateOutcome::Fail,
                         "Requested command outcomes lack current execution evidence",
@@ -428,6 +515,7 @@ impl Evidence {
                 {
                     assessment.stage = "report";
                     assessment.reason_code = "exit_report_mismatch";
+                    assessment.work = Some(ValidationRework::Response);
                     return Ok(next);
                 }
             }
@@ -436,6 +524,11 @@ impl Evidence {
             let test_due = !has_current_pass && remembered("test_required");
             if edit_due || test_due {
                 assessment.reason_code = missing_effect(edit_due, test_due);
+                assessment.work = Some(if edit_due {
+                    ValidationRework::Repair
+                } else {
+                    ValidationRework::Clarify
+                });
                 return Ok(unmet(edit_due, test_due));
             }
             // Preserve the input dependency of every assessment used by this validation attempt.
@@ -463,6 +556,11 @@ impl Evidence {
                 Ok((false, false)) => (),
                 Ok((edit, test)) => {
                     assessment.reason_code = missing_effect(edit, test);
+                    assessment.work = Some(if edit {
+                        ValidationRework::Repair
+                    } else {
+                        ValidationRework::Clarify
+                    });
                     return Ok(unmet(edit, test));
                 }
                 Err(next) => return Ok(next),
@@ -490,6 +588,7 @@ impl Evidence {
                     Some("not_required") => (),
                     Some("missing") => {
                         assessment.reason_code = "artifact_report_missing";
+                        assessment.work = Some(ValidationRework::Response);
                         return Ok(decision(
                             GateOutcome::Fail,
                             "Requested artifact results missing from the reply",
@@ -512,6 +611,8 @@ impl Evidence {
                         assessment.reason_code = "satisfied";
                         GateOutcome::Pass
                     } else {
+                        // A low score alone does not tell us whether to rewrite the answer or change the project.
+                        assessment.work = Some(ValidationRework::Clarify);
                         assessment.reason_code = "insufficient_relevance";
                         GateOutcome::Fail
                     }

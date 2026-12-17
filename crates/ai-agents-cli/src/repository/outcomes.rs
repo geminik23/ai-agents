@@ -86,6 +86,8 @@ pub(super) struct Target {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<usize>,
     pub verified: usize,
+    #[serde(skip)]
+    pub latest_receipt: Option<Receipt>,
     pub reason_code: &'static str,
 }
 
@@ -97,6 +99,7 @@ impl Target {
             id: id.to_owned(),
             required: None,
             verified: usize::from(status == Receipt::Verified),
+            latest_receipt: Some(status),
             reason_code: status.code(),
         }
     }
@@ -206,6 +209,7 @@ impl Requirements {
                 id,
                 required: Some(count),
                 verified,
+                latest_receipt: latest.first().map(|(_, status)| *status),
                 reason_code,
             });
         }

@@ -7,7 +7,9 @@
 pub mod corpus;
 
 use ai_agents::autonomy::*;
-use ai_agents::tools::{Tool, ToolExecutionContext, ToolResult, ToolSafetyMetadata};
+use ai_agents::tools::{
+    AskUserTool, Tool, ToolApprovalStatus, ToolExecutionContext, ToolResult, ToolSafetyMetadata,
+};
 use ai_agents::{AgentBuilder, AgentError};
 
 use async_trait::async_trait;
@@ -30,6 +32,15 @@ impl Records {
             "health":"down","report":{"title":17},"world":0,"source":"bad"})),
             revision: AtomicU64::new(0),
         })
+    }
+    fn record_source(&self, value: &Value) -> ToolResult {
+        if !value.is_string() {
+            return ToolResult::error("invalid source");
+        }
+        let mut data = self.value.lock().expect("domain state");
+        data["sources"].as_array_mut().unwrap().push(value.clone());
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        ToolResult::ok(data.to_string())
     }
     fn read(&self) -> Value {
         self.value.lock().expect("local fixture mutex").clone()
@@ -58,7 +69,7 @@ impl TaskRestoreComponentState for DomainRecovery {
         Ok(TaskRestoreBinding {
             id: "example.domain".into(),
             contract_version: 1,
-            configuration: json!({"corpus":corpus::VERSION}),
+            configuration: json!({"corpus":corpus::VERSION,"ticket_choice":1}),
             state: serde_json::to_value(DomainSnapshot {
                 records: records.clone(),
                 revision: self.records.revision.load(Ordering::SeqCst),
@@ -72,7 +83,7 @@ impl TaskRestoreComponentState for DomainRecovery {
 pub fn validate_domain_binding(binding: &TaskRestoreBinding) -> ai_agents::Result<()> {
     if binding.id != "example.domain"
         || binding.contract_version != 1
-        || binding.configuration != json!({"corpus":corpus::VERSION})
+        || binding.configuration != json!({"corpus":corpus::VERSION,"ticket_choice":1})
     {
         return Err(AgentError::Config(
             "domain recovery implementation differs".into(),
@@ -82,7 +93,10 @@ pub fn validate_domain_binding(binding: &TaskRestoreBinding) -> ai_agents::Resul
     if !saved.records["sources"]
         .as_array()
         .is_some_and(|values| values.iter().all(Value::is_string))
-        || !saved.records["ticket"].is_string()
+        || !matches!(saved.records["ticket"].as_str(), Some("open" | "resolved"))
+        || (!saved.records["ticket_incident"].is_null()
+            && (saved.records["ticket"] != "open"
+                || saved.records["ticket_incident"] != json!({"id":"support-1","status":"open"})))
         || !saved.records["health"].is_string()
         || !saved.records["source"].is_string()
         || !saved.records["world"].is_number()
@@ -103,21 +117,19 @@ impl Tool for RecordTool {
         "Domain records"
     }
     fn description(&self) -> &str {
-        "Update isolated records. source records the string supplied in value; resolve marks the ticket resolved; incident opens an escalation. report sets a JSON report, world sets a numeric level, code sets a source string. No command, network or filesystem effects."
+        "Update isolated records. source records the string supplied in value; incident opens an independent operations incident, not a support ticket escalation. report sets a JSON report, world sets a numeric level, code sets a source string. No command, network or filesystem effects."
     }
     fn input_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"properties":{
-            "op":{"type":"string","enum":["source","resolve","incident","report","world","code"]},"value":{"description":"Required for source/code: a string; for world: a number; for report: the report object. Omit for resolve/incident."}},"required":["op"]})
+            "op":{"type":"string","enum":["source","incident","report","world","code"]},"value":{"description":"Required for source/code: a string; for world: a number; for report: the report object. Omit for incident."}},"required":["op"]})
     }
     // Admitted bodies change actual host state and revision; a model completion claim changes neither.
     async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
+        if args["op"] == "source" {
+            return self.0.record_source(&args["value"]);
+        }
         let mut data = self.0.value.lock().expect("local fixture mutex");
         match args["op"].as_str() {
-            Some("source") if args["value"].is_string() => data["sources"]
-                .as_array_mut()
-                .unwrap()
-                .push(args["value"].clone()),
-            Some("resolve") => data["ticket"] = json!("resolved"),
             Some("incident") => data["incident"] = json!({"id":"fixture-incident","status":"open"}),
             Some("report") => data["report"] = args["value"].clone(),
             Some("world") if args["value"].is_number() => data["world"] = args["value"].clone(),
@@ -129,6 +141,121 @@ impl Tool for RecordTool {
     }
     fn safety_metadata(&self) -> ToolSafetyMetadata {
         ToolSafetyMetadata::default()
+    }
+}
+
+// This fixture has one immutable proposal. Source bookkeeping changes the evidence revision,
+// not the ticket version. A service with editable tickets must compare its own live version here and at commit.
+fn ticket_open(data: &Value) -> bool {
+    data["ticket"] == "open" && data["ticket_incident"].is_null()
+}
+
+fn ticket_question() -> Value {
+    json!({"question":"Ticket #1 (version 1): yes = resolve, no = leave open, escalate = create a support incident.",
+           "options":["yes","no","escalate"],"allow_other":false,"multi_select":false})
+}
+
+// Expose only reference bookkeeping to the ticket recipe, not the multi-operation domain tool.
+struct TicketSource(Arc<Records>);
+#[async_trait]
+impl Tool for TicketSource {
+    fn id(&self) -> &str {
+        "ticket_source"
+    }
+    fn name(&self) -> &str {
+        "Ticket source"
+    }
+    fn description(&self) -> &str {
+        "Record a local source reference for ticket #1 without changing its status."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"value":{"type":"string","minLength":1}},"required":["value"],"additionalProperties":false})
+    }
+    async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
+        self.0.record_source(&args["value"])
+    }
+}
+
+struct TicketChoice;
+#[async_trait]
+impl Tool for TicketChoice {
+    fn id(&self) -> &str {
+        "ticket_choice"
+    }
+    fn name(&self) -> &str {
+        "Ticket choice"
+    }
+    fn description(&self) -> &str {
+        "Ask the operator to choose how to handle ticket #1. No arguments or defaults."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    }
+    fn safety_metadata(&self) -> ToolSafetyMetadata {
+        AskUserTool::new(Default::default()).safety_metadata()
+    }
+    fn task_question(&self, args: &Value) -> ai_agents::Result<Option<Value>> {
+        if args != &json!({}) {
+            return Err(AgentError::Tool(
+                "fixed ticket choices take no arguments".into(),
+            ));
+        }
+        Ok(Some(ticket_question()))
+    }
+    fn task_question_result(&self, args: &Value, answer: &Value) -> ai_agents::Result<ToolResult> {
+        self.task_question(args)?;
+        AskUserTool::new(Default::default()).task_question_result(&ticket_question(), answer)
+    }
+    async fn execute(&self, _: Value, _: ToolExecutionContext) -> ToolResult {
+        ToolResult::error("A retained ticket choice is required")
+    }
+}
+
+struct TicketAction {
+    id: &'static str,
+    records: Arc<Records>,
+}
+#[async_trait]
+impl Tool for TicketAction {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn name(&self) -> &str {
+        self.id
+    }
+    fn description(&self) -> &str {
+        if self.id == "ticket_resolve" {
+            "Resolve ticket #1 version 1 after yes and separate approval."
+        } else {
+            "Create a support incident for ticket #1 version 1 after escalate and separate approval."
+        }
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    }
+    // The reviewed call cannot substitute another ticket or operation. Both actions consume the same open version.
+    async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        let mut data = self.records.value.lock().expect("domain state");
+        if args != json!({})
+            || ctx.canonical_id != self.id
+            || ctx.cancellation.is_cancelled()
+            || !matches!(
+                ctx.approval.map(|a| a.status),
+                Some(ToolApprovalStatus::Approved)
+            )
+            || !ticket_open(&data)
+        {
+            return ToolResult::error("ticket proposal unavailable");
+        }
+        match self.id {
+            "ticket_resolve" => data["ticket"] = json!("resolved"),
+            "ticket_escalate" => {
+                data["ticket_incident"] = json!({"id":"support-1","status":"open"})
+            }
+            _ => return ToolResult::error("unknown ticket operation"),
+        }
+        self.records.revision.fetch_add(1, Ordering::SeqCst);
+        ToolResult::ok(data.to_string())
     }
 }
 
@@ -146,14 +273,13 @@ fn support_completed(input: &ValidationInput<'_>, data: &Value) -> bool {
     records.sort_by_key(|entry| entry.identity.sequence);
     for entry in records {
         let tool = &entry.value;
-        let op = tool.executed_arguments["op"].as_str();
-        let question = tool.canonical_id == "ask_user";
-        if !question
-            && !(tool.canonical_id == "domain" && matches!(op, Some("resolve" | "incident")))
-        {
+        let op = tool.canonical_id.as_str();
+        let question = op == "ticket_choice";
+        if !question && !matches!(op, "ticket_resolve" | "ticket_escalate") {
             continue;
         }
         if completed
+            || tool.executed_arguments != json!({})
             || !entry.complete
             || !tool_record_eligible(tool)
             || !tool.success
@@ -172,23 +298,29 @@ fn support_completed(input: &ValidationInput<'_>, data: &Value) -> bool {
                 || answer.unavailable
                 || answer.timed_out
                 || answer.other_text.is_some()
-                || !tool.executed_arguments["default"].is_null()
                 || answer.selected.len() != 1
             {
                 return false;
             }
             choice = answer.selected.into_iter().next();
         } else {
+            if !matches!(
+                tool.approval.as_ref().map(|a| &a.status),
+                Some(ToolApprovalStatus::Approved)
+            ) {
+                return false;
+            }
             let Ok(actual) = serde_json::from_str::<Value>(&tool.output) else {
                 return false;
             };
             // These are exact option IDs in this recipe, not inferred intent from free text.
             completed = match (choice.as_deref(), op) {
-                (Some("yes"), Some("resolve")) => {
+                (Some("yes"), "ticket_resolve") => {
                     actual["ticket"] == "resolved" && data["ticket"] == "resolved"
                 }
-                (Some("escalate"), Some("incident")) => {
-                    actual["incident"]["status"] == "open" && data["incident"] == actual["incident"]
+                (Some("escalate"), "ticket_escalate") => {
+                    actual["ticket_incident"]["status"] == "open"
+                        && data["ticket_incident"] == actual["ticket_incident"]
                 }
                 _ => return false,
             };
@@ -490,9 +622,32 @@ pub fn domain_components(
         extensions.register_validation_target(check, "domain-state", records.clone())?;
     }
     let catalog = corpus::register(&mut extensions, corpus)?;
+    let mut tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(RecordTool(records.clone())),
+        catalog,
+        Arc::new(TicketSource(records.clone())),
+        Arc::new(TicketChoice),
+    ];
+    for (id, option) in [("ticket_resolve", "yes"), ("ticket_escalate", "escalate")] {
+        let target = records.clone();
+        extensions.register_reviewed_choice(
+            id,
+            "ticket_choice",
+            move |prompt, selected, args| {
+                prompt == &ticket_question()
+                    && selected == option
+                    && args == &json!({})
+                    && ticket_open(&target.value.lock().expect("domain state"))
+            },
+        )?;
+        tools.push(Arc::new(TicketAction {
+            id,
+            records: records.clone(),
+        }));
+    }
     Ok(DomainComponents {
         extensions,
-        tools: vec![Arc::new(RecordTool(records)), catalog],
+        tools,
         state: recovery,
     })
 }

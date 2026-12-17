@@ -172,6 +172,10 @@ If an older lockfile blocks resolution, update SQLx and the native dependency to
 
 Reading a conversation does not resume a task. If you used a development build with paused tasks, see [checkpoint and restart requirements](@/docs/compatibility.md#yaml-stored-data-and-reports) before changing binaries or configuration.
 
+If you adapted the development support example, install the matching Rust host and update the recipe and driver together. Replace the combined ticket operation with `ticket_source`, `ticket_choice`, `ticket_resolve` and `ticket_escalate`. After answering the question, handle a new approval request before expecting completion. Do not reuse a pending request from the old example. Ordinary chat and hosts that do not register [reviewed choices](@/docs/rust-api.md#reviewed-choices) require no new settings.
+
+If you used the development task API, add `rework: None` to exhaustive `PrematureFinishConfig` literals. Existing validators need not implement `rework`. The repository and synthetic research adapters now restrict what a continuation may execute; see [rework after validation](@/docs/yaml-reference.md#validation-rework).
+
 ## Verify the upgrade
 
 Run `cargo check --locked` and `cargo test --locked` in your updated Rust app with its deployment features. Check the actual test count. For YAML-only use, validate your agent, then exercise your own workflow in isolation. A passing example suite verifies the example and report format, not your credentials, integrations or business outcome.
