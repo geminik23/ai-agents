@@ -30,7 +30,7 @@ cargo install ai-agents-cli --version '~1.2' --locked
 
 ### From source
 
-Use the matching tag once it is available. For an unpublished candidate, build from your existing checkout instead.
+Build the CLI from the `v1.2.1` release tag using its locked dependencies.
 
 ```sh
 git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git

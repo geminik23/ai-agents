@@ -111,5 +111,6 @@ Done means implemented in the indicated series. Check the support table for prer
 | **v1.1.0** | Hierarchical LLM Routing - auxiliary role aliases with local overrides, validated bindings, child snapshots, and documented Rust API migration |
 | **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
 | **v1.2.0** | Autonomy Runner with reviewed actions and resumable tasks, native provider integrations, workspace diagnostics and two end-to-end examples. [Rust 1.94 and source migration](@/docs/migrating-from-1-1-2.md) |
+| **v1.2.1** | 2026-12-19 · [Maintenance update](#1-2-1-maintenance): Rust API documentation builds, parallel tool limit validation, streaming fallback fixes and updated OpenAI examples. |
 
 ---

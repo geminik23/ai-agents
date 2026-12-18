@@ -22,7 +22,7 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 Choose **one** way to start. For a conversation, install the CLI below, then [save your first file](#your-first-agent-cli). You don’t need a Rust application or a repository checkout. Already have the CLI? Check `ai-agents-cli --version` for the 1.2 series.
 
-The registry command requires a published 1.2 package and the clone command requires the `v1.2.1` tag. If testing a candidate before publication, build from the matching source checkout instead.
+The CLI install command selects the latest 1.2 patch from crates.io. To build exactly `v1.2.1`, use the [source installation](#option-3-from-source) below.
 
 ### Option 1: CLI only (fastest)
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.1 - Unreleased
+## 1.2.1 - 2026-12-19
 
 ### Changed
 - OpenAI examples: use GPT-6.1 Terra with Responses for primary work and GPT-6 Luna with Chat for lightweight roles without changing library defaults
