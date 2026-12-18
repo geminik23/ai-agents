@@ -379,10 +379,15 @@ fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentS
             )
         })?;
 
-    prepared
-        .spec()
-        .validate()
-        .with_context(|| format!("agent spec validation failed: {}", path.display()))?;
+    // The CLI prints only the outer error. Include the invalid field without dumping unrelated error chains.
+    prepared.spec().validate().map_err(|error| {
+        let mut context = format!("agent spec validation failed: {}", path.display());
+        if let ai_agents::AgentError::InvalidSpec(reason) = &error {
+            context.push_str(": ");
+            context.push_str(reason);
+        }
+        anyhow::Error::new(error).context(context)
+    })?;
 
     Ok((content, prepared))
 }
@@ -576,6 +581,23 @@ pub fn resolve_cli_config(spec: &AgentSpec, metadata: &ResolvedCliMetadata) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn validate_rejects_zero_parallel_tools_limit_without_a_provider() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-agents-cli-parallel-tools-{}.yaml",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "name: Test\nsystem_prompt: test\nparallel_tools: {max_parallel: 0}\n",
+        )
+        .unwrap();
+        let result = validate_agent(&path).await;
+        fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("parallel_tools.max_parallel"));
+    }
 
     #[test]
     fn load_spec_rejects_nested_unknown_path() {

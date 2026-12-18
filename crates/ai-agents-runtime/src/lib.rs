@@ -56,12 +56,27 @@ pub(crate) async fn remove_sqlite_test_directory(path: &std::path::Path) -> std:
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+/// Limits concurrent execution within one batch of model-requested tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParallelToolsConfig {
+    /// Defaults to true. A batch containing any call unsafe for concurrency still runs serially.
     #[serde(default = "default_parallel_enabled")]
     pub enabled: bool,
+    /// Defaults to 5. Must be positive when enabled; disabled configurations retain their value.
     #[serde(default = "default_max_parallel")]
     pub max_parallel: usize,
+}
+
+impl ParallelToolsConfig {
+    // Validate independently of model output without rewriting disabled limits used in restore identity.
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.enabled && self.max_parallel == 0 {
+            return Err(ai_agents_core::AgentError::InvalidSpec(
+                "parallel_tools.max_parallel must be greater than 0 when parallel_tools.enabled is true".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 fn default_parallel_enabled() -> bool {

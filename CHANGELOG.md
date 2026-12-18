@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Parallel tools: reject a zero limit when parallel execution is enabled instead of panicking on multiple calls
+
 ## 1.2.0 - 2026-12-17
 
 - Upgrade notice: 1.2 breaks Rust source compatibility, including some Stable APIs, and requires Rust 1.94 or newer. Preserve your working lockfile and upgrade all framework crates together: https://ai-agents.rs/docs/migrating-from-1-1-2/

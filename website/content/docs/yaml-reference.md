@@ -3149,18 +3149,22 @@ streaming:
 
 ### `parallel_tools`
 
-Execute multiple tool calls concurrently when the LLM requests them in the same turn.
+The runtime can run calls from the same model response concurrently only if every call in the batch is safe to run in parallel. Otherwise it runs the entire batch serially. Results stay in request order.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `enabled` | `bool` | `true` | Enable parallel execution |
-| `max_parallel` | `usize` | `5` | Max concurrent tool calls |
+| `enabled` | `bool` | `true` | Set to `false` to run calls serially |
+| `max_parallel` | `usize` | `5` | Maximum concurrent calls per batch; must be positive when enabled |
 
 ```yaml
 parallel_tools:
   enabled: true
   max_parallel: 3
 ```
+
+`max_parallel: 0` fails validation even if `enabled` is omitted or the model would request only one call. With `enabled: false`, the runtime preserves `0` but does not use it. Set a positive limit before re-enabling parallel execution.
+
+If an older configuration enabled parallel execution with a zero limit, correct it before starting a new task. A saved task may require the original configuration for restoration; changing the limit does not migrate its checkpoint.
 
 ---
 
