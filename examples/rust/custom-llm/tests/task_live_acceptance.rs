@@ -1415,6 +1415,7 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
         let native_seen = native.clone();
         let server = tokio::spawn(async move {
             let mut requests = 0;
+            let mut pending_call: Option<String> = None;
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut input = Vec::new();
@@ -1429,6 +1430,7 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                     }
                 };
                 let headers = String::from_utf8_lossy(&input[..boundary]);
+                assert_eq!(headers.lines().next(), Some("POST /v1/responses HTTP/1.1"));
                 let length: usize = headers
                     .lines()
                     .find_map(|line| {
@@ -1448,12 +1450,20 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                 if request.get("tools").is_some() {
                     native_seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }
-                let is_judge = request["messages"]
-                    .to_string()
-                    .contains("Evaluate the supplied data against the criteria")
-                    || request["messages"]
-                        .to_string()
-                        .contains("Interpret the objective");
+                // Responses separates system instructions from replayed messages and tool results.
+                let instructions = request["instructions"].as_str().unwrap();
+                let is_judge = instructions
+                    .starts_with("Evaluate the supplied data against the criteria")
+                    || instructions.starts_with("Interpret the objective");
+                let items = request["input"].as_array().unwrap();
+                if !is_judge && let Some(id) = pending_call.take() {
+                    assert!(
+                        items.iter().any(|item| {
+                            item["type"] == "function_call_output" && item["call_id"] == id
+                        }),
+                        "{case}: missing result for {id}"
+                    );
+                }
                 let reply = if is_judge {
                     judge.pop_front()
                 } else {
@@ -1463,12 +1473,26 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                 let tool = serde_json::from_str::<serde_json::Value>(&reply)
                     .ok()
                     .filter(|v| v.get("tool").is_some());
-                let message = if let Some(tool) = tool {
-                    json!({"role":"assistant","content":null,"tool_calls":[{"id":format!("fixture-{requests}"),"type":"function","function":{"name":tool["tool"],"arguments":tool["arguments"].to_string()}}]})
+                let item = if let Some(tool) = tool {
+                    let call_id = format!("fixture-{requests}");
+                    pending_call = Some(call_id.clone());
+                    json!({
+                        "type": "function_call", "id": format!("fc_{requests}"),
+                        "call_id": call_id, "name": tool["tool"],
+                        "arguments": tool["arguments"].to_string()
+                    })
                 } else {
-                    json!({"role":"assistant","content":reply})
+                    json!({
+                        "type": "message", "id": format!("msg_{requests}"), "role": "assistant",
+                        "content": [{"type": "output_text", "text": reply}]
+                    })
                 };
-                let body=json!({"id":format!("completion-{requests}"),"object":"chat.completion","created":1,"model":request["model"],"choices":[{"index":0,"finish_reason":if message.get("tool_calls").is_some(){"tool_calls"}else{"stop"},"message":message}],"usage":{"prompt_tokens":10,"completion_tokens":10,"total_tokens":20}}).to_string();
+                let body = json!({
+                    "id": format!("resp_{requests}"), "status": "completed",
+                    "model": request["model"], "output": [item],
+                    "usage": {"input_tokens": 10, "output_tokens": 10, "total_tokens": 20}
+                })
+                .to_string();
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             }
         });
@@ -1551,7 +1575,13 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
             let _ = child.wait().await;
         }
         server.abort();
-        let _ = server.await;
+        let error = server
+            .await
+            .expect_err("loopback server runs until aborted");
+        assert!(
+            error.is_cancelled(),
+            "{case}: loopback server failed: {error}"
+        );
         let errors = errors.await.unwrap();
         assert!(
             observed.is_ok_and(|s| s.success()),
