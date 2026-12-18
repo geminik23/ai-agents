@@ -13,8 +13,6 @@ agent: ../../../../yaml/observability/basic_metrics.yaml
 #
 # Flow: concise request -> live model -> stable purpose and status metrics
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 90000
   retries: 0
@@ -58,7 +56,7 @@ scenarios:
                     gte: 1
                 dimension_counts:
                   - match_dimensions:
-                      model: gpt-5.4-nano
+                      model: gpt-6.1-terra
                       purpose: main_response
                       status: success
                     assert:

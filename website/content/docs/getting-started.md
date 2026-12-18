@@ -22,7 +22,7 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 Choose **one** way to start. For a conversation, install the CLI below, then [save your first file](#your-first-agent-cli). You don’t need a Rust application or a repository checkout. Already have the CLI? Check `ai-agents-cli --version` for the 1.2 series.
 
-The registry command requires a published 1.2 package and the clone command requires the `v1.2.0` tag. If testing a candidate before publication, build from the matching source checkout instead.
+The CLI install command selects the latest 1.2 patch from crates.io. To build exactly `v1.2.1`, use the [source installation](#option-3-from-source) below.
 
 ### Option 1: CLI only (fastest)
 
@@ -42,7 +42,7 @@ ai-agents = "1.2"
 ### Option 3: From source
 
 ```sh
-git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 cargo build --release --locked -p ai-agents-cli
 ```
@@ -64,8 +64,12 @@ name: MyAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
+
+This example selects [GPT-6.1 Terra via Responses](@/docs/providers.md#openai). Without `protocol`, the OpenAI preset uses Chat Completions, even for Terra.
 
 This agent omits top-level `tools:`, so it has no tool access. Add top-level `tools:` explicitly when you want to grant tools.
 
@@ -149,7 +153,19 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> ai_agents::Result<()> {
-    let llm = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-5.4-nano")?;
+    let llm = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OpenAI,
+        "gpt-6.1-terra",
+        None, // Read OPENAI_API_KEY from the environment.
+        None,
+        ai_agents::llm::LLMConfig {
+            temperature: None,
+            top_p: None,
+            ..Default::default()
+        }
+        .with_extra("protocol", "responses".into())
+        .with_reasoning_effort("low"),
+    )?;
 
     let agent = AgentBuilder::new()
         .system_prompt("You are a helpful assistant.")

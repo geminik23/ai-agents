@@ -3,6 +3,9 @@
   const explorer = document.querySelector("[data-role-explorer]");
   if (!explorer) return;
   const form = explorer.querySelector("form");
+  // Keep the copyable model definitions identical with and without JavaScript.
+  const preview = explorer.querySelector("[data-role-yaml]");
+  const declarations = preview.textContent.split("\nllm:\n")[0];
   const levels = ["local", "role", "group", "router", "main"];
   const names = { local: "local override", role: "role leaf", group: "group default", router: "router default", main: "main alias" };
   // Mirrors RouterRolesConfig::select: a present alias wins; provider failures are not inheritance.
@@ -16,12 +19,7 @@
       row.classList.toggle("is-selected", selected === level);
       row.querySelector(".role-level-status").textContent = selected === level ? "Selected" : values[level] ? "Overridden" : "Inherits";
     });
-    const yaml = [
-      "name: RoleExplorer", 'system_prompt: "Answer clearly."', "llms:",
-      "  main: { provider: openai, model: gpt-5.4-mini }",
-      "  fast: { provider: openai, model: gpt-5.4-nano }",
-      "  precise: { provider: openai, model: gpt-5.4-mini }", "llm:", "  default: " + values.main
-    ];
+    const yaml = [declarations, "llm:", "  default: " + values.main];
     // Keep an empty mapping when all overrides inherit: omission would switch to legacy mode.
     if (!values.router && !values.group && !values.role) yaml.push("  router: {}");
     else {
@@ -36,7 +34,7 @@
     yaml.push("process:", "  input:", "    - type: detect", "      config:");
     if (values.local) yaml.push("        llm: " + values.local);
     yaml.push("        detect: [language]", "tools: []");
-    explorer.querySelector("[data-role-yaml]").textContent = yaml.join("\n");
+    preview.textContent = yaml.join("\n");
   }
   form.addEventListener("change", update);
   form.addEventListener("submit", function (event) { event.preventDefault(); });

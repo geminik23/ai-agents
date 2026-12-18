@@ -8,7 +8,7 @@ description: "Self-evaluation and retry with domain-specific quality criteria"
 # If the evaluation fails, the framework injects feedback into the conversation and asks the LLM to try again.
 #
 # Reflection is independent of reasoning mode.
-# This example uses no reasoning (mode defaults to none) to show reflection in isolation.
+# This example omits framework reasoning (mode defaults to none) to show reflection in isolation.
 # In practice you can combine reflection with any reasoning mode.
 #
 # max_retries is the number of retries after the initial attempt.
@@ -33,16 +33,20 @@ system_prompt: |
   When comparing options, discuss trade-offs from multiple angles.
   Be thorough but concise.
 
-# Two LLMs: main responder and cheap evaluator.
+# Separate aliases let you tune the responder and evaluator independently.
 # The evaluator only reads the response and scores criteria.
 # It does not generate content.
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   evaluator:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
 
 llm:
   default: default

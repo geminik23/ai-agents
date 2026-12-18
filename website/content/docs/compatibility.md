@@ -44,7 +44,7 @@ See [task hosting](@/docs/task-autonomy.md), [YAML configuration](@/docs/yaml-re
 
 ## Provider migration for 1.2
 
-The 1.2 SDK does not replace every external backend. Check the [framework, direct SDK and raw Rust paths](@/docs/providers.md#provider-support-in-1-2-development) and [omitted model settings](@/docs/migrating-from-1-1-2.md#model-settings). For streaming, check both the main and [fallback provider](@/docs/providers.md#streaming-and-fallback); do not rely on the capability flag alone for DeepSeek or Phind.
+The 1.2 SDK does not replace every external backend. Check the [framework, direct SDK and raw Rust paths](@/docs/providers.md#provider-support-in-1-2-development) and [omitted model settings](@/docs/migrating-from-1-1-2.md#model-settings). For streaming, check both the main and [fallback provider](@/docs/providers.md#streaming-and-fallback); the `deepseek` and `phind` compatibility presets reject both direct streams and recovery from a failed stream. Rust provider wrappers must forward [the blocking fallback check](@/docs/rust-api.md#streaming).
 
 ## Rust migration from 1.1.2
 

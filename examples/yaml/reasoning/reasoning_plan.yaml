@@ -16,7 +16,7 @@ description: "Plan-and-execute reasoning with multi-step tool usage"
 #   3. if reflection is enabled and steps failed: replan and retry
 #   4. synthesize final output from all completed step results via LLM
 #
-# Use a cheap model as planner_llm to save cost on plan generation.
+# Set planner_llm separately to tune reasoning for plan generation.
 # The execution LLM (default) handles tool calls and thinking steps.
 #
 # Flow: user input -> planner LLM generates plan (JSON)
@@ -29,17 +29,20 @@ system_prompt: |
   You have access to tools for calculations, date/time queries, and math operations.
   When given a multi-part question, plan your approach before answering.
 
-# Two LLMs: cheap planner, capable executor.
+# Two aliases let the planner use more reasoning than the executor.
 # The planner only generates the plan structure (JSON).
 # The executor handles actual tool calls and reasoning within steps.
-# In production, use a cheaper model for the planner (e.g. gpt-5.4-nano vs gpt-5.4-mini).
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   planner:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: medium
 
 llm:
   default: default

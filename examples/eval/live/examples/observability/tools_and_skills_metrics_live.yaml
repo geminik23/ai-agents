@@ -13,8 +13,6 @@ agent: ../../../../yaml/observability/tools_and_skills_metrics.yaml
 #
 # Flow: math request -> live skill routing -> calculator -> observed explanation
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 120000
   retries: 0

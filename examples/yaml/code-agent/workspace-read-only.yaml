@@ -7,7 +7,7 @@ description: "Host-bound read-only code task for explicitly selected workspace f
 # Optional discovery shares additional path listings and search matches with the selected provider.
 # --auto-instructions separately shares scoped root and selected-path ancestor AGENTS.md files with that provider.
 # A nonempty answer completes this read-only task; it does not prove the answer is correct.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 
 context:
   workspace_root: {type: runtime, required: true}

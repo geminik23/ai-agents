@@ -521,6 +521,10 @@ impl LLMProvider for ManagedProvider {
     fn provider_name(&self) -> &str {
         self.inner.provider_name()
     }
+    // Reject an incompatible destination before reserving a blocking attempt.
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        self.inner.validate_blocking_stream_fallback()
+    }
     /// Capability probing is unchanged by invocation accounting.
     fn supports(&self, feature: LLMFeature) -> bool {
         self.inner.supports(feature)

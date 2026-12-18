@@ -13,8 +13,6 @@ agent: ../../../../yaml/error-recovery/llm_fallback.yaml
 #
 # Flow: bounded request -> configured live primary or bounded fallback -> response
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 90000
   timeout_per_scenario_ms: 120000
   retries: 0

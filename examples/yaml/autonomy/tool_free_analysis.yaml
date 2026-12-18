@@ -10,8 +10,8 @@ metadata: {domain_eval_contract: tool_free}
 system_prompt: Develop an answer addressing the requested criteria and revise it using validation feedback.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384}
-  judge: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 8192}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 16384}
+  judge: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 8192}
 llm: {default: main}
 # Empty grants are intentional: task ownership and progress must not require a coding toolchain.
 tools: []

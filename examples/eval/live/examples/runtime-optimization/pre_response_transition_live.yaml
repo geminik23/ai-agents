@@ -14,8 +14,6 @@ agent: ../../../../yaml/runtime-optimization/pre_response_transition.yaml
 # Flow: billing context -> pre-response guard -> billing state -> one committed provider response
 settings:
   default_max_tokens: 2000  # Preserve this evaluation's previous per-call budget.
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 90000
   retries: 0

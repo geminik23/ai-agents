@@ -32,7 +32,9 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-4.1-mini
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 # Skills defined directly inside the agent YAML.
 # The router LLM reads each skill's trigger description and decides whether the user's input matches.

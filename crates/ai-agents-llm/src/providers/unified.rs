@@ -822,6 +822,15 @@ fn map_provider_error(
 }
 
 impl UnifiedLLMProvider {
+    // These upstream adapters inherit ChatProvider's unsupported stream method.
+    // An override cannot install a transport, and the same model on another gateway uses that gateway's adapter.
+    fn blocking_only_compatibility_backend(&self) -> bool {
+        matches!(
+            self.provider_type,
+            ProviderType::DeepSeek | ProviderType::Phind
+        )
+    }
+
     fn model_allows_tools(&self) -> bool {
         self.provider_type
             .model_allows_tools(&self.model, &self.default_config)
@@ -2098,6 +2107,12 @@ impl LLMProvider for UnifiedLLMProvider {
     ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError>
     {
         self.require_generation()?;
+        if self.blocking_only_compatibility_backend() {
+            return Err(LLMError::Config(format!(
+                "{} compatibility backend does not support streaming",
+                self.provider_name()
+            )));
+        }
         if let Some(google) = &self.google {
             return google.complete_stream(messages, config).await;
         }
@@ -2437,7 +2452,24 @@ impl LLMProvider for UnifiedLLMProvider {
         )
     }
 
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        self.require_generation()?;
+        // Neither fixed-endpoint transport binds the configured destination and output limit.
+        // The resolved key also cannot prove its source, and Phind does not send it at all.
+        // Do not turn a failed stream into a new disclosure. Direct blocking calls are unchanged.
+        if self.blocking_only_compatibility_backend() {
+            return Err(LLMError::Config(format!(
+                "{} compatibility backend cannot verify the destination, credentials and limits for blocking stream fallback",
+                self.provider_name()
+            )));
+        }
+        Ok(())
+    }
+
     fn supports(&self, feature: LLMFeature) -> bool {
+        if feature == LLMFeature::Streaming && self.blocking_only_compatibility_backend() {
+            return false;
+        }
         if self.provider_type == ProviderType::OllamaCloud {
             return match feature {
                 LLMFeature::FunctionCalling => self.supports_tool_choice(&ToolChoice::Auto),
@@ -2501,6 +2533,10 @@ impl LLMProvider for UnifiedLLMProvider {
     }
 
     fn is_terminal_error(&self, error: &LLMError) -> bool {
+        // Local configuration failures cannot be repaired by retrying or sending history elsewhere.
+        if self.blocking_only_compatibility_backend() && matches!(error, LLMError::Config(_)) {
+            return true;
+        }
         // A failed Cloud exchange can have reached the remote service.
         if self.provider_type == ProviderType::OllamaCloud {
             return true;

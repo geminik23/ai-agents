@@ -12,8 +12,6 @@ agent: ../../../../yaml/session/facts_basic.yaml
 #     --output target/eval/live/examples/session/facts_basic \
 #     --real-llm
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 120000
   timeout_per_scenario_ms: 300000
   retries: 1

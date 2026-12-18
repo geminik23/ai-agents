@@ -11,6 +11,8 @@
 >
 > **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. This release breaks Rust source compatibility even for some Stable APIs. Keep a copy of your working `Cargo.lock` and [upgrade all framework crates together](https://ai-agents.rs/docs/migrating-from-1-1-2/).
 
+For the [1.2.1 patch](CHANGELOG.md), check [streaming fallback](https://ai-agents.rs/docs/providers/#streaming-and-fallback) if you wrap a provider, and use a positive [parallel tool limit](https://ai-agents.rs/docs/yaml-reference/#parallel-tools) when parallel execution is enabled.
+
 ## What can you build?
 
 | Example | What you can try | How you check the result |
@@ -35,8 +37,12 @@ name: MyAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
+
+This example selects the OpenAI Responses API explicitly. Omitting `protocol` keeps Chat Completions. See [model and protocol selection](https://ai-agents.rs/docs/providers/#openai) for a lower-cost router and native tools.
 
 From the directory containing `agent.yaml`, check the definition, then start a conversation:
 

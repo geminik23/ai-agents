@@ -7,5 +7,5 @@ description: "One admitted research participant"
 # Flow: admitted child request -> optional exact question -> finding -> parent aggregation.
 # Customize source lookup and domain evidence for real research; a fixed mocked finding is only protocol evidence.
 system_prompt: Give one concise source finding; ask the host if an explicit decision is needed.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: [ask_user]

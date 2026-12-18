@@ -205,6 +205,17 @@ YAML = HERE.parents[2] / "yaml/code-agent/repository.yaml"
 FIXTURE = HERE.parent / "repair-eval/fixture"
 
 
+def local_chat_recipe(url, *, native):
+    # The synthetic backend speaks Chat Completions, not the hosted recipe's Responses protocol.
+    source = YAML.read_text()
+    config = {"provider": "openai-compatible", "model": "fixture", "base_url": url,
+              "function_calling": native, "tool_choice": "auto"}
+    recipe, count = re.subn(r"^llm: .*", lambda _: "llm: " + json.dumps(config), source, flags=re.MULTILINE)
+    if count != 1:
+        raise ValueError("Expected one inline repository LLM declaration")
+    return recipe
+
+
 class RepositorySession(unittest.TestCase):
     def setUp(self):
         parent = os.environ.get("REPOSITORY_TEST_RESULTS")
@@ -276,10 +287,7 @@ class RepositorySession(unittest.TestCase):
         begin = len(self.requests)
         directory = self.work / label
         directory.mkdir()
-        spec = YAML.read_text().replace(
-            "provider: openai,",
-            f"provider: openai-compatible, function_calling: true, base_url: {self.url},",
-        )
+        spec = local_chat_recipe(self.url, native=True)
         if configure is not None:
             spec = configure(spec)
         if context is not None:
@@ -512,9 +520,7 @@ class RepositorySession(unittest.TestCase):
             self.skipTest("requires standard CLI")
         policy = self.work / "operator.json"
         policy.write_text("{}")
-        base = YAML.read_text().replace(
-            "provider: openai,", f"provider: openai-compatible, base_url: {self.url},"
-        )
+        base = local_chat_recipe(self.url, native=False)
         for label, extra, reason in [
             ("baseline", "", ""),
             (

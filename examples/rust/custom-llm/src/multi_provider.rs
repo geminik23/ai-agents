@@ -98,7 +98,19 @@ async fn main() -> Result<()> {
     init_tracing();
 
     // 1. Create the main (expensive) provider for user-facing responses
-    let main_provider = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-4.1-mini")?;
+    let main_provider = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OpenAI,
+        "gpt-6.1-terra",
+        None,
+        None,
+        ai_agents::llm::LLMConfig {
+            temperature: None,
+            top_p: None,
+            ..Default::default()
+        }
+        .with_extra("protocol", "responses".into())
+        .with_reasoning_effort("low"),
+    )?;
 
     // 2. Create the cheap router for internal classification tasks
     let router_provider = Arc::new(CheapRouterProvider::new());
@@ -132,7 +144,7 @@ async fn main() -> Result<()> {
 
     Repl::new(agent)
         .welcome("=== Multi-Provider Routing Demo ===")
-        .hint("User-facing responses: OpenAI gpt-4.1-mini")
+        .hint("User-facing responses: OpenAI GPT-6.1 Terra")
         .hint("Internal routing tasks: CheapRouterProvider (local, fast)")
         .hint("Requires: OPENAI_API_KEY")
         .run()

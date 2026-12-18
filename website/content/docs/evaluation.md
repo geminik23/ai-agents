@@ -12,6 +12,8 @@ Evaluation lets you test an agent through the normal runtime path. A suite is a 
 
 **First run:** [try a no-key suite](#quick-start-no-api-key) → [open the report](#which-file-should-i-open-first) → [interpret assertions](#understanding-assertion-results). To check a real effect, [change one calculator grant](@/docs/control-execution.md#check-a-calculator-grant).
 
+**Using the OpenAI examples:** [Terra and Luna](@/docs/providers.md#openai) can share a suite but use different protocols. Leave suite-wide `seed` and `temperature` unset for the supplied Responses agents. A mocked success checks the workflow, not API access. For cost checks, price each provider/model actually used, including the judge or router, and keep the per-request output ceilings within the scenario budget.
+
 Use evaluation for:
 
 - CI smoke tests that do not need API keys

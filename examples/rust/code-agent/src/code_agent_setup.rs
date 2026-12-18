@@ -10,8 +10,8 @@
 // Configuration checks never construct a provider; the offline example uses no live model or service.
 // The sample verifier accepts only its reviewed sources; it is not an OS sandbox.
 // For a real workspace, set absolute WORKSPACE and CHECKER paths and explicitly select workspace-relative source paths.
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-workspace "$WORKSPACE" "$SOURCE" "$CHECKER" openai gpt-5.4-mini
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-workspace --trust-checker --share-source "$WORKSPACE" "$SOURCE" "$CHECKER" openai gpt-5.4-mini
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-workspace "$WORKSPACE" "$SOURCE" "$CHECKER" openai gpt-6.1-terra
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-workspace --trust-checker --share-source "$WORKSPACE" "$SOURCE" "$CHECKER" openai gpt-6.1-terra
 // Optionally repeat --file RELATIVE_PATH or --new-file RELATIVE_PATH and configure discovery or limits.
 // --auto-instructions separately authorizes sharing root and selected-path ancestor AGENTS.md contents with the model.
 // --assume-exclusive-workspace is valid only when the caller controls all relevant writers and immutable checker inputs.
@@ -20,12 +20,12 @@
 // check-workspace does not contact a provider; run-workspace requires explicit trust and code-sharing consent.
 // The supplied checker runs with host permissions and must provide its own independent tests and isolation.
 // To let the agent find and change files anywhere under the root, protect every checker input instead of selecting sources:
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-root "$WORKSPACE" "$CHECKER" openai gpt-5.4-mini --protect "$PROTECTED"
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-root --trust-checker --share-workspace "$WORKSPACE" "$CHECKER" openai gpt-5.4-mini --protect "$PROTECTED"
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-root "$WORKSPACE" "$CHECKER" openai gpt-6.1-terra --protect "$PROTECTED"
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-root --trust-checker --share-workspace "$WORKSPACE" "$CHECKER" openai gpt-6.1-terra --protect "$PROTECTED"
 // Repeat --protect RELATIVE_PATH for every file or directory the checker relies on; root mode always shares discovery under the root.
 // For questions that do not require edits, omit the checker and explicitly select the read-only task:
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-read-only "$WORKSPACE" "$SOURCE" openai gpt-5.4-mini
-// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-read-only --share-source "$WORKSPACE" "$SOURCE" openai gpt-5.4-mini
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-read-only "$WORKSPACE" "$SOURCE" openai gpt-6.1-terra
+// cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-read-only --share-source "$WORKSPACE" "$SOURCE" openai gpt-6.1-terra
 
 mod code_agent_run;
 mod code_agent_workspace;

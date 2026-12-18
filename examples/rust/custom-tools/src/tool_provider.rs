@@ -274,7 +274,19 @@ impl ToolProvider for MockApiProvider {
 async fn main() -> ai_agents::Result<()> {
     init_tracing();
 
-    let llm = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-5.4-nano")?;
+    let llm = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OpenAI,
+        "gpt-6.1-terra",
+        None,
+        None,
+        ai_agents::llm::LLMConfig {
+            temperature: None,
+            top_p: None,
+            ..Default::default()
+        }
+        .with_extra("protocol", "responses".into())
+        .with_reasoning_effort("low"),
+    )?;
 
     // Create a registry and register the provider.
     // register_provider() is async because it calls list_tools() to discover and index all tools the provider serves.

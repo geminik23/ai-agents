@@ -126,6 +126,13 @@ pub trait LLMProvider: Send + Sync {
     /// Check if this provider supports a given feature.
     fn supports(&self, feature: LLMFeature) -> bool;
 
+    /// Checks whether this provider can accept `complete(messages, None)` as a failed stream's backup.
+    /// This preflight must not dispatch or reserve an attempt. It does not replace normal request admission.
+    /// Custom blocking providers retain their existing contract; transparent wrappers must forward this check.
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        Ok(())
+    }
+
     /// Reports an installed invocation layer so consumer preparation never double-wraps shared handles.
     fn manages_invocation_admission(&self) -> bool {
         false

@@ -22,10 +22,13 @@ system_prompt: |
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   router:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
 
 llm:
   default: default
@@ -53,12 +56,12 @@ observability:
     enabled: true                # estimate cost from token usage and pricing. default: true
     unknown_price_policy: omit   # missing prices are excluded from totals. default: omit
     pricing:
-      openai/gpt-5.4-mini:
-        input_per_1k: 0.00075
-        output_per_1k: 0.0045
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
+      openai/gpt-6-luna:
+        input_per_1k: 0.0001
+        output_per_1k: 0.0005
 
   # Group by model and purpose to answer: which model did what, and how often?
   # Common purpose labels here are skill_routing, skill_prompt, and main_response.

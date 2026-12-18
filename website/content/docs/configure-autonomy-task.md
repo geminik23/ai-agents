@@ -45,8 +45,8 @@ system_prompt: |
   by the chosen audience. Explain the topic with one example in under 150 words.
   If you need to revise, reuse the answer instead of asking again.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini, tool_choice: auto, max_tokens: 4096}
-  judge: {provider: openai, model: gpt-5.4-mini, max_tokens: 4096}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, tool_choice: auto, max_tokens: 4096}
+  judge: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 4096}
 llm: {default: main}
 tools: [ask_user]
 autonomy:

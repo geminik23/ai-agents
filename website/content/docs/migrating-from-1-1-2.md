@@ -45,6 +45,10 @@ ai-agents-cli validate agent.yaml
 
 Look for `ai-agents-cli 1.2.x` and `Valid agent spec`. The version on the second line belongs to the **agent**, not the CLI. Validation does not send a model request or prove that the endpoint accepts the settings.
 
+### Moving from 1.2.0 to 1.2.1
+
+Run `ai-agents-cli validate` before starting a session. If `parallel_tools.max_parallel` is zero, choose a positive limit or explicitly [disable parallel execution](@/docs/yaml-reference.md#parallel-tools). Review both aliases for [streaming recovery](@/docs/providers.md#streaming-and-fallback); `deepseek` and `phind` cannot substitute a blocking response for a failed stream. The updated OpenAI examples select models and protocols explicitly and do not migrate your existing configuration.
+
 ### Model settings
 
 Check both `llm` and each named entry under `llms`, including routers and fallbacks. Confirm that the provider still accepts requests for your model. For example, this 1.1.2 declaration relied on defaults:
@@ -55,17 +59,18 @@ llm:
   model: gpt-4.1-mini
 ```
 
-Leave it unchanged to use the provider’s sampling and output defaults. To keep the former sampling value and output ceiling on this model, make both explicit:
+This is a historical example, not a model recommendation. Check [OpenAI’s retirement schedule](https://developers.openai.com/api/docs/deprecations/) before reusing an old ID. For new main responses, select Terra and the Responses endpoint explicitly:
 
 ```yaml
 llm:
   provider: openai
-  model: gpt-4.1-mini
-  temperature: 0.7
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
   max_tokens: 2000
 ```
 
-If only the ceiling matters, add only `max_tokens`. Previously saved numeric values are still explicit. Do not copy these values to every model: some reject sampling options, and reasoning may need a larger allowance.
+This preserves the former output ceiling, not the sampling setting. Omit `max_tokens` to use the service limit. Previously saved numeric values are still explicit. Remove incompatible sampling options and allow for reasoning tokens. To keep Chat Completions, omit `protocol` and choose a [compatible model and effort](@/docs/providers.md#openai). Changing model or protocol is not a migration of saved tool history.
 
 | Provider path | What to check |
 |---|---|
@@ -75,7 +80,7 @@ If only the ceiling matters, add only `max_tokens`. Previously saved numeric val
 
 Ollama Cloud also leaves unspecified sampling and output options to the provider. For other providers, check the [provider matrix](@/docs/providers.md#provider-support-in-1-2-development). If you use a custom endpoint, verify the credential source for that destination. A valid declaration alone does not show that an adapter transmits an output limit.
 
-Check the [tool-choice matrix](@/docs/providers.md#tool-choice-support) when changing endpoints. In particular, switching from local Ollama to Ollama Cloud requires `tool_choice: auto` to expose granted tools. Review [streaming fallback](@/docs/providers.md#streaming-and-fallback) separately: the DeepSeek and Phind compatibility backends do not support it.
+Check the [tool-choice matrix](@/docs/providers.md#tool-choice-support) when changing endpoints. In particular, switching from local Ollama to Ollama Cloud requires `tool_choice: auto` to expose granted tools. Review [streaming fallback](@/docs/providers.md#streaming-and-fallback) separately: the DeepSeek and Phind compatibility backends reject both token streaming and use as a backup for a failed stream. If you wrap an `LLMProvider`, forward [the blocking fallback preflight](@/docs/rust-api.md#streaming) to the wrapped provider.
 
 The ordinary interactive command remains `ai-agents-cli run agent.yaml`. Test with non-sensitive input and isolated services: a live run can send data to the configured provider, incur charges and execute permitted tools. Compare a familiar response and any required tool results. If you later opt into tasks, a successful REPL exit does not mean a task completed. Check its [reported status](@/docs/cli.md#development-task-cli).
 

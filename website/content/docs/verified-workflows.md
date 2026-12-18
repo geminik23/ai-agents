@@ -45,7 +45,7 @@ Request a fresh proposal. Approve only the exact change you want. Compare the ne
 
 A price quote, an approval, and a confirmed order are different results. The demo API updates synthetic inventory. It makes no payments or shipments; stopping the server discards its state.
 
-**Verified conversation:** the configured OpenAI model placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
+**Earlier verified conversation (before the Terra migration):** the previous OpenAI configuration placed an $8.50 order, read it back, replaced one item (new total $10.00), then cancelled the same order. Each write went through a separate CLI approval. On the final question the agent made another HTTP GET and reported `Cancelled`. The model and HTTP calls were live; the shop and inventory were synthetic. A separate deterministic regression covers rejection, stale proposals and duplicate submission.
 
 **If stock changes during approval:** the shop rejects the old proposal without applying it. The adapter then reads the current stock and, for an existing order, its current state. The previous quantity and price are not a new offer. If the refresh fails, the agent can report the rejection but not a current availability figure. To exercise this case separately with the real model, run `python examples/rust/order-resolution/tests/live_conversation.py --openai --stale-review` in the adapter environment (paid API call).
 
@@ -55,7 +55,7 @@ A function merges overlapping ranges. When it sees `(2, 4)` inside `(1, 10)`, it
 
 **Before you start:** use Linux with the [1.2 CLI and matching source checkout](@/docs/getting-started.md#installation), rustup with Rust 1.97.0 active, and working bubblewrap (`bwrap` with user namespaces). The checkout supplies a sample project and the complete agent YAML. You don’t need Python or the separate examples workspace build for this exercise.
 
-The supplied YAML uses OpenAI. Set `OPENAI_API_KEY` in your environment and check that you have access to the model named in the file. Both sessions can send source, conversation and test output to the provider and incur charges, including for completion checks. Use only the disposable projects below.
+The current YAML uses GPT-6.1 Terra with the [OpenAI Responses API](@/docs/providers.md#openai-responses-development). The recorded comparison below is not a benchmark of that model. Set `OPENAI_API_KEY` in your environment and check that you have access to the model named in the file. Both sessions can send source, conversation and test output to the provider and incur charges, including for completion checks. Use only the disposable projects below.
 
 ### Prepare two clean copies
 

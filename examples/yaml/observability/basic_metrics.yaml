@@ -17,7 +17,9 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 # Observability is disabled by default in normal agents.
 # When enabled, the builder wraps LLM providers and tools before the agent runs.
@@ -47,9 +49,9 @@ observability:
     enabled: true                # estimate cost from token usage and pricing. default: true
     unknown_price_policy: omit   # omit unknown prices. omit (default) | zero | error
     pricing:
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
 
   # Aggregation controls the main configured table in report.json and aggregates.csv.
   # Fixed report tables such as by_model and by_purpose are also generated.

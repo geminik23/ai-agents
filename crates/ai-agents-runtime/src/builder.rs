@@ -451,10 +451,19 @@ impl AgentBuilder {
         Ok(Self::from_prepared_spec(prepared))
     }
 
-    /// Constructs declared providers without consuming auxiliary routing until registrations are complete.
+    // Programmatic specs can skip YAML validation and prepare external bindings before either build path.
+    fn validate_parallel_tools(&self) -> Result<()> {
+        if let Some(spec) = &self.spec {
+            spec.parallel_tools.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Checks batch limits before constructing declared providers without consuming auxiliary routing.
     /// An explicitly selected Chat credential is resolved before binding the provider to its configured endpoint.
     /// Uses the same preset defaults as eval while preserving omission where the model requires it.
     pub fn auto_configure_llms(mut self) -> Result<Self> {
+        self.validate_parallel_tools()?;
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
@@ -568,7 +577,7 @@ impl AgentBuilder {
         Ok(self)
     }
 
-    /// Auto-configure recovery, tool security, process pipeline, and built-in tools from the spec.
+    /// Check batch limits before configuring recovery, tool security, process pipeline, and built-in tools.
     ///
     /// **Call order matters for tools**: this method only registers built-in tools when `self.tools` is `None`.
     /// If `.tool()` or `.tools()` was called before this, `self.tools` is already `Some` and built-ins will NOT be added.
@@ -585,6 +594,7 @@ impl AgentBuilder {
     /// .auto_configure_features()?   // self.tools is Some -> skips builtin registration
     /// ```
     pub fn auto_configure_features(mut self) -> Result<Self> {
+        self.validate_parallel_tools()?;
         if let Some(ref spec) = self.spec {
             self.recovery_manager = Some(RecoveryManager::try_new(spec.error_recovery.clone())?);
             self.tool_security = Some(ToolSecurityEngine::try_new(spec.tool_security.clone())?);
@@ -611,7 +621,9 @@ impl AgentBuilder {
     /// tool in the `ToolRegistry`. Views defined in the entry's `views:` field are registered as separate `MCPViewTool` instances sharing the parent's MCP connection.
     ///
     /// Call this after `auto_configure_features()` so the tool registry exists.
+    /// Invalid batch limits fail before a server connection or child process can start.
     pub async fn auto_configure_mcp(mut self) -> Result<Self> {
+        self.validate_parallel_tools()?;
         if let Some(ref spec) = self.spec {
             // Collect MCP configs from tools: entries with type: mcp
             let mcp_configs: Vec<_> = spec
@@ -1188,8 +1200,9 @@ impl AgentBuilder {
         self.configure_spawner(false).await
     }
 
-    // Construction is shared; only an ordinary fresh start runs declarative auto-spawn and checks its live membership.
+    // Both paths check the parent before routing; only a fresh start can auto-spawn children.
     async fn configure_spawner(mut self, start_children: bool) -> Result<Self> {
+        self.validate_parallel_tools()?;
         self.prepare_routing(false)?;
         let configured_restoration = self.configured_task_source.is_some();
         let spawner_config = match self.spec.as_ref().and_then(|s| s.spawner.as_ref()) {
@@ -1484,6 +1497,8 @@ impl AgentBuilder {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
         }
+        // Routing validation is conditional and cannot protect plain Rust specs.
+        self.validate_parallel_tools()?;
         self.prepare_routing(false)?;
         // Late fluent overrides must not reuse a namespace bound to different task-loop semantics or skills.
         if let Some(scope) = &self.bound_task_scope {
@@ -2326,6 +2341,47 @@ skills:
         let builder = AgentBuilder::from_spec(spec);
         assert!(builder.spec.is_some());
         assert_eq!(builder.system_prompt, Some("You are helpful".to_string()));
+    }
+
+    // Omitted enabled defaults to true, but an explicit opt-out must retain its original value.
+    #[test]
+    fn parallel_tools_yaml_validates_the_effective_limit() {
+        let yaml = "name: Test\nsystem_prompt: test\nparallel_tools:\n  max_parallel: 0\n";
+        for suffix in ["", "  enabled: true\n"] {
+            assert!(
+                matches!(AgentBuilder::from_yaml(&format!("{yaml}{suffix}")),
+                Err(AgentError::InvalidSpec(message)) if message.contains("parallel_tools.max_parallel"))
+            );
+        }
+        let builder = AgentBuilder::from_yaml(&format!("{yaml}  enabled: false\n")).unwrap();
+        let mut spec = *builder.spec.unwrap();
+        assert_eq!(spec.parallel_tools.max_parallel, 0);
+        spec.parallel_tools.enabled = true;
+        assert!(spec.validate().is_err());
+    }
+
+    // Direct Rust specs need the same rejection even without hierarchical routing or YAML parsing.
+    #[tokio::test]
+    async fn parallel_tools_reject_invalid_spec_before_host_preparation() {
+        let model = Arc::new(ai_agents_llm::mock::MockLLMProvider::new("test"));
+        let builder = || {
+            let mut spec = AgentSpec::default();
+            spec.parallel_tools.max_parallel = 0;
+            AgentBuilder::from_spec(spec).llm(model.clone())
+        };
+        for error in [
+            builder().build().err(),
+            builder().build_task_host().await.err(),
+            builder().auto_configure_llms().err(),
+            builder().auto_configure_features().err(),
+            builder().auto_configure_mcp().await.err(),
+            builder().auto_configure_spawner().await.err(),
+        ] {
+            assert!(
+                matches!(error, Some(AgentError::InvalidSpec(message)) if message.contains("parallel_tools.max_parallel"))
+            );
+        }
+        assert_eq!(model.call_count(), 0);
     }
 
     #[test]

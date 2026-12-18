@@ -15,7 +15,7 @@ system_prompt: |
   For no, unavailable input or ambiguous answers leave the ticket open. Do not use an operations incident for support.
   Report the exact stored source reference and actual ticket outcome. Never claim a proposed change was applied.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
-llm: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 16384, tool_choice: auto}
 # Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.
 tools: [ticket_source, ticket_choice, ticket_resolve, ticket_escalate]
 # The installed host requires review even without a YAML tool rule. A timeout never supplies consent.

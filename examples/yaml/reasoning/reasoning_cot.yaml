@@ -15,15 +15,8 @@ description: "Chain-of-thought reasoning with visible thinking"
 #
 # Important: this is prompt-level CoT, not native model thinking.
 # The framework injects a "think step by step" instruction into the system prompt and parses <thinking> tags from the output.
-# Thinking models (o3, o4-mini, gpt-5.4, Claude with extended thinking) already think natively via API-level reasoning tokens.
-#
-# For those models, use the LLM-level config instead:
-#   llm:
-#     reasoning: true
-#     reasoning_effort: medium
-#     reasoning_budget_tokens: 8000
-#
-# A future version will replace: cot to native thinking when the model supports it, with prompt injection as fallback.
+# The example asks for a visible explanation; API reasoning tokens are not the tagged answer.
+# For native effort alone, omit the framework reasoning block and tune llm.reasoning_effort.
 #
 # The iteration loop is capped at the lower of agent-level max_iterations and reasoning.max_iterations when reasoning is active.
 #
@@ -38,13 +31,13 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-5.4-mini
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 # Chain-of-thought: think step by step on every turn.
 # judge_llm is not needed here. It is only used in auto mode where the framework asks an LLM to decide whether reasoning is needed.
 #
-# For models with native thinking (o3, gpt-5.4, etc.), consider using llm-level reasoning: true instead of mode: cot.
-# mode: cot is most useful for non-thinking models where prompt injection is the only way to get step-by-step reasoning.
 reasoning:
   mode: cot                              # cot | react | plan_and_execute | auto | none
   output: tagged                         # how thinking is shown. hidden (default) | visible | tagged

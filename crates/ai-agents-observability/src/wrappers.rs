@@ -309,6 +309,10 @@ impl LLMProvider for ObservedLLMProvider {
         self.inner.supports(feature)
     }
 
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        self.inner.validate_blocking_stream_fallback()
+    }
+
     fn is_terminal_error(&self, error: &LLMError) -> bool {
         self.inner.is_terminal_error(error)
     }

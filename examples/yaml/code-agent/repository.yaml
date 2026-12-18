@@ -1,7 +1,7 @@
 # From a trusted repository, run ai-agents-cli run /path/to/this.yaml.
 metadata: {cli_host: repository}
 name: RepositoryCodingAgent
-llm: {provider: openai, model: gpt-6-luna, tool_choice: auto, reasoning_effort: none}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, tool_choice: auto}
 system_prompt: |
   Collaborate with the operator in {{ context.workspace_root }}. Use the conversation and project
   conventions to decide what to investigate, discuss, edit or verify. Respect review-only requests.

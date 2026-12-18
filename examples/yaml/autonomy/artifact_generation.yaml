@@ -10,7 +10,7 @@ metadata: {domain_eval_contract: suite_only}
 # Prerequisites: installed host.file_report, authorized output path and an explicit one-path host ceiling.
 # Customize the report schema in the Rust adapter and its output path first; YAML cannot create either authority.
 system_prompt: Write a report containing a string title and exactly two numeric rows; use the installed validation feedback to repair it.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: [file_write, file_info, file_read]
 # Repair overwrites only after an authorized read; the eval overlay adds its workspace without removing policy checks.
 tool_security:

@@ -345,6 +345,27 @@ async fn cancel_if_paused(runner: &AutonomyRunner, result: &TaskRunResult) {
     }
 }
 
+#[test]
+fn workspace_overrides_do_not_inherit_the_example_transport() {
+    for source in [YAML, READ_ONLY_YAML, ROOT_YAML] {
+        for (provider, model) in [("ollama", "local"), ("openai", "another-model")] {
+            let (mut spec, _) = PreparedAgentSpec::from_yaml_strict(source)
+                .unwrap()
+                .into_parts();
+            select_provider(&mut spec, "openai", "gpt-6.1-terra").unwrap();
+            let config = spec.llm.as_config().unwrap();
+            assert_eq!(config.extra["protocol"], "responses");
+            assert_eq!(config.reasoning_effort.as_deref(), Some("medium"));
+            select_provider(&mut spec, provider, model).unwrap();
+            let config = spec.llm.as_config().unwrap();
+            assert_eq!(config.provider, provider);
+            assert_eq!(config.model, model);
+            assert!(!config.extra.contains_key("protocol"));
+            assert!(config.reasoning_effort.is_none());
+        }
+    }
+}
+
 #[tokio::test]
 async fn workspace_configuration_is_narrow_and_provider_free() {
     let sandbox = Sandbox::new();

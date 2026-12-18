@@ -23,7 +23,9 @@ system_prompt: |
 llms:
   default:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
 
 llm:
   default: default

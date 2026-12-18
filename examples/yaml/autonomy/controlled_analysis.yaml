@@ -7,7 +7,7 @@ description: "Tool-free host objective, capacity and termination controls"
 # Flow: draft -> retained guidance or capacity pause -> exact host control -> explicit continuation -> verified response.
 # Customize the completion predicate and allowances first; no tool, todo, file or persistent backend is required.
 system_prompt: Produce a verified report and respect the host's current objective.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: []
 autonomy:
   enabled: true  # Explicit task opt-in; loading this file does not start a run.

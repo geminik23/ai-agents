@@ -1681,6 +1681,7 @@ impl RuntimeAgent {
     }
 
     /// Rejects recursive ownership before waiting, then acquires the external root-turn gate and builds one immutable extended ancestry snapshot.
+    /// Direct configuration must fail before ordinary or automatic turns can commit input or start model work.
     async fn acquire_root_turn(&self) -> Result<RootTurnAdmission> {
         self.check_autonomy_access()?;
         if let Some(execution) = crate::autonomy::current_execution() {
@@ -1689,6 +1690,7 @@ impl RuntimeAgent {
                 "autonomy child participation is not installed".into(),
             ));
         }
+        self.parallel_tools.validate()?;
         let gate_identity = Arc::clone(&self.root_turn_gate);
         let current_identity_stack = current_runtime_gate_identity_stack();
         if current_identity_stack
@@ -1754,7 +1756,9 @@ impl RuntimeAgent {
 
     /// Checks actual prepared provider, memory and maintenance bindings before standalone or inherited child work begins.
     /// Managed participation is explicit; registration and optimization flags do not certify hidden custom work.
+    /// Inherited participants bypass ordinary root admission and must check their own batch limit here.
     pub(crate) fn preflight_standalone_autonomy(&self) -> Result<()> {
+        self.parallel_tools.validate()?;
         if self.autonomy_owner.read().is_none()
             && self
                 .disambiguation_manager
@@ -3929,6 +3933,7 @@ impl RuntimeAgent {
         self
     }
 
+    /// Sets the batch limit before sharing this runtime. Turn admission and task preflight reject an enabled zero limit.
     pub fn with_parallel_tools(mut self, config: ParallelToolsConfig) -> Self {
         self.parallel_tools = config;
         self
@@ -6373,8 +6378,9 @@ impl RuntimeAgent {
 
     /// Opens the main streaming provider call with the same retry, terminal-error, and `on_failure` policy as `complete_main_llm_with_recovery`.
     ///
-    /// Recovery applies only to opening the stream. Once a delta has been yielded to the consumer the provider stream is terminal for this call:
-    /// retrying after visible output would duplicate or replace text the consumer already displayed.
+    /// Recovery ends when opening succeeds, even if the first poll fails before any visible delta.
+    /// A missing stream implementation does not authorize disclosing history through a blocking request.
+    /// Preflight the selected handle, then keep its normal per-attempt admission, accounting and observation.
     /// Callers reach this path only when `protocol.choice.is_none()`; explicit tool choice buffers through the blocking helper instead,
     /// so the blocking helper's "static fallback cannot satisfy required tool choice" rejection is not needed here.
     async fn open_main_stream_with_recovery(
@@ -6426,6 +6432,13 @@ impl RuntimeAgent {
                                 .map_err(|error| AgentError::LLM(error.to_string()))?;
                             Ok(MainStreamSource::Stream(stream))
                         } else {
+                            fallback
+                                .validate_blocking_stream_fallback()
+                                .map_err(|error| {
+                                    AgentError::Config(format!(
+                                        "Fallback LLM '{fallback_llm}': {error}"
+                                    ))
+                                })?;
                             let response = self
                                 .main_response(fallback.complete(messages, None))
                                 .await
@@ -13952,6 +13965,7 @@ Respond in JSON format:
     /// Shared by the blocking and streaming loops. `events` collects streaming chunks in emission order when the caller
     /// is a stream; the blocking loop passes `None`. Tool start events are pushed before execution so the collected order
     /// reflects when each call was admitted, not when it finished.
+    /// Batch configuration errors terminate the turn rather than becoming resumable or model-visible tool results.
     async fn handle_tool_calls(
         &self,
         processed_input: &str,
@@ -14005,7 +14019,7 @@ Respond in JSON format:
             }
         }
         let results =
-            crate::autonomy::scope_task_batch(self.execute_tools_parallel(&tool_calls)).await;
+            crate::autonomy::scope_task_batch(self.execute_tools_parallel(&tool_calls)).await?;
         if let Some(execution) = crate::autonomy::current_execution() {
             let approvals = execution.take_parked_approvals(&self.info.id);
             if !approvals.is_empty() {
@@ -14231,6 +14245,7 @@ Respond in JSON format:
     }
 
     /// Post-transition regeneration starts after the selected transition and actions, never by repeating extractors or incrementing the root twice.
+    /// A batch configuration error must also stop the regenerated loop without feeding the error to the model.
     async fn post_transition_processing(
         &self,
         processed_input: &str,
@@ -14355,7 +14370,7 @@ Respond in JSON format:
                 self.remember_committed_native_exchange(&final_content)
                     .await?;
 
-                let results = self.execute_tools_parallel(&tool_calls).await;
+                let results = self.execute_tools_parallel(&tool_calls).await?;
                 let mut rejection = None;
                 for ((_id, result), tool_call) in results.into_iter().zip(tool_calls.iter()) {
                     match result {
@@ -17001,11 +17016,13 @@ Respond in JSON format:
         Ok(true)
     }
 
-    /// Execute multiple tools in parallel
+    // Reject invalid batches before classification, even when an internal caller bypasses turn admission.
+    // Only admitted batches produce ordered per-call outcomes for history and approval checkpoints.
     async fn execute_tools_parallel(
         &self,
         tool_calls: &[ToolCall],
-    ) -> Vec<(String, Result<String>)> {
+    ) -> Result<Vec<(String, Result<String>)>> {
+        self.parallel_tools.validate()?;
         let can_run_parallel = tool_calls.iter().all(|tc| {
             self.tools
                 .resolve(&tc.name)
@@ -17026,7 +17043,7 @@ Respond in JSON format:
                     .await;
                 results.push((tc.id.clone(), result));
             }
-            return results;
+            return Ok(results);
         }
 
         let chunks: Vec<_> = tool_calls
@@ -17051,7 +17068,7 @@ Respond in JSON format:
             all_results.extend(results);
         }
 
-        all_results
+        Ok(all_results)
     }
 
     /// Streams one serialized ordinary turn or automatic task operation through its actual ownership boundary.
@@ -17888,6 +17905,7 @@ mod tests {
             ))
         }
 
+        // Count opening attempts before returning the same terminal history error as blocking mode.
         async fn complete_stream(
             &self,
             _messages: &[ChatMessage],
@@ -17896,6 +17914,7 @@ mod tests {
             Box<dyn Stream<Item = std::result::Result<LLMChunk, LLMError>> + Unpin + Send>,
             LLMError,
         > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Err(LLMError::Serialization(
                 "native history integrity failure".to_string(),
             ))
@@ -19457,6 +19476,7 @@ states:
         assert_eq!(projected[0].content, user_text);
     }
 
+    // Neither blocking nor stream opening may turn invalid native history into a successful response.
     #[tokio::test]
     async fn terminal_provider_history_error_skips_retry_and_static_fallback() {
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -19490,6 +19510,10 @@ states:
                 .contains("native history integrity failure")
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (content, chunks, response) = collect_stream_events(&agent, "continue").await;
+        assert!(content.is_empty() && response.is_none());
+        assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Error { message } if message.contains("native history integrity failure"))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
@@ -28826,6 +28850,188 @@ states:
             .tools(tools)
             .build()
             .unwrap()
+    }
+
+    // Even a single call must not commit input, open a stream or enter the executor with a bad limit.
+    #[tokio::test]
+    async fn parallel_tools_reject_direct_configuration_before_turn_effects() {
+        let model = mock_with_responses(vec![TOOL_SHAPED_TEXT, "done"]);
+        let probe = Arc::new(SchemaProbe(Default::default()));
+        let agent = AgentBuilder::new()
+            .system_prompt("test")
+            .llm(Arc::new(model.clone()))
+            .tool(probe.clone())
+            .build()
+            .unwrap()
+            .with_parallel_tools(ParallelToolsConfig {
+                enabled: true,
+                max_parallel: 0,
+            });
+        for error in [
+            agent.chat("one").await.err(),
+            agent.chat_stream("one").await.err(),
+            agent.chat_stream_events("one").await.err(),
+            agent.preflight_standalone_autonomy().err(),
+        ] {
+            assert!(
+                matches!(error, Some(AgentError::InvalidSpec(message)) if message.contains("parallel_tools.max_parallel"))
+            );
+        }
+        assert_eq!(model.call_count(), 0);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+        assert!(agent.memory.get_messages(None).await.unwrap().is_empty());
+        assert!(agent.tool_call_history().is_empty());
+    }
+
+    const CALCULATOR_BATCH: &str = r#"[{"tool":"calculator","arguments":{"expression":"1+1"}},{"tool":"calculator","arguments":{"expression":"2+2"}}]"#;
+
+    // The former panic required a model response containing multiple concurrency-safe calls.
+    #[tokio::test]
+    async fn parallel_tools_reject_zero_before_calculator_batch() {
+        let model = mock_with_responses(vec![CALCULATOR_BATCH, "done"]);
+        let agent = calculator_agent_with(model.clone()).with_parallel_tools(ParallelToolsConfig {
+            enabled: true,
+            max_parallel: 0,
+        });
+        assert!(matches!(
+            agent.chat("both").await,
+            Err(AgentError::InvalidSpec(_))
+        ));
+        assert!(matches!(
+            agent.chat_stream_events("both").await,
+            Err(AgentError::InvalidSpec(_))
+        ));
+        assert_eq!(model.call_count(), 0);
+    }
+
+    // Bypass public turn admission to test both callers of the last batch guard, not just the early error.
+    #[tokio::test]
+    async fn parallel_tools_batch_error_never_becomes_a_tool_result() {
+        let content = CALCULATOR_BATCH;
+        for regenerated in [false, true] {
+            let model = mock_with_responses(vec![content, "done"]);
+            let agent =
+                calculator_agent_with(model.clone()).with_parallel_tools(ParallelToolsConfig {
+                    enabled: true,
+                    max_parallel: 0,
+                });
+            if regenerated {
+                let result = agent
+                    .post_transition_processing("both", "stale".into(), true)
+                    .await;
+                assert!(matches!(result, Err(AgentError::InvalidSpec(_))));
+                assert_eq!(model.call_count(), 1);
+            } else {
+                let calls = agent.parse_tool_calls(content).unwrap().unwrap();
+                let result = agent
+                    .handle_tool_calls("both", content, calls, &mut Vec::new(), None)
+                    .await;
+                assert!(matches!(result, Err(AgentError::InvalidSpec(_))));
+                assert_eq!(model.call_count(), 0);
+            }
+            assert!(agent.tool_call_history().is_empty());
+            let history = agent.memory.get_messages(None).await.unwrap();
+            assert_eq!(history.len(), if regenerated { 2 } else { 1 });
+            assert_eq!(history.last().unwrap().content, content);
+        }
+    }
+
+    #[derive(Default)]
+    struct BatchProbe {
+        active: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Tool for BatchProbe {
+        // Use a host tool rather than relying on a built-in's scheduling policy.
+        fn id(&self) -> &str {
+            "batch_probe"
+        }
+        // Keep the grant and requested name identical.
+        fn name(&self) -> &str {
+            self.id()
+        }
+        // Describe the only observable action of this fixture.
+        fn description(&self) -> &str {
+            "Measure concurrent calls."
+        }
+        // One argument changes scheduling without changing the tool identity.
+        fn input_schema(&self) -> Value {
+            serde_json::json!({"type":"object","properties":{"serial":{"type":"boolean"}}})
+        }
+        // A single serial argument must serialize even its otherwise safe siblings.
+        fn classify_call(&self, args: &Value) -> ai_agents_core::ToolCallClassification {
+            let mut class = ai_agents_core::ToolCallClassification::from_metadata(
+                &ai_agents_core::ToolSafetyMetadata::compute(),
+            );
+            class.concurrency_safe = args["serial"] != true;
+            class
+        }
+        // Yield within the shared batch poll so overlap is observable without a wall-clock threshold.
+        async fn execute(&self, _: Value, _: ToolExecutionContext) -> ToolResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.peak.fetch_max(active, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            ToolResult::ok("done")
+        }
+    }
+
+    // Compare actual body overlap and request order across both public loops, including a partial last chunk.
+    #[tokio::test]
+    async fn parallel_tools_limits_preserve_execution_and_order() {
+        for (settings, mixed, peak) in [
+            ("", false, 5),
+            (
+                "parallel_tools: {enabled: false, max_parallel: 0}",
+                false,
+                1,
+            ),
+            ("parallel_tools: {max_parallel: 1}", false, 1),
+            ("parallel_tools: {max_parallel: 2}", false, 2),
+            ("parallel_tools: {max_parallel: 2}", true, 1),
+        ] {
+            let yaml =
+                format!("name: Probe\nsystem_prompt: test\ntools: [batch_probe]\n{settings}");
+            let batch = (0..6)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": i.to_string(), "tool": "batch_probe", "arguments": {"serial": mixed && i == 3}
+                    })
+                })
+                .collect::<Vec<_>>();
+            let content = serde_json::to_string(&batch).unwrap();
+            for streaming in [false, true] {
+                let probe = Arc::new(BatchProbe::default());
+                let model = mock_with_responses(vec![&content, "done"]);
+                let agent = AgentBuilder::from_yaml(&yaml)
+                    .unwrap()
+                    .llm(Arc::new(model.clone()))
+                    .tool(probe.clone())
+                    .build()
+                    .unwrap();
+                let response = if streaming {
+                    collect_stream_events(&agent, "batch").await.2.unwrap()
+                } else {
+                    agent.chat("batch").await.unwrap()
+                };
+                assert_eq!(model.call_count(), 2);
+                assert_eq!(probe.calls.load(Ordering::SeqCst), 6);
+                assert_eq!(
+                    probe.peak.load(Ordering::SeqCst),
+                    peak,
+                    "{settings}, mixed={mixed}, stream={streaming}"
+                );
+                let calls = response.tool_calls.unwrap();
+                assert_eq!(calls.len(), 6);
+                for (index, call) in calls.iter().enumerate() {
+                    assert_eq!(call.id, index.to_string());
+                }
+            }
+        }
     }
 
     #[tokio::test]

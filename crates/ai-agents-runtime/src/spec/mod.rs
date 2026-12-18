@@ -817,7 +817,7 @@ impl AgentSpec {
         Ok(spec)
     }
 
-    /// Validates structure and autonomy references without requiring host providers or an invocation objective yet.
+    /// Validates structure, tool batch limits and autonomy references before providers or an invocation objective are needed.
     pub fn validate(&self) -> Result<()> {
         if let Some(config) = self.llm.router_roles() {
             config
@@ -848,6 +848,7 @@ impl AgentSpec {
 
         self.error_recovery.validate()?;
         self.tool_security.validate()?;
+        self.parallel_tools.validate()?;
         self.runtime.optimization.validate()?;
         self.validate_runtime_optimization_cross_fields()?;
         super::autonomy::validate_agent_config(&self.autonomy, self.states.as_ref(), &self.skills)?;

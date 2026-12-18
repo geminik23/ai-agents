@@ -21,12 +21,12 @@ system_prompt: "Explain that model selection follows the configured responsibili
 
 # Reuse registered aliases; tune each model for its latency and quality needs.
 llms:
-  main: { provider: openai, model: gpt-5.4-mini }
-  fast: { provider: openai, model: gpt-5.4-nano }
-  precise: { provider: openai, model: gpt-5.4-mini }
-  classifier: { provider: openai, model: gpt-5.4-nano }
-  structured: { provider: openai, model: gpt-5.4-nano }
-  planner: { provider: openai, model: gpt-5.4-mini }
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: low}
+  fast: {provider: openai, model: gpt-6-luna, reasoning_effort: none}
+  precise: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: low}
+  classifier: {provider: openai, model: gpt-6-luna, reasoning_effort: none}
+  structured: {provider: openai, model: gpt-6-luna, reasoning_effort: none}
+  planner: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 llm:
   default: main          # Responses and prompt steps; omitted: default alias.
   router:                # Mapping opts into roles; omitted: legacy selection.

@@ -12,8 +12,6 @@ agent: ../../../../yaml/state-machine/state_lifecycle.yaml
 #
 # Flow: writing request -> drafting -> review -> revise guard -> drafting reentry
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 240000
   retries: 1

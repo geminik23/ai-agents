@@ -4,7 +4,9 @@ description: "Fall back to a different LLM when the primary fails"
 
 # LLM failover - transparent fallback when the primary LLM is unavailable.
 #
-# After all retries on the primary are exhausted, the framework switches to the named fallback LLM automatically. The user sees a normal response, not an error.
+# Eligible failures can switch from Responses to the named Chat fallback.
+# For token streaming, recovery ends when the stream opens, even before the first token.
+# Both destinations must be allowed to receive the conversation. Terminal errors stop the turn.
 #
 # Flow: LLM call -> retry N times -> still failing -> on_failure policy
 #                                                   -> fallback_llm: try backup
@@ -20,21 +22,24 @@ system_prompt: |
 llms:
   primary:
     provider: openai
-    model: gpt-4.1-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   fallback:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
   # Real-world alternatives:
   #
   # Cloud + local fallback:
-  #   primary:   { provider: openai,  model: gpt-4.1-mini }
+  #   primary:   { provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: low }
   #   fallback:  { provider: ollama,  model: llama3 }
 
 llm:
   default: primary
 
-# Try the primary up to 2 times total (1 retry) for transient errors.
-# For permanent errors (bad model name, auth failure) the fallback fires immediately after 1 attempt - no retries run for non-retriable errors.
+# Allow up to three primary attempts: the initial call and two retries for transient failures.
+# OpenAI authentication and model-not-found errors are terminal, not failover triggers.
 # The fallback itself is not retried - if it also fails, the error propagates.
 error_recovery:
   default:
@@ -75,7 +80,7 @@ metadata:
   cli:
     welcome: "=== Fallback Agent (LLM failover) ==="
     hints:
-      - "Chat normally -- if the primary LLM fails the fallback takes over"
-      - "To simulate failure: change primary.model to a nonexistent name"
+      - "Try a normal conversation with the primary model."
+      - "Use the mocked llm_fallback suite to test a transient outage without paid requests."
       - "In production point primary and fallback at different providers"
       - "Set RUST_LOG=warn to see fallback activation in the logs"

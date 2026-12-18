@@ -153,6 +153,20 @@ fn validate_provider(provider: &str, model: &str) -> Result<()> {
     Ok(())
 }
 
+// A host override selects a new request contract, not just a name for the recipe's OpenAI transport.
+fn select_provider(spec: &mut AgentSpec, provider: &str, model: &str) -> Result<()> {
+    let LLMConfigOrSelector::Config(config) = &mut spec.llm else {
+        return Err("workspace example needs a direct provider configuration".into());
+    };
+    if config.provider != provider || config.model != model {
+        config.extra.remove("protocol");
+        config.reasoning_effort = None;
+        config.provider = provider.to_owned();
+        config.model = model.to_owned();
+    }
+    Ok(())
+}
+
 // Checker bytes are retained so a replaced host program is refused before execution.
 fn checker_snapshot(path: &Path) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
@@ -353,13 +367,7 @@ fn prepare_workspace(
         READ_ONLY_YAML
     };
     let (mut spec, task_iteration_policy) = PreparedAgentSpec::from_yaml_strict(yaml)?.into_parts();
-    match &mut spec.llm {
-        LLMConfigOrSelector::Config(config) => {
-            config.provider = provider.to_string();
-            config.model = model.to_string();
-        }
-        _ => return Err("workspace example needs a direct provider configuration".into()),
-    }
+    select_provider(&mut spec, provider, model)?;
     spec.tool_security
         .tools
         .get_mut("file_read")
@@ -514,13 +522,7 @@ pub fn prepare_root(
     };
     let (mut spec, task_iteration_policy) =
         PreparedAgentSpec::from_yaml_strict(ROOT_YAML)?.into_parts();
-    match &mut spec.llm {
-        LLMConfigOrSelector::Config(config) => {
-            config.provider = provider.to_string();
-            config.model = model.to_string();
-        }
-        _ => return Err("workspace example needs a direct provider configuration".into()),
-    }
+    select_provider(&mut spec, provider, model)?;
     // The YAML owns approval and overwrite behavior; the host binds only paths it has validated.
     for name in ["file_read", "file_list", "glob", "grep"] {
         spec.tool_security

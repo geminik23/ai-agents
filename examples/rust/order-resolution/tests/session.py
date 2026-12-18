@@ -101,10 +101,14 @@ class Session:
 def recipe_for(folder, url, model):
     recipe = folder / "session.yaml"
     text = (HERE / "agent.yaml").read_text()
-    recipe.write_text(
-        text.replace(
-            "provider: openai, model: gpt-5.4-mini",
-            f"provider: openai-compatible, model: {json.dumps(model)}, base_url: {url}, api_key_env: ORDER_LOOPBACK_KEY, function_calling: true",
-        )
-    )
+    # Replace the complete transport; the local Chat fixture cannot serve Responses.
+    lines = text.splitlines(keepends=True)
+    declarations = [i for i, line in enumerate(lines) if line.startswith("llm: ")]
+    if len(declarations) != 1 or "tool_choice: auto" not in lines[declarations[0]]:
+        raise ValueError("Expected one native tool configuration for the order agent")
+    lines[declarations[0]] = "llm: " + json.dumps({
+        "provider": "openai-compatible", "model": model, "base_url": url,
+        "api_key_env": "ORDER_LOOPBACK_KEY", "function_calling": True, "tool_choice": "auto",
+    }) + "\n"
+    recipe.write_text("".join(lines))
     return recipe

@@ -124,6 +124,11 @@ impl ai_agents_core::LLMProvider for RecordingProvider {
     fn supports(&self, feature: ai_agents_core::LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+    fn validate_blocking_stream_fallback(
+        &self,
+    ) -> std::result::Result<(), ai_agents_core::LLMError> {
+        self.inner.validate_blocking_stream_fallback()
+    }
     fn allows_prompt_tools(&self) -> bool {
         self.inner.allows_prompt_tools()
     }
@@ -2159,6 +2164,35 @@ mod tests {
 
     fn attempt_workspace(id: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ai-agents-eval-{id}"))
+    }
+
+    #[test]
+    fn blocking_stream_fallback_preflight_survives_evidence_and_budget_layers() {
+        use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
+        let provider = UnifiedLLMProvider::new(
+            ProviderType::DeepSeek,
+            "fixture".into(),
+            Some("fixture-key".into()),
+            None,
+        )
+        .unwrap();
+        let log = RecordingLlmLog::default();
+        let observed = RecordingProvider {
+            inner: Arc::new(provider),
+            log: log.clone(),
+        };
+        let tracker = ScenarioBudgetTracker::new(Default::default(), None);
+        let wrapped = tracker.wrap(
+            Arc::new(observed),
+            BudgetProviderConfig {
+                provider: "deepseek".into(),
+                model: "fixture".into(),
+                max_output_tokens: None,
+            },
+        );
+        assert!(wrapped.validate_blocking_stream_fallback().is_err());
+        assert_eq!(log.len(), 0);
+        assert!(!tracker.has_failed());
     }
 
     #[test]

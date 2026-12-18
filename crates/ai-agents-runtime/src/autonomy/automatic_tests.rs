@@ -84,6 +84,36 @@ const STATE: &str = "name: auto\nsystem_prompt: Helpful\nllm: {default: default,
 
 const SKILL: &str = "name: auto\nsystem_prompt: Helpful\nllm: {default: default, router: router}\nskills:\n  - id: work\n    description: Research\n    trigger: Research the request\n    autonomy:\n      enabled: true\n      mode: skill_until_complete\n      max_turns: 4\n      max_llm_calls: 4\n      completion: {response_contains: done}\n    steps:\n      - prompt: 'Research {{ user_input }}'\n";
 
+// Direct overrides after building a hosted agent must fail before promotion or state entry.
+#[tokio::test]
+async fn parallel_tools_invalid_override_prevents_automatic_entry() {
+    let main = RecordingProvider::new(&["done"]);
+    let agent = AgentBuilder::from_yaml(STATE)
+        .unwrap()
+        .llm(main.clone())
+        .llm_alias("router", main.clone())
+        .build()
+        .unwrap()
+        .with_parallel_tools(crate::ParallelToolsConfig {
+            enabled: true,
+            max_parallel: 0,
+        });
+    let initial = agent.current_state();
+    for error in [
+        agent.chat("objective").await.err(),
+        agent.chat_stream_events("objective").await.err(),
+    ] {
+        assert!(matches!(
+            error,
+            Some(ai_agents_core::AgentError::InvalidSpec(_))
+        ));
+    }
+    assert_eq!(main.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(agent.current_state(), initial);
+    assert!(agent.automatic_task_runner().is_none());
+    assert!(agent.save_state().await.unwrap().memory.messages.is_empty());
+}
+
 #[tokio::test]
 // Construction is inert, and completed task turns retain one input commit and their own finalization callbacks.
 async fn auto_state_entry_is_input_triggered_and_completes_without_reprocessing() {

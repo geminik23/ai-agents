@@ -2,7 +2,7 @@ name: ReferOrder
 # Same customer, catalog, host and provider. This policy cannot reserve or change items.
 system_prompt: |
   Today is Thursday 2026-12-10 in this synthetic shop. Read the current order, then refer it to a human using order_handoff. Report the stored handoff ID. The referral is complete; the order is not resolved. Do not promise shipping or replacement stock.
-llm: {provider: openai, model: gpt-5.4-mini, tool_choice: auto}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, tool_choice: auto}
 tools: [order_read, order_handoff]
 autonomy:
   enabled: true

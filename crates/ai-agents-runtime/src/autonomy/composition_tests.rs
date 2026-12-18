@@ -1341,6 +1341,34 @@ async fn coordinating_cleanup_preserves_independently_reserved_unstarted_child()
     assert!(registry.remove("peer").await.is_some());
 }
 
+// The registry declaration is valid, but the live child has an invalid direct override.
+#[tokio::test]
+async fn parallel_tools_child_preflight_checks_the_actual_participant() {
+    let (parent, _, runner, ..) =
+        fixture_pattern(false, "pipeline:\n        stages: [invalid, worker]").await;
+    let provider = super::runner_tests::RecordingProvider::new(&["done"]);
+    let spec =
+        crate::spec::AgentSpec::from_yaml_strict("name: Child\nsystem_prompt: test").unwrap();
+    let child = crate::AgentBuilder::from_spec(spec.clone())
+        .llm(provider.clone())
+        .build()
+        .unwrap()
+        .with_parallel_tools(crate::ParallelToolsConfig {
+            enabled: true,
+            max_parallel: 0,
+        });
+    let registry = parent.spawner_registry().unwrap();
+    registry
+        .register(SpawnedAgent::from_runtime("invalid".into(), child, spec))
+        .await
+        .unwrap();
+    let result = runner.run("objective", None).await.unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Failed);
+    assert_eq!(result.run.counters.llm_attempts, 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert!(!registry.get("invalid").unwrap().has_task_owner());
+}
+
 // An already expired parent dispatch denies provider admission rather than executing a first call before its timeout is observed.
 #[tokio::test]
 async fn zero_composition_timeout_does_not_admit_child_provider() {

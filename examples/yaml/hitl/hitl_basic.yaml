@@ -17,7 +17,9 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-4.1-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 # Per-tool approval. The key must match the tool ID (e.g. "http", "file"), not the display name shown in logs.
 #
