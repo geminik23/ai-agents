@@ -45,6 +45,10 @@ ai-agents-cli validate agent.yaml
 
 Look for `ai-agents-cli 1.2.x` and `Valid agent spec`. The version on the second line belongs to the **agent**, not the CLI. Validation does not send a model request or prove that the endpoint accepts the settings.
 
+### Moving from 1.2.0 to 1.2.1
+
+Run `ai-agents-cli validate` before starting a session. If `parallel_tools.max_parallel` is zero, choose a positive limit or explicitly [disable parallel execution](@/docs/yaml-reference.md#parallel-tools). Review both aliases for [streaming recovery](@/docs/providers.md#streaming-and-fallback); `deepseek` and `phind` cannot substitute a blocking response for a failed stream. The updated OpenAI examples select models and protocols explicitly and do not migrate your existing configuration.
+
 ### Model settings
 
 Check both `llm` and each named entry under `llms`, including routers and fallbacks. Confirm that the provider still accepts requests for your model. For example, this 1.1.2 declaration relied on defaults:

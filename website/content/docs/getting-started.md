@@ -22,7 +22,7 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 Choose **one** way to start. For a conversation, install the CLI below, then [save your first file](#your-first-agent-cli). You don’t need a Rust application or a repository checkout. Already have the CLI? Check `ai-agents-cli --version` for the 1.2 series.
 
-The registry command requires a published 1.2 package and the clone command requires the `v1.2.0` tag. If testing a candidate before publication, build from the matching source checkout instead.
+The registry command requires a published 1.2 package and the clone command requires the `v1.2.1` tag. If testing a candidate before publication, build from the matching source checkout instead.
 
 ### Option 1: CLI only (fastest)
 
@@ -42,7 +42,7 @@ ai-agents = "1.2"
 ### Option 3: From source
 
 ```sh
-git clone --branch v1.2.0 https://github.com/geminik23/ai-agents.git
+git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 cargo build --release --locked -p ai-agents-cli
 ```

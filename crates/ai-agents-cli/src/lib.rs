@@ -1,3 +1,6 @@
+// Checking the session driver future for configured task restoration exceeds the default trait recursion depth.
+#![recursion_limit = "256"]
+
 pub mod approval;
 pub mod cli;
 pub mod eval;

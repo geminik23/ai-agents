@@ -1,5 +1,8 @@
 //! Declarative evaluation runner for YAML-defined agents.
 
+// Proving Send for cancellation of a running interaction exceeds the default trait recursion depth.
+#![recursion_limit = "256"]
+
 #[cfg(test)]
 mod acceptance_tests;
 pub mod assertion;

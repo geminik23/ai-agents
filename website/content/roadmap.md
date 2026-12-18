@@ -19,6 +19,10 @@ description = "What's shipped, what's next, and where the framework is headed."
 
 Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
 
+## 1.2.1 maintenance
+
+This patch addresses Rust API documentation builds, rejects invalid [parallel tool limits](@/docs/yaml-reference.md#parallel-tools) and corrects [streaming fallback](@/docs/providers.md#streaming-and-fallback) for the DeepSeek and Phind compatibility presets. The [OpenAI examples](@/docs/providers.md#openai) select Terra and Luna explicitly; existing agent definitions keep their configured models.
+
 ## Up Next
 
 The following directions have no assigned release:

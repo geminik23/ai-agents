@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 1.2.1 - Unreleased
+
+### Changed
+- OpenAI examples: use GPT-6.1 Terra with Responses for primary work and GPT-6 Luna with Chat for lightweight roles without changing library defaults
+- Rust provider wrappers: forward the blocking fallback check to preserve the wrapped provider's restrictions
 
 ### Fixed
+- Rust API documentation: fix the runtime type-checking failure that prevented documentation builds for the facade, evaluation library and CLI
 - Streaming: report DeepSeek and Phind compatibility streams as unsupported and prevent unintended blocking fallback requests
 - Parallel tools: reject a zero limit when parallel execution is enabled instead of panicking on multiple calls
 
