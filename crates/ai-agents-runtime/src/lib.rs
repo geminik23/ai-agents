@@ -1,5 +1,9 @@
 //! Runtime agent and builder for AI Agents framework
 
+// Proving Send across observation resume and post-transition regeneration exceeds the default depth.
+// At 256 rustc still reports a future-incompatible overflow when checking this crate as a dependency.
+#![recursion_limit = "512"]
+
 pub mod autonomy;
 mod builder;
 pub mod optimization;
