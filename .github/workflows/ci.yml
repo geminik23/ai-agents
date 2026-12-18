@@ -25,26 +25,40 @@ env:
 
 jobs:
   msrv:
-    name: Root workspace MSRV
+    name: Root workspace MSRV (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: default
+            flags: ""
+          - mode: all
+            flags: --all-features
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install minimum supported Rust
         run: rustup toolchain install "$MSRV" --profile minimal
-      - name: Check default features
-        run: cargo +"$MSRV" check --workspace --all-targets --locked
-      - name: Check all features
-        run: cargo +"$MSRV" check --workspace --all-targets --all-features --locked
-      - name: Test default features
+      - name: Cache MSRV dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.MSRV }}
+        with:
+          key: msrv-${{ matrix.mode }}
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Check ${{ matrix.mode }} features
+        run: cargo +"$MSRV" check --workspace --all-targets ${{ matrix.flags }} --locked
+      - name: Test ${{ matrix.mode }} features
         env:
           AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK: "1"
-        run: cargo +"$MSRV" test --workspace --locked
-      - name: Test all features
-        env:
-          AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK: "1"
-        run: cargo +"$MSRV" test --workspace --all-features --locked
+        run: cargo +"$MSRV" test --workspace ${{ matrix.flags }} --locked
 
   quality:
     name: Formatting, Clippy, and rustdoc
@@ -81,9 +95,12 @@ jobs:
         run: git diff --check 4b825dc642cb6eb9a060e54bf8d69288fbee4904 ${{ github.sha }}
 
   tests:
-    name: Release toolchain tests
+    name: Release toolchain tests (root)
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - name: Check out repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -93,6 +110,19 @@ jobs:
         env:
           AI_AGENTS_REQUIRE_NATIVE_RESTORE_CLOCK: "1"
         run: cargo +1.97.0 test --workspace --all-features --locked
+
+  examples:
+    name: Release toolchain tests (examples)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install release Rust
+        run: rustup toolchain install "$RELEASE_RUST" --profile minimal
       - name: Test examples workspace
         run: cargo +1.97.0 test --manifest-path examples/Cargo.toml --workspace
 
@@ -122,7 +152,7 @@ jobs:
           echo "Redis image: redis:7.4.10-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2"
       - name: Verify and run Redis scenarios
         env:
-          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports[6379] }}/
+          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/
         run: |
           python3 - <<'PY'
           import subprocess
@@ -331,6 +361,16 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install release Rust
         run: rustup toolchain install ${{ env.RELEASE_RUST }} --profile minimal
+      - name: Cache native dependencies
+        if: runner.os == 'Windows' || runner.os == 'macOS'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RELEASE_RUST }}
+        with:
+          cache-bin: "false"
+          cache-workspace-crates: "false"
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      # Keep the native workspace and MCP checks on the default Debug profiles.
       - name: Verify platform tests and native clock admission
         shell: bash
         env:
