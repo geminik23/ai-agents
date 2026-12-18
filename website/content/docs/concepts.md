@@ -95,7 +95,9 @@ name: LifecycleDemo
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 memory:
   type: in-memory
   max_messages: 100
@@ -112,17 +114,19 @@ Agent behavior is YAML-first, not YAML-only. The runtime/spec layer parses the r
 
 The major sections of a spec are: identity (`name`, `system_prompt`), LLM configuration (`llm` / `llms`), tools (including MCP servers), skills, state machine, context sources, memory, storage, process pipeline, reasoning, reflection, disambiguation, error recovery, HITL, spawner, and metadata.
 
-You don't need all of them. A minimal spec has three conceptual fields - a name, a system prompt, and an LLM block - rendered as a small five-line document. Everything else is opt-in. The framework applies sensible defaults for anything you leave out.
+You don't need all of them. A minimal spec has three conceptual fields - a name, a system prompt, and an LLM block - shown below with an explicit API and reasoning effort. Everything else is opt-in. The framework applies sensible defaults for anything you leave out.
 
 For the full list of every field and its options, see the [YAML Reference](@/docs/yaml-reference.md).
 
 ```yaml
-# The smallest valid agent spec
+# A minimal chat example with explicit model settings
 name: MinimalAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
 
 ---
@@ -137,11 +141,13 @@ If the primary LLM fails, the framework can automatically fall back to another n
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
-    temperature: 0.7
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   router:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
   fallback:
     provider: ollama
     model: llama3
@@ -404,15 +410,14 @@ system_prompt: |
 
 Two kinds of "thinking" exist in this framework:
 
-**Model-level native thinking** is controlled by the LLM config fields `reasoning`, `reasoning_effort`, and `reasoning_budget_tokens`. Thinking models (o3, o4-mini, gpt-5.4, Claude with extended thinking) reason internally via API-level reasoning tokens. This is the real thing - the model architecture is trained to reason in a dedicated phase.
+**Model-level reasoning** is configured on the provider. For [OpenAI Responses](@/docs/providers.md#openai-responses-development), use `reasoning_effort` without `reasoning: true` or `reasoning_budget_tokens`. The effort applies to that model, not to the framework’s planning loop.
 
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
-  reasoning: true
+  model: gpt-6.1-terra
+  protocol: responses
   reasoning_effort: medium
-  reasoning_budget_tokens: 8000
 ```
 
 **Framework-level reasoning modes** are controlled by `reasoning.mode`. Five modes are available:
@@ -423,7 +428,7 @@ llm:
 - **plan_and_execute** - real orchestration. The framework generates a structured plan (JSON steps), executes each step using tools/skills/LLM, and synthesizes the result. This is genuinely different from CoT/ReAct and adds value regardless of model type.
 - **auto** - a judge LLM classifies each input and picks the best mode.
 
-For thinking models, prefer native thinking (`llm.reasoning: true`) over `mode: cot`. A future version will wire `mode: cot` to native thinking when the model supports it, with prompt injection as fallback.
+Model reasoning does not expose private reasoning tokens as `<thinking>` text. Choose a framework mode only if you need that prompt or execution behavior.
 
 For ordinary chat, active reasoning uses the lower of agent-level `max_iterations` and `reasoning.max_iterations`, including their existing defaults. Source-aware autonomous task loops apply only limits explicitly declared for the relevant root or replacement reasoning configuration; omitted defaults do not become hidden task caps. A typed specification whose source presence was lost remains conservative unless the host explicitly supplies a task iteration policy. Planning, reflection, context and other structural limits remain separate.
 
@@ -609,7 +614,9 @@ spawner:
       system_prompt: "You are {{ name }}, a {{ role }} in {{ context.world_name }}."
       llm:
         provider: openai
-        model: gpt-5.4-nano
+        model: gpt-6.1-terra
+        protocol: responses
+        reasoning_effort: low
 ```
 
 ---

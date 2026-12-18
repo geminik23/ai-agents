@@ -35,8 +35,12 @@ name: MyAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
+
+This example selects the OpenAI Responses API explicitly. Omitting `protocol` keeps Chat Completions. See [model and protocol selection](https://ai-agents.rs/docs/providers/#openai) for a lower-cost router and native tools.
 
 From the directory containing `agent.yaml`, check the definition, then start a conversation:
 

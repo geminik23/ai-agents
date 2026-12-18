@@ -12,8 +12,6 @@ agent: ../../../../yaml/tools/repo_review.yaml
 #
 # Flow: prompt -> live model -> git status or diff evidence -> non-mutating summary
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 120000
   retries: 1

@@ -384,12 +384,12 @@ Use the [1.2 provider support matrix](@/docs/providers.md#provider-support-in-1-
 
 ### Single LLM - `llm` (shorthand)
 
-The simplest form: one LLM for everything. Use `llm` as a flat object.
+Use one flat `llm` object for a single provider. Specify both `provider` and `model` in that object. Omitting the entire block without a named registry selects the legacy Rust default (`openai` / `gpt-4`), a [retired OpenAI API model](https://developers.openai.com/api/docs/deprecations/). Use an explicit, available model instead. With `llms`, the selector chooses a registered alias.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `provider` | `string` | `"openai"` | Provider identifier |
-| `model` | `string` | `"gpt-4"` | Model name |
+| `provider` | `string` | required | Provider identifier in the inline configuration |
+| `model` | `string` | required | Model name in the inline configuration |
 | `temperature` | `f32` | omitted for OpenAI, explicit Messages, Messages-compatible and Ollama Cloud, `0.7` for default Anthropic and existing compatible/legacy paths | Sampling temperature. Explicit values follow the selected endpoint and model. |
 | `max_tokens` | `u32` | provider default when omitted; required for Anthropic and Messages-compatible generation | Maximum output tokens. Decisions accepts no output limit. |
 | `top_p` | `f32` | `null` | Nucleus sampling |
@@ -397,7 +397,7 @@ The simplest form: one LLM for everything. Use `llm` as a flat object.
 | `api_key_env` | `string` | `null` | Env var holding the API key (overrides provider default) |
 | `timeout_seconds` | `u64` | `null` | Request timeout in seconds |
 | `reasoning` | `bool` | `null` | Enable extended thinking / reasoning mode |
-| `reasoning_effort` | `string` | `null` | Model-specific effort; the development first-party Chat adapter accepts open strings for ordinary calls |
+| `reasoning_effort` | `string` | `null` | Model-specific effort. Responses sends `reasoning.effort`; Chat uses `reasoning_effort`. See [Terra and Luna](@/docs/providers.md#openai). |
 | `protocol` | `string` | omitted | OpenAI defaults to Chat and also accepts `responses` for generation or `decisions` for routing. OpenAI-compatible uses Chat. Anthropic and Messages-compatible use Messages. |
 | `provider_options` | object | omitted | Chat request extensions, OpenRouter `provider` and `reasoning`, Responses `reasoning`, Messages `thinking` / `output_config.effort`, or native Ollama options. Conflicts and reserved fields are rejected. |
 | `reasoning_budget_tokens` | `u32` | `null` | Max token budget for reasoning |
@@ -414,12 +414,13 @@ The simplest form: one LLM for everything. Use `llm` as a flat object.
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
-  temperature: 0.5
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
   max_tokens: 4000
 ```
 
-Capability overrides (`function_calling`, `vision`, `json_mode`) inform framework checks, not model parameters. They cannot implement a missing native operation. Check the [adapter’s tool-choice support](@/docs/providers.md#tool-choice-support). The GPT-6.2 OpenAI Chat models require Responses for native tools. [Chat model and option support](@/docs/providers.md#first-party-chat-completions-development)
+Capability overrides (`function_calling`, `vision`, `json_mode`) inform framework checks, not model parameters. They cannot implement a missing native operation. Check the [adapter’s tool-choice support](@/docs/providers.md#tool-choice-support). Terra requires Responses for native functions. Luna can use native Chat functions with `reasoning_effort: none`. [Chat model and option support](@/docs/providers.md#first-party-chat-completions-development)
 
 For a local Ollama daemon, move a legacy `num_ctx` declaration to `provider_options.options.num_ctx` to send it on the wire. Model retention uses `provider_options.keep_alive`. [Local Ollama option mappings and YAML example](@/docs/providers.md#migrating-local-ollama-options)
 
@@ -432,10 +433,9 @@ OpenRouter accepts gateway routing under `provider_options.provider` and explici
 # Reasoning model with timeout
 llm:
   provider: openai
-  model: o3
-  reasoning: true
-  reasoning_effort: high
-  reasoning_budget_tokens: 16384
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: medium
   timeout_seconds: 120
 ```
 
@@ -514,7 +514,9 @@ This object is host configuration, not model-supplied authority: model-generated
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
   tool_choice: required
 
 tools:
@@ -524,7 +526,9 @@ tools:
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
   tool_choice:
     specific: random
 
@@ -550,10 +554,13 @@ Define multiple named LLM configurations when you need different models for diff
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   router:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
   fallback:
     provider: ollama
     model: llama3
@@ -2527,12 +2534,12 @@ reasoning:
 | Mode | Description |
 |------|-------------|
 | `none` | No explicit reasoning |
-| `cot` | Prompt injection: appends a "think step by step" instruction and parses `<thinking>` tags from the output. Useful for non-thinking models. Redundant for thinking models - use `llm.reasoning: true` instead. |
+| `cot` | Prompt injection: appends a "think step by step" instruction and parses `<thinking>` tags from the output. Useful for non-thinking models. Distinct from provider reasoning effort. |
 | `react` | Prompt injection variant: structures the tool-use loop as Thought -> Action -> Observation. Same caveat as `cot`. |
 | `plan_and_execute` | Real orchestration: generates a structured plan (JSON steps), executes each step, synthesizes the result. Adds value regardless of model type. |
 | `auto` | Judge LLM classifies each input and picks the best mode |
 
-Note: `cot` and `react` are prompt-level techniques, not native model thinking. Thinking models (o3, o4-mini, gpt-5.4, Claude with extended thinking) already reason internally via API-level reasoning tokens configured in the [LLM section](#single-llm-llm-shorthand) (`reasoning`, `reasoning_effort`, `reasoning_budget_tokens`). A future version will wire `mode: cot` to native thinking when the model supports it, with prompt injection as fallback.
+Note: `cot` and `react` are prompt-level techniques. For OpenAI Responses set `llm.reasoning_effort` instead of `llm.reasoning` or `llm.reasoning_budget_tokens` to control provider reasoning.
 
 ### `reasoning.planning`
 
@@ -2643,7 +2650,7 @@ reflection:
 
 Detect ambiguous user messages and ask clarifying questions before proceeding. Top-level `disambiguation.enabled: true` must create the base manager; state and skill settings only override an active manager and cannot enable the subsystem by themselves.
 
-> **Note:** Disambiguation relies on the router LLM to detect ambiguity, classify the type, and generate clarification questions. Fast lower-cost models such as `gpt-5.4-nano` may misclassify ambiguity types or ignore style instructions. Use `gpt-5.4-mini` or a stronger model for the router if disambiguation quality matters.
+> **Note:** The router detects ambiguity, classifies its type and generates clarification questions. Compare Luna with Terra on representative requests in your languages before selecting the router.
 
 The detector LLM returns a confidence score (0.0-1.0) for how clear and actionable the user's intent is. The runtime preserves that raw score and applies the effective threshold after resolving layered overrides: skill, then state, then the agent-level detection threshold. Messages scoring below the effective threshold trigger clarification. `required_clarity` remains a separate hard gate when the detector reports a configured field as missing.
 
@@ -2863,9 +2870,9 @@ observability:
     unknown_price_policy: omit
     pricing_file: ./pricing.yaml
     pricing:
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
   language:
     paths: [detected_language, input.language, user.language]
     fallback: unknown
@@ -2935,6 +2942,8 @@ Positive `privacy.max_text_chars` is a retention limit, not blanket permission f
 
 ### Pricing file example
 
+Prices below are USD per **1,000 tokens**, not per million. With 2,000 uncached input tokens and 500 billed output tokens, a short Standard request costs an estimated $0.0045 on Terra or $0.00045 on Luna. These two flat rates do not account for caching, long contexts, processing tiers or tool fees. Check [current pricing](https://developers.openai.com/api/docs/pricing/) before a run. This is a reporting estimate, not a spending limit.
+
 Use `cost.pricing_file` when several agents should share one pricing table. Relative paths are resolved from the agent YAML file directory. Inline `cost.pricing` entries override file-loaded entries with the same key.
 
 Agent YAML:
@@ -2948,20 +2957,26 @@ observability:
     unknown_price_policy: omit
     pricing:
       # Inline override for this agent. This wins over pricing.yaml.
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
 ```
 
 `pricing.yaml`:
 
 ```yaml
-openai/gpt-5.4-mini:
-  input_per_1k: 0.00075
-  output_per_1k: 0.0045
-openai/gpt-5.4-nano:
-  input_per_1k: 0.00025
-  output_per_1k: 0.0015
+# Shared model pricing for observability examples.
+#
+# https://developers.openai.com/api/docs/pricing/ (2026-12-18)
+# Standard short-context text, USD per 1,000 uncached input or output tokens.
+# Flat estimates exclude caching, long-context adjustments and service fees.
+# Inline observability.cost.pricing entries in an agent YAML override these values.
+openai/gpt-6.1-terra:
+  input_per_1k: 0.001
+  output_per_1k: 0.005
+openai/gpt-6-luna:
+  input_per_1k: 0.0001
+  output_per_1k: 0.0005
 ```
 
 Raw prompts, responses, tool arguments, tool outputs, context values, actor facts, relationship memory, persona secrets, approval details, tags, and error text are not retained by default. If raw payloads are enabled, configured keys and dotted paths are redacted recursively, text values are truncated on Unicode character boundaries, and stable hashes can be retained for correlation.
@@ -3386,7 +3401,9 @@ spawner:
       system_prompt: "You are {{ name }}, a {{ role }} in {{ context.world_name }}."
       llm:
         provider: openai
-        model: gpt-5.4-nano
+        model: gpt-6.1-terra
+        protocol: responses
+        reasoning_effort: low
 ```
 
 ### File-Based Templates
@@ -3575,8 +3592,8 @@ settings:
 | `max_concurrent` | `usize` | `4` | Maximum concurrently running scenarios |
 | `fail_fast` | `bool` | `false` | Stop after the first failed or errored scenario; runs serially |
 | `redact_outputs` | `bool` | `true` | Store `[redacted]` for inputs, responses, and string assertion details; raw evidence is omitted from JSON outputs |
-| `temperature` | `f32?` | `null` | Override agent LLM temperatures during eval. Omit for GPT-6.2 OpenAI Chat. |
-| `seed` | `u64?` | `null` | Stores `extra.seed` in the eval LLM configuration. Current built-in adapters do not forward that top-level key to provider requests or include it in client-cache identity; custom providers may interpret it. Do not claim deterministic live eval from this field. |
+| `temperature` | `f32?` | `null` | Overrides all agent temperatures. Omit when any selected model disallows sampling, including the Terra reasoning examples. |
+| `seed` | `u64?` | `null` | Stores `extra.seed` in the eval LLM configuration. Omit for Responses: that adapter rejects this extra. Current built-in adapters do not forward that top-level key to provider requests or include it in client-cache identity; custom providers may interpret it. Do not claim deterministic live eval from this field. |
 
 `isolation: scenario` is the recommended default. It creates a fresh runtime and temp workspace per scenario attempt. `isolation: turn` resets conversation state between direct turns, while still reapplying fixture/scenario context. `isolation: suite` and `isolation: none` are rejected until shared-run isolation has a stronger public contract.
 
@@ -3902,7 +3919,9 @@ name: MinimalAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
 
 ## Complete Full Example
@@ -3922,10 +3941,13 @@ system_prompt: |
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   router:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
 
 llm:
   default: default

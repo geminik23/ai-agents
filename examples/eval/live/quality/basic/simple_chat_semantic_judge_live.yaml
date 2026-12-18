@@ -34,9 +34,9 @@ observability:
     enabled: true
     unknown_price_policy: error
     pricing:
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
   export:
     formats: [json]
     write_report: false

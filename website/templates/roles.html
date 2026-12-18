@@ -25,9 +25,9 @@
             <div class="code-window"><div class="code-window-header"><span class="code-window-title">agent.yaml</span><span class="demo-label">Copy and adapt</span></div><pre class="code-block"><code data-role-yaml>name: RoleExplorer
 system_prompt: "Answer clearly."
 llms:
-  main: { provider: openai, model: gpt-5.4-mini }
-  fast: { provider: openai, model: gpt-5.4-nano }
-  precise: { provider: openai, model: gpt-5.4-mini }
+  main: { provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: low }
+  fast: { provider: openai, model: gpt-6-luna, reasoning_effort: none }
+  precise: { provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium }
 llm:
   default: main
   router:
@@ -41,7 +41,7 @@ process:
         llm: precise
         detect: [language]
 tools: []</code></pre></div>
-            <p class="experience-note">Running this YAML uses your configured OpenAI credentials. The explorer itself does not run it.</p>
+            <p class="experience-note">Main and precise use Terra on Responses at different reasoning efforts. Fast uses Luna on Chat. Running this YAML uses your OpenAI credentials; changing the selectors here makes no requests.</p>
         </div>
     </div>
     <noscript><p class="callout callout-info">Enable JavaScript to change the selection. The initial configuration above selects <code>precise</code> through its local override.</p></noscript>

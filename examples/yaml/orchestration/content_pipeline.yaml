@@ -26,7 +26,9 @@ system_prompt: "Process content through review stages."
 llms:
   default:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
 
 # Pre-spawn sub-agents at startup.
 spawner:

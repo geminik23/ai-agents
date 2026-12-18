@@ -7,6 +7,8 @@ description = "Choose a YAML provider, check its request path and configure cred
 [extra]
 group = "reference"
 lookup = [
+  { anchor = "openai", terms = "gpt-6.1-terra|gpt-6-luna|terra|luna|reasoning_effort", note = "Choose a model, protocol and effort for the main agent or router.", priority = 8 },
+  { anchor = "openai-responses-development", terms = "responses api|protocol: responses|responsesclient", note = "Select Responses instead of Chat Completions for OpenAI native tools.", priority = 8 },
   { anchor = "provider-support-in-1-2-development", terms = "build_llm|provider support", note = "Compare framework requests, direct clients and the external llm compatibility API." },
   { anchor = "ollama-cloud-development", terms = "ollama-cloud", note = "Use the authenticated Cloud endpoint and opt in to native tools." },
   { anchor = "tool-choice-support", terms = "tool_choice|function_calling", note = "Check native selection, prompt fallback and restrictions by preset." },
@@ -28,7 +30,7 @@ The framework uses its own SDK for seven presets and a separate GenerateContent 
 
 | Provider | YAML `provider:` value | Credential | Example models |
 | --- | --- | --- | --- |
-| OpenAI | `openai` | `OPENAI_API_KEY` | `gpt-5.4-nano`, `gpt-5.4-mini`, `gpt-5.4` |
+| OpenAI | `openai` | `OPENAI_API_KEY` | [GPT-6.1 Terra and GPT-6 Luna](#openai) |
 | Anthropic | `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-6`, `claude-haiku-4-5-20251001` |
 | Messages-compatible | `anthropic-compatible` | Optional explicit `api_key_env` | Server-supplied model IDs |
 | Google Gemini | `google` | `GOOGLE_API_KEY` | `gemini-2.5-flash`, `gemini-2.5-pro` |
@@ -104,7 +106,7 @@ llm:
 
 For ordinary YAML Chat, `openai` omits an unspecified temperature from the HTTP request and `openai-compatible` sends its historical `0.7`. Both shorthand and named YAML configurations preserve omission on save. Omitting `max_tokens` sends no framework ceiling. The service chooses the available output capacity for the requested model and context, including reasoning tokens. An explicit number is forwarded.
 
-The direct client on the official OpenAI origin and the framework OpenAI preset apply the same documented Chat restrictions to explicit sampling options and native tools. For example, GPT-6.2 Astra/Sol and GPT-6 Astra/6.1 Sol require Responses for native tools and reject explicit sampling. GPT-6 Sol/Luna allow Chat native tools and sampling with effort `none`. GPT-5.2/5.4 allow sampling with effort `none`, their default. Unknown model IDs pass through to the endpoint. A compatible server owns its own model rules. [GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra) · [GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra) · [GPT-5.4 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4)
+The direct client on the official OpenAI origin and the framework OpenAI preset apply the same documented Chat restrictions to explicit sampling options and native tools. For example, GPT-6.2 Astra/Sol and GPT-6 Astra/6.1 Sol require Responses for native tools and reject explicit sampling. GPT-6.1 Terra requires Responses for native functions even with effort `none`. GPT-6 Sol/Luna allow Chat native tools and sampling with effort `none`. GPT-5.2/5.4 allow sampling with effort `none`, their default. Unknown model IDs pass through to the endpoint. A compatible server owns its own model rules. [GPT-6.2 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6.2-astra) · [GPT-6 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-6-astra) · [GPT-5.4 guide](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4)
 
 Ordinary OpenAI and OpenAI-compatible Chat uses the SDK endpoint with legacy retry, deployment, search and reasoning settings. Earlier restrictions on combining legacy settings with explicit SDK options still apply before dispatch. A deployment field alone does not construct an Azure deployment URL, and the legacy search flag alone does not add hosted search to the request. [Transport-level retries](@/docs/providers.md#transport-level-resilience)
 
@@ -114,16 +116,23 @@ Rust applications can also send ordered text, image URL or image bytes, and WAV/
 
 ## OpenAI Responses {#openai-responses-development}
 
-Select the Responses endpoint explicitly for text or native functions on the OpenAI preset. The base URL includes the API prefix. Existing Chat configurations retain their selected endpoint.
+Set `protocol: responses` on `provider: openai` for text, streaming or native functions. This uses the framework’s own `ResponsesClient`, not the external `llm` crate. The API base includes `/v1`, not the final `/responses` path. The separate `openai-compatible` preset and raw `build_llm()` compatibility API do not select Responses.
+
+This complete agent lets Terra request the calculator. `tool_choice: auto` permits a direct answer too; use `required` when the turn must call a tool. A grant is still required.
 
 ```yaml
+name: Calculator
+system_prompt: Use the calculator for arithmetic.
 llm:
   provider: openai
   protocol: responses
-  model: gpt-6.2-sol
+  model: gpt-6.1-terra
   reasoning_effort: low
   tool_choice: auto
+tools: [calculator]
 ```
+
+For unbuffered text streaming, omit `tool_choice` and avoid reflection or reasoning modes that require buffering. With an explicit tool choice the runtime buffers the decision before showing it. Omitting the choice keeps the framework’s prompt-based tool path; selecting Responses alone does not force native functions.
 
 The adapter sends ordered input items with `store: false`. An explicit YAML `max_tokens` sets `max_output_tokens`. Omission leaves the output ceiling to the endpoint. Token-limited or cost-limited evaluations require a declared output ceiling. An explicit `provider_options.reasoning.mode` or `effort` is passed through. Specify effort once. The adapter rejects unsupported options, including server conversation handles, legacy transport settings and overrides of tools, storage or output ceilings. GPT-6.2 Astra and Sol accept native functions here. Omitted sampling options stay absent. The framework uses its existing tool grants, approval and executor.
 
@@ -183,45 +192,36 @@ See [Rust task APIs](@/docs/rust-api.md#guarded-standalone-execution-development
 
 ## OpenAI
 
-Set the API key and pick a model:
-
-```sh
-export OPENAI_API_KEY=sk-...
-```
+Set `OPENAI_API_KEY` outside the YAML. For one model, start with the [complete chat example](@/docs/getting-started.md#your-first-agent-cli). To separate user-facing answers from high-volume classification, give each role an alias:
 
 ```yaml
-llm:
-  provider: openai
-  model: gpt-5.4-nano
-```
-
-Other model options:
-
-```yaml
-# Each YAML document below is a separate alternative.
-# Good balance of speed and quality
-llm:
-  provider: openai
-  model: gpt-5.4-mini
-
----
-# Most capable
-llm:
-  provider: openai
-  model: gpt-5.4
-
----
-# Reasoning-capable model with effort control
 llms:
-  default:
+  main:
     provider: openai
-    model: gpt-5.4-mini
-    reasoning_effort: low    # Values depend on the endpoint and model
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
+  fast:
+    provider: openai
+    model: gpt-6-luna
+    reasoning_effort: none
 llm:
-  default: default
+  default: main
+  router: fast
 ```
 
-The `reasoning_effort` parameter controls how much reasoning the model applies before answering. See [Reasoning Parameters](#reasoning-parameters) below.
+These are **example choices**, not library defaults. A router runs only when a feature needs it. Effort is set per alias: if routing and summarization share one alias, they share its effort too. Use a separate summarizer alias to tune it independently. [Explore role selection](@/explore/roles.md) or see [the full selector rules](@/docs/yaml-reference.md#llm-selector-llm-role-map).
+
+| Request | Suggested starting point | What to check |
+| --- | --- | --- |
+| Main answer or reflection | Terra · Responses · `low` | For a native function, [select it explicitly](#openai-responses-development). Terra does not support native functions on Chat. |
+| Planning, autonomous tasks or grading | Terra · Responses · `medium` | Allow room for reasoning within `max_tokens`. A judge can add a separate paid request. |
+| Routing, language detection or extraction | Luna · Chat · `none` | Omit `protocol` for Chat. Luna supports Chat native functions only at `none`. |
+| Summarization | Luna · `low` | Use Responses if you also need native functions with reasoning. |
+
+Both [Terra](https://developers.openai.com/api/docs/models/gpt-6.1-terra/) and [Luna](https://developers.openai.com/api/docs/models/gpt-6-luna/) support `none` and `low`; both default to `medium` when effort is omitted. This varies by model, not just generation. Changing the model ID does not change the endpoint. Leave `temperature` and `top_p` unset for reasoning requests.
+
+**Upgrading older examples?** Check [OpenAI’s retirement schedule](https://developers.openai.com/api/docs/deprecations/) for every alias, including fallback and summarizer. A new model or protocol cannot resume an incompatible native tool exchange. Finish the old exchange before switching, or start a fresh session. See [cost estimates](@/docs/yaml-reference.md#pricing-file-example) for pricing units.
 
 ---
 
@@ -755,7 +755,9 @@ If opening the primary stream fails and recovery selects `fallback_llm`, the run
 llms:
   primary:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
 
   fallback:
     provider: ollama
@@ -799,8 +801,9 @@ Use these fields in the `llm:` or `llms:` block. The selected backend determines
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
-  temperature: 0.7        # Creativity (0.0 = deterministic, 1.0+ = creative)
+  model: gpt-6-luna
+  reasoning_effort: none   # Chat sampling requires non-reasoning mode on Luna
+  temperature: 0.7        # Adjust sampling only on models that accept it
   max_tokens: 4096         # Max tokens in the response
   top_p: 0.9               # Nucleus sampling threshold
   timeout_seconds: 120     # Request timeout in seconds
@@ -817,15 +820,14 @@ llm:
 
 ## Reasoning Parameters
 
-For models that support extended thinking (e.g. OpenAI `o3`, `gpt-5.4-mini`), you can control reasoning behavior with first-class YAML fields:
+For OpenAI Responses, set only `reasoning_effort` from the three reasoning fields below. The adapter sends it as `reasoning.effort`. `reasoning: true` and `reasoning_budget_tokens` are not Responses settings.
 
 ```yaml
 llm:
   provider: openai
-  model: o3
-  reasoning: true
-  reasoning_effort: high
-  reasoning_budget_tokens: 16384
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: medium
   timeout_seconds: 120
 ```
 
@@ -852,7 +854,8 @@ For OpenAI and OpenAI-compatible Chat, `resilient: true` enables retries at the 
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
+  model: gpt-6-luna
+  reasoning_effort: none
   resilient: true
   resilient_attempts: 3
   resilient_base_delay_ms: 1000
@@ -901,7 +904,8 @@ On backends that support `extra_body`, use it for additional request fields. For
 ```yaml
 llm:
   provider: openai
-  model: gpt-5.4-mini
+  model: gpt-6-luna
+  reasoning_effort: none
   extra_body:
     logprobs: true
     top_logprobs: 5

@@ -25,7 +25,9 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 observability:
   enabled: true
@@ -40,9 +42,9 @@ observability:
     # Inline pricing overrides the file when keys match.
     # This lets one agent temporarily override a shared pricing table.
     pricing:
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
 
   # Group by model and purpose so the report shows which priced model produced cost.
   aggregation:

@@ -3,4 +3,6 @@ system_prompt: "You are a general support agent. Assess the customer's issue and
 max_context_tokens: 128000
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low

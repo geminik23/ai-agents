@@ -627,6 +627,88 @@ impl Fixture {
     }
 }
 
+// A router and a tool-using main agent share the preset, not the wire protocol or reasoning options.
+#[test]
+fn openai_aliases_route_chat_detection_and_responses_tool_results() {
+    let fixture = Fixture::serve(
+        &[],
+        |_| {},
+        |body, index, _| {
+            assert!(body.get("temperature").is_none() && body.get("top_p").is_none());
+            if index == 0 {
+                assert_eq!(body["model"], "gpt-6-luna");
+                assert_eq!(body["reasoning_effort"], "none");
+                assert!(body["messages"].is_array() && body.get("tools").is_none());
+                let detection = json!({"language":"en"}).to_string();
+                let chat = json!({"choices":[{"message":{"role":"assistant","content":detection},"finish_reason":"stop"}]});
+                return Some(("application/json", chat.to_string()));
+            }
+            assert_eq!(body["model"], "gpt-6.1-terra");
+            assert_eq!(body["reasoning"]["effort"], "low");
+            assert_eq!(body["store"], false);
+            assert_eq!(body["tools"][0]["name"], "calculator");
+            let output = match index {
+                1 => json!([{"id":"fc_1","type":"function_call","call_id":"calc_1",
+                    "name":"calculator","arguments":json!({"expression":"24 * 17"}).to_string()}]),
+                2 => {
+                    let items = body["input"].as_array().unwrap();
+                    assert!(
+                        items
+                            .iter()
+                            .any(|item| item["type"] == "function_call_output"
+                                && item["call_id"] == "calc_1"
+                                && item["output"].as_str().unwrap().contains("408"))
+                    );
+                    json!([{"id":"msg_1","type":"message","role":"assistant",
+                        "content":[{"type":"output_text","text":"Result: 408"}]}])
+                }
+                _ => panic!("unexpected additional model request"),
+            };
+            let result = json!({"id":format!("resp_{index}"),"status":"completed","output":output});
+            Some(("application/json", result.to_string()))
+        },
+    );
+    let path = fixture.dir.join("mixed.yaml");
+    std::fs::write(
+        &path,
+        format!(
+            r#"name: Mixed
+system_prompt: Answer in the detected language.
+llms:
+  main:
+    provider: openai
+    base_url: {base}
+    api_key_env: TASK_FIXTURE_TOKEN
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
+    tool_choice: auto
+  fast:
+    provider: openai
+    base_url: {base}
+    api_key_env: TASK_FIXTURE_TOKEN
+    model: gpt-6-luna
+    reasoning_effort: none
+llm: {{default: main, router: fast}}
+process:
+  input:
+    - type: detect
+      config: {{llm: fast, detect: [language], store_in_context: {{language: language}}}}
+tools: [calculator]
+"#,
+            base = fixture.url
+        ),
+    )
+    .unwrap();
+    let result = fixture.run(
+        &["run", path.to_str().unwrap(), "--plain"],
+        "What is 24 * 17?\n",
+    );
+    assert_exit(&result, 0);
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Result: 408"));
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
+}
+
 #[test]
 fn chat_sampling_respects_the_yaml_provider_model_and_option_presence() {
     let requests = Arc::new(Mutex::new(Vec::new()));

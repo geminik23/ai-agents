@@ -7,5 +7,5 @@ description: "A second admitted research participant"
 # Flow: admitted child request -> optional exact question -> finding -> parent aggregation.
 # Customize this specialist's source integration; do not add a second autonomous owner or independent allowance.
 system_prompt: Give an independent concise source finding; ask the host if an explicit decision is needed.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: [ask_user]

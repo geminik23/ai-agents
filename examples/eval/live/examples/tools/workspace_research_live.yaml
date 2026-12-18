@@ -12,8 +12,6 @@ agent: ../../../../yaml/tools/workspace_research.yaml
 #
 # Flow: one workspace request -> live model -> read-only tool evidence -> summary
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 120000
   retries: 1

@@ -64,8 +64,12 @@ def main(binary):
             db = root / 'order.sqlite'
             policy = root / 'policy.yaml'
             source = (Path(__file__).resolve().parents[1] / 'substitute.yaml').read_text()
-            assert source.count('provider: openai,') == 1
-            policy.write_text(source.replace('provider: openai,', f'provider: openai-compatible, function_calling: true, base_url: http://127.0.0.1:{server.server_port}/v1, api_key_env: ORDER_LOCAL_TEST_KEY,'))
+            declaration, = [line for line in source.splitlines() if line.startswith('llm: ')]
+            assert 'tool_choice: auto' in declaration
+            local = {'provider': 'openai-compatible', 'model': 'fixture', 'tool_choice': 'auto',
+                     'function_calling': True, 'base_url': f'http://127.0.0.1:{server.server_port}/v1',
+                     'api_key_env': 'ORDER_LOCAL_TEST_KEY'}
+            policy.write_text(source.replace(declaration, 'llm: ' + json.dumps(local)))
             env = {'PATH': os.defpath, 'HOME': directory, 'NO_PROXY': '127.0.0.1', 'ORDER_LOCAL_TEST_KEY': 'synthetic-loopback-only'}
 
             def run(*args, answer=None):

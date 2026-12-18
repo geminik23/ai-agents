@@ -9,8 +9,10 @@ system_prompt: |
   If the customer seems frustrated, acknowledge their feelings and escalate if needed.
 
 llm:
-  provider: "{{ llm_provider | default('openai') }}"
-  model: "{{ llm_model | default('gpt-4.1-nano') }}"
+  provider: openai
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 states:
   initial: greeting

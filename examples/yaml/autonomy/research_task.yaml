@@ -13,8 +13,8 @@ system_prompt: |
   Use the domain tool to record the source IDs supplied for this example. Recording an ID does not retrieve the document.
   Return a JSON answer containing a sources array of the actual source identities. State uncertainty.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini}
-  judge: {provider: openai, model: gpt-5.4-nano}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
+  judge: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 llm: {default: main}
 # The domain tool changes actual records; a response claiming more sources does not update those records.
 tools: [domain]

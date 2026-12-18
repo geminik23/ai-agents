@@ -10,8 +10,8 @@ description: "Ordinary concurrent composition with independently hosted state ta
 # Customize the child objectives/gates and installed providers, not the controller or eval driver.
 system_prompt: Combine only the actual findings returned by both researchers.
 llms:
-  first: {provider: openai, model: gpt-5.4-mini}
-  second: {provider: openai, model: gpt-5.4-mini}
+  first: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
+  second: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 llm: {default: first}
 tools: []
 # Share actual provider handles so eval's per-scenario provider budget also covers both children.

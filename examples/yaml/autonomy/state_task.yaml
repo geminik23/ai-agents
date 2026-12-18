@@ -7,7 +7,7 @@ description: "State-scope exit with an explicit post-exit completion predicate"
 # Usage (offline): sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
 # Customize the declaring subtree and completion destination together; unrelated scope exit must remain incomplete.
 system_prompt: Produce the response requested in the active state.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: []
 # A fixed guard makes this protocol example deterministic; use semantic transitions for language-dependent routing.
 states:

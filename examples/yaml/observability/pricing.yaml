@@ -1,10 +1,12 @@
 # Shared model pricing for observability examples.
 #
-# Keys are provider/model. Values are USD per 1,000 tokens.
+# https://developers.openai.com/api/docs/pricing/ (2026-12-18)
+# Standard short-context text, USD per 1,000 uncached input or output tokens.
+# Flat estimates exclude caching, long-context adjustments and service fees.
 # Inline observability.cost.pricing entries in an agent YAML override these values.
-openai/gpt-5.4-mini:
-  input_per_1k: 0.00075
-  output_per_1k: 0.0045
-openai/gpt-5.4-nano:
-  input_per_1k: 0.0002
-  output_per_1k: 0.00125
+openai/gpt-6.1-terra:
+  input_per_1k: 0.001
+  output_per_1k: 0.005
+openai/gpt-6-luna:
+  input_per_1k: 0.0001
+  output_per_1k: 0.0005

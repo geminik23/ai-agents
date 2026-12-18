@@ -9,8 +9,8 @@ description: "Selected-skill task entry and one-time scripted preparation"
 # The default skill strategy runs the script once, then continues without replaying its completed prompt.
 system_prompt: Produce a verified report for the selected research request.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini}
-  router: {provider: openai, model: gpt-5.4-nano}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
+  router: {provider: openai, model: gpt-6-luna, reasoning_effort: none}
 llm: {default: main, router: router}
 tools: []
 # Selection is semantic, but recursion prevention, ownership and completed-prefix retention are deterministic.

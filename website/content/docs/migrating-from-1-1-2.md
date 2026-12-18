@@ -55,17 +55,18 @@ llm:
   model: gpt-4.1-mini
 ```
 
-Leave it unchanged to use the provider’s sampling and output defaults. To keep the former sampling value and output ceiling on this model, make both explicit:
+This is a historical example, not a model recommendation. Check [OpenAI’s retirement schedule](https://developers.openai.com/api/docs/deprecations/) before reusing an old ID. For new main responses, select Terra and the Responses endpoint explicitly:
 
 ```yaml
 llm:
   provider: openai
-  model: gpt-4.1-mini
-  temperature: 0.7
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
   max_tokens: 2000
 ```
 
-If only the ceiling matters, add only `max_tokens`. Previously saved numeric values are still explicit. Do not copy these values to every model: some reject sampling options, and reasoning may need a larger allowance.
+This preserves the former output ceiling, not the sampling setting. Omit `max_tokens` to use the service limit. Previously saved numeric values are still explicit. Remove incompatible sampling options and allow for reasoning tokens. To keep Chat Completions, omit `protocol` and choose a [compatible model and effort](@/docs/providers.md#openai). Changing model or protocol is not a migration of saved tool history.
 
 | Provider path | What to check |
 |---|---|

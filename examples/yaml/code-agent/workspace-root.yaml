@@ -10,8 +10,8 @@ description: "Host-bound code task over a whole workspace root with protected ch
 # The agent can read them but every write to them is refused before approval, so it cannot weaken its own acceptance.
 # The checker must still independently validate the requested behavior and enforce any required isolation.
 # Set WORKSPACE, PROTECTED and CHECKER before using these commands from the repository root:
-#   cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-root "$WORKSPACE" "$CHECKER" openai gpt-5.4-mini --protect "$PROTECTED"
-#   cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-root --trust-checker --share-workspace "$WORKSPACE" "$CHECKER" openai gpt-5.4-mini --protect "$PROTECTED"
+#   cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- check-root "$WORKSPACE" "$CHECKER" openai gpt-6.1-terra --protect "$PROTECTED"
+#   cargo run --manifest-path examples/Cargo.toml -p example-code-agent --bin code-agent-setup --offline -- run-root --trust-checker --share-workspace "$WORKSPACE" "$CHECKER" openai gpt-6.1-terra --protect "$PROTECTED"
 # Repeat --protect RELATIVE_PATH for every checker input; an explicit instruction file path is optional.
 # --assume-exclusive-workspace binds the guarded revision only when the caller controls all relevant writers.
 # The host does not enforce or detect violations of that assumption; use an appropriately isolated host.
@@ -20,7 +20,7 @@ description: "Host-bound code task over a whole workspace root with protected ch
 # NOTE: The host does not sandbox commands, prove checker independence or protect an untrusted project.
 # NOTE: Special permission bits are rejected; ownership, ACLs and extended attributes are not guaranteed to survive an edit.
 # tool_choice is omitted to retain legacy prompt-JSON; tool_choice: none would disable tool calls.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 
 # The host supplies the canonical root, the protected checker inputs and an explicitly selected instruction snapshot.
 # Runtime values are required here; required defaults to false and no value is supplied by default.

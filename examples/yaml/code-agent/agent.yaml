@@ -15,7 +15,7 @@ description: "Host-bound command-only code task for an isolated Rust sample proj
 # NOTE: Its verifier accepts only the original source or its exact reviewed correction.
 # The offline host supplies its own provider; config validation does not construct one.
 # Omitted tool_choice keeps legacy prompt-JSON; tool_choice: none would disable tool calls.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 
 # The host supplies one instruction snapshot and canonical paths; no discovery or refresh is automatic.
 # Runtime values are required here; required defaults to false and no value is supplied by default.

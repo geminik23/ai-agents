@@ -18,14 +18,17 @@ system_prompt: |
   You have access to calculator and datetime tools.
 
 # NOTE: Disambiguation relies on the router LLM to detect ambiguity, classify the type, and generate clarification questions.
-# Very small models (e.g. gpt-4.1-nano) may misclassify ambiguity types or ignore style instructions. Use at least a mid-tier model or latest model (e.g. gpt-4.1-mini, gpt-5.4-nano) for the router if disambiguation quality matters.
+# Test ambiguous inputs in your languages before relying on the router. Tune its alias separately from the main response.
 llms:
   default:
     provider: openai
-    model: gpt-5.4-mini
+    model: gpt-6.1-terra
+    protocol: responses
+    reasoning_effort: low
   router:
     provider: openai
-    model: gpt-5.4-nano
+    model: gpt-6-luna
+    reasoning_effort: none
 
 llm:
   default: default

@@ -12,8 +12,6 @@ agent: ../../../../yaml/tools/sleep_wait.yaml
 #
 # Flow: short wait request -> live model -> policy-bounded sleep evidence -> brief answer
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 10000
   timeout_per_scenario_ms: 30000
   retries: 1

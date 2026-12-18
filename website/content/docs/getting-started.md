@@ -64,8 +64,12 @@ name: MyAgent
 system_prompt: "You are a helpful assistant."
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 ```
+
+This example selects [GPT-6.1 Terra via Responses](@/docs/providers.md#openai). Without `protocol`, the OpenAI preset uses Chat Completions, even for Terra.
 
 This agent omits top-level `tools:`, so it has no tool access. Add top-level `tools:` explicitly when you want to grant tools.
 
@@ -149,7 +153,19 @@ use std::sync::Arc;
 
 #[tokio::main]
 async fn main() -> ai_agents::Result<()> {
-    let llm = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-5.4-nano")?;
+    let llm = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OpenAI,
+        "gpt-6.1-terra",
+        None, // Read OPENAI_API_KEY from the environment.
+        None,
+        ai_agents::llm::LLMConfig {
+            temperature: None,
+            top_p: None,
+            ..Default::default()
+        }
+        .with_extra("protocol", "responses".into())
+        .with_reasoning_effort("low"),
+    )?;
 
     let agent = AgentBuilder::new()
         .system_prompt("You are a helpful assistant.")

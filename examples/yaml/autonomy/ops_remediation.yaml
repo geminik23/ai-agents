@@ -12,7 +12,7 @@ system_prompt: |
   To escalate, call the domain tool with arguments {"op":"incident"}; no value is needed.
   A proposed incident is not a stored incident. Use the returned incident ID and health in verification and the final review.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
-llm: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 16384, tool_choice: auto}
 # Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.
 tools: [domain]
 autonomy:

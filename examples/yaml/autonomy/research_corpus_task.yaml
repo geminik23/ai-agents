@@ -26,8 +26,8 @@ system_prompt: |
   Explain the trade-offs and what the synthetic measurements cannot establish.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
-  judge: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 8192}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 16384, tool_choice: auto}
+  judge: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 8192}
 llm: {default: main}
 # Only this in-memory catalog is granted. The model cannot fetch the web or modify workspace files.
 # Auto tool choice sends granted tool schemas through supported native providers; omission keeps the legacy prompt path.

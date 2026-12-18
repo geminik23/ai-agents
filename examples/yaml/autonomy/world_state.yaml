@@ -9,7 +9,7 @@ metadata: {domain_eval_contract: suite_only}
 # Prerequisites: installed host.records and its actual world revision source; no graph engine or game server is required.
 # Customize the world predicate in the host adapter, not English response matching or a new core gate.
 system_prompt: Reach the configured world goal using admitted domain actions.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: [domain]
 autonomy:
   enabled: true

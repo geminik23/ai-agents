@@ -7,7 +7,7 @@ description: "Leaving an autonomous state is not proof of objective completion"
 # Flow: accepted input -> scoped work -> unrelated destination -> incomplete, with no destination replay.
 # Customize the expected terminal state and actual business gate together; never equate any exit with success.
 system_prompt: Work on the active objective without claiming unverified completion.
-llm: {provider: openai, model: gpt-5.4-mini}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
 tools: []
 states:
   initial: work

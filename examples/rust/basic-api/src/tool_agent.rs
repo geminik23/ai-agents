@@ -19,7 +19,19 @@ fn create_tool_agent_spec() -> AgentSpec {
 async fn main() -> Result<()> {
     init_tracing();
 
-    let llm = UnifiedLLMProvider::from_env(ProviderType::OpenAI, "gpt-4.1-nano")?;
+    let llm = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OpenAI,
+        "gpt-6.1-terra",
+        None,
+        None,
+        ai_agents::llm::LLMConfig {
+            temperature: None,
+            top_p: None,
+            ..Default::default()
+        }
+        .with_extra("protocol", "responses".into())
+        .with_reasoning_effort("low"),
+    )?;
 
     let agent = AgentBuilder::from_spec(create_tool_agent_spec())
         .llm(Arc::new(llm))

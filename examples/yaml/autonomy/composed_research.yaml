@@ -9,8 +9,8 @@ description: "Concurrent research with one coordinating owner and shared limits"
 # Customize participant definitions and aggregation first. See independent_research.yaml when children instead own independent tasks.
 system_prompt: Coordinate both researchers and synthesize only their actual settled findings.
 llms:
-  default: {provider: openai, model: gpt-5.4-mini}
-  router: {provider: openai, model: gpt-5.4-nano}
+  default: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
+  router: {provider: openai, model: gpt-6-luna, reasoning_effort: none}
 llm: {default: default, router: router}
 tools: []
 # Reuse actual shared providers so researchers and synthesis cannot escape the coordinating allowance.

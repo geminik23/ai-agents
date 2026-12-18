@@ -15,8 +15,8 @@ system_prompt: |
   After their reply, explain the requested topic for that audience and incorporate any clarification.
   Revise the answer when the configured quality check requests improvement.
 llms:
-  main: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 16384, tool_choice: auto}
-  judge: {provider: openai, model: gpt-5.4-mini-2026-03-17, max_tokens: 8192}
+  main: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 16384, tool_choice: auto}
+  judge: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, max_tokens: 8192}
 llm: {default: main}
 # This example needs only the question tool, not workspace or command execution authority.
 tools: [ask_user]

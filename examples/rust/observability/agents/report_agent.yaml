@@ -17,7 +17,9 @@ system_prompt: |
 
 llm:
   provider: openai
-  model: gpt-5.4-nano
+  model: gpt-6.1-terra
+  protocol: responses
+  reasoning_effort: low
 
 # The Rust example uses the same YAML config as a CLI agent would.
 # Programmatic access comes from agent.observability() in src/report.rs.
@@ -27,9 +29,9 @@ observability:
     enabled: true                # estimate cost from token usage and pricing. default: true
     unknown_price_policy: omit   # do not count unknown prices as zero. default: omit
     pricing:
-      openai/gpt-5.4-nano:
-        input_per_1k: 0.0002
-        output_per_1k: 0.00125
+      openai/gpt-6.1-terra:
+        input_per_1k: 0.001
+        output_per_1k: 0.005
 
   # The Rust example iterates report.by_purpose, so purpose must be part of the grouping.
   aggregation:

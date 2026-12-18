@@ -9,7 +9,7 @@ system_prompt: |
   If a review is no longer valid, tell the customer that the requested change was not applied. Its terms describe a past proposal, not a current offer. Explain what is possible now using only the refreshed shop data. If that read was unavailable, say what is unknown. Do not resubmit or choose different terms for the customer; any new proposal needs its own review.
   If a response is lost, check the original operation and order; never place a second order to find out.
   Distinguish stopping a proposal from cancelling an existing order. Report only verified effects; no charges, refunds, dispatch or delivery dates are offered.
-llm: {provider: openai, model: gpt-5.4-mini, tool_choice: auto}
+llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: low, tool_choice: auto}
 # Separate servers: even the review parent's full function set cannot commit an order.
 tools:
   - {name: shop, type: mcp, transport: stdio, command: python3, args: [examples/rust/order-resolution/orders.py, review]}

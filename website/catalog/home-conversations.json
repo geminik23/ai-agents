@@ -1,11 +1,11 @@
 {
   "mode": "mock",
-  "source_revision": "ebef4ebc84fcc0ecf8c34b2554c8d396f05d1b54",
+  "source_revision": "081b0e0abe6467ffd4fb61a9327e66051ec1c498",
   "source_hashes": {
     "catalog/home-agents.toml": "9a753d93e98a0be09d45a394703dc57ce95836dec2928c336e62e56697f40826",
-    "static/agents/assistant.yaml": "1bbeecc0a079c716c0f60fc2ed5b521d1180c4eb4e789788fc2482742a45822c",
-    "static/agents/translator.yaml": "cc483ef8b5eb13380b0fa66be36dc93fbebf1e0f6c4170551a5841715ac46ec7",
-    "static/agents/tutor.yaml": "20f12b2f48ab5e68a807bda998ff8eefd444a58b73099e2fec7807c8c9eb2970"
+    "static/agents/assistant.yaml": "bd057247dfeda6134e46e94d0ac44057dc252ab263696d0824991f2de21634a4",
+    "static/agents/translator.yaml": "933625617707727d0dda40bd66d7a790e0b8ad87161119a528ddfb115bd3a10f",
+    "static/agents/tutor.yaml": "007dc06ba6a1ad899bc7d13bb51cae83337c73584546dadf5084d23b302501f3"
   },
   "agents": [
     {

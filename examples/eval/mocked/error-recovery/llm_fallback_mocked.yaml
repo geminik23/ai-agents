@@ -16,14 +16,21 @@ settings:
   retries: 0
   isolation: scenario
 
+observability:
+  enabled: true
+  aggregation:
+    dimensions: [alias, purpose, status]
+
 fixtures:
   llm:
     mode: mock
-    responses_by_alias:
+    outcomes_by_alias:
+      primary:
+        - {type: error, message: "temporary outage", status: 503}
+        - {type: error, message: "temporary outage", status: 503}
+        - {type: error, message: "temporary outage", status: 503}
       fallback:
-        - "Fallback response from backup model."
-    errors_by_alias:
-      primary: "provider unavailable"
+        - {type: response, content: "Fallback response from backup model."}
 
 scenarios:
   - id: llm-fallback-on-primary-failure
@@ -36,3 +43,11 @@ scenarios:
           all:
             - response_not_empty: true
             - response_contains: "Fallback response"
+            - observability:
+                purpose_counts:
+                  main_response: {path: count, eq: 4}
+                dimension_counts:
+                  - match_dimensions: {alias: primary, purpose: main_response, status: error}
+                    assert: {path: count, eq: 3}
+                  - match_dimensions: {alias: fallback, purpose: main_response, status: success}
+                    assert: {path: count, eq: 1}

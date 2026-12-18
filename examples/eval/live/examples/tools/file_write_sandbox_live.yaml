@@ -12,8 +12,6 @@ agent: ../../../../yaml/tools/file_write_sandbox.yaml
 #
 # Flow: file creation request -> live model -> file_write dry run -> summary with no bytes written
 settings:
-  temperature: 0.0
-  seed: 1
   timeout_per_turn_ms: 60000
   timeout_per_scenario_ms: 120000
   retries: 1
