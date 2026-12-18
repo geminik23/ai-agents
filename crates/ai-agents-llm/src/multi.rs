@@ -170,6 +170,10 @@ impl LLMProvider for MultiLLMRouter {
         self.primary.supports(feature)
     }
 
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        self.primary.validate_blocking_stream_fallback()
+    }
+
     fn is_terminal_error(&self, error: &LLMError) -> bool {
         self.primary.is_terminal_error(error)
     }

@@ -75,11 +75,11 @@ These are different entry points in the 1.2 checkout. For changes since publishe
 | `ollama-cloud` | Authenticated native chat, NDJSON text streams and single-tool turns. | `OllamaCloudClient` | Rejected |
 | `openrouter` | Gateway Chat. `resilient: true` or an explicit boolean `normalize_response` (even `false`) selects upstream with compatible settings. | `OpenRouterClient` supports reasoning replay on a pinned route via `Request::push_assistant`. | Yes with default settings. Returns the upstream OpenRouter client. |
 | `mistral` | Upstream Chat and text streaming | No dedicated client | Yes |
-| `deepseek` | Upstream blocking Chat. The backend rejects streaming. | No dedicated client | Yes |
+| `deepseek` | Upstream blocking Chat. No token streams or fallback from a failed stream. | No dedicated client | Yes |
 | `xai` | Upstream Chat. Blocking requests can send search parameters. Streams omit them. | No dedicated client | Yes |
 | `groq` | Upstream Chat and text streaming | No dedicated client | Yes |
 | `cohere` | Upstream Chat and text streaming at the compatibility endpoint | No dedicated client | Yes |
-| `phind` | Upstream, no streaming. Hosted availability is unverified. | No dedicated client | Yes, construction only verified |
+| `phind` | Upstream, no token streams or fallback from a failed stream. Hosted availability is unverified. | No dedicated client | Yes, construction only verified |
 
 Model discovery is a separate operation. The SDK provides catalogs for OpenAI, Anthropic and Ollama Cloud. Raw callers can list models on local Ollama and OpenAI-compatible servers. YAML generation uses the configured model directly. [Model catalog APIs](@/docs/rust-api.md#direct-model-catalog-sdk-development)
 
@@ -745,9 +745,11 @@ Use `error_recovery` for main-response failures. The retry policy can retry tran
 
 ### Streaming and fallback
 
-**Avoid `deepseek` and `phind` for token streaming, including as a fallback.** Their compatibility backends reject `chat_stream()`, even though `UnifiedLLMProvider::supports(LLMFeature::Streaming)` reports `true` by default. This is a limitation of these presets, not a claim about the providers’ own APIs.
+**Choose a streaming-capable primary and an authorized backup.** If opening the primary stream fails with an eligible error, the runtime follows the retry policy and then the configured `on_failure` action. Once the stream opens, an error ends that attempt without retry or provider switching, even before the first token arrives.
 
-If opening the primary stream fails and recovery selects `fallback_llm`, the runtime uses that capability flag to choose streaming or blocking completion. It can therefore request an unsupported stream instead of a blocking reply. Choose a fallback that supports streaming, or use a non-streaming configuration. After visible output begins, the runtime does not switch providers to replay the turn.
+For `fallback_llm`, the runtime checks tool compatibility and requests a stream when the backup supports it. A blocking-only backup can instead return one complete response if its adapter allows that use. The same request limits, history checks and cost admission still apply. Naming an alias does not authorize a different endpoint or credential. A turn buffered from the start (for example, for explicit `tool_choice`) uses the ordinary blocking policy, not this stream recovery path.
+
+**`deepseek` and `phind` cannot serve either role on this path.** On 1.2.0 the streaming flag could report `true` despite the upstream rejection. The corrected adapters report `false` even with a Rust `true` override. A direct stream request fails with a terminal configuration error; it is not silently converted to a blocking call. As a backup after a stream opening failure, both presets are rejected before sending the conversation. Their fixed upstream clients do not honor a custom `base_url` or transmit the output limit, and the selected credential source cannot be verified from the resolved key. Phind also does not send that key. Use ordinary blocking chat only if those existing transport constraints are acceptable. This restriction applies to these adapters, not to the same models served through other gateways.
 
 **Example:** OpenAI with a local Ollama fallback. Install the local model first. Check that both destinations are authorized to receive the conversation.
 

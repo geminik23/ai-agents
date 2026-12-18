@@ -449,6 +449,10 @@ impl LLMProvider for BudgetedLlmProvider {
     fn supports(&self, feature: LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+
+    fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
+        self.inner.validate_blocking_stream_fallback()
+    }
 }
 
 struct BudgetedLlmStream {

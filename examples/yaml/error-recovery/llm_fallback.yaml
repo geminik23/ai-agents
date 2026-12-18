@@ -4,7 +4,8 @@ description: "Fall back to a different LLM when the primary fails"
 
 # LLM failover - transparent fallback when the primary LLM is unavailable.
 #
-# Eligible failures can switch from Responses to the named Chat fallback before output starts.
+# Eligible failures can switch from Responses to the named Chat fallback.
+# For token streaming, recovery ends when the stream opens, even before the first token.
 # Both destinations must be allowed to receive the conversation. Terminal errors stop the turn.
 #
 # Flow: LLM call -> retry N times -> still failing -> on_failure policy

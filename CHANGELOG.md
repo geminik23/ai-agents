@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Fixed
+- Streaming: report DeepSeek and Phind compatibility streams as unsupported and prevent unintended blocking fallback requests
 - Parallel tools: reject a zero limit when parallel execution is enabled instead of panicking on multiple calls
 
 ## 1.2.0 - 2026-12-17

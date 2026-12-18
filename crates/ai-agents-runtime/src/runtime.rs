@@ -6378,8 +6378,9 @@ impl RuntimeAgent {
 
     /// Opens the main streaming provider call with the same retry, terminal-error, and `on_failure` policy as `complete_main_llm_with_recovery`.
     ///
-    /// Recovery applies only to opening the stream. Once a delta has been yielded to the consumer the provider stream is terminal for this call:
-    /// retrying after visible output would duplicate or replace text the consumer already displayed.
+    /// Recovery ends when opening succeeds, even if the first poll fails before any visible delta.
+    /// A missing stream implementation does not authorize disclosing history through a blocking request.
+    /// Preflight the selected handle, then keep its normal per-attempt admission, accounting and observation.
     /// Callers reach this path only when `protocol.choice.is_none()`; explicit tool choice buffers through the blocking helper instead,
     /// so the blocking helper's "static fallback cannot satisfy required tool choice" rejection is not needed here.
     async fn open_main_stream_with_recovery(
@@ -6431,6 +6432,13 @@ impl RuntimeAgent {
                                 .map_err(|error| AgentError::LLM(error.to_string()))?;
                             Ok(MainStreamSource::Stream(stream))
                         } else {
+                            fallback
+                                .validate_blocking_stream_fallback()
+                                .map_err(|error| {
+                                    AgentError::Config(format!(
+                                        "Fallback LLM '{fallback_llm}': {error}"
+                                    ))
+                                })?;
                             let response = self
                                 .main_response(fallback.complete(messages, None))
                                 .await
@@ -17897,6 +17905,7 @@ mod tests {
             ))
         }
 
+        // Count opening attempts before returning the same terminal history error as blocking mode.
         async fn complete_stream(
             &self,
             _messages: &[ChatMessage],
@@ -17905,6 +17914,7 @@ mod tests {
             Box<dyn Stream<Item = std::result::Result<LLMChunk, LLMError>> + Unpin + Send>,
             LLMError,
         > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             Err(LLMError::Serialization(
                 "native history integrity failure".to_string(),
             ))
@@ -19466,6 +19476,7 @@ states:
         assert_eq!(projected[0].content, user_text);
     }
 
+    // Neither blocking nor stream opening may turn invalid native history into a successful response.
     #[tokio::test]
     async fn terminal_provider_history_error_skips_retry_and_static_fallback() {
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -19499,6 +19510,10 @@ states:
                 .contains("native history integrity failure")
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (content, chunks, response) = collect_stream_events(&agent, "continue").await;
+        assert!(content.is_empty() && response.is_none());
+        assert!(chunks.iter().any(|chunk| matches!(chunk, StreamChunk::Error { message } if message.contains("native history integrity failure"))));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

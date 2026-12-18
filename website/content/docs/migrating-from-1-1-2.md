@@ -76,7 +76,7 @@ This preserves the former output ceiling, not the sampling setting. Omit `max_to
 
 Ollama Cloud also leaves unspecified sampling and output options to the provider. For other providers, check the [provider matrix](@/docs/providers.md#provider-support-in-1-2-development). If you use a custom endpoint, verify the credential source for that destination. A valid declaration alone does not show that an adapter transmits an output limit.
 
-Check the [tool-choice matrix](@/docs/providers.md#tool-choice-support) when changing endpoints. In particular, switching from local Ollama to Ollama Cloud requires `tool_choice: auto` to expose granted tools. Review [streaming fallback](@/docs/providers.md#streaming-and-fallback) separately: the DeepSeek and Phind compatibility backends do not support it.
+Check the [tool-choice matrix](@/docs/providers.md#tool-choice-support) when changing endpoints. In particular, switching from local Ollama to Ollama Cloud requires `tool_choice: auto` to expose granted tools. Review [streaming fallback](@/docs/providers.md#streaming-and-fallback) separately: the DeepSeek and Phind compatibility backends reject both token streaming and use as a backup for a failed stream. If you wrap an `LLMProvider`, forward [the blocking fallback preflight](@/docs/rust-api.md#streaming) to the wrapped provider.
 
 The ordinary interactive command remains `ai-agents-cli run agent.yaml`. Test with non-sensitive input and isolated services: a live run can send data to the configured provider, incur charges and execute permitted tools. Compare a familiar response and any required tool results. If you later opt into tasks, a successful REPL exit does not mean a task completed. Check its [reported status](@/docs/cli.md#development-task-cli).
 

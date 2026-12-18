@@ -2403,6 +2403,10 @@ impl LLMProvider for RecordingLLMProvider {
     fn supports(&self, feature: LLMFeature) -> bool {
         feature != LLMFeature::Streaming && self.inner.supports(feature)
     }
+
+    fn validate_blocking_stream_fallback(&self) -> std::result::Result<(), LLMError> {
+        self.inner.validate_blocking_stream_fallback()
+    }
 }
 
 fn hash_request(messages: &[ChatMessage], config: Option<&LLMConfig>) -> String {
@@ -3671,6 +3675,22 @@ llm:
         assert!(error.to_string().contains("does not support streaming"));
         assert!(provider.is_terminal_error(&error));
         assert!(!provider.supports(LLMFeature::Streaming));
+        assert!(provider.validate_blocking_stream_fallback().is_ok());
+        let fixed = UnifiedLLMProvider::new(
+            ProviderType::Phind,
+            "fixture".into(),
+            Some("fixture-key".into()),
+            None,
+        )
+        .unwrap();
+        let denied = RecordingLLMProvider::new(
+            Arc::new(fixed),
+            "backup".into(),
+            "fixture".into(),
+            provider.writer.clone(),
+        );
+        assert!(denied.validate_blocking_stream_fallback().is_err());
+        drop(denied);
         drop(provider);
         let _ = std::fs::remove_dir_all(dir);
     }
