@@ -37,6 +37,16 @@ pub struct ChoiceDecision {
 /// out of the box.
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Fixed request model of this binding, not a registry alias or a billing receipt.
+    /// Dynamic providers can leave it unknown. Transparent wrappers should delegate.
+    fn configured_model(&self) -> Option<&str> {
+        None
+    }
+
+    /// Distinguishes simulated or replayed usage from a new provider request.
+    fn usage_origin(&self) -> crate::usage::UsageOrigin {
+        crate::usage::UsageOrigin::Provider
+    }
     /// Reports that this handle is explicitly configured for structured routing.
     /// Transparent wrappers must preserve this selection even when they reject the call.
     fn uses_choice_for_routing(&self) -> bool {

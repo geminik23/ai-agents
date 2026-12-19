@@ -272,6 +272,8 @@ cargo run -p ai-agents-cli -- eval \
 
 Exit codes: `0` all non-skipped scenarios passed, `1` one or more scenario assertions failed or errored, `2` suite parsing, fixture setup, or runtime setup failed before a useful result was produced.
 
+**Provider usage (development):** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
+
 ### Eval suite shape
 
 A suite can be a YAML file with `name`, optional `agent`, `settings`, `fixtures`, and `scenarios`, or a JSONL file where each row becomes one one-turn scenario. The YAML format is the most expressive form:

@@ -17,8 +17,17 @@ pub fn export_observability(manager: &ObservabilityManager) -> std::io::Result<E
     if manager.config().export.write_report && manager.wants_format(ExportFormat::Json) {
         let path = output_path(&base, "report.json", "json");
         ensure_parent(&path)?;
-        let report = manager.generate_report();
-        let json = serde_json::to_string_pretty(&report)?;
+        #[derive(serde::Serialize)]
+        struct Export {
+            #[serde(flatten)]
+            report: crate::ObservabilityReport,
+            provider_usage: crate::ProviderUsage,
+        }
+        let (report, provider_usage) = manager.export_snapshot();
+        let json = serde_json::to_string_pretty(&Export {
+            report,
+            provider_usage,
+        })?;
         std::fs::write(&path, json)?;
         result.paths.push(path);
     }

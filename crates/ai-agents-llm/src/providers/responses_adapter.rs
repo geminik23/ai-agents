@@ -195,6 +195,13 @@ fn append_history(
 }
 
 fn usage(u: ResponseUsage) -> TokenUsage {
+    let count = |map: &Option<serde_json::Map<String, serde_json::Value>>, key: &str| {
+        u32::try_from(map.as_ref()?.get(key)?.as_u64()?).ok()
+    };
+    ai_agents_core::usage::token_details(
+        count(&u.input_tokens_details, "cached_tokens"),
+        count(&u.output_tokens_details, "reasoning_tokens"),
+    );
     TokenUsage {
         prompt_tokens: u.input_tokens,
         completion_tokens: u.output_tokens,

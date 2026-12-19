@@ -39,6 +39,7 @@ pub struct ObservabilityConfig {
 impl ObservabilityConfig {
     /// Validates bounds that would otherwise make aggregation or buffering unusable.
     pub fn validate(&self) -> Result<(), ObservabilityError> {
+        self.cost.validate_prices()?;
         if self.aggregation.window_size == 0 {
             return Err(ObservabilityError::Config(
                 "observability.aggregation.window_size must be greater than zero".to_string(),
@@ -82,6 +83,7 @@ impl ObservabilityConfig {
             file_pricing.insert(key.to_lowercase(), value);
         }
         self.cost.pricing = file_pricing;
+        self.cost.validate_prices()?;
         Ok(self)
     }
 }
@@ -157,6 +159,39 @@ pub struct CostConfig {
     pub unknown_price_policy: UnknownPricePolicy,
 }
 
+impl CostConfig {
+    /// Optional companion rates use the same two-field map as existing Rust and YAML clients.
+    pub fn validate_prices(&self) -> Result<(), ObservabilityError> {
+        let mut rates = HashMap::new();
+        for (name, rate) in &self.pricing {
+            if !rate.valid() || name.trim().is_empty() {
+                return Err(ObservabilityError::Config(
+                    "model prices need a key and finite non-negative rates".into(),
+                ));
+            }
+            if rates.insert(name.to_lowercase(), rate).is_some() {
+                return Err(ObservabilityError::Config(
+                    "duplicate model price after case normalization".into(),
+                ));
+            }
+        }
+        for (name, rate) in &rates {
+            if let Some(base) = name.strip_prefix(CACHED_INPUT_PREFIX)
+                && (base.starts_with(CACHED_INPUT_PREFIX)
+                    || rate.output_per_1k != 0.
+                    || rates
+                        .get(base)
+                        .is_none_or(|price| price.input_per_1k < rate.input_per_1k))
+            {
+                return Err(ObservabilityError::Config("cached input needs a matching base price, an input rate at most the base rate and zero output rate".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) const CACHED_INPUT_PREFIX: &str = "@cached-input/";
+
 impl Default for CostConfig {
     fn default() -> Self {
         Self {
@@ -175,6 +210,14 @@ pub struct ModelPricing {
     pub input_per_1k: f64,
     /// Price for one thousand output tokens in USD.
     pub output_per_1k: f64,
+}
+
+impl ModelPricing {
+    pub(crate) fn valid(&self) -> bool {
+        [self.input_per_1k, self.output_per_1k]
+            .iter()
+            .all(|n| n.is_finite() && *n >= 0.0)
+    }
 }
 
 /// Behavior when token usage exists but no configured price matches the model.

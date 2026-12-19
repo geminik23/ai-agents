@@ -371,6 +371,14 @@ pub(super) fn finish(reason: &str) -> FinishReason {
     }
 }
 pub(super) fn usage(u: sdk::Usage) -> TokenUsage {
+    ai_agents_core::usage::token_details(
+        u.prompt_tokens_details
+            .as_ref()
+            .and_then(|m| m.get("cached_tokens").copied().flatten()),
+        u.completion_tokens_details
+            .as_ref()
+            .and_then(|m| m.get("reasoning_tokens").copied().flatten()),
+    );
     TokenUsage {
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,

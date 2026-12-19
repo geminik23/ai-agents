@@ -1076,6 +1076,48 @@ tools:
         spawner.validate_explicit_child("worker", &spec).unwrap();
     }
 
+    // A child's YAML cannot rename an inherited binding, including a host with no model ID.
+    #[tokio::test]
+    async fn provider_usage_tracks_shared_overrides_and_independent_child_models() {
+        let yaml = "name: Child\nsystem_prompt: Test\nllm: {provider: ollama, model: local-child, base_url: 'http://127.0.0.1:1'}\n";
+        let mut shared = LLMRegistry::new();
+        let mut mock = MockLLMProvider::new("host");
+        mock.add_response(ai_agents_core::LLMResponse::new(
+            "answer",
+            ai_agents_core::FinishReason::Stop,
+        ));
+        shared.register("default", Arc::new(mock));
+        let manager = ObservabilityManager::new(ai_agents_observability::ObservabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let parent = AgentSpawner::new()
+            .with_shared_llms(shared)
+            .with_observability(manager.clone());
+        let child = parent.spawn_from_yaml(yaml).await.unwrap();
+        let binding = child.agent.llm_registry().default().unwrap();
+        assert_eq!(binding.configured_model(), None);
+        binding
+            .complete(&[ai_agents_core::ChatMessage::user("hello")], None)
+            .await
+            .unwrap();
+        let report = manager.provider_usage();
+        assert_eq!(report.total.calls, 1);
+        assert_eq!(report.calls[0].requested_model, None);
+        assert_eq!(report.calls[0].estimated_usd, None);
+        let independent = AgentSpawner::new().with_observability(manager);
+        let child = independent.spawn_from_yaml(yaml).await.unwrap();
+        assert_eq!(
+            child
+                .agent
+                .llm_registry()
+                .default()
+                .unwrap()
+                .configured_model(),
+            Some("local-child")
+        );
+    }
+
     #[tokio::test]
     async fn test_shared_llms_ignore_child_provider_declarations() {
         let spawner = shared_spawner();

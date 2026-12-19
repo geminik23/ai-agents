@@ -482,9 +482,10 @@ pub mod observability {
         ExportConfig, ExportFormat, ExportResult, LanguageConfig, LatencyConfig, LatencyStats,
         ModelPricing, ObservabilityConfig, ObservabilityHooks, ObservabilityManager,
         ObservabilityReport, ObservationError, ObservationEvent, ObservationPurpose,
-        ObservationTokenUsage, ObservedLLMProvider, ObservedTool, PrivacyConfig, RawEventsFormat,
-        Redactor, ReportSummary, SpanContext, SpanGuard, TokenBreakdown, TokenConfig, TokenStats,
-        TokenUsageSource, UnknownPricePolicy, current_observation_context,
+        ObservationTokenUsage, ObservedLLMProvider, ObservedTool, PrivacyConfig, ProviderCall,
+        ProviderUsage, RawEventsFormat, Redactor, ReportSummary, SpanContext, SpanGuard,
+        TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource, UnknownPricePolicy,
+        UsageDetails, UsageOrigin, UsageTotals, current_observation_context,
         resolve_language_from_context, stable_hash, truncate_chars, with_observation_context,
         with_observation_purpose, with_updated_observation_context,
     };

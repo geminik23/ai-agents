@@ -79,6 +79,14 @@ struct RecordingProvider {
 }
 #[async_trait]
 impl ai_agents_core::LLMProvider for RecordingProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> ai_agents_core::LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -460,6 +468,13 @@ impl EvalRunner {
         suite.validate(agent_override.as_ref())?;
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(config) = &suite.observability {
+            config
+                .clone()
+                .with_pricing_file_loaded(Some(base_dir))
+                .and_then(|c| c.cost.validate_prices())
+                .map_err(|e| EvalError::Config(e.to_string()))?;
+        }
         let agent_path = if let Some(agent) = agent_override {
             agent
         } else {
@@ -1275,6 +1290,10 @@ impl EvalRunner {
                 scenario.id
             )));
         }
+        config
+            .cost
+            .validate_prices()
+            .map_err(|error| EvalError::Config(error.to_string()))?;
         Ok(Some(CostEstimator::new(config.cost)))
     }
 
@@ -1440,6 +1459,7 @@ impl EvalRunner {
         }
         evidence.approvals = approval_log.records_since(approval_start);
         evidence.llm_requests = llm_log.records_since(llm_start);
+        let judge_cursor = agent.observability().map(|manager| manager.event_cursor());
         let judge = self.build_judge(agent);
         let mut assertion_error = None;
         let mut assertion_results = if let Some(assertion) = &turn.assertions {
@@ -1471,6 +1491,19 @@ impl EvalRunner {
         } else {
             Vec::new()
         };
+        // Judge traffic belongs to the evaluation, never to the agent assertions above.
+        // Keep the pre-judge snapshot and its trace IDs unchanged for existing consumers.
+        if let Some((manager, cursor)) = agent.observability().zip(judge_cursor)
+            && let Some(observed) = evidence.observability.as_mut()
+        {
+            let (_, events, complete) = manager.checkpoint_since(cursor);
+            observed.events.extend(events.into_iter().filter(|event| {
+                event.purpose == ai_agents_observability::ObservationPurpose::EvaluationJudge
+            }));
+            if !complete && let Some(report) = &mut observed.report {
+                report.dropped_events += 1;
+            }
+        }
         if !operation.response_present
             && turn
                 .assertions
@@ -1928,6 +1961,35 @@ fn failure_category_for_attempt(attempt: &AttemptResult) -> FailureCategory {
 fn final_observability_report(
     results: &[ScenarioResult],
 ) -> Option<ai_agents_observability::ObservabilityReport> {
+    let (events, dropped) = retained_observations(results)?;
+    let agent_events = events
+        .into_iter()
+        .filter(|event| {
+            event.purpose != ai_agents_observability::ObservationPurpose::EvaluationJudge
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    Some(ai_agents_observability::report::generate_report(
+        &agent_events,
+        Vec::new(),
+        dropped,
+    ))
+}
+
+impl EvalResult {
+    /// Observed agent and assertion-judge traffic, excluding duplicate interaction spans.
+    pub fn provider_usage(&self) -> Option<ai_agents_observability::ProviderUsage> {
+        let (events, dropped) = retained_observations(&self.scenarios)?;
+        Some(ai_agents_observability::ProviderUsage::from_events(
+            events,
+            dropped != 0,
+        ))
+    }
+}
+
+fn retained_observations(
+    results: &[ScenarioResult],
+) -> Option<(Vec<&ai_agents_observability::ObservationEvent>, u64)> {
     let observations: Vec<_> = results
         .iter()
         .flat_map(|scenario| &scenario.attempts)
@@ -1951,20 +2013,16 @@ fn final_observability_report(
             .as_ref()
             .map_or(0, |report| report.dropped_events);
         for event in &observation.events {
-            if let Some(old) = events.get(&event.span_id) {
+            if let Some(old) = events.get(event.span_id.as_str()) {
                 if serde_json::to_value(old).ok() != serde_json::to_value(event).ok() {
                     dropped += 1;
                 }
             } else {
-                events.insert(event.span_id.clone(), event.clone());
+                events.insert(event.span_id.as_str(), event);
             }
         }
     }
-    Some(ai_agents_observability::report::generate_report(
-        &events.into_values().collect::<Vec<_>>(),
-        Vec::new(),
-        dropped,
-    ))
+    Some((events.into_values().collect(), dropped))
 }
 
 fn apply_eval_llm_settings(
@@ -2188,6 +2246,7 @@ mod tests {
                 provider: "deepseek".into(),
                 model: "fixture".into(),
                 max_output_tokens: None,
+                attempts: Some(1),
             },
         );
         assert!(wrapped.validate_blocking_stream_fallback().is_err());
@@ -3616,6 +3675,9 @@ scenarios:
                         r#"
 name: Strict Judge Success
 agent: agent.yaml
+observability:
+  enabled: true
+  export: {{write_report: false}}
 fixtures:
   llm:
     mode: mock
@@ -3634,6 +3696,12 @@ scenarios:
                     let success =
                         run_test_suite(&dir, "strict-success.yaml", &success_yaml).await;
                     assert_eq!(success.passed, 1);
+                    let usage = success.provider_usage().unwrap();
+                    assert_eq!((usage.agent.calls,usage.judge.calls,usage.total.calls),(1,1,2));
+                    assert_eq!(usage.total.simulated,2);
+                    assert_eq!(usage.total.known_http_attempts,0);
+                    assert_eq!(success.observability.as_ref().unwrap().summary.total_llm_calls,1);
+                    assert!(!success.summary_json().unwrap().contains("criteria_scores"));
 
                     let fenced_yaml = format!(
                         r#"

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Provider usage: inspect request and response models, reported and estimated tokens, cache discounts, pricing coverage and known HTTP attempts
+- Evaluation reports: separate agent calls from judge calls and identify simulated usage
+
+### Fixed
+- Model attribution: use the registered provider instead of an inactive default when estimating costs
+- Evaluation budgets: reject missing prices even under zero display policy and retain allowances for uncertain retries
+- Streaming: export configured usage reports before terminal delivery and distinguish interrupted streams from final receipts
+
 ## 1.2.1 - 2026-12-19
 
 ### Changed

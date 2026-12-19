@@ -79,6 +79,18 @@ impl ProviderType {
         }
     }
 
+    /// Configured upper bound for internal Chat sends, not a count of observed attempts.
+    /// A retrying upstream wrapper outside the SDK cannot prove its bound here.
+    pub fn request_attempt_limit(self, config: &LLMConfig) -> Option<u64> {
+        let Some(policy) = super::unified::legacy_resilience(config) else {
+            return Some(1);
+        };
+        if !matches!(self, Self::OpenAI | Self::OpenAICompatible) || policy.max_attempts == 0 {
+            return None;
+        }
+        Some(policy.max_attempts as u64)
+    }
+
     /// Returns the positive bounded output the selected chat transport can request.
     pub fn request_output_limit(self, config: &LLMConfig) -> Option<NonZeroU32> {
         match self.output_field(config) {

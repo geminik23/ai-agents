@@ -1,4 +1,4 @@
-use crate::config::{CostConfig, ModelPricing, UnknownPricePolicy};
+use crate::config::{CACHED_INPUT_PREFIX, CostConfig, ModelPricing, UnknownPricePolicy};
 use crate::event::{CostEstimate, CostSource, ObservationTokenUsage};
 
 /// Converts token usage into USD estimates using configured model pricing.
@@ -25,44 +25,83 @@ impl CostEstimator {
         model: Option<&str>,
         usage: Option<&ObservationTokenUsage>,
     ) -> Option<CostEstimate> {
-        if !self.config.enabled {
-            return None;
-        }
-        let usage = usage?;
-        let pricing = self.find_pricing(provider, model);
-        match pricing {
-            Some(pricing) => {
-                let input_usd = usage.input_tokens as f64 / 1000.0 * pricing.input_per_1k;
-                let output_usd = usage.output_tokens as f64 / 1000.0 * pricing.output_per_1k;
-                Some(CostEstimate {
-                    input_usd,
-                    output_usd,
-                    total_usd: input_usd + output_usd,
-                    source: CostSource::Configured,
-                })
-            }
-            None => match self.config.unknown_price_policy {
-                UnknownPricePolicy::Omit => None,
-                UnknownPricePolicy::Zero => Some(CostEstimate {
+        self.quote(provider, model, usage, None).0
+    }
+
+    // Return the exact matched key alongside the estimate. A cache discount must belong
+    // to the same rate, and must never make the flat reservation an underestimate.
+    pub(crate) fn quote(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        usage: Option<&ObservationTokenUsage>,
+        cached: Option<u32>,
+    ) -> (Option<CostEstimate>, Option<String>, bool) {
+        let Some(usage) = usage.filter(|_| self.config.enabled) else {
+            return (None, None, false);
+        };
+        let Some((key, price)) = self.find_pricing(provider, model) else {
+            let placeholder = (self.config.unknown_price_policy == UnknownPricePolicy::Zero)
+                .then_some(CostEstimate {
                     input_usd: 0.0,
                     output_usd: 0.0,
                     total_usd: 0.0,
                     source: CostSource::Unknown,
-                }),
-                UnknownPricePolicy::Error => None,
-            },
+                });
+            return (placeholder, None, false);
+        };
+        if !price.valid() {
+            return (None, None, false);
         }
+        let discount = self
+            .config
+            .pricing
+            .get(&format!("{CACHED_INPUT_PREFIX}{key}"));
+        if discount.is_some_and(|rate| {
+            !rate.valid() || rate.output_per_1k != 0.0 || rate.input_per_1k > price.input_per_1k
+        }) {
+            return (None, None, false);
+        }
+        let split = cached
+            .map(u64::from)
+            .filter(|n| *n <= usage.input_tokens)
+            .zip(discount);
+        let (reads, read_rate) = split.map_or((0, 0.0), |(count, rate)| (count, rate.input_per_1k));
+        let input_usd = (usage.input_tokens - reads) as f64 / 1000.0 * price.input_per_1k
+            + reads as f64 / 1000.0 * read_rate;
+        let output_usd = usage.output_tokens as f64 / 1000.0 * price.output_per_1k;
+        let total_usd = input_usd + output_usd;
+        if !total_usd.is_finite() {
+            return (None, None, false);
+        }
+        (
+            Some(CostEstimate {
+                input_usd,
+                output_usd,
+                total_usd,
+                source: CostSource::Configured,
+            }),
+            Some(key.to_owned()),
+            split.is_some(),
+        )
     }
 
-    fn find_pricing(&self, provider: Option<&str>, model: Option<&str>) -> Option<ModelPricing> {
-        let model = model?;
-        if let Some(provider) = provider {
-            let key = format!("{}/{}", provider, model).to_lowercase();
-            if let Some(pricing) = self.config.pricing.get(&key) {
-                return Some(*pricing);
-            }
-        }
-        self.config.pricing.get(&model.to_lowercase()).copied()
+    fn find_pricing(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Option<(&str, ModelPricing)> {
+        let model = model.filter(|name| !name.trim().is_empty())?;
+        let lookup = |key: String| {
+            self.config
+                .pricing
+                .get_key_value(&key)
+                .filter(|(k, _)| !k.starts_with(CACHED_INPUT_PREFIX))
+                .map(|(k, v)| (k.as_str(), *v))
+        };
+        provider
+            .and_then(|provider| lookup(format!("{provider}/{model}").to_lowercase()))
+            .or_else(|| lookup(model.to_lowercase()))
     }
 }
 

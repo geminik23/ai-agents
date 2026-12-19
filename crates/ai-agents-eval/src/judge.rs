@@ -196,11 +196,12 @@ impl LLMJudge {
         }
         let threshold = assertion.pass_threshold;
         let prompt = build_prompt(input, &criteria, threshold);
-        let llm_response = self
-            .llm
-            .complete(&[ChatMessage::user(&prompt)], None)
-            .await
-            .map_err(|error| EvalError::Judge(error.to_string()))?;
+        let llm_response = ai_agents_observability::with_observation_purpose(
+            ai_agents_observability::ObservationPurpose::EvaluationJudge,
+            self.llm.complete(&[ChatMessage::user(&prompt)], None),
+        )
+        .await
+        .map_err(|error| EvalError::Judge(error.to_string()))?;
         let value = if self.config.require_json {
             serde_json::from_str(llm_response.content.trim())
                 .map_err(|_| EvalError::Judge("judge did not return strict JSON".into()))?

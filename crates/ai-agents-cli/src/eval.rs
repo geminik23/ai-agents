@@ -88,7 +88,7 @@ pub async fn run_eval(args: EvalArgs) -> Result<()> {
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        println!("{}", result.summary_json()?);
     } else {
         println!(
             "Eval complete: {}/{} passed, {} failed, {} skipped. Output: {}",

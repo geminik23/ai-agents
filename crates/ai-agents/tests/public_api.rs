@@ -14,6 +14,47 @@ use ai_agents::tools::{
 use ai_agents::{NativeCallBinding, NativeProviderState, NativeProviderTarget};
 
 #[test]
+fn provider_usage_preserves_existing_public_literals() {
+    use ai_agents::llm::{FinishReason, LLMChunk, TokenUsage};
+    let counts = TokenUsage {
+        prompt_tokens: 1,
+        completion_tokens: 2,
+        total_tokens: 3,
+    };
+    let reply = ai_agents::LLMResponse {
+        content: String::new(),
+        finish_reason: FinishReason::Stop,
+        usage: Some(counts),
+        model: None,
+        metadata: HashMap::new(),
+    };
+    let chunk = LLMChunk {
+        delta: reply.content,
+        is_final: true,
+        finish_reason: Some(reply.finish_reason),
+        usage: reply.usage,
+    };
+    assert_eq!(chunk.usage, Some(counts));
+    let _turn = ai_agents::AgentResponse {
+        content: String::new(),
+        metadata: None,
+        tool_calls: None,
+    };
+    let _budget = ai_agents::eval::ScenarioBudget {
+        max_llm_calls: Some(1),
+        max_total_tokens: None,
+        max_cost_usd: None,
+    };
+    let _rate = ai_agents::observability::ModelPricing {
+        input_per_1k: 0.,
+        output_per_1k: 0.,
+    };
+    let manager = ai_agents::ObservabilityManager::new(Default::default());
+    let usage: ai_agents::observability::ProviderUsage = manager.provider_usage();
+    assert!(usage.observations_incomplete);
+}
+
+#[test]
 fn development_automatic_task_hosting_surface_compiles() {
     fn configure(
         config: ai_agents::AutonomyConfig,
