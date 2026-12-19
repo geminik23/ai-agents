@@ -323,24 +323,28 @@ async fn rs_paid_internal_retry_retains_every_attempts_bound() {
         .unwrap();
         let provider = crate::managed_provider(Arc::new(provider));
         let ledger = Arc::new(Ledger::default());
-        crate::scope_invocation_admission(ledger.clone(), async {
-            let messages = [ChatMessage::user("retry")];
-            if streaming {
-                let mut stream = provider.complete_stream(&messages, None).await.unwrap();
-                let mut finished = false;
-                while let Some(item) = stream.next().await {
-                    let chunk = item.unwrap();
-                    if chunk.is_final {
-                        assert_eq!(chunk.usage.unwrap().total_tokens, 14);
-                        finished = true;
+        let mut details = ai_agents_core::usage::UsageDetails::default();
+        details
+            .capture(crate::scope_invocation_admission(ledger.clone(), async {
+                let messages = [ChatMessage::user("retry")];
+                if streaming {
+                    let mut stream = provider.complete_stream(&messages, None).await.unwrap();
+                    let mut finished = false;
+                    while let Some(item) = stream.next().await {
+                        let chunk = item.unwrap();
+                        if chunk.is_final {
+                            assert_eq!(chunk.usage.unwrap().total_tokens, 14);
+                            finished = true;
+                        }
                     }
+                    assert!(finished);
+                } else {
+                    provider.complete(&messages, None).await.unwrap();
                 }
-                assert!(finished);
-            } else {
-                provider.complete(&messages, None).await.unwrap();
-            }
-        })
-        .await;
+            }))
+            .await;
+        assert_eq!(details.http_attempts, Some(2));
+        assert_eq!(details.reported_model.as_deref(), Some("fixture-model"));
         assert_eq!(received.try_recv().unwrap()["stream"], streaming);
         assert_eq!(received.try_recv().unwrap()["stream"], streaming);
         assert_eq!(ledger.bounds.lock()[0].max_micro_usd, 12292);

@@ -329,4 +329,6 @@ assert:
 
 Multi-call live scenarios should also declare a scenario `budget`; see the public evaluation guide for call, token, pricing, and retry semantics.
 
+In development builds, `summary.json` with observability includes `provider_usage`. Compare `agent` and `judge` before interpreting combined usage. Check `total.priced`, `total.calls`, `total.partial` and `unknown_attempt_calls` rather than assuming a zero subtotal means a free run. Mock and replay estimates are simulations. A cost budget requires actual configured rates even if the display policy is `zero`.
+
 See `examples/eval/live/README.md` for the live suite registry and risk tags.

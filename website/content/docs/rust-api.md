@@ -1819,6 +1819,19 @@ let agent = AgentBuilder::new()
 
 `ObservabilityManager::generate_report()` drains pending events before returning an `ObservabilityReport`. Use `report.by_purpose` to compare operation costs such as `main_response`, `process_detect`, `disambiguation_clarification`, `facts_extraction`, or `orchestration_aggregation`. `ObservabilityManager::export()` writes the configured report, CSV aggregate, JSONL or JSON raw events, and Prometheus text files.
 
+**Provider usage (development):** `manager.provider_usage()` returns a `ProviderUsage` snapshot of retained calls. `EvalResult::provider_usage()` returns an optional deduplicated snapshot including assertion judges. Use `EvalResult::summary_json()` for the CLI's extended JSON; direct serialization of the original result and `generate_report()` retain their existing Rust shapes. The new types are available under `ai_agents::observability`.
+
+```rust
+// After the chat call, or after consuming the stream to completion:
+let usage = manager.provider_usage();
+println!("Priced {}/{} observed calls", usage.total.priced, usage.total.calls);
+for call in usage.calls {
+    println!("{:?}: {:?} via {:?}", call.alias, call.requested_model, call.pricing_key);
+}
+```
+
+Custom `LLMProvider` implementations can return `Some(model)` from `configured_model()` when the binding has a fixed request model. The default is `None`, not a guessed alias. Forward `configured_model()` and `usage_origin()` in transparent wrappers. The observer does not interpret a generic `LLMResponse.model` as proof of a server report. Existing `TokenUsage`, `LLMChunk` and `AgentResponse` literals do not need new fields.
+
 `ObservabilityManager::render_prometheus()` returns Prometheus text exposition format as a string. The framework does not start a scrape server for you yet. To connect Prometheus in a Rust host, expose that string from your own `/metrics` HTTP route or write it to a `.prom` file for the node_exporter textfile collector.
 
 Key exported types live under `ai_agents::observability`: `ObservabilityConfig`, `ObservabilityManager`, `ObservabilityReport`, `AggregatedMetrics`, `ObservationEvent`, `ObservationPurpose`, `SpanContext`, `ObservedLLMProvider`, `ObservedTool`, `ObservabilityHooks`, `with_observation_context`, `with_observation_purpose`, and `with_updated_observation_context()`.

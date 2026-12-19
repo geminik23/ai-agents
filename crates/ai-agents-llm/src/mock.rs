@@ -255,6 +255,10 @@ impl Default for MockLLMProvider {
 
 #[async_trait]
 impl LLMProvider for MockLLMProvider {
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Mock
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],

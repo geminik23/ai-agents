@@ -8,6 +8,7 @@ pub mod native_history;
 pub mod strict_yaml;
 pub mod traits;
 pub mod types;
+pub mod usage;
 
 pub use dot_path::{get_dot_path, get_dot_path_from_map, set_dot_path};
 pub use error::{AgentError, Result};

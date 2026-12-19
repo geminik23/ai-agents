@@ -358,6 +358,13 @@ For large suites, `per_scenario.jsonl` is easier to process incrementally than o
 
 When suite-level `observability:` or CLI `--observability` is enabled, `summary.json` can include an `observability` report.
 
+**Provider usage (development).** The additional `provider_usage` object in `summary.json` and `--json` separates `agent`, `judge` and combined `total` counts. Turn assertions and the original suite report measure the agent, not the judges evaluating its answer. `calls` contains the observed model rows. `origin` distinguishes provider, record, mock and replay; simulated token and price estimates do not imply a new paid request. The new field is additive to schema 3. Consumers that reject unknown JSON keys should allow it.
+
+- Compare `reported_tokens` and `estimated_tokens` with `missing` (calls with no usage). Model counts exclude non-model events. A recorded invocation or error alone does not prove dispatch.
+- `known_http_attempts` counts instrumented generation sends, including retries. Read `unknown_attempt_calls` alongside it. A missing transport count is not evidence of zero sends.
+- `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
+- Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
+
 Use it to answer questions such as:
 
 - how many LLM calls happened?
@@ -503,6 +510,8 @@ The reservation uses the limit sent by the selected transport. For native local 
 A scenario budget is independent of the development task controller's optional cumulative defaults: it still applies when the task itself has no configured count limit. `max_llm_calls` limits calls across every alias, child agent using the shared registry, turn, agent reset, and retry in that scenario. Token and cost limits reserve a conservative maximum before each provider call, then settle against provider usage or a fallback estimate. A call is rejected before it starts when its reservation would exceed a configured limit; if reported usage exceeds the reservation, the response fails and no later provider call may start.
 
 `max_cost_usd` requires suite-level `observability.cost` pricing for every provider/model alias that may execute. Missing pricing fails before the provider call. Budget values must be finite and greater than zero. Scenario retries share one budget. The runner counts an invocation of the registered provider. A transport configured to retry internally can send multiple HTTP requests during one invocation. Use a single transport attempt when the scenario budget must bound individual HTTP requests.
+
+In development builds a `zero` display placeholder never admits a request under `max_cost_usd`. For bounded resilient Chat requests, token and cost budgets reserve the configured attempt ceiling up front, even if the first attempt succeeds. Only the last allowance is reconciled against the response or fallback estimate. Earlier allowances remain committed because the final receipt cannot settle previous sends. Budget estimates use full input rates, not observational cache discounts. A retry configuration without a supported bound is rejected under these budgets. A call-only budget continues to count one logical provider invocation. There is no separate scenario-wide HTTP attempt limit.
 
 Post-run assertions such as `observability.total_llm_calls_lte` run after usage has occurred, while a declared scenario budget guards before provider execution. A dry configuration check validates schema and budget wiring without executing a provider.
 

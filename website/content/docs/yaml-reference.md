@@ -2940,6 +2940,20 @@ observability:
 
 Positive `privacy.max_text_chars` is a retention limit, not blanket permission for excluded input/output bodies. Source permissions apply before errors, hooks or payloads enter memory/export. Approval completion events retain decision states and trigger structure rather than free-form review/rejection/error text; tool args and modified args use `include_tool_args`. Skipped-tool policy events retain reason presence and structural status, not the free-form reason. Exact local approval and trusted custom hooks are separate surfaces; observability privacy does not configure arbitrary tracing sinks, and the default tracing hooks independently omit approval bodies/rejection reasons.
 
+### Pricing coverage and cached input (development)
+
+`report.json` includes `provider_usage` when JSON report export is enabled. Check `total.priced` against `total.calls`, not the count of all events: tools and state changes do not need model prices. `estimated_usd: null` means that no estimate is available. A configured zero rate counts as priced, but a `zero` placeholder for an unknown rate does not. The `error` policy tags an unpriced call without failing ordinary chat. A cost-budgeted evaluation still requires an applicable price before dispatch.
+
+Prices must be finite and non-negative. Lookup prefers the registered `provider/model` and then the model alone, ignoring case. Aliases and model names inferred from response text are not pricing keys. To discount confirmed cache reads, add a companion entry for the exact matched key. The `@cached-input/` prefix is reserved. Its input rate cannot exceed the base rate and its output rate must be zero. Without both a rate and a usable read count the estimate uses the flat rate.
+
+```yaml
+# Illustrative pricing file, USD per 1,000 tokens. Replace with your own rates.
+openai-compatible/model-a: {input_per_1k: 1.0, output_per_1k: 2.0}
+"@cached-input/openai-compatible/model-a": {input_per_1k: 0.5, output_per_1k: 0.0}
+```
+
+For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. Cache creation, service tiers, long-context adjustments and non-token fees are not separately priced. Missing input/output splits and disabled token classes cannot establish a two-rate cost.
+
 ### Pricing file example
 
 Prices below are USD per **1,000 tokens**, not per million. With 2,000 uncached input tokens and 500 billed output tokens, a short Standard request costs an estimated $0.0045 on Terra or $0.00045 on Luna. These two flat rates do not account for caching, long contexts, processing tiers or tool fees. Check [current pricing](https://developers.openai.com/api/docs/pricing/) before a run. This is a reporting estimate, not a spending limit.

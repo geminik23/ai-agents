@@ -102,14 +102,17 @@ impl<T: LocalModelProvider> LLMProvider for LocalModelAdapter<T> {
         let cfg = config.cloned().unwrap_or_default();
         let content = tokio::task::block_in_place(|| self.provider.infer(&prompt, &cfg))?;
 
+        ai_agents_core::usage::estimated_tokens();
         let prompt_tokens = estimate_tokens(&prompt);
         let completion_tokens = estimate_tokens(&content);
 
+        let model = self.provider.model_info().model_name;
+        ai_agents_core::usage::reported_model(&model);
         Ok(LLMResponse {
             content,
             finish_reason: FinishReason::Stop,
             usage: Some(TokenUsage::new(prompt_tokens, completion_tokens)),
-            model: Some(self.provider.model_info().model_name.clone()),
+            model: Some(model),
             metadata: std::collections::HashMap::new(),
         })
     }

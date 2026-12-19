@@ -18,6 +18,8 @@ description: "Load observability model pricing from a shared file"
 #
 # Inspect:
 #   target/observability/pricing_file/report.json
+#   Compare provider_usage.total.priced with total.calls before using the estimate.
+#   Look at calls[].pricing_key to see which entry matched the registered request model.
 #   target/observability/pricing_file/aggregates.csv
 system_prompt: |
   You are a concise assistant for cost-observability demos.

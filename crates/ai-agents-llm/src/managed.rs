@@ -349,6 +349,14 @@ pub fn managed_provider(provider: Arc<dyn LLMProvider>) -> Arc<dyn LLMProvider> 
 
 #[async_trait]
 impl LLMProvider for ManagedProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }

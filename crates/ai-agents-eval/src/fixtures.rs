@@ -2044,6 +2044,14 @@ impl ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ReplayLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Replay
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.tools.auxiliary_config(max_tokens)
     }
@@ -2105,6 +2113,14 @@ impl LLMProvider for ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for SequenceLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.tools.model)
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Mock
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.tools.auxiliary_config(max_tokens)
     }
@@ -2320,6 +2336,14 @@ impl RecordingLLMProvider {
 
 #[async_trait]
 impl LLMProvider for RecordingLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Record
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -3396,13 +3420,36 @@ web_fetch_transport:
                     ..Default::default()
                 };
                 let (registry, _) = build_llm_registry(&spec, &fixtures, &dir).unwrap();
+                let manager = ai_agents_observability::ObservabilityManager::new(
+                    ai_agents_observability::ObservabilityConfig {
+                        enabled: true,
+                        export: ai_agents_observability::ExportConfig {
+                            write_report: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
                 let agent = AgentBuilder::from_yaml(&yaml)
                     .unwrap()
                     .tools(create_builtin_registry())
                     .llm_registry(registry)
+                    .observability(manager.clone())
                     .build()
                     .unwrap();
                 let response = agent.chat("question").await.unwrap();
+                let usage = manager.provider_usage();
+                assert_eq!(usage.total.simulated, 1);
+                assert_eq!(usage.calls[0].details.http_attempts, Some(0));
+                assert_eq!(usage.calls[0].requested_model.as_deref(), Some("fixture"));
+                assert_eq!(
+                    usage.calls[0].details.origin,
+                    if mode == LlmFixtureMode::Replay {
+                        ai_agents_core::usage::UsageOrigin::Replay
+                    } else {
+                        ai_agents_core::usage::UsageOrigin::Mock
+                    }
+                );
                 assert_eq!(response.content, text);
                 assert!(agent.tool_call_history().is_empty());
             }

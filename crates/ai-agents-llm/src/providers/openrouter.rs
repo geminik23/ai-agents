@@ -216,6 +216,7 @@ pub(super) async fn complete(
     )?;
     // Legacy builders can synthesize response.model from the request; only a wire receipt is pricing evidence.
     if let Some(reported_model) = raw.model {
+        ai_agents_core::usage::reported_model(&reported_model);
         response
             .metadata
             .insert(REPORTED_MODEL.into(), Value::String(reported_model.clone()));
@@ -241,6 +242,9 @@ pub(super) async fn stream(
             StreamEvent::Text(text) => Ok(LLMChunk::new(text, false)),
             StreamEvent::Finished(output) if output.tool_calls.is_empty() => {
                 // The stream settlement hook sees only final usage. Qualify it while the gateway model is still available.
+                if let Some(model) = output.model.as_deref() {
+                    ai_agents_core::usage::reported_model(model);
+                }
                 let usage = output.usage.filter(|_| {
                     priced_model
                         .as_ref()

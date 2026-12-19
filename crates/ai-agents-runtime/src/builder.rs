@@ -48,42 +48,30 @@ fn feature_overrides_from_config(config: &crate::spec::LLMConfig) -> HashMap<LLM
     overrides
 }
 
-/// Builds alias-to-model metadata used by observed LLM wrappers.
-fn model_by_alias_from_spec(spec: Option<&AgentSpec>) -> HashMap<String, String> {
-    spec.map(|spec| {
-        let mut models: HashMap<String, String> = spec
-            .llms
-            .iter()
-            .map(|(alias, config)| (alias.clone(), config.model.clone()))
-            .collect();
-        if let Some(config) = spec.llm.as_config() {
-            models.insert("default".to_string(), config.model.clone());
-        }
-        models
-    })
-    .unwrap_or_default()
+// The registered handle may have replaced a YAML declaration or belong to a shared parent.
+// An alias identifies the route, but cannot supply a missing model or authorize a price.
+fn observe_provider(
+    alias: &str,
+    provider: Arc<dyn LLMProvider>,
+    manager: Arc<ObservabilityManager>,
+) -> Arc<dyn LLMProvider> {
+    let name = provider.provider_name().to_owned();
+    let model = provider.configured_model().unwrap_or_default().to_owned();
+    Arc::new(ObservedLLMProvider::new(
+        provider,
+        manager,
+        Some(alias.into()),
+        name,
+        model,
+    ))
 }
 
-/// Wraps every provider in a registry while preserving aliases and router/default settings.
+// Preserve routing and the original bindings when installing the one observation layer.
 fn wrap_registry_with_observability(
     registry: LLMRegistry,
     manager: Arc<ObservabilityManager>,
-    model_by_alias: &HashMap<String, String>,
 ) -> LLMRegistry {
-    registry.map_providers(|alias, provider| {
-        let provider_name = provider.provider_name().to_string();
-        let model = model_by_alias
-            .get(alias)
-            .cloned()
-            .unwrap_or_else(|| alias.to_string());
-        Arc::new(ObservedLLMProvider::new(
-            provider,
-            Arc::clone(&manager),
-            Some(alias.to_string()),
-            provider_name,
-            model,
-        )) as Arc<dyn LLMProvider>
-    })
+    registry.map_providers(|alias, provider| observe_provider(alias, provider, manager.clone()))
 }
 
 // This unpublished configuration accompanies the finalized runtime so storage preparation cannot duplicate component construction.
@@ -1167,8 +1155,7 @@ impl AgentBuilder {
         let Some(registry) = self.llm_registry.take() else {
             return Ok(());
         };
-        let model_by_alias = model_by_alias_from_spec(self.spec.as_deref());
-        let wrapped = wrap_registry_with_observability(registry, manager, &model_by_alias);
+        let wrapped = wrap_registry_with_observability(registry, manager);
         let wrapped_arc = Arc::new(wrapped.clone());
         if let Some(processor) = self.process_processor.take() {
             self.process_processor = Some(processor.with_llm_registry(wrapped_arc));
@@ -1493,6 +1480,7 @@ impl AgentBuilder {
 
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
+    // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -1610,16 +1598,7 @@ impl AgentBuilder {
         {
             let provider = if self.llm_registry_observed {
                 if let Some(ref manager) = observability_manager {
-                    Arc::new(ObservedLLMProvider::new(
-                        llm.clone(),
-                        Arc::clone(manager),
-                        Some("default".to_string()),
-                        llm.provider_name().to_string(),
-                        model_by_alias_from_spec(self.spec.as_deref())
-                            .get("default")
-                            .cloned()
-                            .unwrap_or_else(|| "default".to_string()),
-                    )) as Arc<dyn LLMProvider>
+                    observe_provider("default", llm.clone(), manager.clone())
                 } else {
                     llm.clone()
                 }
@@ -1642,12 +1621,7 @@ impl AgentBuilder {
         if let Some(ref manager) = observability_manager
             && !self.llm_registry_observed
         {
-            let model_by_alias = model_by_alias_from_spec(self.spec.as_deref());
-            llm_registry = wrap_registry_with_observability(
-                llm_registry,
-                Arc::clone(manager),
-                &model_by_alias,
-            );
+            llm_registry = wrap_registry_with_observability(llm_registry, manager.clone());
             self.llm_registry_observed = true;
         }
 

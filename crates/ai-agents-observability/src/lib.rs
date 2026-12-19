@@ -9,7 +9,10 @@ pub mod manager;
 pub mod redaction;
 pub mod report;
 pub mod span;
+mod usage;
 pub mod wrappers;
+pub use ai_agents_core::usage::{UsageDetails, UsageOrigin};
+pub use usage::{ProviderCall, ProviderUsage, UsageTotals};
 
 pub use aggregator::{AggregatedMetrics, CostStats, LatencyStats, MetricsAggregator, TokenStats};
 pub use config::{

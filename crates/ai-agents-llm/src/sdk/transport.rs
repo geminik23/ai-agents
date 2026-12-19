@@ -47,6 +47,7 @@ impl Transport {
         timeout: Option<Duration>,
     ) -> Result<reqwest::Response, Error> {
         let request = self.client.post(self.endpoint.clone()).json(body);
+        ai_agents_core::usage::http_attempt();
         self.execute(request, timeout).await
     }
 

@@ -175,6 +175,9 @@ impl Assembly {
             }
             self.terminal_receipt_seen = true;
             self.usage = UsageReceipt::complete(receipt);
+            if self.usage.is_none() {
+                ai_agents_core::usage::invalid_usage();
+            }
         }
         Ok(output)
     }
@@ -209,6 +212,9 @@ where
             }
             let chunk: super::wire::Reported<Choice> = serde_json::from_str(&frame)
                 .map_err(|_| Error::Protocol("invalid chat stream event"))?;
+            if let Some(model) = chunk.model.as_deref() {
+                ai_agents_core::usage::reported_model(model);
+            }
             let contains_usage = chunk.envelope.usage.is_some();
             let event = assembly.accept(chunk.envelope)?;
             if let Some(expected) = usage_model.as_deref() {

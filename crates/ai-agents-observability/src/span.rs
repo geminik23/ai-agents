@@ -18,6 +18,7 @@ pub struct SpanGuard {
     tags: HashMap<String, String>,
     payload: Option<Value>,
     recorded: bool,
+    pub(crate) usage: Option<Box<ai_agents_core::usage::UsageDetails>>,
 }
 
 impl SpanGuard {
@@ -38,7 +39,37 @@ impl SpanGuard {
             tags: HashMap::new(),
             payload: None,
             recorded: false,
+            usage: None,
         }
+    }
+
+    pub(crate) async fn capture<F: std::future::Future>(&mut self, call: F) -> F::Output {
+        match &mut self.usage {
+            Some(details) => details.capture(call).await,
+            None => call.await,
+        }
+    }
+
+    pub(crate) fn set_reported_tokens(
+        &mut self,
+        tokens: ai_agents_core::TokenUsage,
+        source: crate::TokenUsageSource,
+    ) {
+        let source = if self
+            .usage
+            .as_ref()
+            .is_some_and(|details| details.adapter_estimate)
+        {
+            crate::TokenUsageSource::Estimated
+        } else {
+            source
+        };
+        self.tokens = Some(ObservationTokenUsage {
+            input_tokens: tokens.prompt_tokens.into(),
+            output_tokens: tokens.completion_tokens.into(),
+            total_tokens: tokens.total_tokens.into(),
+            source,
+        });
     }
 
     /// Attaches token usage collected from provider output or estimation.
@@ -73,6 +104,9 @@ impl SpanGuard {
             return;
         }
         self.recorded = true;
+        if let Some(details) = self.usage.take() {
+            crate::usage::attach(&mut self.tags, &details);
+        }
         let event = self.manager.build_event_from_span(
             self.context.clone(),
             self.event_type.clone(),

@@ -140,6 +140,14 @@ The direct SDK returns ordered output items, including private encrypted reasoni
 
 Text deltas are provisional. Function calls become available only on verified completion. Incomplete, failed or disconnected streams surface errors. Shared task accounting settles only complete matching final usage after consumption. Reasoning tokens are included in total output tokens. A declared pricing contract for Responses must name the actual endpoint ending in `/responses`. Reasoning-mode overrides are outside the audited hard-priced class. [Direct Rust API](@/docs/rust-api.md#direct-responses-sdk-development)
 
+## Reading provider usage (development)
+
+The [usage report](@/docs/evaluation.md#observability-results) records the selected alias and provider separately from the request model. `llms.default` does not require a redundant top-level selector for reporting. A shared child uses the inherited binding; a fallback produces its own row. Custom providers without fixed model metadata remain unpriced rather than inheriting an unrelated YAML model.
+
+For Chat and Responses, compare `requested_model`, `reported_model`, `model_mismatch` and `pricing_key`. A server can report a versioned name or omit the ID. The framework does not strip suffixes or substitute a server-reported name for the configured price. Missing or conflicting evidence cannot prove what a gateway billed. Cache reads and reasoning counts, when present, are already included in the totals. A stream needs a terminal usage frame and normal EOF for a final reported count. Earlier cumulative frames, errors and dropped streams cannot prove a complete receipt.
+
+`http_attempts` counts observed generation sends in instrumented transports, not server acceptance or billing. A configured retry ceiling is not evidence that retries ran. Uninstrumented backends may report no count. Model listing and tool traffic are not generation attempts. Observational estimates do not authorize a request or change the [audited task contract](@/docs/providers.md#declared-priced-task-capabilities-development-only).
+
 ## SDK model catalogs {#sdk-model-catalogs-development}
 
 The [direct Rust SDK](@/docs/rust-api.md#direct-model-catalog-sdk-development) lists models from the official OpenAI, Anthropic, and Ollama Cloud endpoints. Applications can use the reported IDs and metadata in a configuration interface or an inventory tool. YAML uses the explicitly configured model and runs independently of catalog availability.

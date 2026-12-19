@@ -1832,6 +1832,10 @@ fn decision_options<'a>(request: &ChoiceRequest<'a>) -> Vec<ChoiceOption<'a>> {
 
 #[async_trait]
 impl LLMProvider for UnifiedLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        Some(self.model_name())
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.provider_type
             .auxiliary_config(&self.default_config, max_tokens)

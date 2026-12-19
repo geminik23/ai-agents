@@ -93,6 +93,8 @@ Prefer to build entirely in Rust? See the [Rust API guide](https://ai-agents.rs/
 
 Model-callable tools require explicit grants. Tool policy and human review are not an OS sandbox: the host remains responsible for filesystem and network isolation, credentials and custom integrations. For platform limits and configured restart prerequisites, see [Support and compatibility](https://ai-agents.rs/docs/compatibility/).
 
+**Development builds:** with observability enabled, inspect `provider_usage` in the JSON report to compare request and reported models, estimated versus reported tokens, and the share of calls with a price. These are estimates for observed calls, not a bill. See [evaluation reports](website/content/docs/evaluation.md#observability-results).
+
 ## Documentation
 
 [Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)
