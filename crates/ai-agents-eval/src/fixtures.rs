@@ -1601,6 +1601,13 @@ impl UnavailableChoiceFixture {
 
 #[async_trait]
 impl LLMProvider for UnavailableChoiceFixture {
+    fn validate_generation(
+        &self,
+        _: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, LLMError> {
+        Err(Self::error())
+    }
+
     fn uses_choice_for_routing(&self) -> bool {
         true
     }
@@ -2426,6 +2433,18 @@ impl LLMProvider for RecordingLLMProvider {
 
     fn supports(&self, feature: LLMFeature) -> bool {
         feature != LLMFeature::Streaming && self.inner.supports(feature)
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, LLMError> {
+        if request.streaming {
+            return Err(LLMError::Config(
+                "recording does not support streaming".into(),
+            ));
+        }
+        request.check(self.inner.as_ref())
     }
 
     fn validate_blocking_stream_fallback(&self) -> std::result::Result<(), LLMError> {

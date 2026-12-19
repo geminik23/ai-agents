@@ -24,8 +24,8 @@ pub use native_history::{
     set_response_provider_state, take_response_provider_state,
 };
 pub use traits::llm::{
-    ChoiceCandidate, ChoiceDecision, ChoiceRequest, LLMCapability, LLMError, LLMProvider,
-    TaskContext, ToolSelection,
+    ChoiceCandidate, ChoiceDecision, ChoiceRequest, GenerationRequest, GenerationSupport,
+    LLMCapability, LLMError, LLMProvider, TaskContext, ToolSelection,
 };
 pub use traits::memory::{IncompleteNativeExchange, Memory, MemorySnapshot};
 pub use traits::storage::{

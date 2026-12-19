@@ -6131,13 +6131,14 @@ impl RuntimeAgent {
         )
     }
 
-    // Preflights the actual native or prompt-protocol representation before retries and fallback can hide an oversized request.
-    fn validate_main_work_budget(
+    // Freeze the effective representation for this decision. A corrective request must prepare its own payload.
+    fn prepare_main_generation<'a>(
         &self,
-        messages: &[ChatMessage],
+        llm: &dyn LLMProvider,
+        messages: &'a [ChatMessage],
         protocol: &MainToolProtocol,
         corrective: bool,
-    ) -> Result<()> {
+    ) -> Result<(std::borrow::Cow<'a, [ChatMessage]>, Option<LLMToolRequest>)> {
         if protocol.use_native {
             self.validate_work_request_budget(messages)?;
             if self.needs_work_request_budget_check() {
@@ -6151,45 +6152,50 @@ impl RuntimeAgent {
                     ));
                 }
             }
-            Ok(())
-        } else {
-            self.validate_work_request_budget(
-                &self.prompt_messages_for_tool_protocol(messages, protocol, corrective),
-            )
-        }
-    }
-
-    // Native-only providers cannot fall back to executable prompt JSON if definitions are unsupported.
-    async fn invoke_main_provider(
-        &self,
-        llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
-        protocol: &MainToolProtocol,
-        corrective: bool,
-    ) -> std::result::Result<LLMResponse, LLMError> {
-        let use_native = protocol.use_native;
-        if !use_native && !llm.allows_prompt_tools() && !protocol.definitions.is_empty() {
-            return Err(LLMError::Config(
-                "provider cannot accept the effective native tool definitions".into(),
-            ));
-        }
-        let response = if use_native {
-            let request = LLMToolRequest {
+            let tools = LLMToolRequest {
                 tools: protocol.definitions.clone(),
                 choice: protocol
                     .choice
                     .clone()
                     .expect("native tool requests require an explicit choice"),
             };
-            self.main_response(llm.complete_with_tools(messages, None, &request))
-                .await?
+            Ok((std::borrow::Cow::Borrowed(messages), Some(tools)))
         } else {
-            let prompt_messages =
-                self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
-            self.main_response(llm.complete(&prompt_messages, None))
-                .await?
-        };
-        Ok(response)
+            if !llm.allows_prompt_tools() && !protocol.definitions.is_empty() {
+                return Err(AgentError::Config(
+                    "provider cannot accept the effective native tool definitions".into(),
+                ));
+            }
+            let prompt = self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
+            self.validate_work_request_budget(&prompt)?;
+            Ok((std::borrow::Cow::Owned(prompt), None))
+        }
+    }
+
+    // Preflight is local and terminal. Dispatch still runs normal per-attempt admission on the same handle.
+    fn check_generation(
+        llm: &dyn LLMProvider,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<()> {
+        request
+            .check(llm)
+            .map_err(|error| AgentError::LLM(error.to_string()))?;
+        Ok(())
+    }
+
+    // Use the exact prompt or native definitions checked before entering recovery.
+    async fn invoke_main_provider(
+        &self,
+        llm: &dyn LLMProvider,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<LLMResponse, LLMError> {
+        if let Some(tools) = request.tools {
+            self.main_response(llm.complete_with_tools(request.messages, request.config, tools))
+                .await
+        } else {
+            self.main_response(llm.complete(request.messages, request.config))
+                .await
+        }
     }
 
     // Retry eligible failures without changing the active tool contract on fallback.
@@ -6201,21 +6207,17 @@ impl RuntimeAgent {
         corrective: bool,
     ) -> Result<LLMResponse> {
         // Provider-owned protocol/history failures must remain terminal before generic retry classification or configured fallback can hide corruption.
-        self.validate_main_work_budget(messages, protocol, corrective)?;
-        let primary_protocol = &*protocol;
+        let (messages, tools) =
+            self.prepare_main_generation(llm.as_ref(), messages, protocol, corrective)?;
+        let mut request = ai_agents_core::GenerationRequest::new(&messages);
+        request.tools = tools.as_ref();
+        Self::check_generation(llm.as_ref(), &request)?;
         let primary_result = self
             .recovery_manager
             .with_llm_retry(
                 "llm_call",
                 None,
-                || {
-                    self.invoke_main_provider(
-                        Arc::clone(&llm),
-                        messages,
-                        primary_protocol,
-                        corrective,
-                    )
-                },
+                || self.invoke_main_provider(llm.as_ref(), &request),
                 |error| llm.is_terminal_error(error),
             )
             .await;
@@ -6235,7 +6237,8 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
-                        self.invoke_main_provider(fallback, messages, protocol, corrective)
+                        Self::check_generation(fallback.as_ref(), &request)?;
+                        self.invoke_main_provider(fallback.as_ref(), &request)
                             .await
                             .map_err(|error| AgentError::LLM(error.to_string()))
                     }
@@ -6328,9 +6331,13 @@ impl RuntimeAgent {
         messages: &[ChatMessage],
         protocol: &MainToolProtocol,
     ) -> Result<LLMResponse> {
-        self.validate_main_work_budget(messages, protocol, false)?;
+        let (messages, tools) =
+            self.prepare_main_generation(llm.as_ref(), messages, protocol, false)?;
+        let mut request = ai_agents_core::GenerationRequest::new(&messages);
+        request.tools = tools.as_ref();
+        Self::check_generation(llm.as_ref(), &request)?;
         let response = self
-            .invoke_main_provider(llm, messages, protocol, false)
+            .invoke_main_provider(llm.as_ref(), &request)
             .await
             .map_err(|error| AgentError::LLM(error.to_string()))?;
         let (response, compliant) = self.normalize_main_provider_response(response, protocol)?;
@@ -6394,6 +6401,9 @@ impl RuntimeAgent {
             "streaming raw path must not run with explicit tool choice"
         );
         self.validate_work_request_budget(messages)?;
+        let mut request = ai_agents_core::GenerationRequest::new(messages);
+        request.streaming = true;
+        Self::check_generation(llm.as_ref(), &request)?;
         let primary = self
             .recovery_manager
             .with_llm_retry(
@@ -6426,6 +6436,7 @@ impl RuntimeAgent {
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
                         if fallback.supports(LLMFeature::Streaming) {
+                            Self::check_generation(fallback.as_ref(), &request)?;
                             let stream = self
                                 .main_response(fallback.complete_stream(messages, None))
                                 .await
@@ -6439,6 +6450,8 @@ impl RuntimeAgent {
                                         "Fallback LLM '{fallback_llm}': {error}"
                                     ))
                                 })?;
+                            request.streaming = false;
+                            Self::check_generation(fallback.as_ref(), &request)?;
                             let response = self
                                 .main_response(fallback.complete(messages, None))
                                 .await

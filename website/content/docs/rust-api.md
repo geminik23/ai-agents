@@ -114,6 +114,16 @@ let hierarchy = LLMSelector::new("main").with_router_roles(RouterRolesConfig {
 
 Replace an old `router: Some("fast".into())` struct literal with `router: Some(RouterSelector::Alias("fast".into()))`, or prefer the constructor. Replace an explicitly assigned local string with `Some(string)`; do not replace an omitted local with `Some("router")`, because that suppresses role inheritance.
 
+## Generation preflight (development) {#generation-preflight}
+
+Use `AgentSpec::explain_llms()` for a standalone declaration or `ai_agents_cli::run::validate_and_explain_llms` for file and host validation. Neither method constructs model clients. The binary [explanation flag](@/docs/cli.md#explain-llms) extends the executable's parser, not the embedded `Cli`, `ValidateArgs` or `Command` types.
+
+For a bound `LLMProvider`, construct `ai_agents::llm::GenerationRequest::new(&messages)`, set any effective `config`, `tools` or raw `streaming` requirement and call `check(provider)`. The result is `GenerationSupport::Representable` for a locally encodable request, `Unverified` for an implementation without a local proof, or an error. Native tools use buffered generation. A nonzero `required_images` fails on this text interface; it never converts an attachment to text. Choice-only routing retains its own `validate_choice` and `choose` contract.
+
+A custom adapter can implement `validate_generation` to reject incompatible input before main-response recovery. Forward this method in transparent wrappers, along with `validate_blocking_stream_fallback`. Keep checks deterministic and side-effect free. A check borrows sensitive input: do not log or retain it. It cannot replace the adapter's own dispatch validation, authorization, cost reservation or settlement. Direct SDK calls do not run the agent loop.
+
+### Runtime routing bindings
+
 Hierarchy preflight uses the actual registry, including host-provided aliases. External skills are prepared once. After generated tools/shared children begin capturing providers, provider/settings changes fail at the next fallible gate or final build, including replacement under the same alias. Finish provider registration before configuring the spawner. Legacy builder chaining retains its prior behavior.
 
 Low-level orchestration retains the one-provider `concurrent()` and `group_chat()` wrappers. Additive `concurrent_with_llms()`, `group_chat_with_llms()`, and `aggregation::aggregate_with_llms()` accept separate aggregation/group providers. `LLMSummarizer::new(provider)` still shares one provider between summarize and merge; `with_merge_llm()` separates the merge provider. Custom injected implementations are not forcibly rewired.

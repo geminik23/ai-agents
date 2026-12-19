@@ -50,9 +50,9 @@ These existing presets use `llm` 1.3.7, not a dedicated client in `ai_agents_llm
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat`, `deepseek-reasoner` · [blocking only](#deepseek) |
 | Groq | `groq` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
 | Mistral | `mistral` | `MISTRAL_API_KEY` | `mistral-large-2512`, `mistral-small-2503` |
-| Cohere | `cohere` | `COHERE_API_KEY` | `command-r-plus-08-2024`, `command-r-08-2024` |
+| Cohere | `cohere` | `COHERE_API_KEY` | [Legacy preset; compare wire options before migrating](#cohere) |
 | xAI (Grok) | `xai` | `XAI_API_KEY` | `grok-4.20`, `grok-3-mini` |
-| Phind | `phind` | `PHIND_API_KEY` | [No streaming; hosted availability unverified](#phind) |
+| Phind | `phind` | `PHIND_API_KEY` | [Legacy preset; no streaming, hosted availability unverified](#phind) |
 
 A model served through a gateway uses that gateway’s adapter. For example, a DeepSeek model on Ollama Cloud is not a test of `provider: deepseek`.
 
@@ -407,6 +407,8 @@ llm:
 
 ## DeepSeek
 
+The [direct service documentation](https://api-docs.deepseek.com/) currently names `deepseek-flash` and `deepseek-v4-pro`. Check service availability separately; the older IDs on this page describe existing configurations. The preset does not automatically upgrade model IDs or enable the service's native tools. [Thinking with tools](https://api-docs.deepseek.com/guides/thinking_mode/) requires replay of private reasoning even from earlier turns without tool calls; the existing prompt-only path is not that contract.
+
 This [compatibility backend](#compatibility-backends) supports blocking chat at its fixed service endpoint. It sends the model, messages and temperature. A YAML output limit does not reach the request. [Do not use it for token streaming or as a streaming fallback](#streaming-and-fallback).
 
 ```sh
@@ -451,6 +453,12 @@ llm:
 
 ## Cohere
 
+**Legacy preset.** Keep existing configurations when needed; do not start a new integration on this preset. The example below shows the existing configuration shape, not a recommendation or confirmation of model availability.
+
+For a new integration, evaluate [Cohere's Compatibility API](https://docs.cohere.com/docs/compatibility-api) with an explicitly selected `openai-compatible` Chat endpoint, `base_url: https://api.cohere.ai/compatibility/v1`, `api_key_env: COHERE_API_KEY` and a model available to your account. Check that the key is present: the compatible preset also supports unauthenticated servers. No automatic conversion is performed.
+
+The two configurations are **not interchangeable**. The legacy client sends `max_tokens`; the framework compatible client sends `max_completion_tokens` for the same YAML limit and requests `stream_options.include_usage` for streaming. Cohere documents `max_tokens` and does not support `parallel_tool_calls`. Confirm the actual limit, stream termination, token receipts and tool behavior on your endpoint before relying on them. Neither configuration enables native functions by default. Recheck retry settings and use the new provider/model pricing key; a shared URL is not a price or authorization guarantee.
+
 ```sh
 export COHERE_API_KEY=...
 ```
@@ -487,6 +495,8 @@ llm:
 ---
 
 ## Phind
+
+Do not select this preset for new agents. No equivalent hosted Chat or Messages endpoint has been verified. A host-provided integration is a separate binding, not an automatic replacement. Existing YAML IDs and Rust variants remain available.
 
 > **Legacy preset.** Only client construction has been verified, not hosted availability. The following example shows the configuration shape, not a verified model ID. The backend reads the response into one text result. [Streaming and streaming fallback are not supported](#streaming-and-fallback).
 
@@ -750,6 +760,12 @@ This setup uses Claude for main responses and ordinary model tool selection, whi
 ## Fallback Configuration
 
 Use `error_recovery` for main-response failures. The retry policy can retry transient failures such as rate limits. `llm.on_failure` chooses the outcome after an eligible failure; terminal errors do not trigger provider fallback. `llm.on_context_overflow` can truncate or summarize prompt history.
+
+### Request checks (development) {#request-checks}
+
+The main response path checks the selected binding with the actual prompt or native definitions, including buffered decisions. A local rejection stops before retry or a static fallback can hide it. After a recoverable failure the backup must accept the active tool protocol and the same required input. Normal admission and cost checks still apply to every dispatch. Opening a stream ends recovery, even if its first event fails.
+
+The Chat and Responses adapters use their existing request encoders for the local check. A successful check is not proof of account access. An unverified implementation can still handle existing text calls. `vision: true` does not install a codec or grant access to an image: the agent's text generation interface rejects required images, even when a direct SDK can represent them. See the [Rust preflight contract](@/docs/rust-api.md#generation-preflight).
 
 ### Streaming and fallback
 

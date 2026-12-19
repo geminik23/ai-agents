@@ -140,6 +140,18 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
+### Explain model selection (development) {#explain-llms}
+
+```sh
+ai-agents-cli validate examples/yaml/reasoning/hierarchical_routing.yaml --explain-llms
+```
+
+From a development checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. This binary option is not in 1.2.1. Plain `validate` retains its existing scope. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
+
+Look for `process.input[0] [process.detect] -> structured (from process.input[0].config.llm)`. Remove just that local `llm` in a copy: the alias becomes `fast` from `llm.router.process.detect`, even though both names use the same model. This is [selection before the call](@/docs/yaml-reference.md#model-selection-diagnostics), not a retry sequence. Selecting an alias does not activate a feature.
+
+The report describes the file as a standalone configuration. It does not load external skills, simulate state changes, inspect child registries or certify the host's installed providers. It does not check whether the account can access a model or the final request will fit its budget. Compare actual calls with [provider usage](@/docs/evaluation.md#observability-results).
+
 ## Task CLI {#development-task-cli}
 
 These commands describe version 1.2, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.

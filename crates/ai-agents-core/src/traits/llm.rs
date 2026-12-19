@@ -30,6 +30,58 @@ pub struct ChoiceDecision {
     pub usage: Option<TokenUsage>,
 }
 
+/// Borrowed generation inputs for a local compatibility check, not a dispatch or cost reservation.
+/// A buffered tool decision uses `tools`, not a raw text stream. No attachment bytes are disclosed here.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct GenerationRequest<'a> {
+    pub messages: &'a [ChatMessage],
+    pub config: Option<&'a LLMConfig>,
+    pub tools: Option<&'a LLMToolRequest>,
+    pub streaming: bool,
+    pub required_images: usize,
+}
+
+impl<'a> GenerationRequest<'a> {
+    /// Start with a blocking text request using the binding's default settings.
+    pub fn new(messages: &'a [ChatMessage]) -> Self {
+        Self {
+            messages,
+            config: None,
+            tools: None,
+            streaming: false,
+            required_images: 0,
+        }
+    }
+
+    /// Check the framework representation before consulting the selected implementation.
+    /// Unverified text preserves legacy dispatch; this is never permission to disclose data.
+    pub fn check(&self, provider: &dyn LLMProvider) -> Result<GenerationSupport, LLMError> {
+        if self.required_images != 0 {
+            return Err(LLMError::Config(
+                "required images cannot be encoded by the text generation interface".into(),
+            ));
+        }
+        if self.streaming && self.tools.is_some() {
+            return Err(LLMError::Config(
+                "native tool requests require buffered generation".into(),
+            ));
+        }
+        // A custom provider can support both choice and generation. Only the binding knows if it is choice-only.
+        provider.validate_generation(self)
+    }
+}
+
+/// Local encoding evidence only. Neither outcome proves remote availability or execution authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GenerationSupport {
+    /// The implementation has not provided a local proof. Existing text calls remain available.
+    Unverified,
+    /// The adapter can construct this request locally, subject to normal admission and dispatch checks.
+    Representable,
+}
+
 /// Core LLM provider trait.
 ///
 /// Implement this to integrate a custom LLM backend. Most users can use
@@ -86,6 +138,15 @@ pub trait LLMProvider: Send + Sync {
             max_tokens: Some(max_tokens),
             ..Default::default()
         }
+    }
+
+    /// Adapter portion of `GenerationRequest::check`. A local rejection must not trigger recovery.
+    /// Do not read credentials, send requests, reserve resources or retain the input. Transparent wrappers delegate.
+    fn validate_generation(
+        &self,
+        _request: &GenerationRequest<'_>,
+    ) -> Result<GenerationSupport, LLMError> {
+        Ok(GenerationSupport::Unverified)
     }
 
     /// Send messages and get a complete response.
@@ -351,6 +412,20 @@ mod tests {
         fn is_terminal_error(&self, error: &LLMError) -> bool {
             matches!(error, LLMError::Config(_) | LLMError::Serialization(_))
         }
+    }
+
+    #[test]
+    fn generation_preserves_legacy_text_but_cannot_drop_required_images() {
+        let mut request = GenerationRequest::new(&[]);
+        assert_eq!(
+            request.check(&LegacyProvider).unwrap(),
+            GenerationSupport::Unverified
+        );
+        request.required_images = 1;
+        assert!(matches!(
+            request.check(&LegacyProvider),
+            Err(LLMError::Config(_))
+        ));
     }
 
     #[test]
