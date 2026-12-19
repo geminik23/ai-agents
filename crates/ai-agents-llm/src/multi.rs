@@ -170,6 +170,13 @@ impl LLMProvider for MultiLLMRouter {
         self.primary.supports(feature)
     }
 
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        request.check(self.primary.as_ref())
+    }
+
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.primary.validate_blocking_stream_fallback()
     }

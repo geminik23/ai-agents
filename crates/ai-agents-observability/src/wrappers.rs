@@ -318,6 +318,13 @@ impl LLMProvider for ObservedLLMProvider {
         self.inner.supports(feature)
     }
 
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        self.inner.validate_generation(request)
+    }
+
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.inner.validate_blocking_stream_fallback()
     }

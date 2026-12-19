@@ -188,10 +188,10 @@ pub mod hooks {
 
 pub mod llm {
     pub use ai_agents_core::{
-        ChatMessage, FinishReason, LLMCapability, LLMChunk, LLMConfig, LLMError, LLMFeature,
-        LLMProvider, LLMResponse, LLMToolDefinition, LLMToolRequest, MessageProvenance,
-        NativeCallBinding, NativeProviderState, NativeProviderTarget, Role, TaskContext,
-        TokenUsage, ToolChoice, ToolSelection,
+        ChatMessage, FinishReason, GenerationRequest, GenerationSupport, LLMCapability, LLMChunk,
+        LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse, LLMToolDefinition,
+        LLMToolRequest, MessageProvenance, NativeCallBinding, NativeProviderState,
+        NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice, ToolSelection,
     };
     pub use ai_agents_llm::LLMRegistry;
     pub use ai_agents_llm::multi::MultiLLMRouter;

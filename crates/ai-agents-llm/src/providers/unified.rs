@@ -1169,6 +1169,42 @@ impl UnifiedLLMProvider {
         Ok(provider)
     }
 
+    fn require_stream_transport(&self) -> Result<(), LLMError> {
+        if self.blocking_only_compatibility_backend() {
+            return Err(LLMError::Config(format!(
+                "{} compatibility backend does not support streaming",
+                self.provider_name()
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_native_request(&self, request: &LLMToolRequest) -> Result<(), LLMError> {
+        let choice = &request.choice;
+        if !self.supports_choice_for_provider(choice) {
+            return Err(LLMError::Config(format!(
+                "provider '{}' does not support native tool choice {:?}",
+                self.provider_name(),
+                choice
+            )));
+        }
+        if matches!(choice, ToolChoice::Required | ToolChoice::Specific(_))
+            && request.tools.is_empty()
+        {
+            return Err(LLMError::Config(
+                "required native tool choice needs at least one tool definition".into(),
+            ));
+        }
+        if let ToolChoice::Specific(name) = choice
+            && !request.tools.iter().any(|tool| tool.name == *name)
+        {
+            return Err(LLMError::Config(format!(
+                "specific native tool choice '{name}' is not present in the request"
+            )));
+        }
+        Ok(())
+    }
+
     fn require_generation(&self) -> Result<(), LLMError> {
         if self.uses_choice_for_routing() {
             return Err(LLMError::Config(
@@ -1872,6 +1908,51 @@ impl LLMProvider for UnifiedLLMProvider {
         })
     }
 
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        use ai_agents_core::GenerationSupport;
+        self.require_generation()?;
+        if request.streaming {
+            self.require_stream_transport()?;
+        }
+        if let Some(tools) = request.tools {
+            self.validate_native_request(tools)?;
+        }
+        let cfg = request.config.unwrap_or(&self.default_config);
+        // Use the actual codec, including its endpoint-specific model rules and replay bindings.
+        // Other transports retain their own dispatch checks; a preset name is not a proof.
+        match &self.sdk {
+            Some(SdkBackend::Chat(_)) => {
+                let wire = chat_adapter::request(
+                    self.provider_type,
+                    &self.model,
+                    request.messages,
+                    cfg,
+                    request.tools,
+                )?;
+                wire.request
+                    .body(request.streaming)
+                    .map_err(super::sdk_error)?;
+            }
+            Some(SdkBackend::Responses(client)) => {
+                let wire = responses_adapter::request(
+                    client,
+                    &self.model,
+                    request.messages,
+                    cfg,
+                    request.tools,
+                )?;
+                client
+                    .body(&wire, request.streaming)
+                    .map_err(super::sdk_error)?;
+            }
+            _ => return Ok(GenerationSupport::Unverified),
+        }
+        Ok(GenerationSupport::Representable)
+    }
+
     async fn complete(
         &self,
         messages: &[ChatMessage],
@@ -1979,28 +2060,8 @@ impl LLMProvider for UnifiedLLMProvider {
         if let Some(google) = &self.google {
             return google.complete_with_tools(messages, config, request).await;
         }
+        self.validate_native_request(request)?;
         let choice = &request.choice;
-        if !self.supports_choice_for_provider(choice) {
-            return Err(LLMError::Config(format!(
-                "provider '{}' does not support native tool choice {:?}",
-                self.provider_name(),
-                choice
-            )));
-        }
-        if matches!(choice, ToolChoice::Required | ToolChoice::Specific(_))
-            && request.tools.is_empty()
-        {
-            return Err(LLMError::Config(
-                "required native tool choice needs at least one tool definition".to_string(),
-            ));
-        }
-        if let ToolChoice::Specific(name) = choice
-            && !request.tools.iter().any(|tool| tool.name == *name)
-        {
-            return Err(LLMError::Config(format!(
-                "specific native tool choice '{name}' is not present in the request"
-            )));
-        }
 
         if let Some(SdkBackend::OllamaCloud(client)) = &self.sdk {
             self.validate_configured_tool_choice()?;
@@ -2111,12 +2172,7 @@ impl LLMProvider for UnifiedLLMProvider {
     ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError>
     {
         self.require_generation()?;
-        if self.blocking_only_compatibility_backend() {
-            return Err(LLMError::Config(format!(
-                "{} compatibility backend does not support streaming",
-                self.provider_name()
-            )));
-        }
+        self.require_stream_transport()?;
         if let Some(google) = &self.google {
             return google.complete_stream(messages, config).await;
         }
@@ -2648,6 +2704,83 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn generation_preflight_uses_actual_codec_and_never_connects() {
+        use ai_agents_core::{GenerationRequest, GenerationSupport};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let provider = |kind, model: &str, protocol: &str| {
+            let mut cfg = LLMConfig {
+                temperature: None,
+                top_p: None,
+                ..Default::default()
+            };
+            cfg.extra.insert("protocol".into(), protocol.into());
+            UnifiedLLMProvider::from_spec_config(
+                kind,
+                model,
+                Some("fixture".into()),
+                Some(format!("http://{}/v1", listener.local_addr().unwrap())),
+                cfg,
+            )
+            .unwrap()
+        };
+        let messages = [ChatMessage::user("synthetic")];
+        let mut request = GenerationRequest::new(&messages);
+        let official = provider(ProviderType::OpenAI, "gpt-6.2-astra", "chat-completions");
+        let compatible = provider(
+            ProviderType::OpenAICompatible,
+            "gpt-6.2-astra",
+            "chat-completions",
+        )
+        .with_feature_override(LLMFeature::Vision, true);
+        let unknown = provider(ProviderType::OpenAI, "new-model", "chat-completions");
+        let responses = provider(ProviderType::OpenAI, "new-model", "responses");
+        let decisions = provider(ProviderType::OpenAI, "fixture", "decisions");
+        assert!(request.check(&decisions).is_err());
+        assert_eq!(
+            request.check(&responses).unwrap(),
+            GenerationSupport::Representable
+        );
+        let cfg = LLMConfig {
+            temperature: Some(0.3),
+            ..Default::default()
+        };
+        request.config = Some(&cfg);
+        for streaming in [true, false] {
+            request.streaming = streaming;
+            assert!(request.check(&official).is_err());
+            assert_eq!(
+                request.check(&compatible).unwrap(),
+                GenerationSupport::Representable
+            );
+            assert_eq!(
+                request.check(&unknown).unwrap(),
+                GenerationSupport::Representable
+            );
+        }
+        let native = LLMToolRequest {
+            choice: ToolChoice::Required,
+            tools: Vec::new(),
+        };
+        request.tools = Some(&native);
+        assert!(request.check(&responses).is_err());
+        request.streaming = true;
+        assert!(
+            request
+                .check(&responses)
+                .unwrap_err()
+                .to_string()
+                .contains("buffered")
+        );
+        request.tools = None;
+        request.required_images = 2;
+        assert!(compatible.supports(LLMFeature::Vision));
+        assert!(request.check(&compatible).is_err());
+        assert!(request.check(&responses).is_err());
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn google_key_source_and_destination_are_bound_before_loading_credentials() {

@@ -585,6 +585,10 @@ llm:
 
 Hierarchical auxiliary routing is supported in 1.1. Values are literal aliases in the existing `llms` registry, not provider configurations or references to other roles.
 
+<a id="model-selection-diagnostics"></a>
+
+**Development builds:** [Explain selections](@/docs/cli.md#explain-llms) to compare a local override with the role, group, router and main defaults. Read the source path as well as the model: different aliases can name the same model. State response and skill prompt models are separate from transition and skill selection roles.
+
 ```yaml
 llm:
   default: main
@@ -653,8 +657,8 @@ The `provider` field selects a preset. The table shows default framework paths, 
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | Compatibility backend; blocking only |
 | xAI | `xai` | `XAI_API_KEY` | Compatibility backend; search parameters omitted in streams |
 | Mistral | `mistral` | `MISTRAL_API_KEY` | Compatibility backend |
-| Cohere | `cohere` | `COHERE_API_KEY` | Compatibility backend |
-| Phind | `phind` | `PHIND_API_KEY` | Compatibility backend; no streaming, hosted availability unverified |
+| Cohere | `cohere` | `COHERE_API_KEY` | [Legacy preset](@/docs/providers.md#cohere); no automatic migration |
+| Phind | `phind` | `PHIND_API_KEY` | [Legacy preset](@/docs/providers.md#phind); no streaming, hosted availability unverified |
 
 ### `openai-compatible` Example
 

@@ -132,6 +132,13 @@ impl ai_agents_core::LLMProvider for RecordingProvider {
     fn supports(&self, feature: ai_agents_core::LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, ai_agents_core::LLMError> {
+        self.inner.validate_generation(request)
+    }
+
     fn validate_blocking_stream_fallback(
         &self,
     ) -> std::result::Result<(), ai_agents_core::LLMError> {
@@ -2250,6 +2257,9 @@ mod tests {
             },
         );
         assert!(wrapped.validate_blocking_stream_fallback().is_err());
+        let mut request = ai_agents_core::GenerationRequest::new(&[]);
+        request.streaming = true;
+        assert!(request.check(wrapped.as_ref()).is_err());
         assert_eq!(log.len(), 0);
         assert!(!tracker.has_failed());
     }

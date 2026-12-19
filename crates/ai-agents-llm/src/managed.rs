@@ -529,6 +529,14 @@ impl LLMProvider for ManagedProvider {
     fn provider_name(&self) -> &str {
         self.inner.provider_name()
     }
+    // A compatibility check never starts a metered attempt.
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        self.inner.validate_generation(request)
+    }
+
     // Reject an incompatible destination before reserving a blocking attempt.
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.inner.validate_blocking_stream_fallback()

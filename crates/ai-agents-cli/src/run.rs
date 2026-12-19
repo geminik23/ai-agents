@@ -326,6 +326,22 @@ pub async fn validate_agent(path: &Path) -> Result<()> {
 }
 
 async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> Result<()> {
+    validate_spec(path, trusted_workspace, false).await
+}
+
+/// Explain the file's declared selections without constructing providers or probing accounts.
+pub async fn validate_and_explain_llms(
+    path: &Path,
+    trusted_workspace: Option<PathBuf>,
+) -> Result<()> {
+    validate_spec(path, trusted_workspace, true).await
+}
+
+async fn validate_spec(
+    path: &Path,
+    trusted_workspace: Option<PathBuf>,
+    explain: bool,
+) -> Result<()> {
     let (yaml, prepared) = read_prepared(path)?;
     let spec = prepared.spec();
     let repository = repository_host(spec)?;
@@ -348,6 +364,9 @@ async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> 
         .map_err(|e| anyhow::anyhow!("{e}"))?;
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");
+    }
+    if explain {
+        print!("{}", spec.explain_llms()?);
     }
     println!(
         "Valid agent spec: {} v{} ({})",

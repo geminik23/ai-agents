@@ -5,6 +5,11 @@
 ### Added
 - Provider usage: inspect request and response models, reported and estimated tokens, cache discounts, pricing coverage and known HTTP attempts
 - Evaluation reports: separate agent calls from judge calls and identify simulated usage
+- Model selection: explain declared aliases and their sources without contacting a provider
+- Provider checks: reject incompatible main and fallback requests before dispatch
+
+### Changed
+- Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
 - Model attribution: use the registered provider instead of an inactive default when estimating costs

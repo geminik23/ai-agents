@@ -24,9 +24,9 @@ pub mod routing;
 pub mod sdk;
 
 pub use ai_agents_core::{
-    ChatMessage, FinishReason, LLMCapability, LLMChunk, LLMConfig, LLMError, LLMFeature,
-    LLMProvider, LLMResponse, LLMToolDefinition, LLMToolRequest, Role, TaskContext, TokenUsage,
-    ToolChoice, ToolSelection,
+    ChatMessage, FinishReason, GenerationRequest, GenerationSupport, LLMCapability, LLMChunk,
+    LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse, LLMToolDefinition, LLMToolRequest,
+    Role, TaskContext, TokenUsage, ToolChoice, ToolSelection,
 };
 pub use registry::LLMRegistry;
 pub use routing::*;

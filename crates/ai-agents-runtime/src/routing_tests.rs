@@ -358,6 +358,73 @@ async fn hierarchy_reasoning_reflection_overflow_and_localized_response_are_sepa
     assert_eq!(main.call_count(), 0);
 }
 
+// Distinct handles with identical declared model IDs expose any disagreement between explanation and dispatch.
+#[tokio::test]
+async fn hierarchy_detect_explanation_matches_actual_provider_calls() {
+    let mut source = r#"
+name: detection
+system_prompt: synthetic
+llms:
+  main: {provider: openai, model: shared}
+  fast: {provider: openai, model: shared}
+  classifier: {provider: openai, model: shared}
+  structured: {provider: openai, model: shared}
+llm:
+  default: main
+  router:
+    default: fast
+    process:
+      default: classifier
+      detect: fast
+process:
+  input:
+    - type: detect
+      config:
+        llm: structured
+        detect: [language]
+"#
+    .to_owned();
+    for (expected, remove) in [
+        ("structured", "llm: structured"),
+        ("fast", "detect: fast"),
+        ("classifier", "default: classifier"),
+        ("fast", "default: fast"),
+        ("main", ""),
+    ] {
+        let spec = AgentSpec::from_yaml_strict(&source).unwrap();
+        let mut registry = LLMRegistry::new();
+        let mut spies = Vec::new();
+        for alias in spec.llms.keys() {
+            let mut mock = MockLLMProvider::new(alias);
+            mock.set_response(r#"{"language":"ko"}"#);
+            registry.register(alias, Arc::new(mock.clone()));
+            spies.push((alias.clone(), mock));
+        }
+        assert!(
+            spec.explain_llms()
+                .unwrap()
+                .contains(&format!("process.input[0] [process.detect] -> {expected} "))
+        );
+        let agent = AgentBuilder::from_spec(spec)
+            .llm_registry(registry)
+            .auto_configure_features()
+            .unwrap()
+            .build()
+            .unwrap();
+        agent
+            .process_processor
+            .as_ref()
+            .unwrap()
+            .process_input("test")
+            .await
+            .unwrap();
+        for (alias, spy) in spies {
+            assert_eq!(spy.call_count(), usize::from(alias == expected), "{alias}");
+        }
+        source = source.replacen(remove, "", 1);
+    }
+}
+
 #[tokio::test]
 async fn hierarchy_process_stages_and_compacting_merge_call_their_own_providers() {
     let (spec, registry, mut providers, main) = fixture(

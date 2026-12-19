@@ -1,5 +1,6 @@
 //! Agent specification types
 
+mod explain;
 mod filesystem_paths;
 mod llm;
 mod memory;
@@ -296,34 +297,38 @@ fn collect_reflection_aliases(config: &ReflectionConfig, aliases: &mut BTreeSet<
     }
 }
 
+// Diagnostics and child admission must agree on which stages can select a model.
+fn stage_role(stage: &ProcessStage, legacy: bool) -> Option<(LLMRole, Option<&String>)> {
+    Some(match stage {
+        ProcessStage::Detect(s) => (LLMRole::ProcessDetect, s.config.llm.as_ref()),
+        ProcessStage::Extract(s) => (LLMRole::ProcessExtract, s.config.llm.as_ref()),
+        ProcessStage::Sanitize(s) => (LLMRole::ProcessSanitize, s.config.llm.as_ref()),
+        ProcessStage::Transform(s) if legacy || s.config.prompt.is_some() => {
+            (LLMRole::ProcessTransform, s.config.llm.as_ref())
+        }
+        ProcessStage::Validate(s) if legacy || !s.config.criteria.is_empty() => {
+            (LLMRole::ProcessValidate, s.config.llm.as_ref())
+        }
+        _ => return None,
+    })
+}
+
 // Collect only reachable hierarchy model stages while retaining conservative legacy admission.
 fn collect_process_aliases(config: &ProcessConfig, aliases: &mut BTreeSet<String>, legacy: bool) {
     // Conditional branches can both become reachable with runtime context.
     fn collect_stage(stage: &ProcessStage, aliases: &mut BTreeSet<String>, legacy: bool) {
-        let alias = match stage {
-            ProcessStage::Detect(stage) => stage.config.llm.as_ref(),
-            ProcessStage::Extract(stage) => stage.config.llm.as_ref(),
-            ProcessStage::Sanitize(stage) => stage.config.llm.as_ref(),
-            ProcessStage::Transform(stage) if legacy || stage.config.prompt.is_some() => {
-                stage.config.llm.as_ref()
+        if let Some((_, alias)) = stage_role(stage, legacy) {
+            insert_alias(aliases, alias);
+        } else if let ProcessStage::Conditional(stage) = stage {
+            for nested in stage
+                .config
+                .then_stages
+                .iter()
+                .chain(&stage.config.else_stages)
+            {
+                collect_stage(nested, aliases, legacy);
             }
-            ProcessStage::Validate(stage) if legacy || !stage.config.criteria.is_empty() => {
-                stage.config.llm.as_ref()
-            }
-            ProcessStage::Conditional(stage) => {
-                for nested in stage
-                    .config
-                    .then_stages
-                    .iter()
-                    .chain(&stage.config.else_stages)
-                {
-                    collect_stage(nested, aliases, legacy);
-                }
-                None
-            }
-            _ => None,
-        };
-        insert_alias(aliases, alias);
+        }
     }
 
     for stage in config.input.iter().chain(&config.output) {
@@ -353,6 +358,42 @@ fn collect_tool_condition_aliases(
         ToolCondition::Not(condition) => collect_tool_condition_aliases(condition, aliases, legacy),
         _ => {}
     }
+}
+
+// Only the language strategies that can generate text consume a model. Approval itself is not model-selected.
+fn message_languages(
+    hitl: &HITLConfig,
+) -> std::collections::BTreeMap<String, &ai_agents_hitl::MessageLanguageConfig> {
+    use ai_agents_hitl::MessageLanguageStrategy::LlmGenerate;
+    let mut sites = std::collections::BTreeMap::from([(
+        "hitl.message_language".into(),
+        &hitl.message_language,
+    )]);
+    for (name, tool) in &hitl.tools {
+        if let Some(language) = &tool.message_language {
+            sites.insert(
+                format!("hitl.tools.{}.message_language", name.escape_debug()),
+                language,
+            );
+        }
+    }
+    for (name, state) in &hitl.states {
+        if let Some(language) = &state.message_language {
+            sites.insert(
+                format!("hitl.states.{}.message_language", name.escape_debug()),
+                language,
+            );
+        }
+    }
+    for (i, condition) in hitl.conditions.iter().enumerate() {
+        if let Some(language) = &condition.message_language {
+            sites.insert(format!("hitl.conditions[{i}].message_language"), language);
+        }
+    }
+    sites.retain(|_, language| {
+        language.strategy == LlmGenerate || language.fallback.contains(&LlmGenerate)
+    });
+    sites
 }
 
 // Recursively collect state locals without synthesizing hierarchy overrides.
@@ -719,45 +760,11 @@ impl AgentSpec {
             }
         }
 
-        if !legacy {
-            // Collect reachable generated-message locals across global and nested HITL overrides.
-            fn collect(value: &serde_json::Value, aliases: &mut BTreeSet<String>) {
-                match value {
-                    serde_json::Value::Object(fields) => {
-                        let reachable = fields.get("strategy").and_then(|value| value.as_str())
-                            == Some("llm_generate")
-                            || fields
-                                .get("fallback")
-                                .and_then(|value| value.as_array())
-                                .is_some_and(|values| {
-                                    values
-                                        .iter()
-                                        .any(|value| value.as_str() == Some("llm_generate"))
-                                });
-                        if reachable
-                            && let Some(alias) = fields
-                                .get("llm_generate")
-                                .and_then(|v| v.get("llm"))
-                                .and_then(|v| v.as_str())
-                        {
-                            aliases.insert(alias.into());
-                        }
-                        for value in fields.values() {
-                            collect(value, aliases);
-                        }
-                    }
-                    serde_json::Value::Array(values) => {
-                        for value in values {
-                            collect(value, aliases);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(hitl) = &self.hitl {
-                collect(
-                    &serde_json::to_value(hitl).expect("serializable HITL config"),
+        if !legacy && let Some(hitl) = &self.hitl {
+            for language in message_languages(hitl).values() {
+                insert_alias(
                     &mut aliases,
+                    language.llm_generate.as_ref().and_then(|g| g.llm.as_ref()),
                 );
             }
         }
