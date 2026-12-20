@@ -21,7 +21,13 @@ pub struct TaskHostScope {
 impl TaskHostScope {
     /// Typed specifications have no source-presence witness, so their numeric task-loop limits remain configured.
     pub fn from_spec(spec: &AgentSpec, base_dir: &Path, actor_id: Option<String>) -> Result<Self> {
-        Self::from_parts(spec, &TaskIterationPolicy::configured(), base_dir, actor_id)
+        Self::from_parts(
+            spec,
+            &TaskIterationPolicy::configured(),
+            None,
+            base_dir,
+            actor_id,
+        )
     }
 
     /// Resolves a source-aware declaration and loaded skills without constructing providers or granting task authority.
@@ -33,6 +39,7 @@ impl TaskHostScope {
         Self::from_parts(
             prepared.spec(),
             prepared.task_iteration_policy(),
+            prepared.image_policy(),
             base_dir,
             actor_id,
         )
@@ -42,6 +49,7 @@ impl TaskHostScope {
     fn from_parts(
         spec: &AgentSpec,
         policy: &TaskIterationPolicy,
+        images: Option<crate::ImagePolicy>,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
@@ -56,7 +64,7 @@ impl TaskHostScope {
         Ok(Self {
             agent_id: spec.name.clone(),
             actor_id,
-            identity: declaration_identity(spec, &skills, policy)?,
+            identity: declaration_identity(spec, &skills, policy, images)?,
             storage: spec.storage.clone(),
         })
     }
@@ -67,8 +75,9 @@ impl TaskHostScope {
         spec: &AgentSpec,
         skills: &[SkillDefinition],
         policy: &TaskIterationPolicy,
+        images: Option<crate::ImagePolicy>,
     ) -> Result<String> {
-        let identity = declaration_identity(spec, skills, policy)?;
+        let identity = declaration_identity(spec, skills, policy, images)?;
         if identity != self.identity || spec.name != self.agent_id {
             return Err(AgentError::Config(
                 "task host declaration changed during preparation".into(),
@@ -125,8 +134,9 @@ fn declaration_identity(
     spec: &AgentSpec,
     skills: &[SkillDefinition],
     policy: &TaskIterationPolicy,
+    images: Option<crate::ImagePolicy>,
 ) -> Result<String> {
-    let spec = spec.identity_value()?;
+    let spec = spec.identity_with_images(images)?;
     if *policy == TaskIterationPolicy::configured() {
         let value = serde_json::json!({"contract":1,"spec":spec,"loaded_skills":skills});
         return Ok(format!(

@@ -594,6 +594,7 @@ impl RuntimeAgent {
 
     /// Publishes a live owner while the original root gate still excludes competitors, then unwinds to its designated caller.
     /// Ordinary preparation is retained but never relabelled as task invocation evidence or replayed for admission.
+    /// A turn-only image cannot be transferred to a resumable task.
     async fn promote_automatic(&self, binding: Box<AutomaticBinding>) -> Result<()> {
         let Some(slot) = automatic::promotion(&self.root_turn_gate) else {
             return Ok(());
@@ -612,6 +613,11 @@ impl RuntimeAgent {
         )?;
         if !profile.enabled {
             return Ok(());
+        }
+        if self.has_image_turn() {
+            return Err(AgentError::Config(
+                "image turns cannot be promoted to tasks".into(),
+            ));
         }
         self.preflight_priced_autonomy(profile.max_cost_usd.is_some())?;
         self.autonomy_extensions.bind_for_agent(self, &profile)?;

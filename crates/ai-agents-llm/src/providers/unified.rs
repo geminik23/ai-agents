@@ -821,7 +821,60 @@ fn map_provider_error(
     }
 }
 
+enum ImageDispatch<'a> {
+    Chat(&'a ChatClient, chat_adapter::Dispatch),
+    Responses(&'a ResponsesClient, crate::sdk::responses::ResponsesRequest),
+}
+
 impl UnifiedLLMProvider {
+    // Only this dispatch step sees originals, after the local text/options check and admission.
+    fn image_dispatch(
+        &self,
+        input: ai_agents_core::ImageRequest<'_>,
+        streaming: bool,
+    ) -> Result<ImageDispatch<'_>, LLMError> {
+        let req = input.generation();
+        if req.streaming != streaming {
+            return Err(LLMError::Config("image dispatch mode changed".into()));
+        }
+        input.check(self)?;
+        let cfg = req.config.unwrap_or(&self.default_config);
+        let (dispatch, body) = match &self.sdk {
+            Some(SdkBackend::Chat(client)) => {
+                let wire = chat_adapter::request_with_images(
+                    self.provider_type,
+                    &self.model,
+                    req.messages,
+                    cfg,
+                    req.tools,
+                    Some(input),
+                )?;
+                let body = wire.request.body(streaming).map_err(super::sdk_error)?;
+                (ImageDispatch::Chat(client, wire), body)
+            }
+            Some(SdkBackend::Responses(client)) => {
+                let wire = responses_adapter::request_with_images(
+                    client,
+                    &self.model,
+                    req.messages,
+                    cfg,
+                    req.tools,
+                    Some(input),
+                )?;
+                let body = client.body(&wire, streaming).map_err(super::sdk_error)?;
+                (ImageDispatch::Responses(client, wire), body)
+            }
+            _ => return Err(LLMError::Config("missing image codec".into())),
+        };
+        if serde_json::to_vec(&body)
+            .map_err(|_| LLMError::Config("invalid image request".into()))?
+            .len()
+            > 48 * 1024 * 1024
+        {
+            return Err(LLMError::Config("image request exceeds 48 MiB".into()));
+        }
+        Ok(dispatch)
+    }
     // These upstream adapters inherit ChatProvider's unsupported stream method.
     // An override cannot install a transport, and the same model on another gateway uses that gateway's adapter.
     fn blocking_only_compatibility_backend(&self) -> bool {
@@ -1908,6 +1961,52 @@ impl LLMProvider for UnifiedLLMProvider {
         })
     }
 
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        if self.provider_type != ProviderType::OpenAI
+            || !self.supports(LLMFeature::Vision)
+            || request.required_images == 0
+            || (request.streaming && request.tools.is_some())
+            || self.validate_generation(request)?
+                != ai_agents_core::GenerationSupport::Representable
+        {
+            return Err(LLMError::Config(
+                "required image generation is not supported by this binding".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        match self.image_dispatch(request, false)? {
+            ImageDispatch::Chat(client, wire) => wire.complete(client).await,
+            ImageDispatch::Responses(client, wire) => {
+                responses_adapter::complete_request(client, &wire).await
+            }
+        }
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        match self.image_dispatch(request, true)? {
+            ImageDispatch::Chat(client, wire) => Ok(Box::new(
+                wire.stream(client, self.pricing.as_ref().map(|p| p.model.as_str()))
+                    .await?
+                    .map(chat_adapter::chunk),
+            )),
+            ImageDispatch::Responses(client, wire) => {
+                responses_adapter::stream_request(client, &wire).await
+            }
+        }
+    }
+
     fn validate_generation(
         &self,
         request: &ai_agents_core::GenerationRequest<'_>,
@@ -2554,9 +2653,11 @@ impl LLMProvider for UnifiedLLMProvider {
         ) && !self
             .provider_type
             .is_default_anthropic(&self.default_config)
-            && matches!(feature, LLMFeature::Vision | LLMFeature::JsonMode)
+            && (feature == LLMFeature::JsonMode
+                || (feature == LLMFeature::Vision
+                    && !matches!(self.sdk, Some(SdkBackend::Responses(_)))))
         {
-            return false; // The first framework Responses path accepts text and native functions.
+            return false;
         }
         if feature == LLMFeature::FunctionCalling && !self.model_allows_tools() {
             return false;

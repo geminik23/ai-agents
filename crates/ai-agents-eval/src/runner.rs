@@ -132,6 +132,29 @@ impl ai_agents_core::LLMProvider for RecordingProvider {
     fn supports(&self, feature: ai_agents_core::LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<(), ai_agents_core::LLMError> {
+        self.inner.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::LLMResponse, ai_agents_core::LLMError> {
+        self.log.push_messages(request.generation().messages);
+        self.inner.complete_images(request).await
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::ImageStream, ai_agents_core::LLMError> {
+        self.log.push_messages(request.generation().messages);
+        self.inner.stream_images(request).await
+    }
+
     fn validate_generation(
         &self,
         request: &ai_agents_core::GenerationRequest<'_>,
@@ -495,13 +518,15 @@ impl EvalRunner {
             }
         };
         let content = std::fs::read_to_string(&agent_path)?;
-        let mut spec = AgentSpec::from_yaml_strict(&content).map_err(|error| {
-            EvalError::Config(format!(
-                "invalid agent configuration '{}': {}",
-                agent_path.display(),
-                error
-            ))
-        })?;
+        let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)
+            .map_err(|error| {
+                EvalError::Config(format!(
+                    "invalid agent configuration '{}': {}",
+                    agent_path.display(),
+                    error
+                ))
+            })?;
+        let mut spec = prepared.spec().clone();
         apply_eval_llm_settings(&mut spec, &suite.settings)?;
         spec.validate().map_err(|error| {
             EvalError::Config(format!(
@@ -1141,7 +1166,7 @@ impl EvalRunner {
         } = params;
         let content = std::fs::read_to_string(agent_path)?;
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
-        let (parsed, task_policy) = prepared.into_parts();
+        let (parsed, task_policy, images) = prepared.into_complete_parts();
         let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
         apply_eval_llm_settings(&mut spec, &self.suite.settings)?;
         isolate_spec_storage(&mut spec, attempt_context);
@@ -1188,7 +1213,8 @@ impl EvalRunner {
             host.validate(&spec)?;
         }
         let builder = AgentBuilder::from_prepared_spec_with_base_dir(
-            ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy),
+            ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy)
+                .with_image_policy(images),
             agent_base_dir,
         )
         .llm_registry(llm_registry)

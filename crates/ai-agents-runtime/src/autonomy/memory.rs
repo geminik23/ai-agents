@@ -160,10 +160,10 @@ impl TaskMemory {
     pub(crate) async fn add_root_input(
         memory: &dyn Memory,
         gate: crate::runtime::RootTurnGate,
-        input: &str,
+        message: ChatMessage,
     ) -> Result<()> {
         OPERATOR_WRITE
-            .scope(gate, memory.add_message(ChatMessage::user(input)))
+            .scope(gate, memory.add_message(message))
             .await
     }
 

@@ -378,7 +378,7 @@ async fn validate_spec(
 }
 
 pub fn load_spec(path: &Path) -> Result<AgentSpec> {
-    Ok(load_prepared_spec(path)?.into_parts().0)
+    Ok(load_prepared_spec(path)?.try_into_spec()?)
 }
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
@@ -616,6 +616,40 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let error = result.unwrap_err();
         assert!(error.to_string().contains("parallel_tools.max_parallel"));
+    }
+
+    #[tokio::test]
+    async fn image_policy_validation_preserves_limits_without_a_provider() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-agents-image-policy-{}.yaml",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "name: test\nsystem_prompt: brief\nattachments: {images: {max_images: 2}}\n",
+        )
+        .unwrap();
+        validate_agent(&path).await.unwrap();
+        assert_eq!(
+            load_prepared_spec(&path)
+                .unwrap()
+                .image_policy()
+                .unwrap()
+                .max_images,
+            2
+        );
+        assert!(load_spec(&path).is_err());
+        fs::write(
+            &path,
+            "name: test\nsystem_prompt: brief\nattachments: {images: {max_iamges: 2}}\n",
+        )
+        .unwrap();
+        let error = validate_agent(&path).await.unwrap_err().to_string();
+        fs::remove_file(path).unwrap();
+        assert!(
+            error.contains("attachments.images") && error.contains("max_iamges"),
+            "{error}"
+        );
     }
 
     #[test]

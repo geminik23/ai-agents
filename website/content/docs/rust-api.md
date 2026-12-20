@@ -114,6 +114,39 @@ let hierarchy = LLMSelector::new("main").with_router_roles(RouterRolesConfig {
 
 Replace an old `router: Some("fast".into())` struct literal with `router: Some(RouterSelector::Alias("fast".into()))`, or prefer the constructor. Replace an explicitly assigned local string with `Some(string)`; do not replace an omitted local with `Some("router")`, because that suppresses role inheritance.
 
+## Send images with one Rust turn (development) {#image-turns}
+
+This checkout supports ordered text and in-memory images on the ordinary agent path. This API is not in 1.2.1. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
+
+```rust
+use ai_agents::{Agent, AgentBuilder, ImagePolicy, TurnInput};
+
+async fn compare(before: Vec<u8>, after: Vec<u8>) -> ai_agents::Result<String> {
+    let agent = AgentBuilder::from_yaml_file("agent.yaml")?
+        .auto_configure_llms()?
+        .auto_configure_features()?
+        .allow_image_input("default", ImagePolicy::default())
+        .build()?;
+    let input = TurnInput::new()
+        .text("Before: ").image(before)?
+        .text(" After: ").image(after)?
+        .text(" What changed?");
+    let response = agent.chat_input(&input).await?;
+    drop(input);
+    // A later text turn does not resend either original.
+    let _ = agent.chat("Summarize that answer.").await?;
+    Ok(response.content)
+}
+```
+
+For streaming, use `agent.chat_input_stream_events(&input).await?` **instead of** `chat_input`. Keep the input alive until the stream is dropped. Read `AgentStreamEvent::Final` as the committed result, not a provisional chunk. Explicit tool choice uses buffered generation. A tool follow-up or retry can incur another image charge; a failed stream never switches models after opening.
+
+`TurnInput::image` decodes static PNG or JPEG synchronously under framework limits. Prepare it away from latency-sensitive threads and bound incoming bytes before reading them. The runtime checks the stricter [host and YAML limits](@/docs/yaml-reference.md#image-policy) on submission. The host controls the lifetime of its own buffers. The runtime keeps a turn-local reference only; session snapshots and auxiliary model prompts receive text, not the original. The text and the model's description may still contain sensitive information.
+
+Register models before granting access. No grant, a replaced binding, a different destination after routing, an unrecognizable original message after context changes, or an unsupported codec stops the image request. Text-only clarification, selected skills, delegation, plan-and-execute and promotion into a resumable task cannot consume these originals. Installing a task host alone does not disable ordinary image chat. Image turns do not use speculative response drafts or fallback answers. Strict price admission rejects requests without an audited image bound; text estimates are not sufficient.
+
+Custom providers opt in with `validate_image_generation` (no bytes), `complete_images` and `stream_images`. Forward these methods in transparent wrappers and keep unsupported modes closed. Use `ai_agents::llm::ImageRequest::position()` in the supplied history, not the last user-shaped instruction. Only trusted implementations should receive the parts. Never log, persist or forward originals to another destination. The [direct Chat SDK](#direct-chat-completions-sdk-development) is a separate caller-managed API.
+
 ## Generation preflight (development) {#generation-preflight}
 
 Use `AgentSpec::explain_llms()` for a standalone declaration or `ai_agents_cli::run::validate_and_explain_llms` for file and host validation. Neither method constructs model clients. The binary [explanation flag](@/docs/cli.md#explain-llms) extends the executable's parser, not the embedded `Cli`, `ValidateArgs` or `Command` types.

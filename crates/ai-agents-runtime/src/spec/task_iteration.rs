@@ -131,27 +131,86 @@ impl TaskIterationPolicy {
     }
 }
 
-/// A parsed stable specification and the source-presence information needed by autonomous loops.
+/// A stable text specification, task source presence and optional turn-image restrictions.
 #[derive(Debug, Clone)]
 pub struct PreparedAgentSpec {
     spec: AgentSpec,
     policy: TaskIterationPolicy,
+    images: Option<crate::ImagePolicy>,
 }
 
 impl PreparedAgentSpec {
     /// Strictly parses source without guessing whether a materialized default was explicit.
     pub fn from_yaml_strict(source: &str) -> Result<Self> {
-        let spec = AgentSpec::from_yaml_strict(source)?;
-        let source: serde_yaml::Value = serde_yaml::from_str(source)?;
-        Ok(Self {
-            spec,
-            policy: TaskIterationPolicy::from_source(&source)?,
-        })
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Attachments {
+            images: crate::ImagePolicy,
+        }
+        let mut raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+        let Some(section) = raw
+            .as_mapping_mut()
+            .and_then(|map| map.remove("attachments"))
+        else {
+            let spec = AgentSpec::from_yaml_strict(source)?;
+            return Ok(Self::new(spec, TaskIterationPolicy::from_source(&raw)?));
+        };
+        if !section.is_mapping()
+            || !section["images"].is_mapping()
+            || !ai_agents_core::strict_yaml::unsupported_yaml_keys(&section).is_empty()
+        {
+            return Err(AgentError::InvalidSpec(
+                "unsupported attachments key".into(),
+            ));
+        }
+        let attachments: Attachments = serde_yaml::from_value(section)
+            .map_err(|e| AgentError::InvalidSpec(format!("attachments.images: {e}")))?;
+        attachments.images.validate()?;
+        let spec = AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?;
+        Ok(Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
+            .with_image_policy(Some(attachments.images)))
     }
 
     /// Explicitly pairs a typed specification with a host-selected policy.
     pub fn new(spec: AgentSpec, policy: TaskIterationPolicy) -> Self {
-        Self { spec, policy }
+        Self {
+            spec,
+            policy,
+            images: None,
+        }
+    }
+
+    /// Retain restrictions when rebuilding a declaration; this method never authorizes a provider.
+    pub fn with_image_policy(mut self, policy: Option<crate::ImagePolicy>) -> Self {
+        self.images = policy;
+        self
+    }
+
+    /// Returns the declared limits independently of host grants.
+    pub fn image_policy(&self) -> Option<crate::ImagePolicy> {
+        self.images
+    }
+
+    /// Preserve all declared restrictions across transformations such as fixture interpolation.
+    pub fn into_complete_parts(
+        self,
+    ) -> (AgentSpec, TaskIterationPolicy, Option<crate::ImagePolicy>) {
+        (self.spec, self.policy, self.images)
+    }
+
+    /// Reject a projection that would lose a policy when only the legacy schema can be returned.
+    pub fn try_into_spec(self) -> Result<AgentSpec> {
+        if self.images.is_some() {
+            return Err(AgentError::InvalidSpec(
+                "attachments require PreparedAgentSpec".into(),
+            ));
+        }
+        Ok(self.spec)
+    }
+
+    // Keep legacy task identities byte-for-byte stable when no image policy was declared.
+    pub(crate) fn identity_value(&self) -> Result<serde_json::Value> {
+        self.spec.identity_with_images(self.images)
     }
 
     /// Returns the typed schema without discarding the prepared source information.
@@ -164,14 +223,19 @@ impl PreparedAgentSpec {
         &self.policy
     }
 
-    /// Separates the typed schema from its source policy for a caller that will preserve both.
+    /// Legacy projection of the typed schema and iteration settings only. Use `into_complete_parts` to retain image policy.
     pub fn into_parts(self) -> (AgentSpec, TaskIterationPolicy) {
         (self.spec, self.policy)
     }
 
-    // The persistence header keeps the body valid legacy YAML while preserving policy as data, not as execution authority.
+    // Store only restrictions. A legacy reader must reject unknown attachments instead of granting unrestricted access.
     pub(crate) fn to_persistence_yaml(&self) -> Result<String> {
-        let spec = serde_yaml::to_string(&self.spec)?;
+        let mut spec = serde_yaml::to_string(&self.spec)?;
+        if let Some(images) = self.images {
+            spec.push_str(&serde_yaml::to_string(
+                &serde_json::json!({"attachments":{"images": images}}),
+            )?);
+        }
         if self.policy == TaskIterationPolicy::configured() {
             return Ok(spec);
         }
@@ -184,7 +248,7 @@ impl PreparedAgentSpec {
     // A legacy persisted declaration has lost source presence; never infer unbounded semantics from its materialized YAML.
     pub(crate) fn from_persistence_yaml(source: &str) -> Result<Self> {
         const PREFIX: &str = "# ai-agents-task-iteration-policy-v1: ";
-        let spec = AgentSpec::from_yaml_strict(source)?;
+        let mut prepared = Self::from_yaml_strict(source)?;
         let policy = match source
             .lines()
             .next()
@@ -194,7 +258,8 @@ impl PreparedAgentSpec {
                 .map_err(|_| AgentError::Config("invalid saved task iteration policy".into()))?,
             None => TaskIterationPolicy::configured(),
         };
-        Ok(Self { spec, policy })
+        prepared.policy = policy;
+        Ok(prepared)
     }
 }
 
@@ -202,6 +267,26 @@ impl PreparedAgentSpec {
 mod tests {
     use super::*;
 
+    // Restored child YAML must not lose a stricter byte limit or turn implicit loop defaults into explicit ones.
+    #[test]
+    fn image_policy_survives_child_persistence_without_authority() {
+        let source =
+            "name: A\nsystem_prompt: test\nattachments: {images: {max_total_bytes: 3456}}\n";
+        assert!(AgentSpec::from_yaml_strict(source).is_err());
+        let prepared = PreparedAgentSpec::from_yaml_strict(source).unwrap();
+        let restored =
+            PreparedAgentSpec::from_persistence_yaml(&prepared.to_persistence_yaml().unwrap())
+                .unwrap();
+        assert_eq!(prepared.image_policy(), restored.image_policy());
+        assert_eq!(restored.image_policy().unwrap().max_total_bytes, 3456);
+        assert_eq!(
+            prepared.task_iteration_policy(),
+            restored.task_iteration_policy()
+        );
+        assert!(restored.try_into_spec().is_err());
+    }
+
+    // Materialized old declarations must not acquire unbounded loop semantics.
     #[test]
     fn persisted_policy_round_trips_and_legacy_declarations_remain_conservative() {
         let prepared = PreparedAgentSpec::from_yaml_strict(

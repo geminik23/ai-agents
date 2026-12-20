@@ -365,6 +365,8 @@ When suite-level `observability:` or CLI `--observability` is enabled, `summary.
 - `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
 - Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
 
+For [Rust image turns](@/docs/rust-api.md#image-turns) in development builds, reported input tokens already include any image tokens counted by the provider. A missing receipt remains missing, not an estimate from the text alone. A tool follow-up or retry can send the images again. Strict evaluation token/cost budgets reject these requests without an audited bound. Text cassettes and YAML scenario inputs do not support image replay or recording.
+
 Use it to answer questions such as:
 
 - how many LLM calls happened?

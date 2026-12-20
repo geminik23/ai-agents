@@ -318,6 +318,58 @@ impl LLMProvider for ObservedLLMProvider {
         self.inner.supports(feature)
     }
 
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        self.inner.validate_image_generation(request)
+    }
+
+    // Image bytes and provider diagnostics are not observation payloads. Text alone cannot estimate this request.
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        if !self.manager.config().latency.track_llm {
+            return self.inner.complete_images(request).await;
+        }
+        let mut span = self.start_call(false);
+        let result = span.capture(self.inner.complete_images(request)).await;
+        match &result {
+            Ok(response) => {
+                span.set_status(crate::EventStatus::Success);
+                if let Some(usage) = response.usage {
+                    span.set_reported_tokens(usage, TokenUsageSource::Provider);
+                }
+            }
+            Err(error) => span.set_error(ObservationError::new(
+                llm_error_kind(error),
+                "image generation failed".to_string(),
+            )),
+        }
+        result
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        if !self.manager.config().latency.track_llm {
+            return self.inner.stream_images(request).await;
+        }
+        let mut span = self.start_call(true);
+        let inner = span
+            .capture(self.inner.stream_images(request))
+            .await
+            .inspect_err(|error| {
+                span.set_error(ObservationError::new(
+                    llm_error_kind(error),
+                    "image stream failed".to_string(),
+                ));
+            })?;
+        Ok(Box::new(ObservedLLMStream::new(inner, span, 0, false)))
+    }
+
     fn validate_generation(
         &self,
         request: &ai_agents_core::GenerationRequest<'_>,

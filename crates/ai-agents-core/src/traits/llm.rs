@@ -72,6 +72,78 @@ impl<'a> GenerationRequest<'a> {
     }
 }
 
+/// Ordered user content for a single dispatch. Originals never implement Debug or Serialize.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum InputPart {
+    Text(String),
+    Image {
+        mime_type: &'static str,
+        bytes: std::sync::Arc<[u8]>,
+    },
+}
+
+/// Replaces exactly one user message in the final, assembled history. Not persistent replay data.
+#[derive(Clone, Copy)]
+pub struct ImageRequest<'a> {
+    generation: GenerationRequest<'a>,
+    position: usize,
+    parts: &'a [InputPart],
+}
+
+impl<'a> ImageRequest<'a> {
+    /// Bind host-validated parts to their unchanged text projection. Preflight gets no bytes.
+    pub fn new(
+        mut generation: GenerationRequest<'a>,
+        position: usize,
+        parts: &'a [InputPart],
+    ) -> Result<Self, LLMError> {
+        let mut text = String::new();
+        let mut count = 0;
+        for part in parts {
+            match part {
+                InputPart::Text(value) => text.push_str(value),
+                InputPart::Image { .. } => count += 1,
+            }
+        }
+        if count == 0
+            || (generation.streaming && generation.tools.is_some())
+            || !generation
+                .messages
+                .get(position)
+                .is_some_and(|message| message.role == crate::Role::User && message.content == text)
+        {
+            return Err(LLMError::Config(
+                "invalid image request placement or mode".into(),
+            ));
+        }
+        generation.required_images = count;
+        Ok(Self {
+            generation,
+            position,
+            parts,
+        })
+    }
+
+    pub fn generation(self) -> GenerationRequest<'a> {
+        self.generation
+    }
+    pub fn position(self) -> usize {
+        self.position
+    }
+    pub fn parts(self) -> &'a [InputPart] {
+        self.parts
+    }
+
+    /// Legacy text support, including an unverified or overridden Vision flag, is insufficient.
+    pub fn check(self, provider: &dyn LLMProvider) -> Result<(), LLMError> {
+        provider.validate_image_generation(&self.generation)
+    }
+}
+
+/// Owned stream returned after image request admission and opening.
+pub type ImageStream = Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>;
+
 /// Local encoding evidence only. Neither outcome proves remote availability or execution authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -147,6 +219,27 @@ pub trait LLMProvider: Send + Sync {
         _request: &GenerationRequest<'_>,
     ) -> Result<GenerationSupport, LLMError> {
         Ok(GenerationSupport::Unverified)
+    }
+
+    /// Explicit opt-in for an ordered image request. Check the actual operation without reading originals.
+    fn validate_image_generation(&self, _request: &GenerationRequest<'_>) -> Result<(), LLMError> {
+        Err(LLMError::Config(
+            "provider cannot encode required images".into(),
+        ))
+    }
+
+    /// Send a validated image turn, including any native tool definitions, without a text fallback.
+    async fn complete_images(&self, _request: ImageRequest<'_>) -> Result<LLMResponse, LLMError> {
+        Err(LLMError::Config(
+            "provider cannot encode required images".into(),
+        ))
+    }
+
+    /// Open a raw image-input text stream. Native decisions use buffered completion instead.
+    async fn stream_images(&self, _request: ImageRequest<'_>) -> Result<ImageStream, LLMError> {
+        Err(LLMError::Config(
+            "provider cannot stream required images".into(),
+        ))
     }
 
     /// Send messages and get a complete response.

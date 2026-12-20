@@ -1,0 +1,384 @@
+//! Turn-local originals are never part of a snapshot, a message or a tool result.
+use super::*;
+use ai_agents_core::{GenerationRequest, ImageRequest, InputPart};
+use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+use std::{io::Cursor, sync::OnceLock};
+
+const MIB: usize = 1024 * 1024;
+
+/// Policy can only narrow the framework limits. It does not install a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ImagePolicy {
+    /// Maximum number of image positions in one user turn.
+    pub max_images: usize,
+    /// Encoded original bytes per image, before transport encoding.
+    pub max_bytes: usize,
+    /// Aggregate original bytes, counting repeated positions.
+    pub max_total_bytes: usize,
+    /// Maximum decoded pixels per image, independent of compression ratio.
+    pub max_pixels: u64,
+    /// Longest permitted side in pixels.
+    pub max_dimension: u32,
+    /// Runtime retention only. The host still owns its input.
+    pub retention: ImageRetention,
+}
+
+/// Only current-turn retention is supported. Longer retention requires a separate contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ImageRetention {
+    Turn,
+}
+
+impl Default for ImagePolicy {
+    // The byte limit is independent of decoded pixels and the adapter's encoded request limit.
+    fn default() -> Self {
+        Self {
+            max_images: 8,
+            max_bytes: 10 * MIB,
+            max_total_bytes: 32 * MIB,
+            max_pixels: 16_000_000,
+            max_dimension: 8192,
+            retention: ImageRetention::Turn,
+        }
+    }
+}
+
+impl ImagePolicy {
+    // Reject invalid limits rather than silently accepting an ineffective declaration.
+    pub(crate) fn validate(self) -> Result<()> {
+        if self.max_images == 0
+            || self.max_bytes == 0
+            || self.max_total_bytes == 0
+            || self.max_pixels == 0
+            || self.max_dimension == 0
+            || self.narrow(Self::default()) != self
+        {
+            return Err(AgentError::InvalidSpec(
+                "attachments.images requires positive limits within framework ceilings".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Host ceilings can never be relaxed by loading a different declaration.
+    pub(crate) fn narrow(self, other: Self) -> Self {
+        Self {
+            max_images: self.max_images.min(other.max_images),
+            max_bytes: self.max_bytes.min(other.max_bytes),
+            max_total_bytes: self.max_total_bytes.min(other.max_total_bytes),
+            max_pixels: self.max_pixels.min(other.max_pixels),
+            max_dimension: self.max_dimension.min(other.max_dimension),
+            retention: ImageRetention::Turn,
+        }
+    }
+}
+
+/// An ordered, host-owned user input. No file, URL or display marker is resolved here.
+#[derive(Default)]
+pub struct TurnInput {
+    text: String,
+    parts: Vec<InputPart>,
+    total_bytes: usize,
+    dimensions: Vec<(u32, u32)>,
+}
+
+impl TurnInput {
+    /// Start an empty draft. Submitting an empty draft is an error.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append literal text without interpreting attachment references.
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        let text = text.into();
+        self.text.push_str(&text);
+        if !text.is_empty() {
+            self.parts.push(InputPart::Text(text));
+        }
+        self
+    }
+
+    /// Validate a static PNG or JPEG and retain the exact original, including metadata.
+    /// Decoding is synchronous and bounded. Use a worker for input preparation on latency-sensitive hosts.
+    pub fn image(mut self, bytes: Vec<u8>) -> Result<Self> {
+        let policy = ImagePolicy::default();
+        if self.dimensions.len() >= policy.max_images
+            || bytes.len() > policy.max_bytes
+            || self.total_bytes.saturating_add(bytes.len()) > policy.max_total_bytes
+        {
+            return Err(invalid("image count or byte limit exceeded"));
+        }
+        let (mime_type, dimensions) = validate_bytes(&bytes, policy)?;
+        self.total_bytes += bytes.len();
+        self.dimensions.push(dimensions);
+        self.parts.push(InputPart::Image {
+            mime_type,
+            bytes: bytes.into(),
+        });
+        Ok(self)
+    }
+}
+
+// Do not include bytes or decoder metadata in errors delivered to observers.
+fn invalid(reason: &str) -> AgentError {
+    AgentError::Config(reason.into())
+}
+
+// Reject animation and excessive dimensions before allocating a pixel buffer, then decode the full frame.
+fn validate_bytes(bytes: &[u8], policy: ImagePolicy) -> Result<(&'static str, (u32, u32))> {
+    let bad = |_| invalid("invalid or unsupported static PNG/JPEG");
+    let format = image::guess_format(bytes).map_err(bad)?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(policy.max_dimension);
+    limits.max_image_height = Some(policy.max_dimension);
+    limits.max_alloc = Some(128 * MIB as u64);
+    let mime = match format {
+        ImageFormat::Png if bytes.ends_with(b"IEND\xaeB\x60\x82") => {
+            let decoder =
+                image::codecs::png::PngDecoder::with_limits(Cursor::new(bytes), limits.clone())
+                    .map_err(bad)?;
+            if decoder.is_apng().map_err(bad)? {
+                return Err(invalid("animated PNG is unsupported"));
+            }
+            "image/png"
+        }
+        ImageFormat::Jpeg if bytes.ends_with(&[0xff, 0xd9]) => "image/jpeg",
+        _ => return Err(invalid("expected a complete static PNG or JPEG")),
+    };
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(bad)?;
+    let (width, height) = decoder.dimensions();
+    if width == 0
+        || height == 0
+        || width.max(height) > policy.max_dimension
+        || u64::from(width) * u64::from(height) > policy.max_pixels
+        || decoder.total_bytes() > 128 * MIB as u64
+    {
+        return Err(invalid("image dimensions or decoded size exceed limits"));
+    }
+    image::DynamicImage::from_decoder(decoder).map_err(bad)?;
+    Ok((mime, (width, height)))
+}
+
+pub(super) struct ImageTurn {
+    owner: RootTurnGate,
+    destination: Arc<dyn LLMProvider>,
+    parts: Vec<InputPart>,
+    projection: String,
+    anchor: OnceLock<ChatMessage>,
+    estimated_tokens: u32,
+}
+
+tokio::task_local! { static IMAGE_TURN: Arc<ImageTurn>; }
+
+impl ImageTurn {
+    // Only the original gate may bind the committed user input. Child runtimes sharing a provider cannot borrow it.
+    pub(super) fn current(agent: &RuntimeAgent) -> Option<Arc<Self>> {
+        IMAGE_TURN
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|turn| Arc::ptr_eq(&turn.owner, &agent.root_turn_gate))
+    }
+
+    // Freeze the actual root write, not the last user-shaped instruction in assembled history.
+    pub(super) fn bind(&self, message: &ChatMessage) -> Result<()> {
+        if message.content != self.projection || message.timestamp.is_none() {
+            return Err(invalid("image text was rewritten"));
+        }
+        self.anchor
+            .set(message.clone())
+            .map_err(|_| invalid("duplicate image turn commit"))
+    }
+
+    // Re-identify the exact committed message after memory allocation, truncation and corrective prompts.
+    // The timestamp is a correlation witness, never authority. Missing or ambiguous witnesses are terminal.
+    pub(super) fn request<'a>(
+        &'a self,
+        agent: &RuntimeAgent,
+        provider: &Arc<dyn LLMProvider>,
+        request: GenerationRequest<'a>,
+    ) -> Result<ImageRequest<'a>> {
+        if !Arc::ptr_eq(provider, &self.destination)
+            || !Arc::ptr_eq(&agent.get_state_llm()?, provider)
+        {
+            return Err(invalid("image destination changed"));
+        }
+        let anchor = self
+            .anchor
+            .get()
+            .ok_or_else(|| invalid("missing image turn anchor"))?;
+        let mut matches = request
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, msg)| msg.role == anchor.role && msg.timestamp == anchor.timestamp);
+        let Some((position, message)) = matches.next() else {
+            return Err(invalid("image turn was removed from context"));
+        };
+        if matches.next().is_some()
+            || message.content != self.projection
+            || message.name.is_some()
+            || message.provenance.is_some()
+        {
+            return Err(invalid("image turn was altered or is ambiguous"));
+        }
+        let mut tokens = agent
+            .estimate_total_tokens(request.messages)
+            .saturating_add(self.estimated_tokens);
+        if let Some(tools) = request.tools {
+            tokens = tokens.saturating_add(agent.estimate_tokens(&serde_json::to_string(tools)?));
+        }
+        if tokens > agent.max_context_tokens {
+            return Err(invalid("image request exceeds context limit"));
+        }
+        let input = ImageRequest::new(request, position, &self.parts)
+            .map_err(|e| AgentError::LLM(e.to_string()))?;
+        input
+            .check(provider.as_ref())
+            .map_err(|e| AgentError::LLM(e.to_string()))?;
+        Ok(input)
+    }
+}
+
+impl RuntimeAgent {
+    // Freeze the actual registry handle at construction, not a serialized model name or feature flag.
+    pub(crate) fn with_image_binding(
+        mut self,
+        policy: Option<ImagePolicy>,
+        binding: Option<(String, ImagePolicy)>,
+    ) -> Result<Self> {
+        if let Some(policy) = policy {
+            policy.validate()?;
+        }
+        self.image_policy = policy;
+        if let Some((alias, host)) = binding {
+            host.validate()?;
+            let provider = self
+                .llm_registry
+                .get(&alias)
+                .map_err(|e| invalid(&e.to_string()))?;
+            self.image_binding = Some((provider, host.narrow(policy.unwrap_or_default())));
+        }
+        Ok(self)
+    }
+
+    // Persist only declarative restrictions, never the installed disclosure grant.
+    pub(crate) fn image_policy(&self) -> Option<ImagePolicy> {
+        self.image_policy
+    }
+
+    // Estimate context occupancy from source geometry, never as a billing or tokenizer guarantee.
+    fn prepare_image_turn(&self, input: &TurnInput) -> Result<Option<Arc<ImageTurn>>> {
+        if input.dimensions.is_empty() {
+            if input.text.trim().is_empty() {
+                return Err(invalid("empty turn input"));
+            }
+            return Ok(None);
+        }
+        let Some((provider, policy)) = &self.image_binding else {
+            return Err(invalid("host has not authorized an image destination"));
+        };
+        if !Arc::ptr_eq(provider, &self.get_state_llm()?)
+            || crate::autonomy::current_execution().is_some()
+        {
+            return Err(invalid(
+                "image input requires the authorized main conversation model",
+            ));
+        }
+        if input.dimensions.len() > policy.max_images
+            || input.total_bytes > policy.max_total_bytes
+            || input.parts.iter().any(
+                |p| matches!(p, InputPart::Image {bytes, ..} if bytes.len() > policy.max_bytes),
+            )
+        {
+            return Err(invalid("image count or bytes exceed configured limits"));
+        }
+        let mut estimated_tokens = 0u32;
+        for &(w, h) in &input.dimensions {
+            if w.max(h) > policy.max_dimension || u64::from(w) * u64::from(h) > policy.max_pixels {
+                return Err(invalid("image dimensions exceed configured limits"));
+            }
+            estimated_tokens += w.div_ceil(32) * h.div_ceil(32);
+        }
+        if estimated_tokens.saturating_add(self.estimate_tokens(&input.text))
+            > self.max_context_tokens
+        {
+            return Err(invalid("image input exceeds context limit"));
+        }
+        Ok(Some(Arc::new(ImageTurn {
+            owner: self.root_turn_gate.clone(),
+            destination: provider.clone(),
+            projection: input.text.clone(),
+            parts: input.parts.clone(),
+            estimated_tokens,
+            anchor: OnceLock::new(),
+        })))
+    }
+
+    /// Run a single ordered turn through the ordinary root owner. Only the text projection enters memory.
+    pub async fn chat_input(&self, input: &TurnInput) -> Result<AgentResponse> {
+        match self.prepare_image_turn(input)? {
+            None => self.chat(&input.text).await,
+            Some(turn) => IMAGE_TURN.scope(turn, self.chat(&input.text)).await,
+        }
+    }
+
+    /// Keep the same disclosure scope on stream opening and each poll, without leaking it to the consumer.
+    pub async fn chat_input_stream_events<'a>(
+        &'a self,
+        input: &'a TurnInput,
+    ) -> Result<Pin<Box<dyn Stream<Item = AgentStreamEvent> + Send + 'a>>> {
+        let Some(turn) = self.prepare_image_turn(input)? else {
+            return self.chat_stream_events(&input.text).await;
+        };
+        let mut events = IMAGE_TURN
+            .scope(turn.clone(), self.chat_stream_events(&input.text))
+            .await?;
+        Ok(Box::pin(async_stream::stream! {
+            while let Some(event) = IMAGE_TURN.scope(turn.clone(), events.next()).await {
+                if matches!(event, AgentStreamEvent::Final(_) | AgentStreamEvent::Chunk(StreamChunk::Error { .. })) {
+                    // Hosts may stop polling at the terminal event. Do not retain the dispatch copy.
+                    drop(turn);
+                    yield event;
+                    return;
+                }
+                yield event;
+            }
+        }))
+    }
+
+    // A text-only route must never silently replace a required image request.
+    pub(super) fn has_image_turn(&self) -> bool {
+        ImageTurn::current(self).is_some()
+    }
+
+    // Preserve the exact projection through normalization and re-dispatch, or fail before changing its meaning.
+    pub(super) fn verify_image_route(&self, text: &str) -> Result<()> {
+        if let Some(turn) = ImageTurn::current(self) {
+            if turn.projection != text || !Arc::ptr_eq(&turn.destination, &self.get_state_llm()?) {
+                return Err(invalid("image input or destination changed during routing"));
+            }
+            if self
+                .state_machine
+                .as_ref()
+                .and_then(|sm| sm.current_definition())
+                .is_some_and(|d| {
+                    d.delegate.is_some()
+                        || d.concurrent.is_some()
+                        || d.group_chat.is_some()
+                        || d.pipeline.is_some()
+                        || d.handoff.is_some()
+                })
+            {
+                return Err(invalid("image input cannot be delegated"));
+            }
+        }
+        Ok(())
+    }
+}

@@ -19,6 +19,11 @@ tokio::task_local! {
     static TOOL_FALLBACK_REQUEST: std::cell::RefCell<Option<(ToolExecutionRequest, ToolFallbackState)>>;
 }
 
+#[path = "image_input.rs"]
+mod image_input;
+use image_input::ImageTurn;
+pub use image_input::{ImagePolicy, ImageRetention, TurnInput};
+
 #[path = "autonomy/automatic_runtime.rs"]
 mod task_automatic;
 #[path = "autonomy/composition_runtime.rs"]
@@ -915,6 +920,8 @@ pub struct RuntimeAgentState {
     base_system_prompt: String,
     max_iterations: u32,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<ImagePolicy>,
+    image_binding: Option<(Arc<dyn LLMProvider>, ImagePolicy)>,
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
@@ -1242,6 +1249,8 @@ impl RuntimeAgent {
                 base_system_prompt: system_prompt,
                 max_iterations,
                 task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
+                image_policy: None,
+                image_binding: None,
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
@@ -2653,10 +2662,14 @@ impl RuntimeAgent {
             .root_user_message_committed
             .swap(true, Ordering::SeqCst)
         {
+            let message = ChatMessage::user(processed_input);
+            if let Some(turn) = ImageTurn::current(self) {
+                turn.bind(&message)?;
+            }
             crate::autonomy::TaskMemory::add_root_input(
                 self.memory.as_ref(),
                 self.root_turn_gate.clone(),
-                processed_input,
+                message,
             )
             .await?;
             if let Some(context) = self.active_turn_context.write().as_mut() {
@@ -4780,6 +4793,11 @@ impl RuntimeAgent {
                 .as_ref()
                 .and_then(|registry| registry.get_spawned(&entry.id))
             {
+                if prepared_spec.image_policy() != live.agent.image_policy() {
+                    return Err(AgentError::Config(
+                        "saved child image policy differs from the live child".into(),
+                    ));
+                }
                 if prepared_spec.task_iteration_policy() != live.agent.task_iteration_policy() {
                     return Err(AgentError::Config(format!(
                         "Cannot restore child '{}': task loop policy differs from the live child",
@@ -6211,13 +6229,25 @@ impl RuntimeAgent {
             self.prepare_main_generation(llm.as_ref(), messages, protocol, corrective)?;
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
-        Self::check_generation(llm.as_ref(), &request)?;
+        let turn = ImageTurn::current(self);
+        let images = turn
+            .as_ref()
+            .map(|t| t.request(self, &llm, request))
+            .transpose()?;
+        if images.is_none() {
+            Self::check_generation(llm.as_ref(), &request)?;
+        }
         let primary_result = self
             .recovery_manager
             .with_llm_retry(
                 "llm_call",
                 None,
-                || self.invoke_main_provider(llm.as_ref(), &request),
+                || async {
+                    match images {
+                        Some(input) => self.main_response(llm.complete_images(input)).await,
+                        None => self.invoke_main_provider(llm.as_ref(), &request).await,
+                    }
+                },
                 |error| llm.is_terminal_error(error),
             )
             .await;
@@ -6229,6 +6259,10 @@ impl RuntimeAgent {
             }
             Err(failure) => {
                 let primary_error = AgentError::LLM(failure.into_error().to_string());
+                // A main-turn grant never transfers to fallback or a static answer.
+                if images.is_some() {
+                    return Err(primary_error);
+                }
                 match &self.recovery_manager.config().llm.on_failure {
                     LLMFailureAction::FallbackLlm { fallback_llm } => {
                         let fallback = self.llm_registry.get(fallback_llm).map_err(|error| {
@@ -6403,7 +6437,14 @@ impl RuntimeAgent {
         self.validate_work_request_budget(messages)?;
         let mut request = ai_agents_core::GenerationRequest::new(messages);
         request.streaming = true;
-        Self::check_generation(llm.as_ref(), &request)?;
+        let turn = ImageTurn::current(self);
+        let images = turn
+            .as_ref()
+            .map(|t| t.request(self, &llm, request))
+            .transpose()?;
+        if images.is_none() {
+            Self::check_generation(llm.as_ref(), &request)?;
+        }
         let primary = self
             .recovery_manager
             .with_llm_retry(
@@ -6412,8 +6453,13 @@ impl RuntimeAgent {
                 || {
                     let llm = Arc::clone(&llm);
                     async move {
-                        self.main_response(llm.complete_stream(messages, None))
-                            .await
+                        match images {
+                            Some(input) => self.main_response(llm.stream_images(input)).await,
+                            None => {
+                                self.main_response(llm.complete_stream(messages, None))
+                                    .await
+                            }
+                        }
                     }
                 },
                 |error| llm.is_terminal_error(error),
@@ -6427,6 +6473,9 @@ impl RuntimeAgent {
             }
             Err(failure) => {
                 let primary_error = AgentError::LLM(failure.into_error().to_string());
+                if images.is_some() {
+                    return Err(primary_error);
+                }
                 match &self.recovery_manager.config().llm.on_failure {
                     LLMFailureAction::FallbackLlm { fallback_llm } => {
                         let fallback = self.llm_registry.get(fallback_llm).map_err(|error| {
@@ -9450,6 +9499,11 @@ impl RuntimeAgent {
             return Ok(SkillRouteResult::NoMatch);
         }
         if let Some(candidate) = self.select_skill_candidate(input).await? {
+            if self.has_image_turn() {
+                return Err(AgentError::Config(
+                    "image input cannot enter a text-only skill".into(),
+                ));
+            }
             self.commit_skill_candidate_route_result(candidate, input)
                 .await
         } else {
@@ -10372,7 +10426,7 @@ OVERALL: PASS/FAIL"#,
         processed_input: &'a str,
         input_context: &'a HashMap<String, Value>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<AgentResponse>>> + Send + 'a>> {
-        if !self.runtime_config.optimization.enabled {
+        if self.has_image_turn() || !self.runtime_config.optimization.enabled {
             return Box::pin(async { Ok(None) });
         }
         Box::pin(self.try_speculative_branches_inner(processed_input, input_context))
@@ -12659,12 +12713,20 @@ Respond in JSON format:
     /// `Proceed` carries the input the internal loop must run on. Some branches (`Abandoned` with a replacement input)
     /// have already committed the original user message before returning it; the internal loop's own commit is then a no-op
     /// because `root_user_message_committed` is set. Callers must not reset root-turn state between this call and the loop.
+    // A text-only clarification cannot carry an image across the next root turn.
     fn resolve_disambiguation<'a>(
         &'a self,
         input: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<DisambiguationDispatch>> + Send + 'a>> {
         if self.disambiguation_manager.is_none() {
             return Box::pin(async move { Ok(DisambiguationDispatch::Proceed(input.to_owned())) });
+        }
+        if self.has_image_turn() {
+            return Box::pin(async {
+                Err(AgentError::Config(
+                    "image turns cannot enter text-only clarification".into(),
+                ))
+            });
         }
         Box::pin(self.resolve_disambiguation_inner(input))
     }
@@ -13452,6 +13514,11 @@ Respond in JSON format:
         input_context: &HashMap<String, Value>,
         auto_detected: bool,
     ) -> Result<AgentResponse> {
+        if self.has_image_turn() {
+            return Err(AgentError::Config(
+                "image input cannot enter a text-only plan".into(),
+            ));
+        }
         let plan = self.generate_plan(processed_input).await?;
         Box::pin(self.continue_plan_and_execute(
             processed_input,
@@ -15552,6 +15619,7 @@ Respond in JSON format:
         input_data: ProcessData,
     ) -> Pin<Box<dyn Future<Output = Result<AgentResponse>> + Send + '_>> {
         Box::pin(async move {
+            self.verify_image_route(&input_data.content)?;
             self.promote_automatic_state(&input_data).await?;
             let processed_input = &input_data.content;
             if self.automatic_scope_ended() {
@@ -15759,13 +15827,14 @@ Respond in JSON format:
         Ok(StreamingDraftResult::new(draft, chunks))
     }
 
+    // Losing drafts must not disclose originals, even when their generated text would be discarded.
     async fn try_buffered_streaming_branches(
         &self,
         processed_input: &str,
         input_context: &HashMap<String, Value>,
     ) -> Result<Option<(AgentResponse, Vec<StreamChunk>)>> {
         let optimization = &self.runtime_config.optimization;
-        if !optimization.enabled {
+        if self.has_image_turn() || !optimization.enabled {
             return Ok(None);
         }
         //
@@ -16071,6 +16140,7 @@ Respond in JSON format:
 
     /// Streams provisional deltas while sharing tool execution and root-turn finalization with the blocking loop.
     /// Reports terminal provider receipts after settlement and rejects incomplete text before interpretation or commit.
+    // Check the processed projection and current image destination before any task promotion or delegation.
     fn run_loop_internal_stream<'a>(
         &'a self,
         input: &'a str,
@@ -16180,6 +16250,10 @@ Respond in JSON format:
                 }
             }
 
+            if let Err(e) = self.verify_image_route(processed_input) {
+                yield StreamChunk::error(e.to_string());
+                return;
+            }
             if let Err(error) = self.promote_automatic_state(&input_data).await {
                 yield StreamChunk::error(error.to_string());
                 return;

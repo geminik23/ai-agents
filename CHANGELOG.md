@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Rust image input: send ordered text and images to an authorized OpenAI chat or Responses model for one turn, including tool follow-ups
 - Provider usage: inspect request and response models, reported and estimated tokens, cache discounts, pricing coverage and known HTTP attempts
 - Evaluation reports: separate agent calls from judge calls and identify simulated usage
 - Model selection: explain declared aliases and their sources without contacting a provider

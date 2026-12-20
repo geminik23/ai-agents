@@ -338,103 +338,31 @@ struct ManagedProvider {
     inner: Arc<dyn LLMProvider>,
 }
 
-/// Installs one transparent admission layer before consumers freeze handles; ordinary calls remain unchanged.
-pub fn managed_provider(provider: Arc<dyn LLMProvider>) -> Arc<dyn LLMProvider> {
-    if provider.manages_invocation_admission() {
-        provider
-    } else {
-        Arc::new(ManagedProvider { inner: provider })
-    }
-}
-
-#[async_trait]
-impl LLMProvider for ManagedProvider {
-    fn configured_model(&self) -> Option<&str> {
-        self.inner.configured_model()
+impl ManagedProvider {
+    // ProviderRequest quotes only text. Never admit image bytes on that evidence.
+    async fn admit_images() -> Result<Option<Attempt>, LLMError> {
+        Attempt::admit_with_quote(|_| Err(LLMError::Config("no audited image cost bound".into())))
+            .await
     }
 
-    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
-        self.inner.usage_origin()
-    }
-
-    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
-        self.inner.auxiliary_config(max_tokens)
-    }
-
-    fn uses_choice_for_routing(&self) -> bool {
-        self.inner.uses_choice_for_routing()
-    }
-
-    fn validate_choice(&self, request: &ChoiceRequest<'_>) -> Result<(), LLMError> {
-        self.inner.validate_choice(request)
-    }
-
-    fn manages_choice_admission(&self) -> bool {
-        true
-    }
-
-    async fn choose(&self, request: &ChoiceRequest<'_>) -> Result<ChoiceDecision, LLMError> {
-        managed_choice(self.inner.as_ref(), request).await
-    }
-
-    /// Each retry/fallback call enters separately; cached provider configuration stays owned by the inner adapter.
-    async fn complete(
+    async fn open_stream(
         &self,
         messages: &[ChatMessage],
         config: Option<&LLMConfig>,
-    ) -> Result<LLMResponse, LLMError> {
-        let mut attempt =
-            Attempt::admit(self.inner.as_ref(), messages, config, None, false).await?;
-        let result =
-            bounded_provider(attempt.as_mut(), self.inner.complete(messages, config)).await?;
-        if let Some(attempt) = &mut attempt {
-            attempt
-                .settle_response(self.inner.as_ref(), &result)
-                .await?;
-        }
-        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
-        result
-    }
-
-    /// Native definitions are passed unchanged through the same attempt boundary as normal completion.
-    async fn complete_with_tools(
-        &self,
-        messages: &[ChatMessage],
-        config: Option<&LLMConfig>,
-        request: &LLMToolRequest,
-    ) -> Result<LLMResponse, LLMError> {
-        let mut attempt =
-            Attempt::admit(self.inner.as_ref(), messages, config, Some(request), false).await?;
-        let result = bounded_provider(
-            attempt.as_mut(),
-            self.inner.complete_with_tools(messages, config, request),
-        )
-        .await?;
-        if let Some(attempt) = &mut attempt {
-            attempt
-                .settle_response(self.inner.as_ref(), &result)
-                .await?;
-        }
-        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
-        result
-    }
-
-    /// The attempt survives stream opening and settles only on EOF/error; dropping it retains uncertainty.
-    async fn complete_stream(
-        &self,
-        messages: &[ChatMessage],
-        config: Option<&LLMConfig>,
-    ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError>
-    {
+        images: Option<ai_agents_core::ImageRequest<'_>>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
         let bounds = crate::current_invocation_bounds();
         let evidence = crate::current_invocation_evidence();
-        let mut attempt = Attempt::admit(self.inner.as_ref(), messages, config, None, true).await?;
-        let source = match bounded_provider(
-            attempt.as_mut(),
-            self.inner.complete_stream(messages, config),
-        )
-        .await?
-        {
+        let mut attempt = if images.is_some() {
+            Self::admit_images().await?
+        } else {
+            Attempt::admit(self.inner.as_ref(), messages, config, None, true).await?
+        };
+        let opening = match images {
+            Some(request) => self.inner.stream_images(request),
+            None => self.inner.complete_stream(messages, config),
+        };
+        let source = match bounded_provider(attempt.as_mut(), opening).await? {
             Ok(source) => source,
             Err(error) => {
                 if let Some(attempt) = &mut attempt {
@@ -523,6 +451,130 @@ impl LLMProvider for ManagedProvider {
             },
         );
         Ok(Box::new(Box::pin(stream)))
+    }
+}
+
+/// Installs one transparent admission layer before consumers freeze handles; ordinary calls remain unchanged.
+pub fn managed_provider(provider: Arc<dyn LLMProvider>) -> Arc<dyn LLMProvider> {
+    if provider.manages_invocation_admission() {
+        provider
+    } else {
+        Arc::new(ManagedProvider { inner: provider })
+    }
+}
+
+#[async_trait]
+impl LLMProvider for ManagedProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
+    }
+
+    fn uses_choice_for_routing(&self) -> bool {
+        self.inner.uses_choice_for_routing()
+    }
+
+    fn validate_choice(&self, request: &ChoiceRequest<'_>) -> Result<(), LLMError> {
+        self.inner.validate_choice(request)
+    }
+
+    fn manages_choice_admission(&self) -> bool {
+        true
+    }
+
+    async fn choose(&self, request: &ChoiceRequest<'_>) -> Result<ChoiceDecision, LLMError> {
+        managed_choice(self.inner.as_ref(), request).await
+    }
+
+    /// Each retry/fallback call enters separately; cached provider configuration stays owned by the inner adapter.
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        config: Option<&LLMConfig>,
+    ) -> Result<LLMResponse, LLMError> {
+        let mut attempt =
+            Attempt::admit(self.inner.as_ref(), messages, config, None, false).await?;
+        let result =
+            bounded_provider(attempt.as_mut(), self.inner.complete(messages, config)).await?;
+        if let Some(attempt) = &mut attempt {
+            attempt
+                .settle_response(self.inner.as_ref(), &result)
+                .await?;
+        }
+        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+        result
+    }
+
+    /// Native definitions are passed unchanged through the same attempt boundary as normal completion.
+    async fn complete_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        config: Option<&LLMConfig>,
+        request: &LLMToolRequest,
+    ) -> Result<LLMResponse, LLMError> {
+        let mut attempt =
+            Attempt::admit(self.inner.as_ref(), messages, config, Some(request), false).await?;
+        let result = bounded_provider(
+            attempt.as_mut(),
+            self.inner.complete_with_tools(messages, config, request),
+        )
+        .await?;
+        if let Some(attempt) = &mut attempt {
+            attempt
+                .settle_response(self.inner.as_ref(), &result)
+                .await?;
+        }
+        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+        result
+    }
+
+    /// The attempt survives stream opening and settles only on EOF/error; dropping it retains uncertainty.
+    async fn complete_stream(
+        &self,
+        messages: &[ChatMessage],
+        config: Option<&LLMConfig>,
+    ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError>
+    {
+        self.open_stream(messages, config, None).await
+    }
+
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        self.inner.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        let mut attempt = Self::admit_images().await?;
+        let result =
+            bounded_provider(attempt.as_mut(), self.inner.complete_images(request)).await?;
+        if let Some(attempt) = &mut attempt {
+            attempt
+                .settle_response(self.inner.as_ref(), &result)
+                .await?;
+        }
+        check_provider_result(attempt.as_ref().map(|a| &a.admission))?;
+        result
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        let req = request.generation();
+        self.open_stream(req.messages, req.config, Some(request))
+            .await
     }
 
     /// Wrapper identity does not replace the underlying provider's public identity.

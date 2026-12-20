@@ -95,6 +95,8 @@ Model-callable tools require explicit grants. Tool policy and human review are n
 
 **Development builds:** run `ai-agents-cli validate agent.yaml --explain-llms` to [trace declared model selections](website/content/docs/cli.md#explain-llms) without a provider call. With observability enabled, inspect `provider_usage` in the JSON report to compare request and reported models, estimated versus reported tokens, and the share of calls with a price. These are estimates for observed calls, not a bill. See [evaluation reports](website/content/docs/evaluation.md#observability-results).
 
+In a development checkout, a Rust host can [send ordered text and images](website/content/docs/rust-api.md#image-turns) to an explicitly authorized OpenAI binding. The agent does not automatically attach the originals to later turns. The CLI still accepts text only.
+
 ## Documentation
 
 [Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)

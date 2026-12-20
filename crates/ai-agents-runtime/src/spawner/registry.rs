@@ -401,6 +401,7 @@ impl AgentRegistry {
                     child.spec.clone(),
                     child.agent.task_iteration_policy().clone(),
                 )
+                .with_image_policy(child.agent.image_policy())
                 .to_persistence_yaml()
                 {
                     Ok(spec_yaml) => entries.push(ai_agents_core::SpawnedAgentEntry {
@@ -418,6 +419,7 @@ impl AgentRegistry {
                     spec,
                     child.agent.task_iteration_policy().clone(),
                 )
+                .with_image_policy(child.agent.image_policy())
                 .to_persistence_yaml()?;
                 entries.push(ai_agents_core::SpawnedAgentEntry {
                     id: child.id.clone(),

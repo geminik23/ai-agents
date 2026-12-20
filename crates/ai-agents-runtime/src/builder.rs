@@ -81,6 +81,13 @@ struct PreparedTaskHosting {
     interaction_delivery: bool,
 }
 
+// The grant follows the installed provider, not a later registration under the same alias.
+struct ImageGrant {
+    alias: String,
+    expected: Option<Arc<dyn LLMProvider>>,
+    limits: crate::ImagePolicy,
+}
+
 pub struct AgentBuilder {
     // Fluent setup moves the builder through several async calls; keep its owned YAML spec in one allocation.
     spec: Option<Box<AgentSpec>>,
@@ -97,6 +104,8 @@ pub struct AgentBuilder {
     auto_tools_prompt: bool,
     max_iterations: Option<u32>,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<crate::ImagePolicy>,
+    image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
     tool_security: Option<ToolSecurityEngine>,
@@ -153,6 +162,7 @@ impl AgentBuilder {
             .map(serde_json::to_value)
             .transpose()?;
         if !same_host
+            || self.image_policy != prepared.image_policy()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
             || self.automatic_options.config_identity != options.config_identity
@@ -199,6 +209,8 @@ impl AgentBuilder {
             auto_tools_prompt: true,
             max_iterations: None,
             task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
+            image_policy: None,
+            image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
             tool_security: None,
@@ -330,6 +342,8 @@ impl AgentBuilder {
             auto_tools_prompt: true,
             max_iterations,
             task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
+            image_policy: None,
+            image_binding: None,
             max_context_tokens,
             recovery_manager: None,
             tool_security: None,
@@ -368,8 +382,9 @@ impl AgentBuilder {
 
     /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
     pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
-        let (spec, policy) = prepared.into_parts();
+        let (spec, policy, images) = prepared.into_complete_parts();
         let mut builder = Self::from_spec(spec);
+        builder.image_policy = images;
         builder.task_iteration_policy = policy;
         builder
     }
@@ -384,12 +399,43 @@ impl AgentBuilder {
         builder
     }
 
+    // Mirror the builder's precedence for a raw registry entry and a late default.
+    fn image_target(&self, alias: &str) -> Option<Arc<dyn LLMProvider>> {
+        self.llm_registry
+            .as_ref()
+            .and_then(|r| r.get(alias).ok())
+            .or_else(|| {
+                if alias == "default" {
+                    self.llm.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Grant ordinary main responses access to submitted images after installing the chosen provider.
+    /// Neither YAML nor auxiliary calls inherit this authority. Host ceilings intersect with the declaration.
+    pub fn allow_image_input(
+        mut self,
+        alias: impl Into<String>,
+        limits: crate::ImagePolicy,
+    ) -> Self {
+        let alias = alias.into();
+        self.image_binding = Some(Box::new(ImageGrant {
+            expected: self.image_target(&alias),
+            alias,
+            limits,
+        }));
+        self
+    }
+
     /// Explicitly sets task-loop semantics for typed callers; numeric chat settings and host resource ceilings are unchanged.
     pub fn task_iteration_policy(mut self, policy: crate::spec::TaskIterationPolicy) -> Self {
         self.task_iteration_policy = policy;
         self
     }
 
+    /// Parse a complete declaration, retaining source-dependent policies apart from the legacy text schema.
     pub fn from_yaml(yaml_content: &str) -> Result<Self> {
         let prepared = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml_content)?;
         prepared.spec().validate()?;
@@ -1450,8 +1496,12 @@ impl AgentBuilder {
         let spec = self.spec.as_ref().ok_or_else(|| {
             AgentError::Config("declarative task scope requires an agent spec".into())
         })?;
-        self.automatic_options.config_identity =
-            Some(scope.validate_prepared(spec, &self.skills, &self.task_iteration_policy)?);
+        self.automatic_options.config_identity = Some(scope.validate_prepared(
+            spec,
+            &self.skills,
+            &self.task_iteration_policy,
+            self.image_policy,
+        )?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
         Ok(self)
@@ -1485,6 +1535,19 @@ impl AgentBuilder {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
         }
+        if let Some(grant) = &self.image_binding {
+            grant.limits.validate()?;
+            if !self
+                .image_target(&grant.alias)
+                .zip(grant.expected.as_ref())
+                .is_some_and(|(live, expected)| Arc::ptr_eq(&live, expected))
+            {
+                return Err(AgentError::Config(
+                    "install the image destination before authorizing it and do not replace it"
+                        .into(),
+                ));
+            }
+        }
         // Routing validation is conditional and cannot protect plain Rust specs.
         self.validate_parallel_tools()?;
         self.prepare_routing(false)?;
@@ -1493,7 +1556,12 @@ impl AgentBuilder {
             let spec = self.spec.as_ref().ok_or_else(|| {
                 AgentError::Config("declarative task scope requires an agent spec".into())
             })?;
-            scope.validate_prepared(spec, &self.skills, &self.task_iteration_policy)?;
+            scope.validate_prepared(
+                spec,
+                &self.skills,
+                &self.task_iteration_policy,
+                self.image_policy,
+            )?;
             let reasoning_matches = self
                 .reasoning
                 .as_ref()
@@ -2091,6 +2159,10 @@ impl AgentBuilder {
 
         // Install the source policy after typed component setters, which conservatively mark their numeric inputs explicit.
         agent = agent.with_task_iteration_policy(self.task_iteration_policy);
+        agent = agent.with_image_binding(
+            self.image_policy,
+            self.image_binding.map(|grant| (grant.alias, grant.limits)),
+        )?;
         if let Some(source) = self.configured_task_source {
             agent = agent.with_configured_task_source(source, self.configured_route)?;
         }
