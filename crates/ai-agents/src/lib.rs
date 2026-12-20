@@ -645,7 +645,9 @@ pub use tools::{
     TextTool, Tool, ToolRegistry, ToolResult, create_builtin_registry,
 };
 
-pub use ai_agents_runtime::{ImagePolicy, ImageRetention, TurnInput};
+pub use ai_agents_runtime::{
+    ImagePolicy, ImageReference, ImageRetention, ImageSessionLimits, TurnInput, ValidatedImage,
+};
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,
 };

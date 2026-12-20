@@ -221,6 +221,11 @@ pub trait LLMProvider: Send + Sync {
         Ok(GenerationSupport::Unverified)
     }
 
+    /// Safe destination label for interactive disclosure. Absence disables interactive consent, not trusted Rust calls.
+    fn image_destination(&self) -> Option<String> {
+        None
+    }
+
     /// Explicit opt-in for an ordered image request. Check the actual operation without reading originals.
     fn validate_image_generation(&self, _request: &GenerationRequest<'_>) -> Result<(), LLMError> {
         Err(LLMError::Config(

@@ -350,7 +350,7 @@ max_context_tokens: 128000
 
 ### `attachments.images` (development) {#image-policy}
 
-Optional limits for [Rust image turns](@/docs/rust-api.md#image-turns). Omission leaves text agents unchanged. YAML cannot provide a file, grant a model permission, or enable CLI attachments. A Rust host must explicitly authorize a registered main response binding. These settings can only narrow the host and framework ceilings.
+Optional limits for [Rust image turns](@/docs/rust-api.md#image-turns) and [interactive attachments](@/docs/cli.md#image-drafts). Omission leaves text agents unchanged. The CLI requires this section plus an eligible interactive host and explicit disclosure consent. YAML cannot select files or grant a model permission. A Rust host must explicitly authorize a registered main response binding. These settings can only narrow the host and framework ceilings.
 
 ```yaml
 attachments:
@@ -362,14 +362,26 @@ attachments:
 
 | Field | Type and default | Meaning |
 | --- | --- | --- |
-| `retention` | string, `turn` | Only the current turn, including tool follow-ups. No session reuse or persistent store. |
+| `retention` | string, `turn` | Current turn including tool follow-ups, or `session` for explicit reuse in the same running session. Neither saves originals. |
+| `session.max_images` | positive integer, `32` | Maximum retained images. Session settings require `retention: session`. |
+| `session.max_total_bytes` | positive integer, `67108864` | Total retained original bytes. No silent eviction. |
+| `session.ttl_seconds` | positive integer, `1800` | Lifetime from initial retention; selecting a reference does not extend it. |
 | `max_images` | positive integer, `8` | Number of submitted image parts. |
 | `max_bytes` | positive integer, `10485760` | Original bytes per image. |
 | `max_total_bytes` | positive integer, `33554432` | Sum of original image bytes in the turn. |
 | `max_pixels` | positive integer, `16000000` | Width times height per image. |
 | `max_dimension` | positive integer, `8192` | Longest side in pixels. |
 
-Defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
+For example, to opt into shorter-lived originals:
+
+```yaml
+attachments:
+  images:
+    retention: session
+    session: { max_images: 8, max_total_bytes: 33554432, ttl_seconds: 600 }
+```
+
+Numeric defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
 
 Use `AgentBuilder::from_yaml`, `from_yaml_file` or `PreparedAgentSpec::from_yaml_strict` for the full declaration. Preserve it with `from_prepared_spec` or `into_complete_parts`. The legacy `into_parts` projection contains only the text schema and loop policy. `AgentSpec::from_yaml_strict` and loaders returning only the legacy schema reject the new section.
 

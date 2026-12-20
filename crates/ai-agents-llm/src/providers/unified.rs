@@ -1961,6 +1961,42 @@ impl LLMProvider for UnifiedLLMProvider {
         })
     }
 
+    fn image_destination(&self) -> Option<String> {
+        if self.provider_type != ProviderType::OpenAI || !self.supports(LLMFeature::Vision) {
+            return None;
+        }
+        let protocol = match &self.sdk {
+            Some(SdkBackend::Chat(_)) => "Chat",
+            Some(SdkBackend::Responses(_)) => "Responses",
+            _ => return None,
+        };
+        let url = reqwest::Url::parse(
+            self.base_url
+                .as_deref()
+                .unwrap_or(crate::sdk::openai::API_BASE),
+        )
+        .ok()?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !(url.scheme() == "https"
+                || (url.scheme() == "http"
+                    && url.host_str().is_some_and(|host| {
+                        host.trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback())
+                    })))
+        {
+            return None;
+        }
+        Some(format!(
+            "{} | OpenAI {protocol} | {}",
+            url.origin().ascii_serialization(),
+            self.model.escape_debug()
+        ))
+    }
+
     fn validate_image_generation(
         &self,
         request: &ai_agents_core::GenerationRequest<'_>,

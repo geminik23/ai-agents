@@ -110,7 +110,7 @@ storage:
 
 ## The YAML Spec
 
-In development builds, [image limits](@/docs/yaml-reference.md#image-policy) describe a policy, not input or permission. A [Rust host](@/docs/rust-api.md#image-turns) supplies immutable originals for one user turn. The runtime keeps their order through tool follow-ups while ordinary conversation history retains the text projection. Saving the conversation does not save the original images.
+In development builds, [image limits](@/docs/yaml-reference.md#image-policy) describe a policy, not input or permission. A [Rust host](@/docs/rust-api.md#image-turns) supplies immutable originals for one user turn. The runtime keeps their order through tool follow-ups while ordinary conversation history retains the text projection. The [interactive CLI](@/docs/cli.md#image-drafts) separates acquisition from disclosure. Optional running-session retention permits explicit reuse, not automatic attachment. Saving the conversation does not save the original images.
 
 Agent behavior is YAML-first, not YAML-only. The runtime/spec layer parses the root document into `AgentSpec`, while referenced skills, child files, templates, MCP services, and Rust host integrations remain explicit external dependencies.
 

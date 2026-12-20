@@ -333,8 +333,13 @@ impl CliRepl {
         }
 
         // The foreground adapter and ordinary callbacks share exactly one bounded input reader.
-
+        use crate::attachments::{Action, Draft, suggestion};
+        let mut draft = Draft::new(self.config.builtin_commands);
+        if draft.active(&self.agent) {
+            io.write(format!("{}\n", crate::attachments::HELP)).await?;
+        }
         loop {
+            draft.sync(&self.agent);
             let prompt_str = match self.config.prompt {
                 PromptStyle::Simple => "You > ".to_string(),
                 PromptStyle::WithState => {
@@ -345,117 +350,169 @@ impl CliRepl {
 
             io.write(prompt_str).await?;
             io.finish().await?;
-            let Some(input) = io.next_line().await? else {
+            let Some(line) = io.next_line().await? else {
                 break;
             };
-            let input = input.trim();
+            let input = line.text.trim();
             if input.is_empty() {
                 continue;
             }
 
-            // 1. Try the user-supplied custom command handler first
-            if let Some(ref handler) = self.command_handler
-                && handler(input, &self.agent) == CommandResult::Handled
-            {
-                continue;
-            }
-
-            // Task commands retain the same runtime; they are not routed back into model input.
-            if let Some(rest) = input.strip_prefix("/task run ") {
-                let (profile, objective) = if let Some(rest) = rest.strip_prefix("--profile ") {
-                    let (profile, objective) = rest.split_once(' ').ok_or_else(|| {
-                        anyhow::anyhow!("expected /task run --profile ID OBJECTIVE")
-                    })?;
-                    (Some(profile.to_string()), objective)
-                } else {
-                    (None, rest)
-                };
-                if let Some(observer) = &self.task_observer {
-                    match io.observe(observer.before_task()).await {
-                        Some(Ok(())) => {}
-                        Some(Err(error)) => {
-                            eprintln!("Task preparation failed: {error}");
-                            continue;
-                        }
-                        None => break,
-                    }
+            // Attachment commands must not become model text on unsupported terminals or malformed input.
+            let mut prepared = None;
+            if Draft::reserved(input) {
+                let mut action = draft.command(&self.agent, input);
+                if let Ok(Action::Acquire(job)) = action {
+                    let Some(result) = io.observe(job.run()).await else {
+                        break;
+                    };
+                    action = result.and_then(|ready| draft.finish(&self.agent, ready));
                 }
-                let (tx, rx) = tokio::sync::mpsc::channel(32);
-                let result = io
-                    .drive(
-                        crate::session::task_work(
-                            self.agent.clone(),
-                            ai_agents::TaskStreamOperation::Run {
-                                objective: objective.into(),
-                                profile,
-                            },
-                            tx,
-                            false,
-                        ),
-                        rx,
-                    )
-                    .await;
-                let result = match result {
-                    Ok(result) => result,
+                match action {
+                    Ok(Action::Send(s)) => prepared = Some(s),
+                    Ok(Action::Notice(message)) => {
+                        io.write(format!("{message}\n")).await?;
+                        continue;
+                    }
+                    Ok(Action::Insert(_) | Action::Remove(_)) => {
+                        io.write(format!("Draft: {}\n", draft.list())).await?;
+                        continue;
+                    }
+                    Ok(Action::Acquire(_)) => unreachable!(),
                     Err(error) => {
-                        if let Some(observer) = &self.task_observer
-                            && let Some(Some(report)) = io.observe(observer.after_task(None)).await
-                            && !io.output_suppressed()
-                        {
-                            let _ = io.write(report).await;
+                        if !draft.waiting() {
+                            draft.failed();
                         }
-                        if !error.is::<crate::session::ProtectedSession>() && !io.output_closed() {
-                            eprintln!("[Error] {error}");
-                            continue;
-                        }
-                        return Err(error);
+                        io.write(format!("[image] {error}; retry or /cancel-image\n"))
+                            .await?;
+                        continue;
                     }
-                };
-                if result.quit && io.output_suppressed() {
-                    eprintln!(
-                        "Foreground shutdown returned; stdout delivery suppressed. Protected effects are not rollback."
-                    );
-                    break;
                 }
-                if let crate::session::OperationResult::Task(initial) = result.primary {
-                    let done = result
-                        .results
-                        .get(&initial.run.key.run_id)
-                        .unwrap_or(&initial);
-                    io.write(format!(
-                        "Task {} revision {}: {:?}\n",
-                        done.run.key.run_id, done.run.revision, done.run.status
-                    ))
-                    .await?;
-                    if let Some(response) = &done.final_response {
-                        io.write(self.response_text(response)).await?;
+            }
+            if prepared.is_none() {
+                // 1. Try the user-supplied custom command handler first
+                if let Some(ref handler) = self.command_handler
+                    && handler(input, &self.agent) == CommandResult::Handled
+                {
+                    continue;
+                }
+
+                // Task commands retain the same runtime; they are not routed back into model input.
+                if let Some(rest) = input.strip_prefix("/task run ") {
+                    let (profile, objective) = if let Some(rest) = rest.strip_prefix("--profile ") {
+                        let (profile, objective) = rest.split_once(' ').ok_or_else(|| {
+                            anyhow::anyhow!("expected /task run --profile ID OBJECTIVE")
+                        })?;
+                        (Some(profile.to_string()), objective)
+                    } else {
+                        (None, rest)
+                    };
+                    if let Some(observer) = &self.task_observer {
+                        match io.observe(observer.before_task()).await {
+                            Some(Ok(())) => {}
+                            Some(Err(error)) => {
+                                eprintln!("Task preparation failed: {error}");
+                                continue;
+                            }
+                            None => break,
+                        }
                     }
-                    if let Some(observer) = &self.task_observer
-                        && let Some(Some(report)) =
-                            io.observe(observer.after_task(Some(done))).await
+                    let (tx, rx) = tokio::sync::mpsc::channel(32);
+                    let result = io
+                        .drive(
+                            crate::session::task_work(
+                                self.agent.clone(),
+                                ai_agents::TaskStreamOperation::Run {
+                                    objective: objective.into(),
+                                    profile,
+                                },
+                                tx,
+                                false,
+                            ),
+                            rx,
+                        )
+                        .await;
+                    let result = match result {
+                        Ok(result) => result,
+                        Err(error) => {
+                            if let Some(observer) = &self.task_observer
+                                && let Some(Some(report)) =
+                                    io.observe(observer.after_task(None)).await
+                                && !io.output_suppressed()
+                            {
+                                let _ = io.write(report).await;
+                            }
+                            if !error.is::<crate::session::ProtectedSession>()
+                                && !io.output_closed()
+                            {
+                                eprintln!("[Error] {error}");
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    if result.quit && io.output_suppressed() {
+                        eprintln!(
+                            "Foreground shutdown returned; stdout delivery suppressed. Protected effects are not rollback."
+                        );
+                        break;
+                    }
+                    if let crate::session::OperationResult::Task(initial) = result.primary {
+                        let done = result
+                            .results
+                            .get(&initial.run.key.run_id)
+                            .unwrap_or(&initial);
+                        io.write(format!(
+                            "Task {} revision {}: {:?}\n",
+                            done.run.key.run_id, done.run.revision, done.run.status
+                        ))
+                        .await?;
+                        if let Some(response) = &done.final_response {
+                            io.write(self.response_text(response)).await?;
+                        }
+                        if let Some(observer) = &self.task_observer
+                            && let Some(Some(report)) =
+                                io.observe(observer.after_task(Some(done))).await
+                        {
+                            io.write(report).await?;
+                        }
+                    } else if let Some(observer) = &self.task_observer
+                        && let Some(Some(report)) = io.observe(observer.after_task(None)).await
                     {
                         io.write(report).await?;
                     }
-                } else if let Some(observer) = &self.task_observer
-                    && let Some(Some(report)) = io.observe(observer.after_task(None)).await
-                {
-                    io.write(report).await?;
+                    if result.quit {
+                        break;
+                    }
+                    continue;
                 }
-                if result.quit {
-                    break;
+                // 2. Try built-in commands
+                match self.handle_command(input).await {
+                    Some(CommandAction::Quit) => {
+                        println!("Goodbye!");
+                        break;
+                    }
+                    Some(CommandAction::Continue) => continue,
+                    None => {}
                 }
-                continue;
             }
-            // 2. Try built-in commands
-            match self.handle_command(input).await {
-                Some(CommandAction::Quit) => {
-                    println!("Goodbye!");
-                    break;
+            let submission = if let Some(prepared) = prepared {
+                prepared
+            } else {
+                match draft.submit(&self.agent, input, None) {
+                    Ok(Action::Send(s)) => s,
+                    Ok(Action::Notice(message)) => {
+                        io.write(format!("{message}\n")).await?;
+                        continue;
+                    }
+                    Err(error) => {
+                        io.write(format!("[image] {error}\n")).await?;
+                        continue;
+                    }
+                    _ => unreachable!(),
                 }
-                Some(CommandAction::Continue) => continue,
-                None => {}
-            }
-
+            };
+            let input = submission.text.as_str();
             // 3. Normal chat / streaming
             if let Some(observer) = &self.task_observer
                 && let Err(error) = observer.starting_input(input)
@@ -463,6 +520,7 @@ impl CliRepl {
                 eprintln!("Input preparation failed: {error}");
                 continue;
             }
+            draft.accepted();
             let start = std::time::Instant::now();
             let facts_before = self.agent.actor_facts().len();
 
@@ -471,7 +529,7 @@ impl CliRepl {
                 .drive(
                     crate::session::chat_work(
                         self.agent.clone(),
-                        input.into(),
+                        submission,
                         self.config.clone(),
                         tx,
                     ),
@@ -495,6 +553,9 @@ impl CliRepl {
                 break;
             }
             if let crate::session::OperationResult::Chat(response) = result.primary {
+                if let Some(message) = suggestion(&self.agent, &response.content) {
+                    io.write(format!("\n{message}\n")).await?;
+                }
                 let task_id = response
                     .metadata
                     .as_ref()

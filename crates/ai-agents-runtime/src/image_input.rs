@@ -5,6 +5,11 @@ use image::{ImageDecoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use std::{io::Cursor, sync::OnceLock};
 
+#[path = "image_session.rs"]
+mod session;
+pub use session::ImageReference;
+pub(super) use session::ImageSession;
+
 const MIB: usize = 1024 * 1024;
 
 /// Policy can only narrow the framework limits. It does not install a destination.
@@ -24,14 +29,39 @@ pub struct ImagePolicy {
     pub max_dimension: u32,
     /// Runtime retention only. The host still owns its input.
     pub retention: ImageRetention,
+    /// Optional tighter limits for in-process retention, never snapshot storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<ImageSessionLimits>,
 }
 
-/// Only current-turn retention is supported. Longer retention requires a separate contract.
+/// Bounds for retained originals. Reuse never extends their initial deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[non_exhaustive]
+pub struct ImageSessionLimits {
+    pub max_images: usize,
+    pub max_total_bytes: usize,
+    pub ttl_seconds: u64,
+}
+
+impl Default for ImageSessionLimits {
+    // Keep the session bounded independently of the request and decoder limits.
+    fn default() -> Self {
+        Self {
+            max_images: 32,
+            max_total_bytes: 64 * MIB,
+            ttl_seconds: 1800,
+        }
+    }
+}
+
+/// Session references are volatile and require explicit host opt-in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ImageRetention {
     Turn,
+    Session,
 }
 
 impl Default for ImagePolicy {
@@ -44,6 +74,7 @@ impl Default for ImagePolicy {
             max_pixels: 16_000_000,
             max_dimension: 8192,
             retention: ImageRetention::Turn,
+            session: None,
         }
     }
 }
@@ -56,7 +87,16 @@ impl ImagePolicy {
             || self.max_total_bytes == 0
             || self.max_pixels == 0
             || self.max_dimension == 0
-            || self.narrow(Self::default()) != self
+            || self.session.is_some_and(|s| {
+                self.retention != ImageRetention::Session
+                    || s.max_images == 0
+                    || s.max_total_bytes == 0
+                    || s.ttl_seconds == 0
+            })
+            || self.narrow(Self {
+                retention: self.retention,
+                ..Self::default()
+            }) != self
         {
             return Err(AgentError::InvalidSpec(
                 "attachments.images requires positive limits within framework ceilings".into(),
@@ -73,8 +113,64 @@ impl ImagePolicy {
             max_total_bytes: self.max_total_bytes.min(other.max_total_bytes),
             max_pixels: self.max_pixels.min(other.max_pixels),
             max_dimension: self.max_dimension.min(other.max_dimension),
-            retention: ImageRetention::Turn,
+            retention: if self.retention == other.retention {
+                self.retention
+            } else {
+                ImageRetention::Turn
+            },
+            session: if self.retention == ImageRetention::Session
+                && other.retention == ImageRetention::Session
+                && (self.session.is_some() || other.session.is_some())
+            {
+                let a = self.session.unwrap_or_default();
+                let b = other.session.unwrap_or_default();
+                Some(ImageSessionLimits {
+                    max_images: a.max_images.min(b.max_images),
+                    max_total_bytes: a.max_total_bytes.min(b.max_total_bytes),
+                    ttl_seconds: a.ttl_seconds.min(b.ttl_seconds),
+                })
+            } else {
+                None
+            },
         }
+    }
+}
+
+/// Validated original shared between editors and requests. Never an authority to send.
+#[derive(Clone)]
+pub struct ValidatedImage {
+    bytes: Arc<[u8]>,
+    mime: &'static str,
+    size: (u32, u32),
+    reuse: Option<(uuid::Uuid, u64)>,
+}
+
+impl ValidatedImage {
+    /// Decode once, under the caller's effective ceilings, after bounding acquisition itself.
+    pub fn new(bytes: Vec<u8>, policy: ImagePolicy) -> Result<Self> {
+        policy.validate()?;
+        if bytes.len() > policy.max_bytes.min(policy.max_total_bytes) {
+            return Err(invalid("image byte limit exceeded"));
+        }
+        let (mime, size) = validate_bytes(&bytes, policy)?;
+        Ok(Self {
+            bytes: bytes.into(),
+            mime,
+            size,
+            reuse: None,
+        })
+    }
+    /// Encoded size, before provider transport encoding.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+    /// Dimensions of the decoded static frame.
+    pub fn dimensions(&self) -> (u32, u32) {
+        self.size
+    }
+    /// Content type detected from the original, not its filename or response headers.
+    pub fn mime_type(&self) -> &'static str {
+        self.mime
     }
 }
 
@@ -84,7 +180,8 @@ pub struct TurnInput {
     text: String,
     parts: Vec<InputPart>,
     total_bytes: usize,
-    dimensions: Vec<(u32, u32)>,
+    images: Vec<ValidatedImage>,
+    scope: Option<uuid::Uuid>,
 }
 
 impl TurnInput {
@@ -105,21 +202,32 @@ impl TurnInput {
 
     /// Validate a static PNG or JPEG and retain the exact original, including metadata.
     /// Decoding is synchronous and bounded. Use a worker for input preparation on latency-sensitive hosts.
-    pub fn image(mut self, bytes: Vec<u8>) -> Result<Self> {
+    pub fn image(self, bytes: Vec<u8>) -> Result<Self> {
+        self.check_size(bytes.len())?;
+        self.validated_image(ValidatedImage::new(bytes, ImagePolicy::default())?)
+    }
+
+    // Count positions rather than unique allocations, including repeated references.
+    fn check_size(&self, len: usize) -> Result<()> {
         let policy = ImagePolicy::default();
-        if self.dimensions.len() >= policy.max_images
-            || bytes.len() > policy.max_bytes
-            || self.total_bytes.saturating_add(bytes.len()) > policy.max_total_bytes
+        if self.images.len() >= policy.max_images
+            || len > policy.max_bytes
+            || self.total_bytes.saturating_add(len) > policy.max_total_bytes
         {
             return Err(invalid("image count or byte limit exceeded"));
         }
-        let (mime_type, dimensions) = validate_bytes(&bytes, policy)?;
-        self.total_bytes += bytes.len();
-        self.dimensions.push(dimensions);
+        Ok(())
+    }
+
+    /// Add an immutable original. A retained selection remains bound to its originating session.
+    pub fn validated_image(mut self, image: ValidatedImage) -> Result<Self> {
+        self.check_size(image.byte_len())?;
+        self.total_bytes += image.byte_len();
         self.parts.push(InputPart::Image {
-            mime_type,
-            bytes: bytes.into(),
+            mime_type: image.mime,
+            bytes: image.bytes.clone(),
         });
+        self.images.push(image);
         Ok(self)
     }
 }
@@ -173,6 +281,8 @@ pub(super) struct ImageTurn {
     projection: String,
     anchor: OnceLock<ChatMessage>,
     estimated_tokens: u32,
+    scope: uuid::Uuid,
+    images: Vec<ValidatedImage>,
 }
 
 tokio::task_local! { static IMAGE_TURN: Arc<ImageTurn>; }
@@ -204,7 +314,8 @@ impl ImageTurn {
         provider: &Arc<dyn LLMProvider>,
         request: GenerationRequest<'a>,
     ) -> Result<ImageRequest<'a>> {
-        if !Arc::ptr_eq(provider, &self.destination)
+        if agent.image_epoch() != Some(self.scope)
+            || !Arc::ptr_eq(provider, &self.destination)
             || !Arc::ptr_eq(&agent.get_state_llm()?, provider)
         {
             return Err(invalid("image destination changed"));
@@ -263,7 +374,13 @@ impl RuntimeAgent {
                 .llm_registry
                 .get(&alias)
                 .map_err(|e| invalid(&e.to_string()))?;
-            self.image_binding = Some((provider, host.narrow(policy.unwrap_or_default())));
+            if policy.is_some_and(|p| p.retention == ImageRetention::Session)
+                && host.retention != ImageRetention::Session
+            {
+                return Err(invalid("session image retention requires host opt-in"));
+            }
+            self.image_session = Some(Arc::default());
+            self.image_binding = Some((provider, host.narrow(policy.unwrap_or(host))));
         }
         Ok(self)
     }
@@ -275,7 +392,7 @@ impl RuntimeAgent {
 
     // Estimate context occupancy from source geometry, never as a billing or tokenizer guarantee.
     fn prepare_image_turn(&self, input: &TurnInput) -> Result<Option<Arc<ImageTurn>>> {
-        if input.dimensions.is_empty() {
+        if input.images.is_empty() {
             if input.text.trim().is_empty() {
                 return Err(invalid("empty turn input"));
             }
@@ -291,7 +408,8 @@ impl RuntimeAgent {
                 "image input requires the authorized main conversation model",
             ));
         }
-        if input.dimensions.len() > policy.max_images
+        let scope = self.check_image_session(input, *policy)?;
+        if input.images.len() > policy.max_images
             || input.total_bytes > policy.max_total_bytes
             || input.parts.iter().any(
                 |p| matches!(p, InputPart::Image {bytes, ..} if bytes.len() > policy.max_bytes),
@@ -300,7 +418,8 @@ impl RuntimeAgent {
             return Err(invalid("image count or bytes exceed configured limits"));
         }
         let mut estimated_tokens = 0u32;
-        for &(w, h) in &input.dimensions {
+        for image in &input.images {
+            let (w, h) = image.size;
             if w.max(h) > policy.max_dimension || u64::from(w) * u64::from(h) > policy.max_pixels {
                 return Err(invalid("image dimensions exceed configured limits"));
             }
@@ -317,6 +436,8 @@ impl RuntimeAgent {
             projection: input.text.clone(),
             parts: input.parts.clone(),
             estimated_tokens,
+            scope,
+            images: input.images.clone(),
             anchor: OnceLock::new(),
         })))
     }

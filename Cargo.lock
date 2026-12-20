@@ -74,6 +74,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "futures",
+ "image",
  "libc",
  "ratatui",
  "ratatui-textarea",
@@ -86,6 +87,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 

@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 pub mod approval;
+mod attachments;
 pub mod cli;
 pub mod eval;
 pub mod metadata;

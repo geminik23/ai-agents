@@ -21,8 +21,9 @@ tokio::task_local! {
 
 #[path = "image_input.rs"]
 mod image_input;
+pub use image_input::ImageReference;
 use image_input::ImageTurn;
-pub use image_input::{ImagePolicy, ImageRetention, TurnInput};
+pub use image_input::{ImagePolicy, ImageRetention, ImageSessionLimits, TurnInput, ValidatedImage};
 
 #[path = "autonomy/automatic_runtime.rs"]
 mod task_automatic;
@@ -922,6 +923,7 @@ pub struct RuntimeAgentState {
     task_iteration_policy: crate::spec::TaskIterationPolicy,
     image_policy: Option<ImagePolicy>,
     image_binding: Option<(Arc<dyn LLMProvider>, ImagePolicy)>,
+    image_session: Option<Arc<RwLock<image_input::ImageSession>>>,
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
@@ -1251,6 +1253,7 @@ impl RuntimeAgent {
                 task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
                 image_policy: None,
                 image_binding: None,
+                image_session: None,
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
@@ -2473,6 +2476,7 @@ impl RuntimeAgent {
         self.check_autonomy_operation()?;
         if self.actor_id.read().as_deref() != Some(actor_id) {
             self.completed_exchange.write().take();
+            self.clear_session_images();
         }
         *self.actor_id.write() = Some(actor_id.to_string());
         {
@@ -2493,6 +2497,7 @@ impl RuntimeAgent {
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
         self.completed_exchange.write().take();
+        self.clear_session_images();
         *self.actor_id.write() = None;
         self.session_metadata.write().actor_id = None;
         Ok(())
@@ -2665,6 +2670,7 @@ impl RuntimeAgent {
             let message = ChatMessage::user(processed_input);
             if let Some(turn) = ImageTurn::current(self) {
                 turn.bind(&message)?;
+                turn.check_session(self)?;
             }
             crate::autonomy::TaskMemory::add_root_input(
                 self.memory.as_ref(),
@@ -2672,6 +2678,9 @@ impl RuntimeAgent {
                 message,
             )
             .await?;
+            if let Some(turn) = ImageTurn::current(self) {
+                turn.retain(self)?;
+            }
             if let Some(context) = self.active_turn_context.write().as_mut() {
                 context.mark_user_message_committed();
             }
@@ -3335,6 +3344,7 @@ impl RuntimeAgent {
             {
                 let current = self.actor_id.read().clone();
                 if current.as_deref() != Some(id_str) {
+                    self.clear_session_images();
                     *self.actor_id.write() = Some(id_str.to_string());
                     let mut meta = self.session_metadata.write();
                     meta.actor_id = Some(id_str.to_string());
@@ -4332,6 +4342,9 @@ impl RuntimeAgent {
             manager.remove(actor_id);
         }
         self.actor_facts_cache.write().remove(actor_id);
+        if self.actor_id().as_deref() == Some(actor_id) {
+            self.clear_session_images();
+        }
         Ok(())
     }
 
@@ -4500,6 +4513,7 @@ impl RuntimeAgent {
             disambiguator.clear_pending().await;
         }
         self.completed_exchange.write().take();
+        self.clear_session_images();
         self.memory.restore(snapshot.memory).await?;
         self.active_native_exchanges.write().clear();
 
@@ -5448,12 +5462,14 @@ impl RuntimeAgent {
         });
     }
 
+    // Only expose numbered candidates for the live main conversation, never image bytes or source paths.
     async fn get_effective_system_prompt_with_persona_hooks(
         &self,
         fire_persona_hooks: bool,
         include_tool_prompt: bool,
     ) -> Result<String> {
         let rendered_base = self.render_system_prompt()?;
+        let image_hint = self.image_reference_hint();
 
         let persona_prefix = if let Some(ref persona) = self.persona_manager {
             let context = self.build_context_with_overlays();
@@ -5523,6 +5539,7 @@ impl RuntimeAgent {
                 format!("{}\n\n{}", persona_prefix, combined)
             };
 
+            let with_persona = with_persona + &image_hint;
             if include_tool_prompt {
                 let available_tool_ids = self.get_available_tool_ids().await?;
                 if !available_tool_ids.is_empty() {
@@ -5547,6 +5564,7 @@ impl RuntimeAgent {
             format!("{}\n\n{}", persona_prefix, rendered_base)
         };
 
+        let with_persona = with_persona + &image_hint;
         if include_tool_prompt {
             let available_tool_ids = self.get_available_tool_ids().await?;
             let tools_prompt = self.tools.generate_scoped_prompt_with_mode(
@@ -6963,6 +6981,7 @@ impl RuntimeAgent {
         self.hooks
             .on_tool_complete(&record.canonical_id, &result, record.duration_ms)
             .await;
+        self.remember_image_candidate(record);
         self.hooks.on_tool_execution_record(record).await;
         self.record_tool_call(&record.canonical_id, record.model_output_value());
         if !record.success {
@@ -16778,6 +16797,7 @@ Respond in JSON format:
             disambiguator.clear_pending().await;
         }
         self.completed_exchange.write().take();
+        self.clear_session_images();
         self.memory.clear().await?;
         self.active_native_exchanges.write().clear();
         *self.iteration_count.write() = 0;

@@ -516,7 +516,16 @@ pub(crate) async fn build_frontend_agent(
         let host = configured_restore_host(path, prepared, bridge, scope, timeout)?;
         return host.build().await.map_err(Into::into);
     }
-    let builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
+    let alias = prepared.spec().llm.get_default_alias();
+    let images = prepared.image_policy();
+    let mut builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
+    // The interactive editor still needs an explicit disclosure decision for this exact live binding.
+    if let Some(policy) = images
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        builder = builder.allow_image_input(alias, policy);
+    }
     let agent = builder.build_task_host().await?;
     agent.set_question_handler(Some(bridge));
     Ok(agent)

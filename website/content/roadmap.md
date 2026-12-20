@@ -25,7 +25,7 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
-[Rust image turns](@/docs/rust-api.md#image-turns) keep text and host-supplied PNG or JPEG images in order for one conversation turn. OpenAI Chat Completions and Responses can receive them, including on tool follow-ups. Interactive CLI attachments and persistent image storage are not included.
+[Rust image turns](@/docs/rust-api.md#image-turns) keep text and host-supplied PNG or JPEG images in order for one conversation turn. OpenAI Chat Completions and Responses can receive them, including on tool follow-ups. [Interactive drafts](@/docs/cli.md#image-drafts) and optional in-memory reuse are available in development. Persistent image storage is not included.
 
 [Model selection diagnostics](@/docs/cli.md#explain-llms) show which declaration selected a model. [Main request checks](@/docs/providers.md#request-checks) distinguish local encoding support from permission to dispatch, including on fallback. Cohere and Phind remain available for existing configurations as legacy presets.
 

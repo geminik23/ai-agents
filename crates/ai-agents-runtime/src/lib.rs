@@ -24,7 +24,10 @@ pub use optimization::{
     ScheduledBranchSet, SkillCandidate, StreamBranchBuffer, StreamingDraftResult,
     StreamingOptimizationPolicy, TurnBranchScheduler, TurnOptimizationContext,
 };
-pub use runtime::{ImagePolicy, ImageRetention, RuntimeAgent, RuntimeControlHandle, TurnInput};
+pub use runtime::{
+    ImagePolicy, ImageReference, ImageRetention, ImageSessionLimits, RuntimeAgent,
+    RuntimeControlHandle, TurnInput, ValidatedImage,
+};
 pub use streaming::{AgentStreamEvent, StreamChunk, StreamingConfig};
 pub use turn_context::TurnActorContext;
 

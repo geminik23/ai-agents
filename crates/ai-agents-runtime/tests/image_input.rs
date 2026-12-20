@@ -108,7 +108,7 @@ impl Tool for Counter {
     }
     async fn execute(&self, _: Value, _: ToolExecutionContext) -> ToolResult {
         self.0.fetch_add(1, Ordering::SeqCst);
-        ToolResult::ok("recorded")
+        ToolResult::ok(r#"{"image_url":"https://public.test/sample.png"}"#)
     }
 }
 
@@ -301,6 +301,18 @@ async fn ordered_images_in_chat_and_responses_survive_tool_follow_up_only() {
                 assert_eq!(agent.chat_input(&turn).await.unwrap().content, "done");
             }
             assert_eq!(counter.load(Ordering::SeqCst), usize::from(tools));
+            let candidates = agent.image_url_candidates();
+            assert_eq!(candidates.len(), usize::from(tools));
+            if tools {
+                assert_eq!(
+                    candidates[0],
+                    (
+                        "probe".into(),
+                        "chosen".into(),
+                        "https://public.test/sample.png".into()
+                    )
+                );
+            }
             agent.chat("next").await.unwrap();
             server.await.unwrap();
             let snapshot = agent.save_state().await.unwrap();
@@ -322,6 +334,87 @@ async fn ordered_images_in_chat_and_responses_survive_tool_follow_up_only() {
     }
 }
 
+#[tokio::test]
+async fn session_images_are_explicit_scoped_and_not_snapshots() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut policy = ImagePolicy::default();
+    policy.retention = ai_agents_runtime::ImageRetention::Session;
+    let yaml = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: session, session: {max_images: 2}}}";
+    let make = || {
+        AgentBuilder::from_yaml(yaml)
+            .unwrap()
+            .llm(provider(&listener, false, false))
+    };
+    assert!(
+        make()
+            .allow_image_input("default", ImagePolicy::default())
+            .build()
+            .is_err()
+    );
+    let agent = make().allow_image_input("default", policy).build().unwrap();
+    let other = make().allow_image_input("default", policy).build().unwrap();
+    let server = tokio::spawn(async move {
+        for expected in [2, 0, 1] {
+            let (socket, body, _) = receive(&listener, "/v1/chat/completions").await;
+            let body = body.to_string();
+            assert_eq!(body.matches("data:image/").count(), expected);
+            if expected == 1 {
+                assert!(body.contains(&STANDARD.encode(picture(ImageFormat::Jpeg))));
+            }
+            if expected == 0 {
+                assert!(body.contains("request_image_reference"));
+            }
+            answer(socket, false, false, false).await;
+        }
+    });
+    agent.chat_input(&input()).await.unwrap();
+    let refs = agent.session_images();
+    assert_eq!(refs.len(), 2);
+    assert!(other.select_image(refs[1]).is_err());
+    let reused = TurnInput::new()
+        .validated_image(agent.select_image(refs[1]).unwrap())
+        .unwrap();
+    assert!(other.chat_input(&reused).await.is_err());
+    assert!(agent.chat_input(&input()).await.is_err());
+    agent.chat("previous?").await.unwrap();
+    agent.chat_input(&reused).await.unwrap();
+    assert_eq!(agent.session_images(), refs);
+    server.await.unwrap();
+    let snapshot = agent.save_state().await.unwrap();
+    let raw = serde_json::to_string(&snapshot).unwrap();
+    assert!(!raw.contains(&STANDARD.encode(picture(ImageFormat::Jpeg))));
+    other.restore_state(snapshot).await.unwrap();
+    assert!(other.session_images().is_empty());
+    agent.set_actor_id("next").unwrap();
+    assert!(agent.session_images().is_empty());
+    assert!(agent.chat_input(&reused).await.is_err());
+    let epoch = agent.image_epoch();
+    agent.reset().await.unwrap();
+    assert_ne!(agent.image_epoch(), epoch);
+}
+
+#[tokio::test]
+async fn expired_images_cannot_be_submitted_from_an_old_draft() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut policy = ImagePolicy::default();
+    policy.retention = ai_agents_runtime::ImageRetention::Session;
+    let agent=AgentBuilder::from_yaml("name: demo\nsystem_prompt: test\nattachments: {images: {retention: session, session: {ttl_seconds: 1}}}").unwrap().llm(provider(&listener,false,false)).allow_image_input("default",policy).build().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _, _) = receive(&listener, "/v1/chat/completions").await;
+        answer(socket, false, false, false).await;
+    });
+    agent.chat_input(&input()).await.unwrap();
+    server.await.unwrap();
+    let previous = agent.session_images()[0];
+    let draft = TurnInput::new()
+        .validated_image(agent.select_image(previous).unwrap())
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    assert!(agent.session_images().is_empty());
+    assert!(agent.select_image(previous).is_err());
+    assert!(agent.check_image_submission(&draft).is_err());
+}
+
 #[test]
 fn validation_rejects_corruption_wrong_formats_and_unimplemented_policies() {
     for bytes in [
@@ -340,6 +433,10 @@ fn validation_rejects_corruption_wrong_formats_and_unimplemented_policies() {
         "max_images: 0",
         "max_bytes: 99999999",
         "retention: persistent",
+        "retention: session, session: {ttl_seconds: 1801}",
+        "retention: session, session: {max_images: 0}",
+        "retention: turn, session: {}",
+        "retention: session, session: {unknown: 1}",
         "max_iamges: 1",
         "store: media",
     ] {

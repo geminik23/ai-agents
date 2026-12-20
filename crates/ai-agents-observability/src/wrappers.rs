@@ -111,6 +111,9 @@ impl ObservedLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ObservedLLMProvider {
+    fn image_destination(&self) -> Option<String> {
+        self.inner.image_destination()
+    }
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }

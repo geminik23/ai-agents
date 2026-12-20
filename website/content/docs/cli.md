@@ -455,6 +455,33 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 
 ---
 
+## Attach images during a conversation (development) {#image-drafts}
+
+Use a development build, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. This is not a 1.2.1 feature. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+
+**TUI:** type `@` and press Tab at the insertion point, enter a relative filename and press Enter. Tab in the file prompt lists matching files in the working directory or completes a unique match from the bounded candidate list. A supported terminal may paste a dropped path as a candidate; confirm it before reading. Use Alt+A for a separate image command line while editing, or Ctrl+V if your terminal delivers it to the program. Backspace or Delete removes a neighboring chip. A typed `[Image 1]` is just text. Wait for acquisition to finish or press Esc to cancel. To replace a chip in place use Alt+A and `/replace 1 new.png`. Press Enter in the editor to submit, including an image-only turn.
+
+**Plain or SSH:** paths are on the machine running the CLI. Start in the directory containing the images. For example, after a text exchange:
+
+```text
+/attach "before screen.png"
+/attach after.png
+/attachments
+/compose Before: @image:1 After: @image:2 What changed?
+```
+
+Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all attached items or `/detach ID` first. Repeated positions count against request limits. A regular question sends the listed originals first, in order, then your literal text. `/send` sends just the images. `/detach all` clears them. An unresolved failure blocks submission until corrected or explicitly dismissed with `/cancel-image`.
+
+**Confirm disclosure.** Inspect the provider origin, model, retention, count and size. Type `/allow-image once CODE` or `/allow-image session CODE` with the fresh displayed code, or `/cancel-image`. Session permission is for this running session and binding, not permission to reselect earlier images. Original metadata can be shared. Retries and tool follow-ups can resend the images and incur charges. Queue or preparation rejection preserves the draft; after acceptance a failed or interrupted call may already have sent data. The CLI does not automatically submit it again.
+
+**Sources.** Static PNG and JPEG files must match their extensions. Use relative regular files below the working directory, without parent traversal or symlinks. On Windows choose a file directly in the working directory. `/paste-image` requests encoded PNG on Linux with `/usr/bin/wl-paste` (Wayland) or `/usr/bin/xclip` (X11). There is no automatic clipboard polling. Where clipboard or terminal bindings are unavailable, use `/attach`.
+
+`/attach-url https://example.org/photo.png` asks for separate permission to download. Confirm with `/fetch-image CODE`. Ordinary links are not fetched by the attachment editor. Acquisition allows public HTTPS on port 443, up to three same-host redirects, a 15-second overall deadline, uncompressed HTTP responses and a cumulative body limit no larger than the remaining original budget or 10 MiB. No arbitrary authentication headers or cookies are attached. Do not paste secrets or signed URLs into a terminal. The provider receives verified bytes, not an instruction to retrieve the URL. Explicit acquisition again can produce a different original.
+
+`/images` shows retained originals and available URL candidates from successful model tool executions (a direct HTTPS link or a JSON `image_url` field). `/attach-url tool:N` selects a candidate for download review, not automatic execution. A tool result or a model suggestion alone never grants access. Existing model-requested network tools still use their own executor and approval policies.
+
+**Reuse.** The default `turn` requires reattachment. With `retention: session`, use `/reuse ID` to add a previous original to the next draft. The existing model can suggest a number from the available positions; ignore it to decline or inspect `/images` if ambiguous. No extra classifier runs on each message. Use `/forget-images` to forget temporary selections and consent. Changing actors, resetting or restoring a session invalidates prior selections. Neither mode embeds originals in `/save`; text and generated descriptions can remain sensitive.
+
 ## TUI Mode
 
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.
