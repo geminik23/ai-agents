@@ -221,7 +221,7 @@ Top-level `tools:` is an explicit ordinary-tool grant. Omitted or empty top-leve
 | `delete_review.yaml` | Delete a file or directory with `delete_path`, recursive-delete gating, dry-run review, and explicit write policy |
 | `web_search_research.yaml` | Host-provided web search with an unavailable result when no provider is installed; separately grants `web_fetch` for known-URL retrieval |
 | `math_and_random.yaml` | Statistical math and random value generation with required tool selection |
-| `multi_tool_agent.yaml` | Selected general-purpose built-ins with parallel execution and required tool selection |
+| `multi_tool_agent.yaml` | Require at least one tool and run up to three safe calls concurrently; the model decides how many to request |
 | `http_tool.yaml` | Raw HTTP API client tool for external API calls (makes real network requests) |
 | `mcp_agent.yaml` | MCP-backed filesystem tool with views - one MCP server scoped into `fs_read` and `fs_write` view tools for per-state least-privilege access |
 
@@ -257,6 +257,8 @@ cargo run -p ai-agents-cli -- run examples/yaml/tools/multi_tool_agent.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/http_tool.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/mcp_agent.yaml
 ```
+
+In development builds, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
 
 ### `yaml/process/`
 

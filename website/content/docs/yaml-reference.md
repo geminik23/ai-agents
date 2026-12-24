@@ -3226,6 +3226,12 @@ streaming:
 
 The runtime can run calls from the same model response concurrently only if every call in the batch is safe to run in parallel. Otherwise it runs the entire batch serially. Results stay in request order.
 
+**Development builds:** With a limit of two, independent calls A and B can start together. If B finishes first, C can start while A is still running. The model still receives A, B and C in order after the batch joins. This limit does not tell the model how many calls to propose.
+
+When independence is uncertain, the runtime waits for the current group to finish before starting the next one. Examples include managed tasks, conditional tool grants, approval rules, rate limits and configured fallback tools. Calls requiring user interaction make the batch serial. Modified arguments and fallback operations must pass their own safety checks; an unsettled effect can prevent further execution in that parallel batch.
+
+Use unique call IDs within a batch. In the prompt JSON protocol, omitting IDs still generates them automatically, but duplicate explicit IDs are rejected before dispatch.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Set to `false` to run calls serially |

@@ -285,6 +285,8 @@ impl RuntimeAgent {
                     request,
                     ToolFallbackState {
                         visited_canonical_ids: visited,
+                        // Resumed coordination has already joined the original model batch.
+                        batch: None,
                     },
                     None,
                 )

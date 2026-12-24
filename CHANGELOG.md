@@ -13,9 +13,12 @@
 - Provider checks: reject incompatible main and fallback requests before dispatch
 
 ### Changed
+- Parallel tools: reuse free slots for independent calls while preserving result order and serial execution of mixed batches
+- Prompt tool calls: reject duplicate explicit IDs within a batch while continuing to generate omitted IDs
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Tool execution: prevent an exclusive operation selected by approval changes or fallback from overlapping active calls in the same parallel batch
 - Model attribution: use the registered provider instead of an inactive default when estimating costs
 - Evaluation budgets: reject missing prices even under zero display policy and retain allowances for uncertain retries
 - Streaming: export configured usage reports before terminal delivery and distinguish interrupted streams from final receipts

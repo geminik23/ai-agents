@@ -13,6 +13,27 @@ use tracing::{debug, error, info, instrument, warn};
 
 const DISAMBIGUATION_STATE_GENERATION_KEY: &str = "_runtime.disambiguation_state_generation";
 const MAX_TOOL_FALLBACK_HOPS: usize = 16;
+const UNSETTLED_SIBLING: &str = "Unsettled sibling effect prevents batch admission";
+
+// One fair gate per overlapping batch. Only actual invocations hold permits, never logical slots awaiting approval.
+#[derive(Debug)]
+struct BatchGate {
+    permits: tokio::sync::Semaphore,
+    width: u32,
+}
+
+impl BatchGate {
+    // Bound by the actual number of siblings and the semaphore API, not a raw user allocation.
+    fn new(width: usize) -> Self {
+        let width = width
+            .min(tokio::sync::Semaphore::MAX_PERMITS)
+            .min(u32::MAX as usize);
+        Self {
+            permits: tokio::sync::Semaphore::new(width),
+            width: width as u32,
+        }
+    }
+}
 
 tokio::task_local! {
     static MODEL_CALL_TOOLS: Arc<ToolRegistry>;
@@ -178,6 +199,8 @@ struct ToolDecisionVersions {
 #[derive(Clone, Debug, Default)]
 struct ToolFallbackState {
     visited_canonical_ids: Vec<String>,
+    // Only live siblings share this gate. A fallback inherits the gate, never a permit.
+    batch: Option<Arc<BatchGate>>,
 }
 
 impl ToolFallbackState {
@@ -6884,6 +6907,19 @@ impl RuntimeAgent {
         }
     }
 
+    // Keep omitted prompt IDs auto-generated, but never dispatch two calls sharing an approval identity.
+    fn parse_prompt_batch(&self, values: &[Value]) -> Result<Vec<ToolCall>> {
+        let calls: Vec<_> = values
+            .iter()
+            .filter_map(|v| self.extract_tool_call_from_value(v))
+            .collect();
+        let mut seen = HashSet::new();
+        if calls.iter().any(|call| !seen.insert(&call.id)) {
+            return Err(AgentError::LLM("Duplicate prompt tool call ID".into()));
+        }
+        Ok(calls)
+    }
+
     /// Parses framework native markers before the compatibility prompt-JSON protocol.
     fn parse_tool_calls(&self, content: &str) -> Result<Option<Vec<ToolCall>>> {
         if let Some(batch) = decode_native_tool_call_markers(content)
@@ -6895,10 +6931,7 @@ impl RuntimeAgent {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
             // Handle JSON array of tool calls (parallel tool calling)
             if let Some(arr) = parsed.as_array() {
-                let calls: Vec<ToolCall> = arr
-                    .iter()
-                    .filter_map(|v| self.extract_tool_call_from_value(v))
-                    .collect();
+                let calls = self.parse_prompt_batch(arr)?;
                 if !calls.is_empty() {
                     return Ok(Some(calls));
                 }
@@ -6915,10 +6948,7 @@ impl RuntimeAgent {
         {
             // Handle JSON array of tool calls (parallel tool calling)
             if let Some(arr) = parsed.as_array() {
-                let calls: Vec<ToolCall> = arr
-                    .iter()
-                    .filter_map(|v| self.extract_tool_call_from_value(v))
-                    .collect();
+                let calls = self.parse_prompt_batch(arr)?;
                 if !calls.is_empty() {
                     return Ok(Some(calls));
                 }
@@ -7699,6 +7729,15 @@ impl RuntimeAgent {
         &self,
         request: ToolExecutionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ToolExecutionRecord>> + Send + '_>> {
+        self.execute_tool_record_in_batch(request, None)
+    }
+
+    // Pass the live gate explicitly so nested host invocations and resumed requests cannot inherit a sibling's permit.
+    fn execute_tool_record_in_batch(
+        &self,
+        request: ToolExecutionRequest,
+        batch: Option<Arc<BatchGate>>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolExecutionRecord>> + Send + '_>> {
         Box::pin(async move {
             if let Some(cursor) =
                 crate::autonomy::suspension::take_resumed_executor(&request.call_id)
@@ -7707,13 +7746,21 @@ impl RuntimeAgent {
                     cursor.request.clone(),
                     ToolFallbackState {
                         visited_canonical_ids: cursor.ancestry.clone(),
+                        batch,
                     },
                     Some(cursor),
                 )
                 .await
             } else {
-                self.execute_tool_record_inner(request, ToolFallbackState::default(), None)
-                    .await
+                self.execute_tool_record_inner(
+                    request,
+                    ToolFallbackState {
+                        batch,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
             }
         })
     }
@@ -7887,7 +7934,12 @@ impl RuntimeAgent {
         let start = Instant::now();
         info!(tool = %request.requested_name, "Executing tool");
 
-        if self.runtime_control.emergency_deny.load(Ordering::SeqCst) {
+        // Stop new approvals as well as bodies after an unacknowledged sibling effect.
+        let unsettled = fallback_state
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.permits.is_closed());
+        if unsettled || self.runtime_control.emergency_deny.load(Ordering::SeqCst) {
             let record = self.record_from_parts(
                 &request,
                 request.requested_name.clone(),
@@ -7896,9 +7948,18 @@ impl RuntimeAgent {
                 start,
                 false,
                 false,
-                "Tool execution is disabled by runtime control".to_string(),
+                if unsettled {
+                    UNSETTLED_SIBLING
+                } else {
+                    "Tool execution is disabled by runtime control"
+                }
+                .to_string(),
                 HashMap::new(),
-                ToolPolicyDecisionRecord::deny("runtime emergency deny is enabled"),
+                ToolPolicyDecisionRecord::deny(if unsettled {
+                    UNSETTLED_SIBLING
+                } else {
+                    "runtime emergency deny is enabled"
+                }),
                 None,
                 false,
                 false,
@@ -8975,7 +9036,62 @@ impl RuntimeAgent {
             return Ok(record);
         }
 
-        //
+        let backend = if approval_binding.is_some() {
+            reviewed_backend
+        } else {
+            resolved.tool.bind_host_operation()
+        };
+        // Final arguments and the bound implementation may no longer match the proposal.
+        // Queue before scope evaluation and resource locks so a waiting writer neither holds a sibling's lock nor spends admission twice.
+        let batch_permit = if let Some(batch) = &fallback_state.batch {
+            let shared = classification.concurrency_safe
+                && !safety.requires_user_interaction
+                && backend.as_ref().is_none_or(|binding| {
+                    binding
+                        .tool
+                        .classify_call(&final_arguments)
+                        .concurrency_safe
+                        && !binding.tool.safety_metadata().requires_user_interaction
+                });
+            let count = if shared { 1 } else { batch.width };
+            let Ok(permit) = batch.permits.acquire_many(count).await else {
+                let reason = UNSETTLED_SIBLING.to_string();
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                self.finish_tool_record(&record).await;
+                return Ok(record);
+            };
+            // Waiting cannot transfer the reviewed operation to a refreshed alias or implementation.
+            if self
+                .tools
+                .resolve(&request.requested_name)
+                .is_none_or(|live| {
+                    live.identity.canonical_id != canonical_id
+                        || !Arc::ptr_eq(&live.tool, &resolved.tool)
+                })
+            {
+                let reason = "Tool changed during batch admission".to_string();
+                drop(permit);
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                self.finish_tool_record(&record).await;
+                return Ok(record);
+            }
+            Some(permit)
+        } else {
+            None
+        };
+
         // Final scope evaluation uses the same post-HITL runtime snapshot and captures state authority before locks.
         // Admission must reject any later state transition, reset, or restore before consuming rate capacity or invoking the tool.
         //
@@ -9021,6 +9137,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
@@ -9046,6 +9163,7 @@ impl RuntimeAgent {
                     metadata,
                     versions,
                 );
+                drop(batch_permit);
                 self.finish_tool_record(&record).await;
                 return Ok(record);
             }
@@ -9057,6 +9175,7 @@ impl RuntimeAgent {
                     metadata,
                     versions,
                 );
+                drop(batch_permit);
                 self.finish_tool_record(&record).await;
                 return Ok(record);
             }
@@ -9077,6 +9196,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
@@ -9107,6 +9227,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
@@ -9119,15 +9240,11 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
 
-        let backend = if approval_binding.is_some() {
-            reviewed_backend
-        } else {
-            resolved.tool.bind_host_operation()
-        };
         if let Some(reason) = Self::host_tool_unavailability(backend.as_ref(), observing) {
             let record = final_denial(
                 canonical_id,
@@ -9136,6 +9253,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
@@ -9153,6 +9271,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         }
@@ -9207,6 +9326,7 @@ impl RuntimeAgent {
             );
             record.cancelled = true;
             record.cancellation_reason = Some("runtime control cancellation".to_string());
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
             return Ok(record);
         };
@@ -9216,8 +9336,17 @@ impl RuntimeAgent {
         // Updates after admission apply to later calls, while emergency cancellation remains live for this call.
         //
         // Time spent in later reviews and conflict queues cannot renew direct consent or consume a rate slot after expiry.
-        if approval_deadline.is_some_and(|at| approval_clock::now() >= at) {
-            let reason = "Approval expired before final admission".to_owned();
+        let sibling_unsettled = fallback_state
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.permits.is_closed());
+        if sibling_unsettled || approval_deadline.is_some_and(|at| approval_clock::now() >= at) {
+            let reason = if sibling_unsettled {
+                UNSETTLED_SIBLING
+            } else {
+                "Approval expired before final admission"
+            }
+            .to_owned();
             let record = final_denial(
                 canonical_id,
                 reason.clone(),
@@ -9225,6 +9354,7 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
             return Ok(record);
@@ -9270,6 +9400,7 @@ impl RuntimeAgent {
                         .map(|state_machine| state_machine.generation()),
                 },
             );
+            drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
             return Ok(record);
@@ -9317,7 +9448,7 @@ impl RuntimeAgent {
         };
         // Arm custody only on the first implementation poll; progress or capability denial is proven non-invocation.
         let actual_operation = backend.as_ref().map(|b| b.operation);
-        let (mut result, timed_out, cancelled, invoked, eligible) = TOOL_EFFECT_CUSTODY
+        let outcome = TOOL_EFFECT_CUSTODY
             .scope(
                 resource_guards.effect_custody.clone(),
                 Box::pin(ai_agents_llm::scope_invocation_evidence(
@@ -9332,9 +9463,16 @@ impl RuntimeAgent {
                     )),
                 )),
             )
-            .await?;
+            .await;
+        // Close before releasing the permit, including failed settlement. Dropping a future is not an acknowledgement.
+        if resource_guards.effect_custody.load(Ordering::SeqCst)
+            && let Some(batch) = &fallback_state.batch
+        {
+            batch.permits.close();
+        }
+        drop(batch_permit);
+        let (mut result, timed_out, cancelled, invoked, eligible) = outcome?;
 
-        //
         // A known returned result is quiescent; timeout/cancellation after invocation is not proof that effects stopped.
         resource_guards.retain_on_drop = invoked && (timed_out || cancelled);
         //
@@ -9445,15 +9583,28 @@ impl RuntimeAgent {
         Ok(record)
     }
 
-    #[instrument(skip(self, tool_call), fields(tool = %tool_call.name))]
+    // Serial and resumed calls have no overlapping model siblings.
     async fn execute_tool_smart(&self, tool_call: &ToolCall) -> Result<String> {
+        self.execute_model_tool(tool_call, None).await
+    }
+
+    // Keep the same model-facing error mapping regardless of scheduling.
+    #[instrument(skip(self, tool_call, batch), fields(tool = %tool_call.name))]
+    async fn execute_model_tool(
+        &self,
+        tool_call: &ToolCall,
+        batch: Option<Arc<BatchGate>>,
+    ) -> Result<String> {
         let record = self
-            .execute_tool_record(ToolExecutionRequest::new(
-                tool_call.id.clone(),
-                tool_call.name.clone(),
-                tool_call.arguments.clone(),
-                ToolCallSource::Model,
-            ))
+            .execute_tool_record_in_batch(
+                ToolExecutionRequest::new(
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    tool_call.arguments.clone(),
+                    ToolCallSource::Model,
+                ),
+                batch,
+            )
             .await?;
         if record.success {
             Ok(record.model_output_string())
@@ -17305,17 +17456,88 @@ Respond in JSON format:
         Ok(true)
     }
 
-    // Reject invalid batches before classification, even when an internal caller bypasses turn admission.
-    // Only admitted batches produce ordered per-call outcomes for history and approval checkpoints.
+    // Pause-capable tasks need complete checkpoint waves. Conditional grants can consume sibling history.
+    // Inspect declarations only; pre-evaluating conditions could call a provider or consume authority twice.
+    fn independent_batch(&self, calls: &[ToolCall]) -> bool {
+        if crate::autonomy::current_execution().is_some()
+            || self.state_machine.as_ref().is_some_and(|machine| {
+                machine
+                    .current_tool_scope_snapshot()
+                    .1
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.condition().is_some())
+            })
+            || self
+                .hitl_engine
+                .as_ref()
+                .is_some_and(|engine| !engine.config().conditions.is_empty())
+        {
+            return false;
+        }
+        let control = self.runtime_safety_snapshot();
+        let policy = control.tool_security.config();
+        calls.iter().all(|call| {
+            let Some(id) = self.tools.canonical_id(&call.name) else {
+                return false;
+            };
+            let hitl = self.hitl_engine.as_ref().is_some_and(|engine| {
+                engine
+                    .config()
+                    .tools
+                    .get(&id)
+                    .is_some_and(|rule| rule.require_approval)
+            });
+            // Argument-specific review can be triggered by prepared values, not just the model's proposal.
+            // Preserve the wave without matching paths or running the security engine a second time.
+            let limited = policy.enabled
+                && policy.tools.get(&id).is_some_and(|rule| {
+                    rule.require_confirmation
+                        || rule.rate_limit.is_some()
+                        || !rule.operations.requires_approval.is_empty()
+                        || !rule.paths.requires_approval.is_empty()
+                        || !rule.domains.requires_approval.is_empty()
+                        || !rule.commands.requires_approval.is_empty()
+                        || rule.allow_command_escalation
+                        || rule.commands.allow_escalation
+                });
+            !hitl
+                && !limited
+                && !matches!(
+                    self.recovery_manager.get_tool_config(&id).on_failure,
+                    ToolFailureAction::Fallback { .. }
+                )
+        })
+    }
+
+    // Poll bounded siblings in the parent task. Completion order frees capacity, never determines result ownership.
+    // Drain even on per-call error before either consumer commits the ordered results.
     async fn execute_tools_parallel(
         &self,
         tool_calls: &[ToolCall],
     ) -> Result<Vec<(String, Result<String>)>> {
         self.parallel_tools.validate()?;
+        // A live replacement invalidates the independence check, not the ability to reauthorize subsequent waves.
+        let generations = || {
+            (
+                self.tools.version(),
+                self.runtime_control.version.load(Ordering::SeqCst),
+                self.state_machine
+                    .as_ref()
+                    .map(|machine| machine.generation()),
+            )
+        };
+        let initial = generations();
+        let mut needs_review = false;
         let can_run_parallel = tool_calls.iter().all(|tc| {
             self.tools
                 .resolve(&tc.name)
-                .map(|resolved| resolved.tool.classify_call(&tc.arguments).concurrency_safe)
+                .map(|resolved| {
+                    let class = resolved.tool.classify_call(&tc.arguments);
+                    needs_review |= class.requires_approval;
+                    class.concurrency_safe
+                        && !resolved.tool.safety_metadata().requires_user_interaction
+                })
                 .unwrap_or(false)
         });
 
@@ -17335,29 +17557,47 @@ Respond in JSON format:
             return Ok(results);
         }
 
-        let chunks: Vec<_> = tool_calls
-            .chunks(self.parallel_tools.max_parallel)
-            .collect();
-
-        let mut all_results = Vec::new();
-
-        for chunk in chunks {
-            let futures: Vec<_> = chunk
-                .iter()
-                .map(|tc| {
-                    let tc = tc.clone();
-                    async move {
-                        let result = self.execute_tool_smart(&tc).await;
-                        (tc.id.clone(), result)
-                    }
-                })
-                .collect();
-
-            let results = futures::future::join_all(futures).await;
-            all_results.extend(results);
+        let width = tool_calls.len().min(self.parallel_tools.max_parallel);
+        let batch = Arc::new(BatchGate::new(width));
+        let mut refill =
+            width < tool_calls.len() && !needs_review && self.independent_batch(tool_calls);
+        let mut ordered = Vec::with_capacity(tool_calls.len());
+        ordered.resize_with(tool_calls.len(), || None);
+        let mut pending = futures::stream::FuturesUnordered::new();
+        let mut next = 0;
+        loop {
+            if pending.is_empty() || refill {
+                while next < tool_calls.len() && pending.len() < width {
+                    let index = next;
+                    let call = &tool_calls[index];
+                    let gate = batch.clone();
+                    pending.push(async move {
+                        let result = self.execute_model_tool(call, Some(gate)).await;
+                        (index, call.id.clone(), result)
+                    });
+                    next += 1;
+                }
+            }
+            let Some((index, id, result)) = pending.next().await else {
+                break;
+            };
+            // After a stop, drain admitted siblings before processing remaining denials through the executor.
+            if (refill && generations() != initial)
+                || batch.permits.is_closed()
+                || self.runtime_control.emergency_deny.load(Ordering::SeqCst)
+                || matches!(
+                    result,
+                    Err(AgentError::TaskSuspended(_) | AgentError::HITLRejected(_))
+                )
+            {
+                refill = false;
+            }
+            ordered[index] = Some((id, result));
         }
-
-        Ok(all_results)
+        ordered
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| AgentError::Other("Incomplete tool batch".into()))
     }
 
     /// Streams one serialized ordinary turn or automatic task operation through its actual ownership boundary.

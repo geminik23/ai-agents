@@ -25,6 +25,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Parallel tool batches](@/docs/yaml-reference.md#parallel-tools) reuse free slots for independent calls within one model response. Mixed safe and unsafe batches remain serial, and the next model request still waits for ordered results.
+
 [Rust image turns](@/docs/rust-api.md#image-turns) keep text and host-supplied PNG or JPEG images in order for one conversation turn. OpenAI Chat Completions and Responses can receive them, including on tool follow-ups. [Interactive drafts](@/docs/cli.md#image-drafts) and optional in-memory reuse are available in development. [Persistent image sessions](@/docs/cli.md#saved-images) add explicit saving and verified reuse after restart, without automatically resending originals.
 
 [Model selection diagnostics](@/docs/cli.md#explain-llms) show which declaration selected a model. [Main request checks](@/docs/providers.md#request-checks) distinguish local encoding support from permission to dispatch, including on fallback. Cohere and Phind remain available for existing configurations as legacy presets.
