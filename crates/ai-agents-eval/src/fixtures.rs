@@ -3574,6 +3574,47 @@ llm:
     }
 
     #[tokio::test]
+    async fn image_requests_never_enter_text_cassettes() {
+        let path =
+            std::env::temp_dir().join(format!("image-cassette-{}.jsonl", uuid::Uuid::new_v4()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recording = RecordingLLMProvider::new(
+            Arc::new(CountingProvider {
+                calls: calls.clone(),
+            }),
+            "default".into(),
+            "fixture".into(),
+            CassetteWriter::shared(path.clone()).unwrap(),
+        );
+        let replay = ReplayLLMProvider::new("default".into(), "fixture".into(), vec![], 0);
+        let messages = [ChatMessage::user("compare")];
+        let parts = [
+            ai_agents_core::InputPart::Text("compare".into()),
+            ai_agents_core::InputPart::Image {
+                mime_type: "image/png",
+                bytes: Arc::from(*b"private-original"),
+            },
+        ];
+        for provider in [&recording as &dyn LLMProvider, &replay] {
+            for streaming in [false, true] {
+                let mut req = ai_agents_core::GenerationRequest::new(&messages);
+                req.streaming = streaming;
+                let input = ai_agents_core::ImageRequest::new(req, 0, &parts).unwrap();
+                assert!(input.check(provider).is_err());
+                if streaming {
+                    assert!(provider.stream_images(input).await.is_err());
+                } else {
+                    assert!(provider.complete_images(input).await.is_err());
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(recording);
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn recording_preflight_failure_skips_inner_provider() {
         let dir = std::env::temp_dir().join(format!(
             "ai_agents_eval_record_preflight_{}",

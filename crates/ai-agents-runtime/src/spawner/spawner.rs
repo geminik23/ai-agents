@@ -77,6 +77,7 @@ struct AdmittedChild {
     id: String,
     spec: AgentSpec,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<crate::ImagePolicy>,
     base_dir: Option<PathBuf>,
 }
 
@@ -464,19 +465,21 @@ impl AgentSpawner {
         self.spawn_inner(admitted, reservation).await
     }
 
+    // Preserve the parsed restrictions through admission without granting a child its parent's originals.
     fn admit_spec(
         &self,
         explicit_id: Option<String>,
         prepared: crate::spec::PreparedAgentSpec,
         base_dir: Option<PathBuf>,
     ) -> Result<AdmittedChild> {
-        let (spec, task_iteration_policy) = prepared.into_parts();
+        let (spec, task_iteration_policy, image_policy) = prepared.into_complete_parts();
         let id = explicit_id.unwrap_or_else(|| self.generate_id(&spec.name));
         self.validate_admission(&id, &spec)?;
         Ok(AdmittedChild {
             id,
             spec,
             task_iteration_policy,
+            image_policy,
             base_dir,
         })
     }
@@ -521,10 +524,12 @@ impl AgentSpawner {
             id,
             spec,
             task_iteration_policy,
+            image_policy,
             base_dir,
         } = admitted;
 
-        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy);
+        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy)
+            .with_image_policy(image_policy);
         let agent = self.construct_child(&id, prepared, base_dir, None).await?;
         info!(agent_id = %id, name = %spec.name, "Agent spawned");
         Ok(SpawnedAgent::tracked(id, agent, spec, reservation))

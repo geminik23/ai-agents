@@ -80,6 +80,7 @@ pub enum SessionOrderBy {
 pub struct SqliteStorage {
     pub(super) pool: sqlx::SqlitePool,
     durable_task_runs: bool,
+    pub(super) images: Option<std::sync::Arc<crate::image_sessions::SqliteImages>>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -100,11 +101,19 @@ impl SqliteStorage {
             .iter()
             .any(|(_, name, file)| name == "main" && !file.is_empty())
             && matches!(synchronous, 2 | 3);
-        let storage = Self {
+        let mut storage = Self {
             pool,
             durable_task_runs,
+            images: None,
         };
         storage.run_migrations().await?;
+        if durable_task_runs
+            && let Some((_, _, path)) = databases.iter().find(|(_, name, _)| name == "main")
+        {
+            storage.images = Some(std::sync::Arc::new(
+                crate::image_sessions::SqliteImages::open(storage.pool.clone(), path).await?,
+            ));
+        }
         Ok(storage)
     }
 
@@ -597,6 +606,11 @@ impl SqliteStorage {
 #[cfg(feature = "sqlite")]
 #[async_trait]
 impl AgentStorage for SqliteStorage {
+    fn image_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<dyn ai_agents_core::attachments::ImageSessions>> {
+        self.images.as_ref().map(|s| s.clone() as _)
+    }
     /// SQL operations contain no provider invocations; commit acknowledgements and cancellation retain the existing backend contract.
     fn task_providers(&self) -> Option<Vec<std::sync::Arc<dyn ai_agents_core::LLMProvider>>> {
         Some(vec![])
@@ -637,6 +651,11 @@ impl AgentStorage for SqliteStorage {
 
     /// Distinguishes transactional task support from the lifetime of this actual database's backing file.
     fn supports(&self, capability: StorageCapability) -> bool {
+        if capability == StorageCapability::ActorDataDeletion
+            && self.images.as_ref().is_some_and(|s| s.has_external())
+        {
+            return false;
+        }
         if capability == StorageCapability::DurableTaskRuns {
             return self.durable_task_runs;
         }
@@ -1103,6 +1122,15 @@ impl AgentStorage for SqliteStorage {
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
+        let _images = if let Some(images) = &self.images {
+            Some(
+                images
+                    .delete_actor(&mut transaction, agent_id, actor_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
         super::sqlite_tasks::delete_actor_tasks(&mut transaction, agent_id, actor_id).await?;
 
         sqlx::query("DELETE FROM actor_facts WHERE agent_id = ? AND actor_id = ?")

@@ -55,6 +55,15 @@ pub trait WebFetchTransport: Send + Sync {
         request: WebFetchTransportRequest,
     ) -> Result<WebFetchTransportResponse, String>;
 
+    /// Opt in only if HTTP decoding is disabled, non-identity encodings are rejected and validated addresses are pinned.
+    async fn send_image(
+        &self,
+        _request: WebFetchTransportRequest,
+        _addresses: &[SocketAddr],
+    ) -> Result<WebFetchTransportResponse, String> {
+        Err("transport cannot enforce image acquisition limits".into())
+    }
+
     /// Sends a request using only the addresses approved by URL validation.
     /// The compatibility default delegates to `send`; socket-opening transports must override it to enforce address binding.
     async fn send_validated(
@@ -98,6 +107,24 @@ impl WebFetchTransport for ReqwestWebFetchTransport {
         request: WebFetchTransportRequest,
         addresses: &[SocketAddr],
     ) -> Result<WebFetchTransportResponse, String> {
+        self.response(request, addresses, false).await
+    }
+    async fn send_image(
+        &self,
+        request: WebFetchTransportRequest,
+        addresses: &[SocketAddr],
+    ) -> Result<WebFetchTransportResponse, String> {
+        self.response(request, addresses, true).await
+    }
+}
+
+impl ReqwestWebFetchTransport {
+    async fn response(
+        &self,
+        request: WebFetchTransportRequest,
+        addresses: &[SocketAddr],
+        image: bool,
+    ) -> Result<WebFetchTransportResponse, String> {
         let url = reqwest::Url::parse(&request.url)
             .map_err(|error| format!("Request URL is invalid: {}", error))?;
         let host = url
@@ -119,17 +146,32 @@ impl WebFetchTransport for ReqwestWebFetchTransport {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_millis(DEFAULT_TIMEOUT_MS))
             .no_proxy();
+        if image {
+            client = client.no_gzip().no_brotli().no_deflate().no_zstd();
+        }
         if host.parse::<IpAddr>().is_err() {
             client = client.resolve_to_addrs(host, addresses);
         }
         let client = client
             .build()
             .map_err(|error| format!("Request client construction failed: {}", error))?;
-        let response = client
-            .get(url)
+        let mut get = client.get(url);
+        if image {
+            get = get.header(reqwest::header::ACCEPT_ENCODING, "identity");
+        }
+        let response = get
             .send()
             .await
             .map_err(|error| format!("Request failed: {}", error))?;
+        if image
+            && response
+                .headers()
+                .get_all(reqwest::header::CONTENT_ENCODING)
+                .iter()
+                .any(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        {
+            return Err("encoded HTTP image response rejected".into());
+        }
         let status = response.status().as_u16();
         let content_type = response
             .headers()
@@ -192,6 +234,100 @@ pub struct WebFetchTool {
 }
 
 impl WebFetchTool {
+    /// Host-only acquisition, not a model tool. Grant exactly one HTTPS host and validate every hop.
+    /// No text cache, extraction, implicit credentials or URL-bearing diagnostics. The caller verifies the decoded image.
+    pub async fn acquire_image(
+        &self,
+        url: &str,
+        allowed_host: &str,
+        max_bytes: usize,
+    ) -> Result<(&'static str, Vec<u8>), &'static str> {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            self.image_chain(url, allowed_host, max_bytes.min(10 * 1024 * 1024)),
+        )
+        .await
+        .map_err(|_| "image acquisition timed out")?
+    }
+
+    async fn image_chain(
+        &self,
+        url: &str,
+        allowed_host: &str,
+        mut remaining: usize,
+    ) -> Result<(&'static str, Vec<u8>), &'static str> {
+        let mut current = reqwest::Url::parse(url).map_err(|_| "invalid image URL")?;
+        let policy = WebFetchPolicyInput {
+            allowed_schemes: vec!["https".into()],
+            allowed_ports: vec![443],
+            blocked_private_networks: true,
+            ..Default::default()
+        };
+        for hop in 0..=3 {
+            if remaining == 0
+                || current.host_str() != Some(allowed_host)
+                || !current.username().is_empty()
+                || current.password().is_some()
+                || current.fragment().is_some()
+                || current.as_str().len() > 4096
+            {
+                return Err("image URL outside grant");
+            }
+            let target = validate_url_with_policy(
+                &current,
+                Some(&policy),
+                if hop == 0 {
+                    UrlPolicyTarget::Initial
+                } else {
+                    UrlPolicyTarget::Redirect
+                },
+                self.resolver.as_ref(),
+            )
+            .await
+            .map_err(|_| "image address denied")?;
+            let response = self
+                .transport
+                .send_image(
+                    WebFetchTransportRequest {
+                        url: current.to_string(),
+                        max_response_bytes: remaining,
+                    },
+                    &target.addresses,
+                )
+                .await
+                .map_err(|_| "image transport rejected or failed")?;
+            remaining = remaining
+                .checked_sub(response.body.len())
+                .ok_or("image chain exceeds byte limit")?;
+            match response.status {
+                301 | 302 | 303 | 307 | 308 => {
+                    current = current
+                        .join(response.location.as_deref().ok_or("missing redirect")?)
+                        .map_err(|_| "invalid image redirect")?
+                }
+                200 => {
+                    let mime = response
+                        .content_type
+                        .as_deref()
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let mime = match mime.as_str() {
+                        "image/png" => "image/png",
+                        "image/jpeg" => "image/jpeg",
+                        _ => return Err("unsupported image content type"),
+                    };
+                    return Ok((mime, response.body));
+                }
+                _ => return Err("image request failed"),
+            }
+        }
+        Err("too many image redirects")
+    }
+
     /// Create a web fetch tool with redirects handled manually.
     pub fn new() -> Self {
         Self::with_extractor_slot(Arc::new(RwLock::new(None)))
@@ -1219,6 +1355,13 @@ mod tests {
 
     #[async_trait]
     impl WebFetchTransport for FixtureTransport {
+        async fn send_image(
+            &self,
+            request: WebFetchTransportRequest,
+            addresses: &[SocketAddr],
+        ) -> Result<WebFetchTransportResponse, String> {
+            self.send_validated(request, addresses).await
+        }
         async fn send(
             &self,
             request: WebFetchTransportRequest,
@@ -1533,6 +1676,42 @@ mod tests {
         assert_eq!(output(&html)["content"], "Title\nHello & bye");
         assert!(text.success);
         assert_eq!(output(&text)["content"], "plain response");
+    }
+
+    #[tokio::test]
+    async fn image_chain_pins_addresses_and_limits_all_hops_without_text_cache() {
+        let transport = Arc::new(FixtureTransport::default());
+        let tool = fixture_tool(transport.clone());
+        let url = "https://public.test/start";
+        transport.route(url, response(302, None, Some("https://127.0.0.1/"), ""));
+        assert!(tool.acquire_image(url, "public.test", 5).await.is_err());
+        assert_eq!(transport.requests(), [url]);
+        transport.route(url, response(302, None, Some("/final"), "123"));
+        transport.route(
+            "https://public.test/final",
+            response(200, Some("image/png"), None, "abc"),
+        );
+        assert!(tool.acquire_image(url, "public.test", 5).await.is_err());
+        assert_eq!(
+            tool.acquire_image(url, "public.test", 6).await.unwrap().1,
+            b"abc"
+        );
+        transport.route(
+            "https://public.test/final",
+            response(200, Some("image/jpeg"), None, "xyz"),
+        );
+        assert_eq!(
+            tool.acquire_image(url, "public.test", 6).await.unwrap().1,
+            b"xyz"
+        );
+        transport.route(url, response(200, Some("text/html"), None, "abc"));
+        assert!(tool.acquire_image(url, "public.test", 5).await.is_err());
+        assert!(
+            transport
+                .validated_addresses()
+                .iter()
+                .all(|v| !v.is_empty())
+        );
     }
 
     #[tokio::test]

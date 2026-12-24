@@ -188,10 +188,11 @@ pub mod hooks {
 
 pub mod llm {
     pub use ai_agents_core::{
-        ChatMessage, FinishReason, GenerationRequest, GenerationSupport, LLMCapability, LLMChunk,
-        LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse, LLMToolDefinition,
-        LLMToolRequest, MessageProvenance, NativeCallBinding, NativeProviderState,
-        NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice, ToolSelection,
+        ChatMessage, FinishReason, GenerationRequest, GenerationSupport, ImageRequest, ImageStream,
+        InputPart, LLMCapability, LLMChunk, LLMConfig, LLMError, LLMFeature, LLMProvider,
+        LLMResponse, LLMToolDefinition, LLMToolRequest, MessageProvenance, NativeCallBinding,
+        NativeProviderState, NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice,
+        ToolSelection,
     };
     pub use ai_agents_llm::LLMRegistry;
     pub use ai_agents_llm::multi::MultiLLMRouter;
@@ -275,10 +276,12 @@ pub mod memory {
 pub mod persistence {
     use std::sync::Arc;
 
+    pub use ai_agents_core::attachments;
     pub use ai_agents_core::{
         AgentSnapshot, AgentStorage, MemorySnapshot, NoopStorage, Result, SpawnedAgentEntry,
         StorageCapability,
     };
+    pub use ai_agents_storage::FileAttachmentStore;
     #[cfg(feature = "sqlite")]
     pub use ai_agents_storage::SqliteStorage;
     pub use ai_agents_storage::{
@@ -413,7 +416,7 @@ pub mod template {
         }
 
         pub fn load_and_parse(&self, template_name: &str) -> Result<AgentSpec> {
-            Ok(self.load_and_prepare(template_name)?.into_parts().0)
+            self.load_and_prepare(template_name)?.try_into_spec()
         }
 
         /// Renders inheritance while retaining source presence for task-only model-loop limits.
@@ -644,6 +647,10 @@ pub use tools::{
     TextTool, Tool, ToolRegistry, ToolResult, create_builtin_registry,
 };
 
+pub use ai_agents_runtime::{
+    ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
+    ImageSessionLimits, ImageStore, PersistentLimits, StoreName, TurnInput, ValidatedImage,
+};
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,
 };

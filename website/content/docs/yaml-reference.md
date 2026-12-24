@@ -348,6 +348,63 @@ Maximum estimated tokens in the assembled prompt. When exceeded, `error_recovery
 max_context_tokens: 128000
 ```
 
+### `attachments.images` (development) {#image-policy}
+
+Optional limits for [Rust image turns](@/docs/rust-api.md#image-turns) and [interactive attachments](@/docs/cli.md#image-drafts). Omission leaves text agents unchanged. The CLI requires this section plus an eligible interactive host and explicit disclosure consent. YAML cannot select files or grant a model permission. A Rust host must explicitly authorize a registered main response binding. These settings can only narrow the host and framework ceilings.
+
+```yaml
+attachments:
+  images:
+    retention: turn
+    max_images: 2
+    max_bytes: 4194304
+```
+
+| Field | Type and default | Meaning |
+| --- | --- | --- |
+| `retention` | string, `turn` | `turn` and `session` retain originals only in memory. `persistent` allows explicit session saves on a host that has enabled storage. |
+| `store.kind` | required for `persistent` only | `session` for an atomic binary commit with the session, or `external` for a registered attachment store. |
+| `store.name` | required only for `external` | Logical name (1–48 ASCII letters, digits, underscores or hyphens). Not a path, bucket or credential. |
+| `persistent.max_images` | positive integer, `32` | Distinct retained originals per saved session; repeated positions still count individually for requests. |
+| `persistent.max_total_bytes` | positive integer, `67108864` | Total retained original bytes; the host also controls storage quotas. |
+| `persistent.ttl_seconds` | positive integer, `604800` | Absolute lifetime from initial persistence. Saving under another name, restoring or reusing does not renew it. |
+| `session.max_images` | positive integer, `32` | Maximum retained images. Session settings require `retention: session`. |
+| `session.max_total_bytes` | positive integer, `67108864` | Total retained original bytes. No silent eviction. |
+| `session.ttl_seconds` | positive integer, `1800` | Lifetime from initial retention; selecting a reference does not extend it. |
+| `max_images` | positive integer, `8` | Number of submitted image parts. |
+| `max_bytes` | positive integer, `10485760` | Original bytes per image. |
+| `max_total_bytes` | positive integer, `33554432` | Sum of original image bytes in the turn. |
+| `max_pixels` | positive integer, `16000000` | Width times height per image. |
+| `max_dimension` | positive integer, `8192` | Longest side in pixels. |
+
+For example, to opt into shorter-lived originals:
+
+```yaml
+attachments:
+  images:
+    retention: session
+    session: { max_images: 8, max_total_bytes: 33554432, ttl_seconds: 600 }
+```
+
+For [explicit restart reuse](@/docs/cli.md#saved-images), use a private file-backed database. This is a configuration excerpt:
+
+```yaml
+storage: { type: sqlite, path: ./data/sessions.db }
+attachments:
+  images:
+    retention: persistent
+    store: { kind: session }
+    persistent: { max_images: 32, max_total_bytes: 67108864, ttl_seconds: 604800 }
+```
+
+For a separate object store, replace the `store` line with `store: { kind: external, name: media }` and install `media` on the host. The `session` settings block is not valid with `persistent`. Before saving, unsaved originals are still volatile and bounded to 30 minutes. Persistent sessions allow up to 4,096 placements. These deadlines are independent of general session or fact retention.
+
+The earlier of the saved expiry and the current TTL measured from first persistence wins. Expired originals may still be listed, but do not consume `persistent.max_images` or `persistent.max_total_bytes`. A new attachment is a new original, not a replacement for a historical position. When saving a mix of live and expired originals, review the exclusions. If none remain, choose text-only explicitly or cancel. See [saved images](@/docs/cli.md#saved-images) for draft and deletion behavior.
+
+Numeric defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
+
+Use `AgentBuilder::from_yaml`, `from_yaml_file` or `PreparedAgentSpec::from_yaml_strict` for the full declaration. Preserve it with `from_prepared_spec` or `into_complete_parts`. The legacy `into_parts` projection contains only the text schema and loop policy. `AgentSpec::from_yaml_strict` and loaders returning only the legacy schema reject the new section.
+
 ### `metadata`
 
 Arbitrary JSON metadata. The CLI reads `metadata.cli` for display settings.

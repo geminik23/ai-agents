@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use ai_agents_core::attachments::{
+    AttachmentStore, Generation, ImageCommit, ImageRead, ImageRecord, ImageSessions,
+    LocalTextChild, Original, Outcome, Partition,
+};
 use ai_agents_core::traits::storage::StorageCapability;
 use ai_agents_core::{
     AgentError, AgentSnapshot, AgentStorage, FactFilter, KeyFact, Result, SessionFilter,
@@ -22,18 +26,112 @@ const FORWARDED_CAPABILITIES: [StorageCapability; 6] = [
     StorageCapability::ActorDataDeletion,
 ];
 
+struct ChildImages {
+    inner: Arc<dyn ImageSessions>,
+    scope: Option<Partition>,
+}
+impl ChildImages {
+    // Descendants can only narrow the installed prefix, never address the parent or siblings.
+    fn check(&self, p: &Partition) -> Result<()> {
+        if !self.scope.as_ref().is_some_and(|scope| {
+            p == scope
+                || (p.owner == scope.owner
+                    && p.namespace
+                        .strip_prefix(scope.namespace.as_slice())
+                        .is_some_and(|suffix| {
+                            suffix.len() >= 2
+                                && suffix.len().is_multiple_of(2)
+                                && suffix[0] == scope.agent
+                        }))
+        }) {
+            return Err(AgentError::Persistence("foreign image partition".into()));
+        }
+        Ok(())
+    }
+}
+#[async_trait]
+impl ImageSessions for ChildImages {
+    // The installed shared database owns the generation domain.
+    fn binding(&self) -> uuid::Uuid {
+        self.inner.binding()
+    }
+    // Do not infer atomic bytes from snapshot support.
+    fn supports_inline(&self) -> bool {
+        self.scope.is_some() && self.inner.supports_inline()
+    }
+    // External recovery requires the underlying intent log.
+    fn supports_external(&self) -> bool {
+        self.scope.is_some() && self.inner.supports_external()
+    }
+    // Reject foreign metadata before backend access.
+    async fn load(&self, p: &Partition, name: &str) -> Result<Option<ImageRecord>> {
+        self.check(p)?;
+        self.inner.load(p, name).await
+    }
+    // Only scoped summaries may be disclosed.
+    async fn list(&self, p: &Partition) -> Result<Vec<SessionSummary>> {
+        self.check(p)?;
+        self.inner.list(p).await
+    }
+    // Preserve the exact attempt identity across the adapter.
+    async fn commit(
+        &self,
+        r: &ImageCommit,
+        e: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<Outcome> {
+        self.check(&r.partition)?;
+        self.inner.commit(r, e).await
+    }
+    // A receipt is scoped just like the original write.
+    async fn resolve(&self, r: &ImageCommit) -> Result<Outcome> {
+        self.check(&r.partition)?;
+        self.inner.resolve(r).await
+    }
+    // Keep the backend pin attached through delivery.
+    async fn read(
+        &self,
+        p: &Partition,
+        name: &str,
+        g: Generation,
+        o: &Original,
+        e: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<ImageRead> {
+        self.check(p)?;
+        self.inner.read(p, name, g, o, e).await
+    }
+    // Never delete a different generation by display name.
+    async fn delete(&self, p: &Partition, name: &str, g: Generation) -> Result<()> {
+        self.check(p)?;
+        self.inner.delete(p, name, g).await
+    }
+    // Retry evidence is scoped like the unlink itself, not shared between siblings.
+    async fn was_unlinked(&self, p: &Partition, name: &str, expected: Generation) -> Result<bool> {
+        self.check(p)?;
+        self.inner.was_unlinked(p, name, expected).await
+    }
+    // The owning host, not the child, runs recovery.
+    async fn cleanup(&self, _: &Partition, _: Option<Arc<dyn AttachmentStore>>) -> Result<usize> {
+        Err(AgentError::UnsupportedStorageCapability(
+            StorageCapability::ExpiryCleanup,
+        ))
+    }
+}
+
 /// Wraps shared storage with reversible flat keys scoped to one agent namespace.
 pub struct NamespacedStorage {
     inner: Arc<dyn AgentStorage>,
     namespace: String,
     encoded_namespace: String,
+    image_scope: std::sync::OnceLock<Partition>,
 }
 
 impl NamespacedStorage {
+    /// Text keys remain stable; the live parent binds the separate image scope before first use.
     pub fn new(inner: Arc<dyn AgentStorage>, namespace: impl Into<String>) -> Self {
         let namespace = namespace.into();
         Self {
             inner,
+            image_scope: Default::default(),
             encoded_namespace: encode_component(&namespace),
             namespace,
         }
@@ -64,6 +162,42 @@ impl NamespacedStorage {
 
     fn session_key(&self, session_id: &str) -> String {
         self.encode_key("session", session_id)
+    }
+
+    // Capture exactly one physical snapshot, not a display name that could be rebound before deletion.
+    pub(crate) async fn text_deletion_target(
+        &self,
+        name: &str,
+        agent: &str,
+    ) -> Result<LocalTextChild> {
+        let current = self.session_key(name);
+        let legacy = self.legacy_session_key(name);
+        match (
+            self.inner.load(&current).await?,
+            self.inner.load(&legacy).await?,
+        ) {
+            (Some(expected), None) if expected.agent_id == self.agent_key(agent) => {
+                Ok(LocalTextChild {
+                    key: current,
+                    alternate: legacy,
+                    expected,
+                })
+            }
+            (None, Some(expected))
+                if expected.agent_id == agent
+                    && !self.namespace.contains('/')
+                    && !name.contains('/') =>
+            {
+                Ok(LocalTextChild {
+                    key: legacy,
+                    alternate: current,
+                    expected,
+                })
+            }
+            _ => Err(AgentError::Persistence(
+                "missing, ambiguous or foreign text child; parent retained".into(),
+            )),
+        }
     }
 
     fn legacy_session_key(&self, session_id: &str) -> String {
@@ -228,6 +362,41 @@ fn decode_nibble(value: u8) -> Option<u8> {
 #[async_trait]
 impl AgentStorage for NamespacedStorage {
     /// Namespace forwarding preserves the actual backend's task conformity and captured model handles.
+    // Versioned sessions use a structured partition rather than legacy text keys.
+    // A shared spawner has no global parent. Only this child adapter acquires the verified scope.
+    fn bind_image_child(&self, parent: &Partition, id: &str, agent: &str) -> Result<()> {
+        if self.namespace != id || self.inner.image_namespace() != parent.namespace {
+            return Err(AgentError::Persistence(
+                "incompatible child namespace".into(),
+            ));
+        }
+        let expected = parent.child(id, agent);
+        if self.image_scope.get_or_init(|| expected.clone()) != &expected {
+            return Err(AgentError::Persistence(
+                "child already bound to another parent".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Before binding, expose only the structural child marker needed during agent construction.
+    fn image_namespace(&self) -> Vec<String> {
+        if let Some(scope) = self.image_scope.get() {
+            return scope.namespace.clone();
+        }
+        let mut path = self.inner.image_namespace();
+        path.push(self.namespace.clone());
+        path
+    }
+
+    // Never hand a child the raw parent capability, even when it knows another partition key.
+    fn image_sessions(&self) -> Option<Arc<dyn ImageSessions>> {
+        Some(Arc::new(ChildImages {
+            inner: self.inner.image_sessions()?,
+            scope: self.image_scope.get().cloned(),
+        }))
+    }
+
     fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
         self.inner.task_providers()
     }

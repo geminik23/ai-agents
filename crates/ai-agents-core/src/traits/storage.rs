@@ -113,6 +113,29 @@ impl std::fmt::Display for StorageCapability {
 /// Implement this for custom persistence (e.g., PostgreSQL, DynamoDB).
 #[async_trait]
 pub trait AgentStorage: Send + Sync {
+    /// Return a live versioned session binding, never inferred from snapshot support.
+    fn image_sessions(&self) -> Option<std::sync::Arc<dyn crate::attachments::ImageSessions>> {
+        None
+    }
+
+    /// The adapter owns the namespace. Display names alone do not isolate children.
+    fn image_namespace(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Bind a child adapter once. Pre-scoped hosts must already match the full parent lineage.
+    fn bind_image_child(
+        &self,
+        parent: &crate::attachments::Partition,
+        id: &str,
+        agent: &str,
+    ) -> Result<()> {
+        if self.image_namespace() != parent.child(id, agent).namespace {
+            return Err(crate::AgentError::Persistence(
+                "incompatible child namespace".into(),
+            ));
+        }
+        Ok(())
+    }
     /// Certifies caller-owned storage operations and enumerates captured model handles for managed task participation.
     /// A returned error may represent a partial commit; no detached work or automatic effect replay is certified by this declaration.
     /// None leaves ordinary storage usable but rejects managed actor maintenance; provider-free conforming stores return an empty list.

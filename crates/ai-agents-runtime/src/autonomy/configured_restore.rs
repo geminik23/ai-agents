@@ -149,13 +149,13 @@ impl ConfiguredTaskRestoreHost {
             }
         }
         let declarations = declared.iter().map(|(id, (child, directory))| {
-            Ok((id, json!({"spec": child.spec().identity_value()?, "policy": child.task_iteration_policy(), "directory": directory})))
+            Ok((id, json!({"spec": child.identity_value()?, "policy": child.task_iteration_policy(), "directory": directory})))
         }).collect::<Result<BTreeMap<_, _>>>()?;
         let scope = TaskHostScope::from_prepared_spec(&prepared, &base_dir, actor)?;
         let configuration = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&json!({
-                "spec": prepared.spec().identity_value()?,
+                "spec": prepared.identity_value()?,
                 "policy": prepared.task_iteration_policy(),
                 "base_dir": base_dir,
             "working_dir": working_dir,
@@ -550,7 +550,7 @@ impl ConfiguredTaskRestoreHost {
         let definition = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&json!({
-                "spec": prepared.spec().identity_value()?, "policy": prepared.task_iteration_policy(),
+                "spec": prepared.identity_value()?, "policy": prepared.task_iteration_policy(),
             }))?)
         );
         Ok(json!({"host": self.configuration, "definition": definition, "base_dir": base_dir}))
@@ -653,7 +653,7 @@ impl ConfiguredTaskRestoreHost {
                 let saved = PreparedAgentSpec::from_persistence_yaml(&declaration.spec_yaml)?;
                 let directory =
                     if let Some((current, directory)) = self.declared.get(&declaration.id) {
-                        if current.spec().identity_value()? != saved.spec().identity_value()?
+                        if current.identity_value()? != saved.identity_value()?
                             || current.task_iteration_policy() != saved.task_iteration_policy()
                         {
                             return Err(AgentError::Config(

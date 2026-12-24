@@ -68,6 +68,17 @@ pub(super) fn request(
     cfg: &LLMConfig,
     tools: Option<&LLMToolRequest>,
 ) -> Result<ResponsesRequest, LLMError> {
+    request_with_images(client, model, messages, cfg, tools, None)
+}
+
+pub(super) fn request_with_images(
+    client: &ResponsesClient,
+    model: &str,
+    messages: &[ChatMessage],
+    cfg: &LLMConfig,
+    tools: Option<&LLMToolRequest>,
+    images: Option<ai_agents_core::ImageRequest<'_>>,
+) -> Result<ResponsesRequest, LLMError> {
     let mut r = ResponsesRequest::new(model, vec![]);
     r.reasoning_effort = cfg.reasoning_effort.clone();
     r.max_output_tokens = cfg.max_tokens;
@@ -130,7 +141,7 @@ pub(super) fn request(
             }
         });
     }
-    append_history(&mut r, client, messages)?;
+    append_history(&mut r, client, messages, images)?;
     Ok(r)
 }
 
@@ -138,13 +149,14 @@ fn append_history(
     r: &mut ResponsesRequest,
     client: &ResponsesClient,
     messages: &[ChatMessage],
+    images: Option<ai_agents_core::ImageRequest<'_>>,
 ) -> Result<(), LLMError> {
     let history = inspect_native_history(messages)?;
     if history.has_incomplete_unsigned() || history.exchanges().iter().any(|e| !e.is_complete()) {
         return Err(invalid("incomplete native history"));
     }
     let mut instructions = Vec::new();
-    for msg in messages {
+    for (index, msg) in messages.iter().enumerate() {
         match msg.role {
             Role::System => instructions.push(msg.content.as_str()),
             Role::Assistant => {
@@ -185,7 +197,19 @@ fn append_history(
                     );
                 }
             }
-            Role::User => r.input.push(json!({"role":"user","content":msg.content})),
+            Role::User => {
+                if let Some(input) = images.filter(|input| input.position() == index) {
+                    use base64::{Engine, engine::general_purpose::STANDARD};
+                    let parts = input.parts().iter().map(|part| match part {
+                        ai_agents_core::InputPart::Text(text) => Ok(json!({"type":"input_text","text":text})),
+                        ai_agents_core::InputPart::Image { mime_type, bytes } => Ok(json!({"type":"input_image","image_url":format!("data:{mime_type};base64,{}", STANDARD.encode(bytes))})),
+                        _ => Err(invalid("unsupported user content")),
+                    }).collect::<Result<Vec<_>, _>>()?;
+                    r.input.push(json!({"role":"user","content":parts}));
+                } else {
+                    r.input.push(json!({"role":"user","content":msg.content}));
+                }
+            }
         }
     }
     if !instructions.is_empty() {
@@ -217,7 +241,15 @@ pub(super) async fn complete(
     tools: Option<&LLMToolRequest>,
 ) -> Result<LLMResponse, LLMError> {
     let req = request(client, model, messages, cfg, tools)?;
-    let raw = client.complete(&req).await.map_err(error)?;
+    complete_request(client, &req).await
+}
+
+pub(super) async fn complete_request(
+    client: &ResponsesClient,
+    req: &ResponsesRequest,
+) -> Result<LLMResponse, LLMError> {
+    let model = req.model.as_str();
+    let raw = client.complete(req).await.map_err(error)?;
     let mut response = LLMResponse::new(raw.text, FinishReason::Stop);
     response.model = Some(model.into());
     response.usage = raw.usage.map(usage);
@@ -255,7 +287,14 @@ pub(super) async fn stream(
     cfg: &LLMConfig,
 ) -> Result<Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>, LLMError> {
     let req = request(client, model, messages, cfg, None)?;
-    let events = client.stream(&req).await.map_err(error)?.map(|e| {
+    stream_request(client, &req).await
+}
+
+pub(super) async fn stream_request(
+    client: &ResponsesClient,
+    req: &ResponsesRequest,
+) -> Result<ai_agents_core::ImageStream, LLMError> {
+    let events = client.stream(req).await.map_err(error)?.map(|e| {
         Ok(match e.map_err(error)? {
             ResponseEvent::Text(s) => LLMChunk::new(s, false),
             ResponseEvent::Finished(r) => {

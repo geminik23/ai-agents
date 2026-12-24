@@ -455,6 +455,57 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 
 ---
 
+## Attach images during a conversation (development) {#image-drafts}
+
+Use a development build, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. This is not a 1.2.1 feature. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+
+**TUI:** type `@` and press Tab at the insertion point, enter a relative filename and press Enter. Tab in the file prompt lists matching files in the working directory or completes a unique match from the bounded candidate list. A supported terminal may paste a dropped path as a candidate; confirm it before reading. Use Alt+A for a separate image command line while editing, or Ctrl+V if your terminal delivers it to the program. Backspace or Delete removes a neighboring chip. A typed `[Image 1]` is just text. Wait for acquisition to finish or press Esc to cancel. To replace a chip in place use Alt+A and `/replace 1 new.png`. Press Enter in the editor to submit, including an image-only turn.
+
+**Plain or SSH:** paths are on the machine running the CLI. Start in the directory containing the images. For example, after a text exchange:
+
+```text
+/attach "before screen.png"
+/attach after.png
+/attachments
+/compose Before: @image:1 After: @image:2 What changed?
+```
+
+Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all attached items or `/detach ID` first. Repeated positions count against request limits. A regular question sends the listed originals first, in order, then your literal text. `/send` sends just the images. `/detach all` clears them. An unresolved failure blocks submission until corrected or explicitly dismissed with `/cancel-image`.
+
+**Confirm disclosure.** Inspect the provider origin, model, retention, count and size. Type `/allow-image once CODE` or `/allow-image session CODE` with the fresh displayed code, or `/cancel-image`. Session permission is for this running session and binding, not permission to reselect earlier images. Original metadata can be shared. Retries and tool follow-ups can resend the images and incur charges. Queue or preparation rejection preserves the draft; after acceptance a failed or interrupted call may already have sent data. The CLI does not automatically submit it again.
+
+**Sources.** Static PNG and JPEG files must match their extensions. Use relative regular files below the working directory, without parent traversal or symlinks. On Windows choose a file directly in the working directory. `/paste-image` requests encoded PNG on Linux with `/usr/bin/wl-paste` (Wayland) or `/usr/bin/xclip` (X11). There is no automatic clipboard polling. Where clipboard or terminal bindings are unavailable, use `/attach`.
+
+`/attach-url https://example.org/photo.png` asks for separate permission to download. Confirm with `/fetch-image CODE`. Ordinary links are not fetched by the attachment editor. Acquisition allows public HTTPS on port 443, up to three same-host redirects, a 15-second overall deadline, uncompressed HTTP responses and a cumulative body limit no larger than the remaining original budget or 10 MiB. No arbitrary authentication headers or cookies are attached. Do not paste secrets or signed URLs into a terminal. The provider receives verified bytes, not an instruction to retrieve the URL. Explicit acquisition again can produce a different original.
+
+`/images` shows retained originals and available URL candidates from successful model tool executions (a direct HTTPS link or a JSON `image_url` field). `/attach-url tool:N` selects a candidate for download review, not automatic execution. A tool result or a model suggestion alone never grants access. Existing model-requested network tools still use their own executor and approval policies.
+
+**Reuse.** The default `turn` requires reattachment. With `retention: session`, use `/reuse ID` to add a previous original to the next draft. The existing model can suggest a number from the available positions; ignore it to decline or inspect `/images` if ambiguous. No extra classifier runs on each message. Use `/forget-images` to forget temporary selections and consent. Changing actors, resetting or restoring a session invalidates prior selections. Neither mode embeds originals in `/save`; text and generated descriptions can remain sensitive.
+
+### Keep images across restarts (development) {#saved-images}
+
+Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
+
+```sh
+ai-agents-cli run agent.yaml --attachment-store media=./data/media
+```
+
+Use the same database and directory on every run. Keep the identity file, database and objects together in backups. Treat all of them as sensitive. The host must prevent concurrent replacement of the directory and enforce disk quotas. Do not mix old writers, copied databases, untrusted YAML or unrelated tenants in this local store. `/actor set` is not login.
+
+1. Submit two images as above. Unsubmitted drafts, URL suggestions and cancelled edits are not saved. A committed user message can remain after generation fails.
+2. Type `/save review`. Check the target, scope, original count, bytes, lifetime and replacement impact. Type `/save-confirm originals CODE`, `/save-confirm text CODE` or `/save-confirm cancel CODE` using the displayed code. Text-only replacement unlinks the old originals from this save. Errors never select text-only for you. This confirmation does not send anything to a model.
+3. Restart, run `/load review` and `/images`. Loading the catalog does not read the originals or call a model. Select `/reuse 2` to load and verify the second original, then submit a new question and confirm the current destination. The CLI never rereads the old source path or URL. If an item is unavailable, attach it again or cancel.
+
+**Saving while editing.** In Plain mode, if you submit A and then attach B, saving includes A but leaves B in `/attachments` for your next question. Finish or cancel any pending download or disclosure decision before saving. In the TUI, finish editing before using `Ctrl+S`; a blocked quick save leaves the draft intact. Loading another session invalidates old selections. Check `/images` for the current numbers after a load.
+
+**Expired images.** `/images` can still show an expired entry. It is not a reuse candidate and does not count against the persistent count or byte limit. Attach and submit a new image to keep working. Review the number excluded before confirming: only live originals and their matching positions are saved. If all originals expired, or an unsaved original was lost, saving originals is blocked. Save text explicitly or cancel; nothing silently changes to text. If the selection changes during confirmation, review again.
+
+**Parents and children.** Plain `/save` includes children; `/save self` and TUI `/save` target the current agent. Versioned child sessions are scoped by parent lineage and child registration ID. Full saves require compatible namespaced storage. Children commit independently before the parent; inspect partial results before retrying. A busy or unconfirmed save is not a reason to repeat the model request. Repository and configured task-restart hosts do not accept this CLI mode.
+
+**Older databases.** Back up the database and any external store together before changing development builds. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
+
+`/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save. `/cleanup` retries reclamation of expired or unlinked objects in the authorized scope. Shared originals remain while referenced. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
+
 ## TUI Mode
 
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.

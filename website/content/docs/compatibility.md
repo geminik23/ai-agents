@@ -70,6 +70,8 @@ Task checkpoints have their own envelope and runtime payload versions. Their dec
 
 ## Features and environments
 
+[Interactive images](@/docs/cli.md#image-drafts) are a development feature, not part of 1.2.1. Local files and explicit HTTPS acquisition are distinct from Linux PNG clipboard integration. Neither current-turn nor running-session retention restores originals after a restart. Opt-in [persistent image sessions](@/docs/rust-api.md#image-session-storage) use file-backed SQLite with separate BLOBs or a registered attachment store. Built-in File and Redis session backends and in-memory SQLite do not implement this contract. The external directory adapter requires trusted private local storage, stable identity and OS locking. External originals exclude atomic actor deletion. Use a dedicated database with no legacy writers. Explicit `RunArgs` literals now need `attachment_store: None` when no external store is registered.
+
 The facade retains `default`, `sqlite`, `redis-storage`, `http-context`, `full-storage` and `full`. A workspace build can unify features from other members, including the CLI. Check an embedded consumer with its own selected features rather than inferring its available APIs from a workspace all-features build.
 
 | Environment or integration | 1.2 support boundary |

@@ -112,7 +112,7 @@ Ordinary OpenAI and OpenAI-compatible Chat uses the SDK endpoint with legacy ret
 
 The SDK reads text as it arrives. A successful stream requires a finish reason and a complete `[DONE]` event. A disconnect after visible text reports an error. The framework also reports explicit non-success text finishes such as `length` and `content_filter` as terminal errors. Previously published deltas remain provisional and cannot trigger tools or a successful final response. Native tool calls require distinct, nonempty IDs. Arguments are assembled by call index, parsed as JSON objects and checked against the requested function selection before delivery. Direct SDK consumers validate their application schema before acting on a call. Framework tool approval and execution use the existing executor. Incomplete calls never become executable. The direct client exposes the provider finish reason and complete token receipt. The framework continues to publish its own processed agent response.
 
-Rust applications can also send ordered text, image URL or image bytes, and WAV/MP3 audio bytes through the [direct Chat SDK](@/docs/rust-api.md#direct-chat-completions-sdk-development). Media support depends on the chosen server/model. The framework's YAML/CLI message input remains text-based.
+Rust applications can also send ordered text, image URL or image bytes, and WAV/MP3 audio bytes through the [direct Chat SDK](@/docs/rust-api.md#direct-chat-completions-sdk-development). Media support depends on the chosen server/model. The development [interactive CLI](@/docs/cli.md#image-drafts) supports explicit image drafts for an authorized main binding. In development builds a Rust host can also submit [ordered image turns](@/docs/rust-api.md#image-turns) through the agent runtime, rather than managing history and tools itself.
 
 ## OpenAI Responses {#openai-responses-development}
 
@@ -765,7 +765,9 @@ Use `error_recovery` for main-response failures. The retry policy can retry tran
 
 The main response path checks the selected binding with the actual prompt or native definitions, including buffered decisions. A local rejection stops before retry or a static fallback can hide it. After a recoverable failure the backup must accept the active tool protocol and the same required input. Normal admission and cost checks still apply to every dispatch. Opening a stream ends recovery, even if its first event fails.
 
-The Chat and Responses adapters use their existing request encoders for the local check. A successful check is not proof of account access. An unverified implementation can still handle existing text calls. `vision: true` does not install a codec or grant access to an image: the agent's text generation interface rejects required images, even when a direct SDK can represent them. See the [Rust preflight contract](@/docs/rust-api.md#generation-preflight).
+The Chat and Responses adapters use their existing request encoders for the local check. A successful check is not proof of account access. An unverified implementation can still handle existing text calls. `vision: true` does not install a codec or grant access to an image. The [text preflight](@/docs/rust-api.md#generation-preflight) still rejects required images.
+
+For [Rust image turns](@/docs/rust-api.md#image-turns), the built-in `openai` preset encodes original bytes as data URLs in Chat `image_url` or Responses `input_image` parts. `vision: false` disables the operation. The model must accept the input and the selected tool mode. The `openai-compatible` preset does not opt in. Only the host-authorized main binding receives images. Retries on that binding can resend them, but neither a different provider nor a static answer can replace an image request on failure.
 
 ### Streaming and fallback
 

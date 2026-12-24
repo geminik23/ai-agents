@@ -3,6 +3,10 @@
 ## Unreleased
 
 ### Added
+- Image input: compose ordered text and images in interactive CLI or Rust conversations and confirm the model destination before sharing originals
+- Image reuse: optionally retain bounded in-memory originals for explicit selection without saving them in conversation snapshots
+- Image storage: explicitly save originals in SQLite or a host-installed store, keep unsent drafts separate and reselect verified images after restart
+- Image sessions: isolate versioned child saves by parent, exclude expired originals from active limits and check local text sessions before deletion
 - Provider usage: inspect request and response models, reported and estimated tokens, cache discounts, pricing coverage and known HTTP attempts
 - Evaluation reports: separate agent calls from judge calls and identify simulated usage
 - Model selection: explain declared aliases and their sources without contacting a provider

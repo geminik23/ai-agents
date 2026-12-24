@@ -15,10 +15,12 @@ use tui_textarea::TextArea;
 
 use ai_agents::memory::estimate_tokens;
 use ai_agents::tools::{QuestionRequest, QuestionResponse};
-use ai_agents::{Agent, AgentResponse, AgentStreamEvent, RuntimeAgent, StreamChunk};
+use ai_agents::{AgentResponse, AgentStreamEvent, RuntimeAgent, StreamChunk};
 use tokio::sync::oneshot;
 
 use super::commands::CommandContext;
+use super::composer::Composer;
+use crate::attachments::{Action, Draft, Submission};
 use crate::question::response_from_default;
 use crate::repl::{CliReplConfig, ReplMode};
 use crate::stream_reconcile::unique_tool_names;
@@ -236,6 +238,7 @@ pub struct App {
 
     // Input
     input: TextArea<'static>,
+    composer: Composer,
     is_command_mode: bool,
 
     // Slash command completion popup
@@ -286,6 +289,7 @@ pub struct App {
     task_scroll: u16,
     timeline: std::collections::VecDeque<String>,
     last_result: Option<Box<crate::session::SessionResult>>,
+    save_dialog: crate::image_save::SaveDialog,
     pub(crate) commands:
         futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, Vec<String>>>,
 }
@@ -358,6 +362,14 @@ impl App {
     pub(crate) fn host_output(&mut self, output: crate::session::Output) {
         use crate::session::{OperationResult, Output};
         match output {
+            Output::Accepted(generation) => {
+                if generation == self.host_generation
+                    && let Some(display) = self.composer.queued.take()
+                {
+                    self.composer.clear(&mut self.input);
+                    self.add_system_message(&format!("You: {display}"));
+                }
+            }
             Output::Prompt { id, text, question } => {
                 self.hidden_modal = None;
                 self.host_prompt = Some((id, text, question));
@@ -427,6 +439,7 @@ impl App {
                 message,
             } => {
                 if generation == self.host_generation {
+                    self.composer.queued = None;
                     self.host_busy = false;
                     self.is_thinking = false;
                 }
@@ -565,7 +578,21 @@ impl App {
         }
         let agent = self.agent.clone();
         let input = input.to_owned();
+        let dialog = self.save_dialog.clone();
         self.commands.push(Box::pin(async move {
+            let cmd = input
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if cmd == "/save-confirm" || (cmd == "/save" && agent.persistent_images()) {
+                return vec![
+                    dialog
+                        .command(&agent, &input, false)
+                        .await
+                        .unwrap_or_else(|e| format!("[Error] {e:#}")),
+                ];
+            }
             let mut context = CommandContext {
                 agent,
                 messages: vec![],
@@ -628,6 +655,7 @@ impl App {
         let bg_fill = theme_bg_color(&theme_name);
         let (turn_tx, turn_rx) = channel(32);
         Self {
+            composer: Composer::new(config.builtin_commands),
             agent,
             config,
             theme,
@@ -665,6 +693,7 @@ impl App {
             task_scroll: 0,
             timeline: Default::default(),
             last_result: None,
+            save_dialog: Default::default(),
             commands: Default::default(),
         }
     }
@@ -672,6 +701,15 @@ impl App {
     /// Process one incoming event and return whether the app should keep running.
     pub async fn update(&mut self, msg: AppMessage) -> UpdateResult {
         self.drain_turn_messages();
+        let editing_images = self.composer.draft.has_items()
+            || self.composer.busy()
+            || self.composer.command.is_some();
+        if self.composer.draft.sync(&self.agent) && editing_images {
+            self.composer.clear(&mut self.input);
+        }
+        if let Some(result) = self.composer.poll(&self.agent) {
+            self.attachment_result(result);
+        }
         self.bound_display();
         if let AppMessage::Key(key) = &msg {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -796,12 +834,158 @@ impl App {
         }
     }
 
+    pub(crate) fn paste(&mut self, text: String) {
+        if self.modal.is_some()
+            || self.host_prompt.is_some()
+            || self.composer.busy()
+            || self.composer.draft.waiting()
+        {
+            return;
+        }
+        if text.len() > 65_536
+            || text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            self.add_toast("Unsupported paste; nothing inserted");
+            return;
+        }
+        if let Some(cmd) = self.composer.command.as_mut() {
+            if cmd.len() + text.len() <= 65536 && !text.contains(['\n', '\r']) {
+                cmd.push_str(&text);
+            }
+            return;
+        }
+        if self.composer.draft.active(&self.agent)
+            && !self.host_busy
+            && !self.is_thinking
+            && self.commands.is_empty()
+            && !text.contains("://")
+            && !text.starts_with('/')
+            && !text.contains(['\n', '\r'])
+            && std::path::Path::new(text.trim_matches('"'))
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"))
+        {
+            self.composer.command = Some(format!("/attach {text}"));
+            self.add_toast("Enter to attach the file, Esc to dismiss. No file has been opened.");
+            return;
+        }
+        self.completions.close();
+        self.composer.paste(&mut self.input, &text);
+    }
+
+    fn attachment_result(&mut self, result: anyhow::Result<Action>) -> Option<Submission> {
+        match result {
+            Ok(Action::Send(s)) => Some(s),
+            Ok(action) => {
+                if let Some(message) = self.composer.apply(action, &mut self.input) {
+                    self.add_system_message(&message);
+                }
+                None
+            }
+            Err(error) => {
+                if self.composer.draft.waiting() {
+                    self.composer.command = Some(String::new());
+                } else {
+                    self.composer.draft.failed();
+                }
+                self.add_system_message(&format!("[image] {error}; retry or /cancel-image"));
+                None
+            }
+        }
+    }
+
     async fn handle_key(&mut self, key: KeyEvent) -> UpdateResult {
         // Ctrl+C always quits.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return UpdateResult::Quit;
         }
 
+        if self.composer.busy() {
+            if key.code == KeyCode::Esc && self.composer.queued.is_none() {
+                self.composer.cancel();
+            }
+            return UpdateResult::Continue;
+        }
+        let mut prepared = None;
+        if let Some(mut command) = self.composer.command.take() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.composer.cancel();
+                    return UpdateResult::Continue;
+                }
+                KeyCode::Tab
+                    if command.starts_with("/attach ") && !self.composer.draft.waiting() =>
+                {
+                    let matches = super::composer::file_candidates(&command[8..]);
+                    if let [file] = matches.as_slice() {
+                        command = format!("/attach {file}");
+                    } else if matches.is_empty() {
+                        self.add_toast("No local images match");
+                    } else {
+                        self.add_system_message(&matches.join(" | "));
+                    }
+                    self.composer.command = Some(command);
+                    return UpdateResult::Continue;
+                }
+                KeyCode::Enter => {
+                    if matches!(
+                        command.split_whitespace().next(),
+                        Some("/send" | "/compose")
+                    ) {
+                        self.add_toast("Use Enter in the editor to send the visible draft");
+                        return UpdateResult::Continue;
+                    }
+                    let action = self.composer.draft.command(&self.agent, &command);
+                    prepared = self.attachment_result(action);
+                    if prepared.is_none() {
+                        return UpdateResult::Continue;
+                    }
+                }
+                _ => {
+                    match key.code {
+                        KeyCode::Char(c) if command.len() + c.len_utf8() <= 65536 => {
+                            command.push(c)
+                        }
+                        KeyCode::Backspace => {
+                            command.pop();
+                        }
+                        _ => {}
+                    }
+                    self.composer.command = Some(command);
+                    return UpdateResult::Continue;
+                }
+            }
+        } else if self.composer.draft.active(&self.agent)
+            && !self.host_busy
+            && !self.is_thinking
+            && self.commands.is_empty()
+        {
+            if key.code == KeyCode::Char('a') && key.modifiers.contains(KeyModifiers::ALT) {
+                self.composer.command = Some(String::new());
+                self.add_system_message(crate::attachments::HELP);
+                return UpdateResult::Continue;
+            }
+            if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                let action = self.composer.draft.command(&self.agent, "/paste-image");
+                self.attachment_result(action);
+                return UpdateResult::Continue;
+            }
+            if key.code == KeyCode::Tab {
+                let cursor = self.input.cursor();
+                let (row, col) = (cursor.0, cursor.1);
+                if col > 0 && self.input.lines()[row].chars().nth(col - 1) == Some('@') {
+                    self.composer.edit(
+                        &mut self.input,
+                        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+                    );
+                    self.composer.command = Some("/attach ".into());
+                    return UpdateResult::Continue;
+                }
+            }
+        }
         // Ctrl+L clears the chat display.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
             self.chat.messages.clear();
@@ -811,6 +995,14 @@ impl App {
 
         // Ctrl+S quick-saves the session.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            if self.agent.persistent_images()
+                && (self.composer.draft.has_items()
+                    || self.composer.draft.waiting()
+                    || !self.input.lines().join("\n").is_empty())
+            {
+                self.add_toast("Finish editing before saving; draft retained");
+                return UpdateResult::Continue;
+            }
             self.schedule_command("/save default");
             return UpdateResult::Continue;
         }
@@ -894,7 +1086,7 @@ impl App {
         }
 
         // Completion popup intercept (before textarea and before existing Enter/Tab).
-        if self.completions.visible {
+        if self.completions.visible && !self.composer.draft.has_items() && prepared.is_none() {
             match key.code {
                 KeyCode::Up => {
                     self.completions.move_up();
@@ -965,26 +1157,61 @@ impl App {
         // Enter does not insert a newline into the buffer.
         if key.code == KeyCode::Enter && (!self.is_thinking || self.host_input.is_some()) {
             self.completions.close();
-            let lines: Vec<String> = self.input.lines().iter().map(|s| s.to_string()).collect();
-            let text = lines.join("\n").trim().to_string();
-            if text.is_empty() {
+            let display = self.input.lines().join("\n");
+            let text = display.trim().to_owned();
+            if prepared.is_none() && text.is_empty() {
                 return UpdateResult::Continue;
             }
-            if text.len() > 65_536 {
+            if !self.composer.draft.has_items() && text.len() > 65_536 {
                 self.add_toast("Input exceeds the 64 KiB transport limit; nothing was submitted.");
                 return UpdateResult::Continue;
             }
-            self.input.select_all();
-            self.input.cut();
-
-            if let Some(tx) = self.host_input.clone()
-                && (text.starts_with("/task ") || !text.starts_with('/'))
+            if self.composer.pasted && (Draft::reserved(&text) || text.starts_with("/save-confirm"))
             {
+                self.add_toast("Type attachment commands explicitly; pasted input was not sent");
+                return UpdateResult::Continue;
+            }
+            let command = prepared.is_none()
+                && !self.composer.pasted
+                && !self.composer.draft.has_items()
+                && text.starts_with('/');
+            if command && Draft::reserved(&text) {
+                if self.host_busy || !self.commands.is_empty() || self.host_prompt.is_some() {
+                    self.add_toast("Wait for the current operation");
+                    return UpdateResult::Continue;
+                }
+                let result = self.composer.draft.command(&self.agent, &text);
+                if result.is_ok() {
+                    self.input = TextArea::default();
+                }
+                prepared = self.attachment_result(result);
+                if prepared.is_none() {
+                    return UpdateResult::Continue;
+                }
+            }
+            if command && prepared.is_none() && !text.starts_with("/task ") {
+                self.input = TextArea::default();
+                return self.handle_slash_command(&text).await;
+            }
+            let control = command && prepared.is_none() && text.starts_with("/task ");
+            if !control && prepared.is_none() {
+                if self.host_busy || !self.commands.is_empty() {
+                    self.add_toast("Wait for the current operation");
+                    return UpdateResult::Continue;
+                }
+                let result = self.composer.submit(&self.agent, &display);
+                prepared = self.attachment_result(result);
+                if prepared.is_none() {
+                    return UpdateResult::Continue;
+                }
+            }
+            if let Some(tx) = self.host_input.clone() {
                 if !self.commands.is_empty() && !self.host_busy {
                     self.add_toast("Wait for the pending session command before starting work.");
                     return UpdateResult::Continue;
                 }
-                if !self.host_busy && text == "/task list" {
+                if control && !self.host_busy && text == "/task list" {
+                    self.input = TextArea::default();
                     let rows = self
                         .task_views
                         .values()
@@ -999,9 +1226,11 @@ impl App {
                     self.add_system_message(&rows);
                     return UpdateResult::Continue;
                 }
-                if !self.host_busy
+                if control
+                    && !self.host_busy
                     && let Some(id) = text.strip_prefix("/task show ")
                 {
+                    self.input = TextArea::default();
                     let value = self
                         .task_views
                         .get(id)
@@ -1022,13 +1251,25 @@ impl App {
                 };
                 if let Err(e) = super::host::send(
                     &tx,
-                    crate::session::Input::UiLine {
-                        generation,
-                        line: text.clone(),
+                    if let Some(submission) = prepared {
+                        crate::session::Input::Submit {
+                            generation,
+                            submission,
+                        }
+                    } else {
+                        crate::session::Input::UiLine {
+                            generation,
+                            line: text.clone(),
+                        }
                     },
                 ) {
                     self.add_toast(&e.to_string());
                     return UpdateResult::Continue;
+                }
+                if control {
+                    self.input = TextArea::default();
+                } else {
+                    self.composer.queued = Some(display);
                 }
                 if !self.host_busy {
                     self.host_generation = generation;
@@ -1036,14 +1277,16 @@ impl App {
                     self.chat_start = Some(Instant::now());
                     self.is_thinking = true;
                     self.observed_tool_names.clear();
-                    self.add_system_message(&format!("You: {text}"));
+                    if control {
+                        self.add_system_message(&format!("You: {text}"));
+                    }
                 }
                 return UpdateResult::Continue;
             }
-            if text.starts_with('/') {
+            let Some(submission) = prepared else {
                 return self.handle_slash_command(&text).await;
-            }
-
+            };
+            self.composer.clear(&mut self.input);
             self.chat.messages.push(DisplayMessage {
                 role: Role::User,
                 content: text.clone(),
@@ -1066,7 +1309,7 @@ impl App {
 
             tokio::spawn(async move {
                 if streaming {
-                    match agent.chat_stream_events(&text).await {
+                    match submission.stream(&agent).await {
                         Ok(stream) => {
                             let _ =
                                 forward_stream_to_tui(stream, &turn_tx, &wake_tx, turn_id).await;
@@ -1083,7 +1326,7 @@ impl App {
                         }
                     }
                 } else {
-                    match agent.chat(&text).await {
+                    match submission.chat(&agent).await {
                         Ok(response) => {
                             let _ = send_turn_message(
                                 &turn_tx,
@@ -1118,8 +1361,13 @@ impl App {
             return UpdateResult::Continue;
         }
         // Forward everything else to the text area, then refresh completions.
-        self.input.input(key);
-        self.update_completions();
+        self.composer.edit(&mut self.input, key);
+        if self.input.lines().iter().all(|s| s.is_empty()) {
+            self.composer.pasted = false;
+        }
+        if !self.composer.pasted && !self.composer.draft.has_items() {
+            self.update_completions();
+        }
         UpdateResult::Continue
     }
 
@@ -1182,6 +1430,7 @@ impl App {
     }
 
     fn store_final_response(&mut self, response: AgentResponse) {
+        let suggestion = crate::attachments::suggestion(&self.agent, &response.content);
         let elapsed = self.chat_start.map(|s| s.elapsed().as_millis() as u64);
         record_final_response(
             &mut self.chat,
@@ -1191,6 +1440,9 @@ impl App {
             response,
             elapsed,
         );
+        if let Some(message) = suggestion {
+            self.add_system_message(&message);
+        }
     }
 
     fn handle_stream_chunk(&mut self, chunk: StreamChunk) {
@@ -1267,6 +1519,7 @@ impl App {
         if [
             "/reset",
             "/save",
+            "/save-confirm",
             "/load",
             "/delete",
             "/sessions",
@@ -1783,7 +2036,12 @@ impl App {
         }
 
         // Input area with a top border.
+        let mut heading = self.composer.status();
+        if heading.is_empty() && self.composer.draft.active(&self.agent) {
+            heading = "@ Tab: file · Alt+A: images · Ctrl+V: PNG".into();
+        }
         let input_block = Block::default()
+            .title(heading)
             .borders(Borders::TOP)
             .border_style(self.theme.border_style);
         let input_inner = input_block.inner(main_chunks[2]);
@@ -2475,6 +2733,25 @@ mod tests {
             Err(LLMError::Other("unused test provider".to_string()))
         }
 
+        fn image_destination(&self) -> Option<String> {
+            Some("synthetic receiver".into())
+        }
+        fn validate_image_generation(
+            &self,
+            _: &ai_agents::llm::GenerationRequest<'_>,
+        ) -> Result<(), LLMError> {
+            Ok(())
+        }
+        async fn complete_images(
+            &self,
+            request: ai_agents::llm::ImageRequest<'_>,
+        ) -> Result<LLMResponse, LLMError> {
+            use ai_agents::llm::InputPart;
+            assert!(
+                matches!(request.parts(),[InputPart::Text(a),InputPart::Image{..},InputPart::Text(b),InputPart::Image{..}] if a=="전" && b=="후")
+            );
+            Ok(LLMResponse::new("seen", ai_agents::llm::FinishReason::Stop))
+        }
         fn provider_name(&self) -> &str {
             "unused-test-provider"
         }
@@ -2498,6 +2775,189 @@ mod tests {
             Theme::default(),
             "dark".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn image_save_rejects_lost_unsaved_originals_and_embedded_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ai_agents::SqliteStorage::new(tmp.path().join("draft.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let mut policy = ai_agents::ImagePolicy::default();
+        policy.retention = ai_agents::ImageRetention::Persistent;
+        policy.store = Some(ai_agents::ImageStore::Session {});
+        let mut app = test_app();
+        app.agent = Arc::new(
+            AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(UnusedLlm))
+                .storage(Arc::new(db))
+                .allow_image_input("default", policy)
+                .build()
+                .unwrap(),
+        );
+        app.agent.enable_image_storage("local", None).unwrap();
+        let action = app.composer.draft.inject_test_image(&app.agent);
+        app.attachment_result(Ok(action));
+        for command in ["/save old", "/save-confirm originals abcd1234"] {
+            let display = format!("{}{}", app.input.lines()[0], command);
+            assert!(app.composer.submit(&app.agent, &display).is_err());
+            assert!(app.composer.draft.has_items());
+            assert!(!app.composer.draft.waiting());
+        }
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let input = ai_agents::TurnInput::new()
+            .text("전")
+            .image(data.get_ref().clone())
+            .unwrap()
+            .text("후")
+            .image(data.into_inner())
+            .unwrap();
+        app.agent.chat_input(&input).await.unwrap();
+        let review = app.agent.review_image_save("lost").await.unwrap();
+        assert_eq!(review.count(), 2);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(1801)).await;
+        tokio::time::resume();
+        assert!(app.agent.session_images().is_empty());
+        assert!(
+            app.agent
+                .save_reviewed_images(&review, ai_agents::ImageSaveChoice::Originals)
+                .await
+                .is_err()
+        );
+        let missing = app.agent.review_image_save("lost").await.unwrap();
+        assert!(missing.unavailable);
+        assert_eq!(missing.expired_count(), 0);
+        assert!(app.agent.save_session("lost").await.is_err());
+        assert!(app.agent.list_sessions().await.unwrap().is_empty());
+        app.agent
+            .save_reviewed_images(&missing, ai_agents::ImageSaveChoice::TextOnly)
+            .await
+            .unwrap();
+        assert!(app.agent.load_session("lost").await.unwrap());
+        assert!(app.agent.session_images().is_empty());
+    }
+
+    #[tokio::test]
+    async fn image_direct_editor_preserves_positions_and_checks_consent() {
+        let mut app = test_app();
+        let mut policy = ai_agents::ImagePolicy::default();
+        policy.retention = ai_agents::ImageRetention::Session;
+        app.agent = Arc::new(
+            AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(UnusedLlm))
+                .allow_image_input("default", policy)
+                .build()
+                .unwrap(),
+        );
+        for c in ['전', '후'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+                .await;
+            let action = app.composer.draft.inject_test_image(&app.agent);
+            app.attachment_result(Ok(action));
+        }
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        assert_eq!(app.input.lines()[0], "전[Image 1]후[Image 2]");
+        app.handle_key(key(KeyCode::Backspace)).await;
+        assert_eq!(app.input.lines()[0], "전[Image 1]후");
+        assert!(!app.composer.draft.contains(2));
+        let action = app.composer.draft.inject_test_image(&app.agent);
+        app.attachment_result(Ok(action));
+        let enter = key(KeyCode::Enter);
+        app.handle_key(enter).await;
+        assert!(app.composer.draft.waiting());
+        assert!(app.agent.session_images().is_empty());
+        app.handle_key(key(KeyCode::Esc)).await;
+        assert!(!app.composer.draft.waiting());
+        assert!(app.composer.draft.has_items());
+        app.handle_key(enter).await;
+        let code = app
+            .chat
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .split("/allow-image once ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_owned();
+        app.composer.command = Some(format!("/allow-image once {code}"));
+        app.handle_key(enter).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while app.is_thinking {
+                tokio::task::yield_now().await;
+                app.drain_turn_messages();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(app.chat.messages.last().unwrap().content, "seen");
+        assert!(!app.composer.draft.has_items());
+        app.paste("https://example.org/document.png".into());
+        assert!(app.composer.command.is_none());
+        assert!(app.input.lines()[0].starts_with("https://"));
+        app.composer.clear(&mut app.input);
+        let proposal =
+            crate::attachments::suggestion(&app.agent, r#"{"request_image_reference":[2]}"#)
+                .unwrap();
+        assert!(proposal.contains("/reuse 2"));
+        assert!(!app.composer.draft.has_items());
+        assert!(
+            crate::attachments::suggestion(&app.agent, r#"{"request_image_reference":[1,2]}"#)
+                .unwrap()
+                .contains("Choose")
+        );
+        let reuse = app.composer.draft.command(&app.agent, "/reuse 2").unwrap();
+        app.attachment_result(Ok(reuse));
+        app.agent.reset().await.unwrap();
+        app.update(AppMessage::Tick).await;
+        assert!(app.input.lines()[0].is_empty());
+        assert!(!app.composer.draft.has_items());
+    }
+
+    #[tokio::test]
+    async fn image_draft_waits_for_host_acceptance_and_survives_rejection() {
+        let mut app = test_app();
+        let (tx, mut rx) = channel(1);
+        tx.try_send(crate::session::Input::Eof).unwrap();
+        app.attach_host(tx);
+        app.input.insert_str("한글 [Image 1]");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.handle_key(enter).await;
+        assert_eq!(app.input.lines()[0], "한글 [Image 1]");
+        rx.recv().await.unwrap();
+        app.handle_key(enter).await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(crate::session::Input::Submit { generation: 1, .. })
+        ));
+        assert_eq!(app.input.lines()[0], "한글 [Image 1]");
+        app.host_output(crate::session::Output::Rejected {
+            generation: 1,
+            message: "declined".into(),
+        });
+        app.handle_key(enter).await;
+        app.host_output(crate::session::Output::Accepted(1));
+        assert_eq!(app.input.lines()[0], "한글 [Image 1]");
+        app.host_output(crate::session::Output::Accepted(2));
+        assert!(app.input.lines()[0].is_empty());
+        app.host_output(crate::session::Output::Rejected {
+            generation: 2,
+            message: "EOF".into(),
+        });
+        assert!(app.input.lines()[0].is_empty());
+        drop(rx);
+        app.input.insert_str("closed");
+        app.handle_key(enter).await;
+        assert_eq!(app.input.lines()[0], "closed");
     }
 
     fn content(text: &str) -> AgentStreamEvent {

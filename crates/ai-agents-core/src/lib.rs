@@ -1,5 +1,6 @@
 //! Core types and traits for AI Agents framework
 
+pub mod attachments;
 pub mod autonomy;
 pub mod dot_path;
 pub mod error;
@@ -25,7 +26,8 @@ pub use native_history::{
 };
 pub use traits::llm::{
     ChoiceCandidate, ChoiceDecision, ChoiceRequest, GenerationRequest, GenerationSupport,
-    LLMCapability, LLMError, LLMProvider, TaskContext, ToolSelection,
+    ImageRequest, ImageStream, InputPart, LLMCapability, LLMError, LLMProvider, TaskContext,
+    ToolSelection,
 };
 pub use traits::memory::{IncompleteNativeExchange, Memory, MemorySnapshot};
 pub use traits::storage::{

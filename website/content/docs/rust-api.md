@@ -114,6 +114,77 @@ let hierarchy = LLMSelector::new("main").with_router_roles(RouterRolesConfig {
 
 Replace an old `router: Some("fast".into())` struct literal with `router: Some(RouterSelector::Alias("fast".into()))`, or prefer the constructor. Replace an explicitly assigned local string with `Some(string)`; do not replace an omitted local with `Some("router")`, because that suppresses role inheritance.
 
+## Send images with one Rust turn (development) {#image-turns}
+
+This checkout supports ordered text and in-memory images on the ordinary agent path. This API is not in 1.2.1. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
+
+```rust
+use ai_agents::{Agent, AgentBuilder, ImagePolicy, TurnInput};
+
+async fn compare(before: Vec<u8>, after: Vec<u8>) -> ai_agents::Result<String> {
+    let agent = AgentBuilder::from_yaml_file("agent.yaml")?
+        .auto_configure_llms()?
+        .auto_configure_features()?
+        .allow_image_input("default", ImagePolicy::default())
+        .build()?;
+    let input = TurnInput::new()
+        .text("Before: ").image(before)?
+        .text(" After: ").image(after)?
+        .text(" What changed?");
+    let response = agent.chat_input(&input).await?;
+    drop(input);
+    // A later text turn does not resend either original.
+    let _ = agent.chat("Summarize that answer.").await?;
+    Ok(response.content)
+}
+```
+
+For streaming, use `agent.chat_input_stream_events(&input).await?` **instead of** `chat_input`. Keep the input alive until the stream is dropped. Read `AgentStreamEvent::Final` as the committed result, not a provisional chunk. Explicit tool choice uses buffered generation. A tool follow-up or retry can incur another image charge; a failed stream never switches models after opening.
+
+`TurnInput::image` decodes static PNG or JPEG synchronously under framework limits. Prepare it away from latency-sensitive threads and bound incoming bytes before reading them. The runtime checks the stricter [host and YAML limits](@/docs/yaml-reference.md#image-policy) on submission. The host controls the lifetime of its own buffers. By default the runtime keeps a turn-local reference only; session snapshots and auxiliary model prompts receive text, not the original. The text and the model's description may still contain sensitive information.
+
+To reuse a decoded original, prepare `ValidatedImage::new(bytes, policy)` once and append it using `TurnInput::validated_image`. Clones share immutable bytes. For volatile reuse, set `policy.retention = ImageRetention::Session` on the host policy before calling `allow_image_input`, and select `retention: session` when declaring image limits in YAML. `ImageSessionLimits` can narrow count, bytes and TTL. A committed user message can retain originals even if generation later fails. `agent.session_images()` returns metadata; pass an actual entry to `agent.select_image(entry)` and explicitly append the returned image to a new turn. Expired or revoked references cannot be submitted. Clearing the session cannot invalidate a host's independent copy of bytes.
+
+Use one runtime per authenticated session. Call `clear_session_images()` on logout or owner replacement, including when a display name is reused. For interactive editors bind a draft using `image_epoch()` and `prepare_image_submission`, and check again with `check_image_submission` after consent. `image_destination()` supplies the live destination label and effective limits; custom providers must opt into a safe display label for interactive use. Neither the label nor the epoch grants authority. Host-only `image_url_candidates()` returns untrusted tool suggestions, never permissions. Keep URLs out of logs.
+
+Register models before granting access. No grant, a replaced binding, a different destination after routing, an unrecognizable original message after context changes, or an unsupported codec stops the image request. Text-only clarification, selected skills, delegation, plan-and-execute and promotion into a resumable task cannot consume these originals. Installing a task host alone does not disable ordinary image chat. Image turns do not use speculative response drafts or fallback answers. Strict price admission rejects requests without an audited image bound; text estimates are not sufficient.
+
+Custom providers opt in with `validate_image_generation` (no bytes), `complete_images` and `stream_images`. Forward these methods in transparent wrappers and keep unsupported modes closed. Use `ai_agents::llm::ImageRequest::position()` in the supplied history, not the last user-shaped instruction. Only trusted implementations should receive the parts. Never log, persist or forward originals to another destination. The [direct Chat SDK](#direct-chat-completions-sdk-development) is a separate caller-managed API.
+
+### Saving an image session (development) {#image-session-storage}
+
+Use the [persistent declaration](@/docs/yaml-reference.md#image-policy) and file-backed SQLite (`sqlite` feature) or a compatible injected `AgentStorage`. For a host that accepts session-owned storage, configure the model grant with matching `ImagePolicy` before building. This excerpt assumes a trusted `builder` with registered providers and an authenticated, stable `owner` partition:
+
+```rust
+let mut policy = ai_agents::ImagePolicy::default();
+policy.retention = ai_agents::ImageRetention::Persistent;
+policy.store = Some(ai_agents::ImageStore::Session {});
+let agent = builder.allow_image_input("default", policy).build()?;
+agent.init_storage().await?;
+agent.enable_image_storage(owner, None)?;
+// Submit the image turn, then request explicit storage consent.
+agent.chat_input(&input).await?;
+let review = agent.review_image_save("review").await?;
+// Only after the host approves the reviewed scope:
+agent.save_reviewed_images(&review, ai_agents::ImageSaveChoice::Originals).await?;
+```
+
+Use `TextOnly` for an explicit text replacement, or drop the review to cancel. The trusted Rust `save_session` call explicitly includes originals in persistent mode. `save_to` exports without rebinding; persistent `save_to` and `load_from` require the installed storage handle. `save_state` and `save_state_full` remain ordinary snapshots without originals or live grants. Session saves do not resume tasks.
+
+When presenting a review, show `count()`, `bytes` and `expired_count()` separately. A mixed save excludes expired originals and their positions. If `unavailable` is true, do not offer `Originals` or silently substitute `TextOnly`. Get a fresh review after a conflict. Exporting with `save_to` starts the original's persistent lifetime even if its bytes are still in memory.
+
+A successful bound save updates the stored generation without replacing the running conversation. Surviving references keep their display numbers, but already prepared selections must still pass submission checks. A restore creates a new reference scope. `available_images()` filters the catalog by lifetime for suggestions; it does not prove that a read will succeed.
+
+On a fresh agent install the same storage and authenticated scope, then call `load_session("review").await?`. `session_images()` lists descriptors even without model permission. Resolve a selected entry with `select_image_async(entry).await?` and use `validated_image` for the new input after checking disclosure. The synchronous `select_image` is for volatile originals. Drop selected originals and their input handles when done: they hold a read pin that can delay a write or deletion. `local` denotes the CLI's dedicated single-user partition with legacy text access; never take it from user input.
+
+Extensions live under `ai_agents::persistence::attachments`. `AgentStorage::image_sessions()` defaults to unsupported. `ImageSessions` commits an `ImageRecord`, expected generation, attempt and immutable binary payloads together; a custom document store must reject oversize or non-atomic replacements. `resolve` checks the same immutable attempt after lost acknowledgement. For separate storage, use `ImageStore::External` with a validated `StoreName` and pass `Some(("media", store))` to `enable_image_storage`. Implement `AttachmentStore` or open `ai_agents::persistence::FileAttachmentStore` on a dedicated private directory. Stable UUID bindings and immutable versions must survive reopening. Do not log these records or treat saved metadata as authentication.
+
+For manually wired `NamespacedStorage`, call `AgentStorage::bind_image_child` with the trusted parent `Partition`, registry ID and child agent ID **before** enabling image storage on that child. Each adapter binds once. Use `Partition::child` to derive the same owner and full lineage for backend generation checks. A name or partition value is not authorization. Do not fall back to child records from earlier builds that omit parent lineage. The CLI's local child grant does not grant model access.
+
+`ImageSessions::delete_local_text` is optional and unsupported by default. The file-backed SQLite implementation rechecks the local root snapshot, selected child snapshots and competing keys in one write transaction. This is separate from generation-checked deletion of versioned saves; it is not a cross-store transaction.
+
+`delete_session_full` checks every declared child before starting to unlink a versioned group. On retry, `ImageSessions::was_unlinked` defaults to `false`: absence alone is not evidence. Return `true` only for a durable unlink of the exact partition, name, instance and revision with no replacement at that address. SQLite writes a digest receipt in the same transaction as the child unlink. It does not prove physical erasure or make a group deletion atomic.
+
 ## Generation preflight (development) {#generation-preflight}
 
 Use `AgentSpec::explain_llms()` for a standalone declaration or `ai_agents_cli::run::validate_and_explain_llms` for file and host validation. Neither method constructs model clients. The binary [explanation flag](@/docs/cli.md#explain-llms) extends the executable's parser, not the embedded `Cli`, `ValidateArgs` or `Command` types.

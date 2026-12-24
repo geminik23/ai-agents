@@ -498,7 +498,7 @@ impl LLMProvider for BudgetedLlmProvider {
                 inner: stream,
                 provider: self.provider.clone(),
                 pending,
-                input_tokens: estimate_message_tokens(messages),
+                input_tokens: Some(estimate_message_tokens(messages)),
                 output_chars: 0,
                 terminal: None,
                 done: false,
@@ -518,6 +518,64 @@ impl LLMProvider for BudgetedLlmProvider {
         self.inner.supports(feature)
     }
 
+    // The eval text estimator cannot reserve a conservative bound for images.
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        if self.tracker.budget.max_total_tokens.is_some()
+            || self.tracker.budget.max_cost_usd.is_some()
+        {
+            return Err(LLMError::Other(format!(
+                "{BUDGET_ERROR_PREFIX}: no audited image token or cost bound"
+            )));
+        }
+        self.inner.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        input: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        input.check(self)?;
+        let req = input.generation();
+        let reservation = self
+            .tracker
+            .reserve(&self.provider, req.messages, req.config)?;
+        let mut pending = PendingBudgetReservation::new(self.tracker.clone(), reservation);
+        let result = self.inner.complete_images(input).await;
+        if let Ok(response) = &result
+            && let Some(usage) = response.usage
+        {
+            pending.finish(&self.provider, usage)?;
+        } else {
+            pending.finish_unknown();
+        }
+        result
+    }
+
+    async fn stream_images(
+        &self,
+        input: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        input.check(self)?;
+        let req = input.generation();
+        let reservation = self
+            .tracker
+            .reserve(&self.provider, req.messages, req.config)?;
+        let pending = PendingBudgetReservation::new(self.tracker.clone(), reservation);
+        let inner = self.inner.stream_images(input).await?;
+        Ok(Box::new(BudgetedLlmStream {
+            inner,
+            provider: self.provider.clone(),
+            pending,
+            input_tokens: None,
+            output_chars: 0,
+            terminal: None,
+            done: false,
+        }))
+    }
+
     fn validate_generation(
         &self,
         request: &ai_agents_core::GenerationRequest<'_>,
@@ -534,7 +592,7 @@ struct BudgetedLlmStream {
     inner: Box<dyn Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>,
     provider: BudgetProviderConfig,
     pending: PendingBudgetReservation,
-    input_tokens: u64,
+    input_tokens: Option<u64>,
     output_chars: usize,
     terminal: Option<Option<TokenUsage>>,
     done: bool,
@@ -542,11 +600,16 @@ struct BudgetedLlmStream {
 
 impl BudgetedLlmStream {
     fn finish(&mut self, usage: Option<TokenUsage>) -> Result<(), LLMError> {
+        if self.input_tokens.is_none() && usage.is_none() {
+            self.finish_unknown();
+            return Ok(());
+        }
         let usage = usage.unwrap_or_else(|| TokenUsage {
-            prompt_tokens: self.input_tokens.min(u32::MAX as u64) as u32,
+            prompt_tokens: self.input_tokens.unwrap_or_default().min(u32::MAX as u64) as u32,
             completion_tokens: estimate_chars(self.output_chars).min(u32::MAX as u64) as u32,
             total_tokens: self
                 .input_tokens
+                .unwrap_or_default()
                 .saturating_add(estimate_chars(self.output_chars))
                 .min(u32::MAX as u64) as u32,
         });
@@ -687,6 +750,43 @@ mod tests {
             model: "test".to_string(),
             max_output_tokens: Some(10),
             attempts: Some(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_budget_never_prices_the_text_projection_alone() {
+        let messages = [ChatMessage::user("compare")];
+        let parts = [
+            ai_agents_core::InputPart::Text("compare".into()),
+            ai_agents_core::InputPart::Image {
+                mime_type: "image/png",
+                bytes: Arc::from([0u8; 4]),
+            },
+        ];
+        for budget in [
+            ScenarioBudget {
+                max_total_tokens: Some(1000),
+                ..Default::default()
+            },
+            ScenarioBudget {
+                max_cost_usd: Some(1.0),
+                ..Default::default()
+            },
+        ] {
+            let tracker = ScenarioBudgetTracker::new(budget, None);
+            let wrapped = tracker.wrap(provider(), provider_config());
+            let mut req = ai_agents_core::GenerationRequest::new(&messages);
+            for stream in [false, true] {
+                req.streaming = stream;
+                let input = ai_agents_core::ImageRequest::new(req, 0, &parts).unwrap();
+                let err = if stream {
+                    wrapped.stream_images(input).await.err()
+                } else {
+                    wrapped.complete_images(input).await.err()
+                };
+                assert!(is_budget_error(&err.unwrap()));
+            }
+            assert_eq!(tracker.lock_state().llm_calls, 0);
         }
     }
 

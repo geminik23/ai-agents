@@ -3,7 +3,7 @@
 use ai_agents::autonomy::{ExternalSignal, TaskResumeInput, TaskRunLimits};
 use ai_agents::tools::{QuestionHandler, QuestionRequest, QuestionResponse};
 use ai_agents::{
-    Agent, AgentResponse, AgentStreamEvent, ApprovalHandler, ApprovalRequest, ApprovalResult,
+    AgentResponse, AgentStreamEvent, ApprovalHandler, ApprovalRequest, ApprovalResult,
     RuntimeAgent, TaskHostInteraction, TaskHostPrompt, TaskHostRun, TaskHostSession,
     TaskRunDisplay, TaskRunResult, TaskRunStatus, TaskStreamOperation,
 };
@@ -19,16 +19,28 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::attachments::Submission;
 const INPUT_BYTES: usize = 65_536;
 
 pub(crate) enum Input {
-    UiLine { generation: u64, line: String },
-    Reply { id: u64, line: String },
+    Submit {
+        generation: u64,
+        submission: Submission,
+    },
+    UiLine {
+        generation: u64,
+        line: String,
+    },
+    Reply {
+        id: u64,
+        line: String,
+    },
     Line(String),
     Eof,
     Error,
 }
 pub(crate) enum Output {
+    Accepted(u64),
     Prompt {
         id: u64,
         text: String,
@@ -238,7 +250,8 @@ impl FrontendSession {
                         }
                         continue;
                     }
-                    Output::Result { .. }
+                    Output::Accepted(_)
+                    | Output::Result { .. }
                     | Output::Rejected { .. }
                     | Output::Prompt { .. }
                     | Output::PromptClosed(_)
@@ -427,9 +440,9 @@ impl FrontendSession {
         }
     }
 
-    pub(crate) async fn next_line(&mut self) -> Result<Option<String>> {
+    pub(crate) async fn next_line(&mut self) -> Result<Option<Submission>> {
         if let Some(line) = self.queued.pop_front() {
-            return Ok(Some(line));
+            return Ok(Some(line.into()));
         }
         if self.eof {
             return Ok(None);
@@ -448,12 +461,22 @@ impl FrontendSession {
             _=&mut self.interrupt=>{self.eof=true;None},
         };
         match input {
+            Some(Input::Submit {
+                generation,
+                submission,
+            }) => {
+                self.ui_generation = generation;
+                Ok(Some(Submission {
+                    literal: true,
+                    ..submission
+                }))
+            }
             Some(Input::UiLine { generation, line }) => {
                 self.ui_generation = generation;
-                Ok(Some(line))
+                Ok(Some(line.into()))
             }
-            Some(Input::Line(line)) => Ok(Some(line)),
-            Some(Input::Reply { .. }) => Ok(Some(String::new())),
+            Some(Input::Line(line)) => Ok(Some(line.into())),
+            Some(Input::Reply { .. }) => Ok(Some(String::new().into())),
             Some(Input::Error) => {
                 self.eof = true;
                 bail!("stdin failed or input exceeds 64 KiB");
@@ -791,6 +814,7 @@ impl FrontendSession {
                 }
                 input=self.input.recv(), if !self.eof && self.queued.len()<16 => {
                     match input {
+                        Some(Input::Submit{generation,..}) => { pending_output=Some(Output::Rejected{generation,message:"Foreground already occupied; draft not submitted".into()}); }
                         Some(Input::UiLine { generation, line }) => {
                             if generation != self.ui_generation {pending_output=Some(Output::Diagnostic("stale operation input was not submitted\n".into()));}
                             else if line.starts_with("/task ") {
@@ -820,6 +844,9 @@ impl FrontendSession {
                             }
                         }
                         Some(Input::Line(_)) if self.ui => {pending_output=Some(Output::Diagnostic("Use the displayed prompt identity for TUI responses\n".into()));}
+                        Some(Input::Line(line)) if crate::attachments::Draft::reserved(line.trim()) => {
+                            pending_output=Some(diagnostic("Image commands require an idle conversation; input discarded.\n".into(),self.json));
+                        }
                         Some(Input::Line(line))=>self.queued.push_back(line),
                         _=>{ self.eof=true; if self.queued.is_empty(){host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;} }
                     }
@@ -1630,18 +1657,18 @@ pub(crate) async fn task_work(
 
 pub(crate) async fn chat_work(
     agent: Arc<RuntimeAgent>,
-    input: String,
+    input: Submission,
     config: crate::repl::CliReplConfig,
     events: DisplaySender,
 ) -> Result<OperationResult> {
     if config.mode != crate::repl::ReplMode::Streaming {
-        return agent
-            .chat(&input)
+        return input
+            .chat(&agent)
             .await
             .map(OperationResult::Chat)
             .map_err(Into::into);
     }
-    let mut stream = agent.chat_stream_events(&input).await?;
+    let mut stream = input.stream(&agent).await?;
     let mut content = String::new();
     let mut observed_tools = Vec::new();
     while let Some(event) = stream.next().await {
