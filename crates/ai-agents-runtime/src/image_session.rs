@@ -1,5 +1,12 @@
 use super::*;
+use ai_agents_core::attachments::*;
+use chrono::Utc;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
+#[path = "image_persistence.rs"]
+mod persistence;
+pub(in crate::runtime) use persistence::ImageHost;
+pub use persistence::{ImageSaveChoice, ImageSaveReview};
 
 /// Display metadata, not an authorization token. Resolve against the current runtime before use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,13 +20,20 @@ pub struct ImageReference {
     scope: Uuid,
 }
 
+#[derive(Clone)]
 struct Entry {
     info: ImageReference,
     image: ValidatedImage,
     expires: tokio::time::Instant,
 }
 
+#[derive(Clone)]
 pub(in crate::runtime) struct ImageSession {
+    saved: Vec<(ImageReference, Original)>,
+    exported: std::collections::BTreeMap<Uuid, Original>,
+    placements: Vec<Placement>,
+    source: Option<(String, Generation)>,
+    missing: bool,
     epoch: Uuid,
     turn: u64,
     next: u64,
@@ -35,6 +49,11 @@ impl Default for ImageSession {
             turn: 0,
             next: 1,
             entries: vec![],
+            saved: vec![],
+            exported: Default::default(),
+            placements: vec![],
+            source: None,
+            missing: false,
             candidates: vec![],
         }
     }
@@ -44,7 +63,9 @@ impl ImageSession {
     // Removing the catalog entry revokes new reads without invalidating the current dispatch's Arc.
     fn prune(&mut self) {
         let now = tokio::time::Instant::now();
+        let before = self.entries.len();
         self.entries.retain(|e| e.expires > now);
+        self.missing |= before != self.entries.len();
     }
 
     // Check the entire batch before inserting anything. Duplicated positions still count on the wire.
@@ -53,24 +74,50 @@ impl ImageSession {
         if scope != self.epoch {
             return Err(invalid("image session changed"));
         }
-        let mut count = self.entries.len();
+        let mut count = self.entries.len() + self.saved.len();
+        let mut seen: std::collections::HashSet<_> = self
+            .entries
+            .iter()
+            .map(|e| e.image.id)
+            .chain(self.saved.iter().map(|(_, o)| o.id))
+            .collect();
         let mut bytes: usize = self.entries.iter().map(|e| e.info.bytes).sum();
         for image in images {
+            if image.deadline.is_some_and(|d| d <= Utc::now()) {
+                return Err(invalid("image expired"));
+            }
             if let Some((epoch, id)) = image.reuse {
                 if epoch != scope
-                    || !self
+                    || !(self
                         .entries
                         .iter()
                         .any(|e| e.info.id == id && Arc::ptr_eq(&image.bytes, &e.image.bytes))
+                        || (image.pin.is_some()
+                            && self.saved.iter().any(|(info, o)| {
+                                info.id == id
+                                    && o.id == image.id
+                                    && o.version == image.version
+                                    && o.expires > Utc::now()
+                            })))
                 {
                     return Err(invalid("image unavailable; attach it again"));
                 }
-            } else {
+            } else if seen.insert(image.id) {
                 count += 1;
                 bytes += image.byte_len();
             }
         }
         let limits = policy.session.unwrap_or_default();
+        if policy.retention == ImageRetention::Persistent {
+            let p = policy.persistent.unwrap_or_default();
+            bytes += self.saved.iter().map(|(_, o)| o.len).sum::<usize>();
+            if count > p.max_images
+                || bytes > p.max_total_bytes
+                || self.placements.len() + images.len() > 4096
+            {
+                return Err(invalid("persistent image limits exceeded"));
+            }
+        }
         if policy.retention == ImageRetention::Session
             && (count > limits.max_images || bytes > limits.max_total_bytes)
         {
@@ -104,14 +151,19 @@ impl RuntimeAgent {
         Some((provider.image_destination()?, *policy))
     }
 
-    /// List only currently available, in-process references in submission order.
+    /// List catalog metadata without loading originals or requiring a model grant.
     pub fn session_images(&self) -> Vec<ImageReference> {
         let Some(session) = &self.image_session else {
             return vec![];
         };
         let mut session = session.write();
         session.prune();
-        session.entries.iter().map(|e| e.info).collect()
+        session
+            .saved
+            .iter()
+            .map(|(i, _)| *i)
+            .chain(session.entries.iter().map(|e| e.info))
+            .collect()
     }
 
     /// Select a live version. Submission checks it again, including after waiting for root ownership.
@@ -257,7 +309,7 @@ impl ImageTurn {
             .image_binding
             .as_ref()
             .ok_or_else(|| invalid("images disabled"))?;
-        if policy.retention != ImageRetention::Session {
+        if policy.retention == ImageRetention::Turn {
             return Ok(());
         }
         let store = agent
@@ -269,9 +321,42 @@ impl ImageTurn {
         s.turn += 1;
         let expires = tokio::time::Instant::now()
             + Duration::from_secs(policy.session.unwrap_or_default().ttl_seconds);
+        if policy.retention == ImageRetention::Persistent {
+            let message = self
+                .anchor
+                .get()
+                .and_then(|m| m.timestamp)
+                .ok_or_else(|| invalid("missing committed message"))?;
+            let text_digest = Sha256::digest(self.projection.as_bytes()).into();
+            let mut images = self.images.iter();
+            let mut offset = 0;
+            for (part, value) in self.parts.iter().enumerate() {
+                match value {
+                    InputPart::Text(t) => offset += t.len(),
+                    InputPart::Image { .. } => {
+                        let image = images.next().ok_or_else(|| invalid("missing image"))?;
+                        s.placements.push(Placement {
+                            message,
+                            text_digest,
+                            part,
+                            offset,
+                            original: image.id,
+                            version: image.version,
+                        });
+                    }
+                    _ => return Err(invalid("unsupported input part")),
+                }
+            }
+        }
         let mut added = false;
+        let mut seen: std::collections::HashSet<_> = s
+            .entries
+            .iter()
+            .map(|e| e.image.id)
+            .chain(s.saved.iter().map(|(_, o)| o.id))
+            .collect();
         for (i, image) in self.images.iter().enumerate() {
-            if image.reuse.is_some() {
+            if image.reuse.is_some() || !seen.insert(image.id) {
                 continue;
             }
             let info = ImageReference {

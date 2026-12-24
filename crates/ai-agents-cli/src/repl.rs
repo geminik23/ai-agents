@@ -335,6 +335,7 @@ impl CliRepl {
         // The foreground adapter and ordinary callbacks share exactly one bounded input reader.
         use crate::attachments::{Action, Draft, suggestion};
         let mut draft = Draft::new(self.config.builtin_commands);
+        let save_dialog = crate::image_save::SaveDialog::default();
         if draft.active(&self.agent) {
             io.write(format!("{}\n", crate::attachments::HELP)).await?;
         }
@@ -360,6 +361,24 @@ impl CliRepl {
 
             // Attachment commands must not become model text on unsupported terminals or malformed input.
             let mut prepared = None;
+            let command = input
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if command == "/save-confirm" || (command == "/save" && self.agent.persistent_images())
+            {
+                let message = if self.config.builtin_commands {
+                    save_dialog
+                        .command(&self.agent, input, true)
+                        .await
+                        .unwrap_or_else(|e| format!("[Error] {e:#}"))
+                } else {
+                    "Storage commands disabled".into()
+                };
+                io.write(format!("{message}\n")).await?;
+                continue;
+            }
             if Draft::reserved(input) {
                 let mut action = draft.command(&self.agent, input);
                 if let Ok(Action::Acquire(job)) = action {
@@ -645,6 +664,10 @@ impl CliRepl {
         // Commands that need the original input (preserve agent ID casing).
         let lower = input.to_lowercase();
         if lower.starts_with("/save") {
+            if self.agent.persistent_images() || lower.starts_with("/save-confirm") {
+                eprintln!("Use /save and confirm the storage decision");
+                return Some(CommandAction::Continue);
+            }
             self.handle_save(input).await;
             return Some(CommandAction::Continue);
         }
@@ -760,6 +783,9 @@ impl CliRepl {
         println!("  /info                Show agent information");
         println!("  /memory, /mem        Show memory status and token budget");
         println!("  /save [name]         Save session (parent + all spawned agents)");
+        println!(
+            "  /save-confirm originals|text|cancel CODE    Confirm persistent storage, not model disclosure"
+        );
         println!("  /save self [name]    Save parent session only");
         println!("  /save agent <id>     Save one spawned agent's session");
         println!("  /load [name]         Load session (parent + restore spawned agents)");
@@ -896,6 +922,17 @@ impl CliRepl {
     }
 
     async fn save_all(&self, name: &str) {
+        if let Some(registry) = self.agent.spawner_registry()
+            && registry
+                .list()
+                .iter()
+                .any(|c| registry.get(&c.id).is_some_and(|a| a.persistent_images()))
+        {
+            eprintln!(
+                "[Error] Persistent child requires a versioned parent and separate storage confirmation"
+            );
+            return;
+        }
         // Save parent with full snapshot (includes registry manifest).
         let snapshot = match self.agent.save_state_full().await {
             Ok(s) => s,
@@ -956,7 +993,14 @@ impl CliRepl {
                 return;
             }
         };
-        let _ = agent.init_storage().await;
+        if agent.persistent_images() {
+            eprintln!("[Error] Persistent child requires storage confirmation");
+            return;
+        }
+        if let Err(e) = agent.init_storage().await {
+            eprintln!("[Error] {e}");
+            return;
+        }
         if let Err(e) = agent.save_session(name).await {
             eprintln!("[Error] Failed to save {}: {}", id, e);
             return;
@@ -1022,7 +1066,16 @@ impl CliRepl {
                 return;
             }
         };
-        let _ = agent.init_storage().await;
+        if let Err(e) = agent.init_storage().await {
+            eprintln!("[Error] {e}");
+            return;
+        }
+        if self.agent.persistent_images()
+            && let Err(e) = self.agent.check_image_child(id, &agent)
+        {
+            eprintln!("[Error] {e}");
+            return;
+        }
         match agent.load_session(name).await {
             Ok(true) => println!("Loaded agent '{}' session '{}'", id, name),
             Ok(false) => eprintln!("No saved session '{}' for agent '{}'", name, id),
@@ -1155,6 +1208,15 @@ impl CliRepl {
             return;
         }
 
+        if self.agent.persistent_images() {
+            match self.agent.delete_session_full(&name).await {
+                Ok(n) => println!(
+                    "Unlinked session '{name}' ({n} children); /cleanup reclaims unused originals"
+                ),
+                Err(e) => eprintln!("[Error] {e}"),
+            };
+            return;
+        }
         // Read manifest from saved snapshot so we can delete child sessions
         // even if those agents are no longer in the registry.
         let manifest_ids: Vec<String> = if let Some(storage) = self.agent.storage() {
@@ -1165,27 +1227,34 @@ impl CliRepl {
                     .iter()
                     .map(|e| e.id.clone())
                     .collect(),
-                _ => Vec::new(),
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    eprintln!("[Error] Failed to load child manifest: {e}");
+                    return;
+                }
             }
         } else {
             Vec::new()
         };
 
-        if let Err(e) = self.agent.delete_session(&name).await {
-            eprintln!("[Error] Failed to delete session: {}", e);
-            return;
-        }
-
         // Delete child sessions using the manifest.
         let mut child_count = 0;
         if let Some(storage) = self.agent.storage() {
             for id in &manifest_ids {
-                let child_key = format!("{}/{}", id, name);
-                let _ = storage.delete(&child_key).await;
+                use ai_agents::AgentStorage;
+                let child = ai_agents::spawner::NamespacedStorage::new(storage.clone(), id.clone());
+                if let Err(e) = child.delete(&name).await {
+                    eprintln!("[Error] Failed to delete child {id}: {e}; parent retained");
+                    return;
+                }
                 child_count += 1;
             }
         }
 
+        if let Err(e) = self.agent.delete_session(&name).await {
+            eprintln!("[Error] Failed to delete session: {}", e);
+            return;
+        }
         if child_count > 0 {
             println!(
                 "Deleted session '{}' (parent + {} agents)",
@@ -1672,14 +1741,14 @@ impl CliRepl {
 
 // Command parsing helpers
 
-enum SaveScope {
+pub(crate) enum SaveScope {
     All,
     SelfOnly,
     Agent(String),
 }
 
 /// Parse /save and /load arguments into (scope, session_name).
-fn parse_save_load_args(input: &str) -> Option<(SaveScope, String)> {
+pub(crate) fn parse_save_load_args(input: &str) -> Option<(SaveScope, String)> {
     let parts: Vec<&str> = input.split_whitespace().collect();
     // parts[0] = "/save" or "/load"
     match parts.get(1).map(|s| s.to_lowercase()).as_deref() {

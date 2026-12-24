@@ -28,6 +28,9 @@ pub enum Command {
 
 #[derive(Debug, Clone, Parser)]
 pub struct RunArgs {
+    /// Bind an external image store to an existing private directory (NAME=DIR).
+    #[arg(long, value_name = "NAME=DIR")]
+    pub attachment_store: Option<String>,
     /// Execute individually reviewed argv with your OS privileges using an operator policy outside the repository.
     #[arg(long, value_name = "POLICY")]
     pub trusted_workspace: Option<PathBuf>,

@@ -59,7 +59,7 @@ struct Item {
 
 pub(crate) enum Action {
     Notice(String),
-    Acquire(Acquisition),
+    Acquire(Box<Acquisition>),
     Insert(u64),
     Remove(Option<u64>),
     Send(Submission),
@@ -69,6 +69,10 @@ enum Source {
     File(String),
     Clipboard,
     Url(String, String),
+    Retained(
+        futures::future::BoxFuture<'static, ai_agents::Result<ValidatedImage>>,
+        u64,
+    ),
 }
 pub(crate) struct Acquisition {
     source: Source,
@@ -96,7 +100,7 @@ pub(crate) struct Draft {
     next: u64,
     approved: bool,
     pending: Option<(String, Submission)>,
-    download: Option<(String, Acquisition)>,
+    download: Option<(String, Box<Acquisition>)>,
     failed: bool,
     worker: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -284,6 +288,39 @@ impl Draft {
         if cmd == "/attachments" {
             return Ok(Action::Notice(format!("{}\n{HELP}", self.list())));
         }
+        if cmd == "/images" {
+            let mut list = agent
+                .session_images()
+                .into_iter()
+                .map(|i| {
+                    format!(
+                        "#{} image turn {} position {} {:?}{}",
+                        i.id,
+                        i.turn,
+                        i.position,
+                        i.dimensions,
+                        if agent.image_expired(i) {
+                            " expired; attach again"
+                        } else {
+                            ""
+                        }
+                    )
+                })
+                .collect::<Vec<_>>();
+            for (i, (tool, call, _)) in agent.image_url_candidates().iter().enumerate() {
+                list.push(format!(
+                    "/attach-url tool:{} from {} call {}",
+                    i + 1,
+                    tool.escape_debug(),
+                    call.escape_debug()
+                ));
+            }
+            return Ok(Action::Notice(if list.is_empty() {
+                "No retained images; attach again".into()
+            } else {
+                list.join("\n")
+            }));
+        }
         let (target, policy) = agent
             .image_destination()
             .context("images unavailable: check attachments.images, host and current model")?;
@@ -313,31 +350,6 @@ impl Draft {
             "confirm the pending request or /cancel-image"
         );
         match cmd {
-            "/images" => {
-                let mut list = agent
-                    .session_images()
-                    .iter()
-                    .map(|i| {
-                        format!(
-                            "#{} image turn {} position {} {:?}",
-                            i.id, i.turn, i.position, i.dimensions
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                for (i, (tool, call, _)) in agent.image_url_candidates().iter().enumerate() {
-                    list.push(format!(
-                        "/attach-url tool:{} from {} call {}",
-                        i + 1,
-                        tool.escape_debug(),
-                        call.escape_debug()
-                    ));
-                }
-                return Ok(Action::Notice(if list.is_empty() {
-                    "No retained images; attach again".into()
-                } else {
-                    list.join("\n")
-                }));
-            }
             "/reuse" => {
                 let id = arg.parse::<u64>()?;
                 let info = agent
@@ -345,6 +357,23 @@ impl Draft {
                     .into_iter()
                     .find(|i| i.id == id)
                     .context("image unavailable; attach again")?;
+                if agent.persistent_images() {
+                    ensure!(
+                        self.items.len() < policy.max_images
+                            && self.items.iter().map(|i| i.image.byte_len()).sum::<usize>()
+                                + info.bytes
+                                <= policy.max_total_bytes,
+                        "draft limit exceeded"
+                    );
+                    return Ok(Action::Acquire(Box::new(Acquisition {
+                        source: Source::Retained(Box::pin(agent.select_image_async(info)), id),
+                        policy,
+                        epoch,
+                        replace: None,
+                        limit: policy.max_bytes,
+                        worker: self.worker.clone(),
+                    })));
+                }
                 return self.finish(
                     agent,
                     Ready {
@@ -387,13 +416,15 @@ impl Draft {
             .max_bytes
             .min(policy.max_total_bytes.saturating_sub(used));
         ensure!(limit > 0, "draft byte limit reached");
-        let acquire = |source| Acquisition {
-            worker: self.worker.clone(),
-            source,
-            epoch,
-            policy,
-            replace,
-            limit,
+        let acquire = |source| {
+            Box::new(Acquisition {
+                worker: self.worker.clone(),
+                source,
+                epoch,
+                policy,
+                replace,
+                limit,
+            })
         };
         match cmd {
             "/attach-url" => {
@@ -583,6 +614,14 @@ impl Acquisition {
                     tokio::task::spawn_blocking(move || (read_local(&path, limit), permit)).await?;
                 permit = guard;
                 result?
+            }
+            Source::Retained(read, id) => {
+                return Ok(Ready {
+                    image: read.await?,
+                    replace,
+                    epoch,
+                    label: format!("retained #{id}"),
+                });
             }
             Source::Clipboard => (clipboard(limit).await?, "image/png", "clipboard".into()),
             Source::Url(raw, host) => {

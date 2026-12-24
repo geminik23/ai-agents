@@ -55,8 +55,9 @@ class Peer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def drive(root, server, plain, retention='session'):
+def drive(root, server, plain, retention='session', store=None):
     server.requests = []
+    storage = '' if not store else f'    store: {store}'
     server.tools = plain
     extra = '  tool_choice: auto\ntools: [calculator]' if plain else ''
     (root / 'a.png').write_bytes(png(1))
@@ -75,10 +76,14 @@ storage: {{type: sqlite, path: '{root / "images.db"}'}}
 attachments:
   images:
     retention: {retention}
+{storage}
 ''')
     with terminal_session() as (master, slave, child):
         before = termios.tcgetattr(slave)
         args = [sys.argv[1], 'run', 'agent.yaml', '--plain' if plain else '--stream']
+        if store and 'external' in store:
+            (root / 'media').mkdir()
+            args.extend(['--attachment-store', 'media=media'])
         proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                 env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
         screen = Screen()
@@ -127,7 +132,22 @@ attachments:
             os.write(master, b'next\r')
             wait('next-text')
             if plain:
+                if store:
+                    os.write(master, b'/save cancelled\r')
+                    permit = wait(r'/save-confirm cancel ([a-f0-9]{8})')[1]
+                    os.write(master, f'/save-confirm cancel {permit}\r'.encode())
+                    wait('Save cancelled')
+                    text = ''
                 os.write(master, b'/save images\r')
+                if store:
+                    permit = wait(r'/save-confirm originals ([a-f0-9]{8})')[1]
+                    assert len(server.requests) == 3
+                    os.write(master, f'/save-confirm originals {permit}\r'.encode())
+                wait("Saved session 'images'")
+            elif store:
+                os.write(master, b'/save images\r')
+                permit = wait(r'/save-confirm\s+originals\s+([a-f0-9]{8})')[1]
+                os.write(master, f'/save-confirm originals {permit}\r'.encode())
                 wait("Saved session 'images'")
             os.write(master, b'/quit\r' if plain else b'\x03')
             assert proc.wait(timeout=6) == 0
@@ -138,6 +158,8 @@ attachments:
                 outputs = [v for v in items if v.get('type') == 'function_call_output']
                 assert len(outputs) == 1 and outputs[0]['call_id'] == 'calc1' and '42' in outputs[0]['output']
                 assert next(v for v in items if v.get('role') == 'user') == next(v for v in first[1]['input'] if v.get('role') == 'user')
+                (root / 'a.png').unlink()
+                (root / 'b.png').unlink()
                 text = ''
                 proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                         env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
@@ -145,11 +167,55 @@ attachments:
                 os.write(master, b'/load images\r')
                 wait("Loaded session 'images'")
                 os.write(master, b'/images\r')
-                wait('No retained images')
+                if store:
+                    wait('#2 image turn')
+                    assert len(server.requests) == 3
+                    os.write(master, b'/reuse 2\r')
+                    wait('retained #2')
+                    os.write(master, b'only second\r')
+                    code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
+                    assert len(server.requests) == 3
+                    os.write(master, f'/allow-image once {code}\r'.encode())
+                    wait('accepted-image')
+                    request = server.requests[-1][1]
+                    urls = [part['image_url'] for msg in request['input'] if isinstance(msg.get('content'), list)
+                            for part in msg['content'] if part.get('type') == 'input_image']
+                    assert urls == ['data:image/png;base64,' + base64.b64encode(png(2)).decode()]
+                    if 'external' in store:
+                        for obj in (root / 'media').glob('*.image'):
+                            obj.write_bytes(png(4))
+                        os.write(master, b'/reuse 2\r')
+                        wait('integrity mismatch')
+                        assert len(server.requests) == 4
+                else:
+                    wait('No retained images')
                 os.write(master, b'/quit\r')
-                assert proc.wait(timeout=6) == 0 and len(server.requests) == 3
+                assert proc.wait(timeout=6) == 0 and len(server.requests) == (4 if store else 3)
             else:
                 first, second = server.requests
+                if store:
+                    (root / 'a.png').unlink()
+                    (root / 'b.png').unlink()
+                    screen = Screen()
+                    proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
+                                            env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
+                    wait('Type a message')
+                    os.write(master, b'/load images\r')
+                    wait("Session 'images' loaded: true")
+                    os.write(master, b'/images\r')
+                    wait('#2 image turn')
+                    os.write(master, b'/reuse 2\r')
+                    wait(r'\[Image 1\]')
+                    os.write(master, b'only second\r')
+                    code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
+                    assert len(server.requests) == 2
+                    os.write(master, f'/allow-image once {code}\r'.encode())
+                    wait('accepted-image')
+                    request = json.dumps(server.requests[-1][1])
+                    assert request.count('data:image') == 1 and base64.b64encode(png(2)).decode() in request
+                    os.write(master, b'\x03')
+                    assert proc.wait(timeout=6) == 0
+                    assert_terminal_restored(before, slave)
             assert first[0] == ('/v1/responses' if plain else '/v1/chat/completions')
             messages = first[1]['input' if plain else 'messages']
             parts = next(m['content'] for m in messages if m['role'] == 'user')
@@ -172,5 +238,12 @@ if __name__ == '__main__':
             drive(Path(tmp), server, True)
             drive(Path(tmp), server, True, 'turn')
             drive(Path(tmp), server, False)
+            for n, store in enumerate(['{kind: session}', '{kind: external, name: media}']):
+                root = Path(tmp) / str(n)
+                root.mkdir()
+                drive(root, server, True, 'persistent', store)
+            root = Path(tmp) / 'tui'
+            root.mkdir()
+            drive(root, server, False, 'persistent', '{kind: session}')
         finally:
             server.shutdown()

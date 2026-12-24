@@ -80,6 +80,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 args.share_workspace,
                 args.trusted_workspace,
                 args.results,
+                args.attachment_store,
             )
             .await
         }
@@ -93,7 +94,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None, None).await
+    run_with_host_options(options, false, None, None, None).await
 }
 
 async fn run_with_host_options(
@@ -101,6 +102,7 @@ async fn run_with_host_options(
     share_workspace: bool,
     trusted_workspace: Option<PathBuf>,
     results: Option<PathBuf>,
+    attachment_store: Option<String>,
 ) -> Result<()> {
     let (yaml, prepared) = read_prepared(&options.agent_path)?;
     let spec = prepared.spec().clone();
@@ -108,6 +110,37 @@ async fn run_with_host_options(
         .merge_overrides(options.to_overrides());
 
     let is_tui = !options.plain && std::io::stdout().is_terminal();
+    let store = prepared.image_policy().and_then(|p| p.store);
+    if store.is_some() {
+        anyhow::ensure!(
+            !repository_host(&spec)?
+                && prepared.spec().autonomy.restoration_timeout_ms.is_none()
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && !metadata.disable_builtin_commands.unwrap_or(false),
+            "persistent images require an interactive ordinary host with builtins"
+        );
+    }
+    let external = match (store, attachment_store.as_deref()) {
+        (Some(ai_agents::ImageStore::External { name }), Some(binding)) => {
+            let (key, path) = binding
+                .split_once('=')
+                .context("expected --attachment-store NAME=DIR")?;
+            anyhow::ensure!(
+                String::from(name) == key && !path.is_empty(),
+                "unregistered attachment store"
+            );
+            Some((
+                key,
+                Arc::new(ai_agents::persistence::FileAttachmentStore::open(path)?)
+                    as Arc<dyn ai_agents::persistence::attachments::AttachmentStore>,
+            ))
+        }
+        (Some(ai_agents::ImageStore::External { .. }), _) | (_, Some(_)) => {
+            anyhow::bail!("external image policy and --attachment-store NAME=DIR must match")
+        }
+        _ => None,
+    };
     if repository_host(&spec)? {
         #[cfg(target_os = "linux")]
         {
@@ -173,6 +206,12 @@ async fn run_with_host_options(
         )
         .await?;
         prepare_frontend(&agent, &options).await?;
+        if store.is_some() {
+            agent.enable_image_storage("local", external)?;
+            if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
+                agent.allow_local_child_sessions()?;
+            }
+        }
         let config = resolve_cli_config(&spec, &metadata);
         return CliRepl::new(agent)
             .with_config(config)
@@ -205,6 +244,12 @@ async fn run_with_host_options(
     let agent =
         build_frontend_agent(&options.agent_path, prepared, io.bridge(), Some(namespace)).await?;
     prepare_frontend(&agent, &options).await?;
+    if store.is_some() {
+        agent.enable_image_storage("local", external)?;
+        if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
+            agent.allow_local_child_sessions()?;
+        }
+    }
     let config = resolve_cli_config(&spec, &metadata);
     crate::tui::run_prepared(agent, config, metadata.theme.clone(), io, input, output)
         .await

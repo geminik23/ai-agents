@@ -394,6 +394,210 @@ async fn session_images_are_explicit_scoped_and_not_snapshots() {
 }
 
 #[tokio::test]
+async fn repeated_draft_original_counts_once_in_catalog_and_twice_on_wire() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut policy = ImagePolicy::default();
+    policy.retention = ai_agents_runtime::ImageRetention::Session;
+    let agent = AgentBuilder::from_yaml("name: repeat\nsystem_prompt: test\nattachments: {images: {retention: session, session: {max_images: 1}}}").unwrap()
+        .llm(provider(&listener, false, false)).allow_image_input("default", policy).build().unwrap();
+    let x = ai_agents_runtime::ValidatedImage::new(picture(ImageFormat::Png), policy).unwrap();
+    let input = TurnInput::new()
+        .text("전")
+        .validated_image(x.clone())
+        .unwrap()
+        .text("후")
+        .validated_image(x)
+        .unwrap();
+    agent.check_image_submission(&input).unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, body, _) = receive(&listener, "/v1/chat/completions").await;
+        assert_eq!(body.to_string().matches("data:image/").count(), 2);
+        answer(socket, false, false, false).await;
+    });
+    agent.chat_input(&input).await.unwrap();
+    server.await.unwrap();
+    assert_eq!(agent.session_images().len(), 1);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn persistent_originals_and_reversed_placements_survive_actorless_restore() {
+    use ai_agents_core::{AgentStorage, attachments::Partition};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("chats.db");
+    let db = Arc::new(
+        ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let source = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}";
+    let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(source).unwrap();
+    let policy = prepared.image_policy().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = provider(&listener, false, false);
+    let make = |grant: bool, owner: &str| {
+        let builder = AgentBuilder::from_prepared_spec(prepared.clone())
+            .llm(model.clone())
+            .storage(db.clone());
+        let a = if grant {
+            builder.allow_image_input("default", policy)
+        } else {
+            builder
+        }
+        .build()
+        .unwrap();
+        a.enable_image_storage(owner, None).unwrap();
+        a
+    };
+    let agent = make(true, "alice");
+    let server = tokio::spawn(async move {
+        for count in [2, 0, 2, 2, 1] {
+            let (socket, body, _) = receive(&listener, "/v1/chat/completions").await;
+            assert_eq!(body.to_string().matches("data:image/").count(), count);
+            if count == 1 {
+                assert!(
+                    body.to_string()
+                        .contains(&STANDARD.encode(picture(ImageFormat::Jpeg)))
+                )
+            }
+            answer(socket, false, false, false).await;
+        }
+    });
+    agent.chat_input(&input()).await.unwrap();
+    let refs = agent.session_images();
+    agent.chat("전후").await.unwrap();
+    for pair in [[1, 0], [0, 0]] {
+        let t = TurnInput::new()
+            .text("전")
+            .validated_image(agent.select_image(refs[pair[0]]).unwrap())
+            .unwrap()
+            .text("후")
+            .validated_image(agent.select_image(refs[pair[1]]).unwrap())
+            .unwrap();
+        agent.chat_input(&t).await.unwrap();
+    }
+    assert!(agent.list_sessions().await.unwrap().is_empty());
+    agent.save_session("review").await.unwrap();
+    let p = Partition {
+        owner: "alice".into(),
+        agent: "demo".into(),
+        namespace: vec![],
+    };
+    let sessions = db.image_sessions().unwrap();
+    let record = sessions.load(&p, "review").await.unwrap().unwrap();
+    let m = record.manifest;
+    assert_eq!(m.originals.len(), 2);
+    let x = m.originals[0].id;
+    let y = m.originals[1].id;
+    assert_eq!(
+        m.placements.iter().map(|v| v.original).collect::<Vec<_>>(),
+        [x, y, y, x, x, x]
+    );
+    assert_eq!(
+        m.placements.iter().map(|v| v.offset).collect::<Vec<_>>(),
+        [3, 6, 3, 6, 3, 6]
+    );
+    assert!(!make(true, "bob").load_session("review").await.unwrap());
+    let no_model = make(false, "alice");
+    assert!(no_model.load_session("review").await.unwrap());
+    assert_eq!(no_model.session_images().len(), 2);
+    assert!(no_model.image_destination().is_none());
+    let restored = make(true, "alice");
+    assert!(restored.load_session("review").await.unwrap());
+    assert!(restored.select_image_async(refs[1]).await.is_err());
+    let image = restored
+        .select_image_async(restored.session_images()[1])
+        .await
+        .unwrap();
+    assert!(agent.delete_session("review").await.is_err());
+    restored
+        .chat_input(&TurnInput::new().validated_image(image).unwrap())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    restored.save_session("copy").await.unwrap();
+    agent.delete_session("review").await.unwrap();
+    assert!(
+        restored
+            .select_image_async(restored.session_images()[0])
+            .await
+            .is_ok()
+    );
+    let copy = sessions.load(&p, "copy").await.unwrap().unwrap();
+    assert_eq!(copy.manifest.originals[0].expires, m.originals[0].expires);
+    let review = restored.review_image_save("copy").await.unwrap();
+    restored
+        .save_reviewed_images(&review, ai_agents_runtime::ImageSaveChoice::TextOnly)
+        .await
+        .unwrap();
+    assert!(restored.session_images().is_empty());
+    assert!(
+        restored
+            .save_reviewed_images(&review, ai_agents_runtime::ImageSaveChoice::Originals)
+            .await
+            .is_err()
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn persistent_expiry_rejects_a_selected_draft_without_a_second_request() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        ai_agents_storage::SqliteStorage::new(tmp.path().join("expiry.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let source = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}, persistent: {ttl_seconds: 1}}}";
+    let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(source).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = AgentBuilder::from_yaml(source)
+        .unwrap()
+        .llm(provider(&listener, false, false))
+        .allow_image_input("default", prepared.image_policy().unwrap())
+        .storage(db.clone())
+        .build()
+        .unwrap();
+    agent.enable_image_storage("alice", None).unwrap();
+    agent.set_actor_id("person").unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _, _) = receive(&listener, "/v1/chat/completions").await;
+        answer(socket, false, false, false).await;
+        listener
+    });
+    let review = agent.review_image_save("review").await.unwrap();
+    agent.chat_input(&input()).await.unwrap();
+    assert!(
+        agent
+            .save_reviewed_images(&review, ai_agents_runtime::ImageSaveChoice::Originals)
+            .await
+            .is_err()
+    );
+    agent.save_to(db.as_ref(), "export").await.unwrap();
+    agent.save_session("review").await.unwrap();
+    agent.clear_actor_id().unwrap();
+    assert!(agent.load_session("review").await.unwrap());
+    assert_eq!(agent.actor_id().as_deref(), Some("person"));
+    let reference = agent.session_images()[0];
+    let image = agent.select_image_async(reference).await.unwrap();
+    let draft = TurnInput::new().validated_image(image).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    assert!(agent.image_expired(reference));
+    assert!(agent.select_image_async(reference).await.is_err());
+    assert!(agent.chat_input(&draft).await.is_err());
+    drop(draft);
+    agent.cleanup_expired_sessions().await.unwrap();
+    assert!(agent.load_session("review").await.unwrap());
+    assert!(agent.save_session("review").await.is_err());
+    let listener = server.await.unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn expired_images_cannot_be_submitted_from_an_old_draft() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut policy = ImagePolicy::default();

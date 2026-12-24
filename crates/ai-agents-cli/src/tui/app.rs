@@ -289,6 +289,7 @@ pub struct App {
     task_scroll: u16,
     timeline: std::collections::VecDeque<String>,
     last_result: Option<Box<crate::session::SessionResult>>,
+    save_dialog: crate::image_save::SaveDialog,
     pub(crate) commands:
         futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, Vec<String>>>,
 }
@@ -577,7 +578,21 @@ impl App {
         }
         let agent = self.agent.clone();
         let input = input.to_owned();
+        let dialog = self.save_dialog.clone();
         self.commands.push(Box::pin(async move {
+            let cmd = input
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if cmd == "/save-confirm" || (cmd == "/save" && agent.persistent_images()) {
+                return vec![
+                    dialog
+                        .command(&agent, &input, false)
+                        .await
+                        .unwrap_or_else(|e| format!("[Error] {e:#}")),
+                ];
+            }
             let mut context = CommandContext {
                 agent,
                 messages: vec![],
@@ -678,6 +693,7 @@ impl App {
             task_scroll: 0,
             timeline: Default::default(),
             last_result: None,
+            save_dialog: Default::default(),
             commands: Default::default(),
         }
     }
@@ -1142,7 +1158,8 @@ impl App {
                 self.add_toast("Input exceeds the 64 KiB transport limit; nothing was submitted.");
                 return UpdateResult::Continue;
             }
-            if self.composer.pasted && Draft::reserved(&text) {
+            if self.composer.pasted && (Draft::reserved(&text) || text.starts_with("/save-confirm"))
+            {
                 self.add_toast("Type attachment commands explicitly; pasted input was not sent");
                 return UpdateResult::Continue;
             }
@@ -1494,6 +1511,7 @@ impl App {
         if [
             "/reset",
             "/save",
+            "/save-confirm",
             "/load",
             "/delete",
             "/sessions",

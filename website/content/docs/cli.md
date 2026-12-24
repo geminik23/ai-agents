@@ -482,6 +482,24 @@ Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all a
 
 **Reuse.** The default `turn` requires reattachment. With `retention: session`, use `/reuse ID` to add a previous original to the next draft. The existing model can suggest a number from the available positions; ignore it to decline or inspect `/images` if ambiguous. No extra classifier runs on each message. Use `/forget-images` to forget temporary selections and consent. Changing actors, resetting or restoring a session invalidates prior selections. Neither mode embeds originals in `/save`; text and generated descriptions can remain sensitive.
 
+### Keep images across restarts (development) {#saved-images}
+
+Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
+
+```sh
+ai-agents-cli run agent.yaml --attachment-store media=./data/media
+```
+
+Use the same database and directory on every run. Keep the identity file, database and objects together in backups. Treat all of them as sensitive. The host must prevent concurrent replacement of the directory and enforce disk quotas. Do not mix old writers, copied databases, untrusted YAML or unrelated tenants in this local store. `/actor set` is not login.
+
+1. Submit two images as above. Unsubmitted drafts, URL suggestions and cancelled edits are not saved. A committed user message can remain after generation fails.
+2. Type `/save review`. Check the target, scope, original count, bytes, lifetime and replacement impact. Type `/save-confirm originals CODE`, `/save-confirm text CODE` or `/save-confirm cancel CODE` using the displayed code. Text-only replacement unlinks the old originals from this save. Errors never select text-only for you. This confirmation does not send anything to a model.
+3. Restart, run `/load review` and `/images`. Loading the catalog does not read the originals or call a model. Select `/reuse 2` to load and verify the second original, then submit a new question and confirm the current destination. The CLI never rereads the old source path or URL. If an item is unavailable, attach it again or cancel.
+
+Plain `/save` includes children; `/save self` and TUI `/save` target the current agent. Full saves require compatible namespaced storage. Children commit independently before the parent; inspect partial results before retrying. A busy or unconfirmed save is not a reason to repeat the model request. Choose a fresh name for a legacy text session. Repository and configured task-restart hosts do not accept this CLI mode.
+
+`/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save. `/cleanup` retries reclamation of expired or unlinked objects in the authorized scope. Shared originals remain while referenced. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
+
 ## TUI Mode
 
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.

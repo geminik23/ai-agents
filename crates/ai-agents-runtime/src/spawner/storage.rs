@@ -5,6 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use ai_agents_core::attachments::{
+    AttachmentStore, Generation, ImageCommit, ImageRead, ImageRecord, ImageSessions, Original,
+    Outcome, Partition,
+};
 use ai_agents_core::traits::storage::StorageCapability;
 use ai_agents_core::{
     AgentError, AgentSnapshot, AgentStorage, FactFilter, KeyFact, Result, SessionFilter,
@@ -21,6 +25,82 @@ const FORWARDED_CAPABILITIES: [StorageCapability; 6] = [
     StorageCapability::ActorRelationships,
     StorageCapability::ActorDataDeletion,
 ];
+
+struct ChildImages {
+    inner: Arc<dyn ImageSessions>,
+    namespace: Vec<String>,
+}
+impl ChildImages {
+    // Descendants can only narrow the installed prefix, never address the parent or siblings.
+    fn check(&self, p: &Partition) -> Result<()> {
+        if !p.namespace.starts_with(&self.namespace) {
+            return Err(AgentError::Persistence("foreign image partition".into()));
+        }
+        Ok(())
+    }
+}
+#[async_trait]
+impl ImageSessions for ChildImages {
+    // The installed shared database owns the generation domain.
+    fn binding(&self) -> uuid::Uuid {
+        self.inner.binding()
+    }
+    // Do not infer atomic bytes from snapshot support.
+    fn supports_inline(&self) -> bool {
+        self.inner.supports_inline()
+    }
+    // External recovery requires the underlying intent log.
+    fn supports_external(&self) -> bool {
+        self.inner.supports_external()
+    }
+    // Reject foreign metadata before backend access.
+    async fn load(&self, p: &Partition, name: &str) -> Result<Option<ImageRecord>> {
+        self.check(p)?;
+        self.inner.load(p, name).await
+    }
+    // Only scoped summaries may be disclosed.
+    async fn list(&self, p: &Partition) -> Result<Vec<SessionSummary>> {
+        self.check(p)?;
+        self.inner.list(p).await
+    }
+    // Preserve the exact attempt identity across the adapter.
+    async fn commit(
+        &self,
+        r: &ImageCommit,
+        e: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<Outcome> {
+        self.check(&r.partition)?;
+        self.inner.commit(r, e).await
+    }
+    // A receipt is scoped just like the original write.
+    async fn resolve(&self, r: &ImageCommit) -> Result<Outcome> {
+        self.check(&r.partition)?;
+        self.inner.resolve(r).await
+    }
+    // Keep the backend pin attached through delivery.
+    async fn read(
+        &self,
+        p: &Partition,
+        name: &str,
+        g: Generation,
+        o: &Original,
+        e: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<ImageRead> {
+        self.check(p)?;
+        self.inner.read(p, name, g, o, e).await
+    }
+    // Never delete a different generation by display name.
+    async fn delete(&self, p: &Partition, name: &str, g: Generation) -> Result<()> {
+        self.check(p)?;
+        self.inner.delete(p, name, g).await
+    }
+    // The owning host, not the child, runs recovery.
+    async fn cleanup(&self, _: &Partition, _: Option<Arc<dyn AttachmentStore>>) -> Result<usize> {
+        Err(AgentError::UnsupportedStorageCapability(
+            StorageCapability::ExpiryCleanup,
+        ))
+    }
+}
 
 /// Wraps shared storage with reversible flat keys scoped to one agent namespace.
 pub struct NamespacedStorage {
@@ -228,6 +308,21 @@ fn decode_nibble(value: u8) -> Option<u8> {
 #[async_trait]
 impl AgentStorage for NamespacedStorage {
     /// Namespace forwarding preserves the actual backend's task conformity and captured model handles.
+    // Versioned sessions use a structured partition rather than legacy text keys.
+    fn image_namespace(&self) -> Vec<String> {
+        let mut path = self.inner.image_namespace();
+        path.push(self.namespace.clone());
+        path
+    }
+
+    // Never hand a child the raw parent capability, even when it knows another partition key.
+    fn image_sessions(&self) -> Option<Arc<dyn ImageSessions>> {
+        Some(Arc::new(ChildImages {
+            inner: self.inner.image_sessions()?,
+            namespace: self.image_namespace(),
+        }))
+    }
+
     fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
         self.inner.task_providers()
     }

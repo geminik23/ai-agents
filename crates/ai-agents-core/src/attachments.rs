@@ -1,0 +1,138 @@
+//! Optional session transaction contract. Neither serialized keys nor digests grant access.
+use crate::{AgentSnapshot, Result, SessionMetadata, SessionSummary};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::Arc};
+use uuid::Uuid;
+
+/// Host-authenticated partition, independent of a mutable conversation actor.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Partition {
+    pub owner: String,
+    pub agent: String,
+    pub namespace: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Generation {
+    pub instance: Uuid,
+    pub revision: u64,
+}
+
+/// The bytes are deliberately neither printable nor serializable.
+#[derive(Clone)]
+pub struct OriginalBytes(pub Arc<[u8]>);
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Original {
+    pub id: Uuid,
+    pub version: Uuid,
+    pub digest: [u8; 32],
+    pub mime: String,
+    pub dimensions: (u32, u32),
+    pub len: usize,
+    pub first_saved: DateTime<Utc>,
+    pub expires: DateTime<Utc>,
+    pub turn: u64,
+    pub position: usize,
+}
+
+/// A correlation witness, not a copy of a message that memory may have discarded.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Placement {
+    pub message: DateTime<Utc>,
+    pub text_digest: [u8; 32],
+    pub part: usize,
+    pub offset: usize,
+    pub original: Uuid,
+    pub version: Uuid,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Manifest {
+    pub originals: Vec<Original>,
+    pub placements: Vec<Placement>,
+    pub children: BTreeMap<String, Generation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImageRecord {
+    pub snapshot: AgentSnapshot,
+    pub metadata: SessionMetadata,
+    pub manifest: Manifest,
+    pub generation: Generation,
+    pub database: Uuid,
+    pub external: Option<Uuid>,
+}
+
+/// Keep this exact request for a retry. A new snapshot is a new attempt.
+#[derive(Clone)]
+pub struct ImageCommit {
+    pub partition: Partition,
+    pub name: String,
+    pub expected: Option<Generation>,
+    pub attempt: Uuid,
+    pub record: ImageRecord,
+    pub originals: BTreeMap<Uuid, OriginalBytes>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Committed(Generation),
+    Conflict,
+    NotCommitted,
+    Unknown,
+}
+
+/// Host-installed immutable object store. Successful writes must survive restart.
+/// The store must fence late writes against removal even when a put future is dropped.
+/// Use a dedicated binding per installation and reject reads over the supplied byte limit.
+#[async_trait]
+pub trait AttachmentStore: Send + Sync {
+    fn binding(&self) -> Uuid;
+    async fn put(&self, scope: &Partition, version: Uuid, bytes: OriginalBytes) -> Result<()>;
+    async fn get(&self, scope: &Partition, version: Uuid, limit: usize) -> Result<OriginalBytes>;
+    /// Missing objects are already removed. Never delete a different version.
+    async fn remove(&self, scope: &Partition, version: Uuid) -> Result<()>;
+}
+
+/// A backend read pin must exclude deletion or replacement until the caller releases it.
+pub struct ImageRead {
+    pub bytes: OriginalBytes,
+    pub pin: Arc<dyn Send + Sync>,
+}
+
+/// Optional extension, obtained only from the installed session backend.
+/// Implementations must isolate partitions, check expected generations and never fetch bytes on load.
+#[async_trait]
+pub trait ImageSessions: Send + Sync {
+    fn binding(&self) -> Uuid;
+    fn supports_inline(&self) -> bool;
+    fn supports_external(&self) -> bool {
+        false
+    }
+    async fn load(&self, scope: &Partition, name: &str) -> Result<Option<ImageRecord>>;
+    async fn list(&self, scope: &Partition) -> Result<Vec<SessionSummary>>;
+    async fn commit(
+        &self,
+        request: &ImageCommit,
+        external: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<Outcome>;
+    async fn resolve(&self, request: &ImageCommit) -> Result<Outcome>;
+    async fn read(
+        &self,
+        scope: &Partition,
+        name: &str,
+        generation: Generation,
+        original: &Original,
+        external: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<ImageRead>;
+    async fn delete(&self, scope: &Partition, name: &str, expected: Generation) -> Result<()>;
+    /// Return expired session count, not the number of objects reclaimed.
+    async fn cleanup(
+        &self,
+        scope: &Partition,
+        external: Option<Arc<dyn AttachmentStore>>,
+    ) -> Result<usize>;
+}

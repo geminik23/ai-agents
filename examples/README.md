@@ -544,6 +544,8 @@ Cross-session actor memory and key facts extraction - the agent remembers struct
 | `cross_session.yaml` | Full cross-session memory with `actor_memory` + `facts` + `session` blocks. Demonstrates `injection.mode`, `privacy`, token budget allocation for facts, and session TTL. Run twice with `--actor customer_42` to see prior facts loaded on the second session. |
 | `multi_actor.yaml` | NPC guard that tracks facts about each player independently using `identification.method: from_context`. Custom categories (suspicion, favor, contraband) show how to extend the built-in category set for domain-specific extraction. |
 
+Development checkout: to keep images across restarts, use the persistent example in `website/content/docs/cli.md` (Keep images across restarts). The `examples/fixtures/provider-consumer/tests/image_storage.rs` consumer exercises binary persistence without a local path or a service SDK. Ordinary text snapshots do not include image bytes.
+
 Note: Facts are extracted automatically after each turn by the router LLM and stored in English for consistent cross-language deduplication. SQLite is the only built-in backend that persists facts and generic session metadata. File and Redis are snapshot-only, and configurations requiring unsupported capabilities fail explicitly before execution. The `--actor` flag sets the actor ID explicitly; `identification.method: from_context` reads it from a dotted context path on every turn so a game engine or multi-tenant app can switch actors by updating the context value. Use `/facts` or `/actor facts` in the REPL to inspect extracted facts. Use `/cleanup` to remove sessions past their TTL.
 
 Examples:

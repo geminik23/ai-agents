@@ -1,5 +1,9 @@
 //! Storage backends for AI Agents framework
 
+mod attachment_files;
+pub use attachment_files::FileAttachmentStore;
+#[cfg(feature = "sqlite")]
+mod image_sessions;
 mod snapshot;
 mod storage;
 mod task_memory;

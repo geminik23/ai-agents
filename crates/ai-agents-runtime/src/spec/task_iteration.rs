@@ -286,6 +286,39 @@ mod tests {
         assert!(restored.try_into_spec().is_err());
     }
 
+    // Store restrictions must survive child reconstruction without granting access or changing the tuple API.
+    #[test]
+    fn persistent_store_round_trip_and_strict_combinations() {
+        let parse = |fields: &str| {
+            PreparedAgentSpec::from_yaml_strict(&format!(
+                "name: host\nsystem_prompt: test\nattachments: {{images: {{{fields}}}}}\n"
+            ))
+        };
+        let p=parse("retention: persistent, store: {kind: external, name: media}, persistent: {max_images: 1, ttl_seconds: 120}").unwrap();
+        let restored =
+            PreparedAgentSpec::from_persistence_yaml(&p.to_persistence_yaml().unwrap()).unwrap();
+        assert_eq!(
+            p.identity_value().unwrap(),
+            restored.identity_value().unwrap()
+        );
+        let (_, _, policy) = restored.into_complete_parts();
+        assert_eq!(policy, p.image_policy());
+        assert_ne!(p.identity_value().unwrap(),parse("retention: persistent, store: {kind: external, name: other}, persistent: {max_images: 1, ttl_seconds: 120}").unwrap().identity_value().unwrap());
+        for invalid in [
+            "retention: persistent",
+            "retention: turn, store: {kind: session}",
+            "retention: persistent, store: {kind: session, name: x}",
+            "retention: persistent, store: {kind: external}",
+            "retention: persistent, store: {kind: external, name: ../tmp}",
+            "retention: persistent, store: {kind: session}, session: {}",
+            "retention: persistent, store: {kind: session}, persistent: {ttl_seconds: 0}",
+            "retention: persistent, store: {kind: session}, persistent: {max_images: 33}",
+            "retention: persistent, store: {kind: session}, persistent: {max_total_bytes: 67108865}",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
     // Materialized old declarations must not acquire unbounded loop semantics.
     #[test]
     fn persisted_policy_round_trips_and_legacy_declarations_remain_conservative() {

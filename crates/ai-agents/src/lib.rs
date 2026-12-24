@@ -276,10 +276,12 @@ pub mod memory {
 pub mod persistence {
     use std::sync::Arc;
 
+    pub use ai_agents_core::attachments;
     pub use ai_agents_core::{
         AgentSnapshot, AgentStorage, MemorySnapshot, NoopStorage, Result, SpawnedAgentEntry,
         StorageCapability,
     };
+    pub use ai_agents_storage::FileAttachmentStore;
     #[cfg(feature = "sqlite")]
     pub use ai_agents_storage::SqliteStorage;
     pub use ai_agents_storage::{
@@ -646,7 +648,8 @@ pub use tools::{
 };
 
 pub use ai_agents_runtime::{
-    ImagePolicy, ImageReference, ImageRetention, ImageSessionLimits, TurnInput, ValidatedImage,
+    ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
+    ImageSessionLimits, ImageStore, PersistentLimits, StoreName, TurnInput, ValidatedImage,
 };
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,

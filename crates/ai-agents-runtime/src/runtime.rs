@@ -21,9 +21,12 @@ tokio::task_local! {
 
 #[path = "image_input.rs"]
 mod image_input;
-pub use image_input::ImageReference;
+use ai_agents_core::attachments::{Generation, Manifest};
 use image_input::ImageTurn;
 pub use image_input::{ImagePolicy, ImageRetention, ImageSessionLimits, TurnInput, ValidatedImage};
+pub use image_input::{
+    ImageReference, ImageSaveChoice, ImageSaveReview, ImageStore, PersistentLimits, StoreName,
+};
 
 #[path = "autonomy/automatic_runtime.rs"]
 mod task_automatic;
@@ -113,11 +116,13 @@ struct RootTurnAdmission {
 
 #[derive(Clone)]
 struct StoredSessionRestore {
+    images: Option<(Generation, Manifest)>,
     snapshot: AgentSnapshot,
     metadata: Option<ai_agents_core::SessionMetadata>,
 }
 
 struct RuntimeSessionRestorePoint {
+    images: Option<image_input::ImageSession>,
     snapshot: AgentSnapshot,
     metadata: ai_agents_core::SessionMetadata,
     actor_id: Option<String>,
@@ -924,6 +929,7 @@ pub struct RuntimeAgentState {
     image_policy: Option<ImagePolicy>,
     image_binding: Option<(Arc<dyn LLMProvider>, ImagePolicy)>,
     image_session: Option<Arc<RwLock<image_input::ImageSession>>>,
+    image_host: std::sync::OnceLock<image_input::ImageHost>,
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
@@ -1254,6 +1260,7 @@ impl RuntimeAgent {
                 image_policy: None,
                 image_binding: None,
                 image_session: None,
+                image_host: Default::default(),
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
@@ -3803,7 +3810,13 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Persistent images require versioned commits, not merely a snapshot writer.
     fn validate_storage_requirements(&self, storage: Option<&dyn AgentStorage>) -> Result<()> {
+        if self.persistent_images() && storage.and_then(AgentStorage::image_sessions).is_none() {
+            return Err(AgentError::Config(
+                "persistent images require a versioned session store".into(),
+            ));
+        }
         let facts_required = self
             .facts_config
             .as_ref()
@@ -4323,7 +4336,12 @@ impl RuntimeAgent {
             //
             // Composite support is checked before mutation so privacy deletion cannot become partial.
             //
-            if !storage.supports(StorageCapability::ActorDataDeletion) {
+            if self.persistent_images()
+                && (self.image_host()?.external.is_some()
+                    || self.image_host()?.scope.owner != "local"
+                    || !self.image_host()?.scope.namespace.is_empty())
+                || !storage.supports(StorageCapability::ActorDataDeletion)
+            {
                 return Err(AgentError::UnsupportedStorageCapability(
                     StorageCapability::ActorDataDeletion,
                 ));
@@ -4361,6 +4379,19 @@ impl RuntimeAgent {
 
     /// Delete sessions whose TTL has expired. Returns number of sessions removed.
     pub async fn cleanup_expired_sessions(&self) -> Result<usize> {
+        if self.persistent_images() {
+            let h = self.image_host()?;
+            if !h.scope.namespace.is_empty() {
+                return Err(AgentError::UnsupportedStorageCapability(
+                    StorageCapability::ExpiryCleanup,
+                ));
+            }
+            let n = h.sessions.cleanup(&h.scope, h.external.clone()).await?;
+            if n > 0 {
+                self.hooks.on_sessions_expired(n).await;
+            }
+            return Ok(n);
+        }
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => {
@@ -4383,6 +4414,29 @@ impl RuntimeAgent {
     ) -> Result<Vec<ai_agents_core::SessionSummary>> {
         let storage = self.storage.read().clone();
         match storage {
+            Some(s) if self.persistent_images() => {
+                let h = self.image_host()?;
+                let mut rows = h.sessions.list(&h.scope).await?;
+                rows.retain(|r| {
+                    filter.agent_id.as_ref().is_none_or(|a| a == &r.agent_id)
+                        && filter
+                            .actor_id
+                            .as_ref()
+                            .is_none_or(|a| Some(a) == r.actor_id.as_ref())
+                        && filter
+                            .tags
+                            .as_ref()
+                            .is_none_or(|tags| tags.iter().all(|t| r.tags.contains(t)))
+                        && filter.created_after.is_none_or(|t| r.created_at >= t)
+                        && filter.created_before.is_none_or(|t| r.created_at <= t)
+                });
+                if h.scope.owner == "local" && s.supports(StorageCapability::SessionFiltering) {
+                    rows.extend(s.list_sessions_filtered(filter).await?);
+                }
+                rows.sort_by_key(|r| std::cmp::Reverse(r.last_active));
+                rows.truncate(filter.limit.unwrap_or(usize::MAX));
+                Ok(rows)
+            }
             Some(s) => s.list_sessions_filtered(filter).await,
             None => Err(AgentError::Config(
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
@@ -4541,15 +4595,39 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    /// Export without rebinding. Durable originals require the installed host handle.
     pub async fn save_to(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<()> {
+        if self.persistent_images() {
+            self.check_image_storage(storage)?;
+            let review = self.review_image_save(session_id).await?;
+            return self
+                .commit_images(&review, ImageSaveChoice::Originals, None, false)
+                .await
+                .map(|_| ());
+        }
         let snapshot = self.save_state().await?;
         storage.save(session_id, &snapshot).await
     }
 
+    // Do not splice snapshot, metadata and original descriptors from different revisions.
     async fn load_session_restore(
+        &self,
         storage: &dyn AgentStorage,
         session_id: &str,
     ) -> Result<Option<StoredSessionRestore>> {
+        if self.persistent_images() {
+            self.check_image_storage(storage)?;
+            if let Some(record) = self.image_record(session_id).await? {
+                return Ok(Some(StoredSessionRestore {
+                    snapshot: record.snapshot,
+                    metadata: Some(record.metadata),
+                    images: Some((record.generation, record.manifest)),
+                }));
+            }
+            if self.image_host()?.scope.owner != "local" {
+                return Ok(None);
+            }
+        }
         let Some(snapshot) = storage.load(session_id).await? else {
             return Ok(None);
         };
@@ -4561,11 +4639,17 @@ impl RuntimeAgent {
         } else {
             None
         };
-        Ok(Some(StoredSessionRestore { snapshot, metadata }))
+        Ok(Some(StoredSessionRestore {
+            snapshot,
+            metadata,
+            images: None,
+        }))
     }
 
+    // Keep the live catalog out of ordinary snapshots but retain it for transactional rollback.
     async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
         Ok(RuntimeSessionRestorePoint {
+            images: self.image_session.as_ref().map(|s| s.read().clone()),
             snapshot: self.save_state().await?,
             metadata: self.session_metadata(),
             actor_id: self.actor_id(),
@@ -4590,6 +4674,7 @@ impl RuntimeAgent {
         }
         self.set_session_metadata(metadata)?;
         *self.current_session_id.write() = Some(session_id.to_string());
+        self.apply_image_record(session_id, stored.images);
         Ok(())
     }
 
@@ -4608,6 +4693,7 @@ impl RuntimeAgent {
         }
         self.set_session_metadata(restore_point.metadata.clone())?;
         *self.current_session_id.write() = restore_point.session_id.clone();
+        self.rollback_images(restore_point.images.clone());
         Ok(())
     }
 
@@ -4626,14 +4712,18 @@ impl RuntimeAgent {
         {
             return match self.restore_session_restore_point(&before).await {
                 Ok(()) => Err(error),
-                Err(rollback_error) => Err(AgentError::Other(format!(
-                    "Session restore failed: {error}; rollback failed: {rollback_error}"
-                ))),
+                Err(rollback_error) => {
+                    self.clear_session_images();
+                    Err(AgentError::Other(format!(
+                        "Session restore failed: {error}; rollback failed: {rollback_error}"
+                    )))
+                }
             };
         }
         Ok(())
     }
 
+    // Revoke selections on every component whose rollback cannot be confirmed.
     async fn rollback_session_restore_set(
         parent: Option<(&RuntimeAgent, &RuntimeSessionRestorePoint)>,
         children: &[(String, Arc<RuntimeAgent>, RuntimeSessionRestorePoint)],
@@ -4642,10 +4732,12 @@ impl RuntimeAgent {
         if let Some((agent, restore_point)) = parent
             && let Err(error) = agent.restore_session_restore_point(restore_point).await
         {
+            agent.clear_session_images();
             errors.push(format!("parent: {error}"));
         }
         for (id, agent, restore_point) in children {
             if let Err(error) = agent.restore_session_restore_point(restore_point).await {
+                agent.clear_session_images();
                 errors.push(format!("child '{id}': {error}"));
             }
         }
@@ -4665,8 +4757,18 @@ impl RuntimeAgent {
         }
     }
 
+    /// Restore into a fresh epoch, never retaining a borrowed storage reference.
     pub async fn load_from(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<bool> {
-        let Some(stored) = Self::load_session_restore(storage, session_id).await? else {
+        let _root = if self.persistent_images() {
+            Some(
+                self.root_turn_gate
+                    .try_lock()
+                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
+            )
+        } else {
+            None
+        };
+        let Some(stored) = self.load_session_restore(storage, session_id).await? else {
             return Ok(false);
         };
         self.apply_session_restore(session_id, stored).await?;
@@ -4676,6 +4778,13 @@ impl RuntimeAgent {
     /// Saves and binds an ordinary session under the mutation lease; task-owned runtimes cannot switch identity or run unrelated session hooks.
     /// Snapshot export through save_to remains a separate host operation and is not executable task persistence.
     pub async fn save_session(&self, session_id: &str) -> Result<()> {
+        if self.persistent_images() {
+            let review = self.review_image_save(session_id).await?;
+            return self
+                .save_reviewed_images(&review, ImageSaveChoice::Originals)
+                .await
+                .map(|_| ());
+        }
         let _mutations = self
             .autonomy_mutations
             .try_read()
@@ -4747,7 +4856,17 @@ impl RuntimeAgent {
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )
         })?;
-        let target_parent = Self::load_session_restore(storage.as_ref(), session_id)
+        let _root = if self.persistent_images() {
+            Some(
+                self.root_turn_gate
+                    .try_lock()
+                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
+            )
+        } else {
+            None
+        };
+        let target_parent = self
+            .load_session_restore(storage.as_ref(), session_id)
             .await?
             .ok_or_else(|| AgentError::Persistence(format!("Session not found: {session_id}")))?;
         let manifest = target_parent
@@ -4859,13 +4978,18 @@ impl RuntimeAgent {
                 let child_storage = agent.storage().ok_or_else(|| {
                     AgentError::Config(format!("Child '{id}' has no storage for session restore"))
                 })?;
-                let stored = Self::load_session_restore(child_storage.as_ref(), session_id)
+                if target_parent.images.is_some() {
+                    self.check_image_child(id, &agent)?;
+                }
+                let stored = agent
+                    .load_session_restore(child_storage.as_ref(), session_id)
                     .await?
                     .ok_or_else(|| {
                         AgentError::Persistence(format!(
                             "Child '{id}' has no saved session '{session_id}'"
                         ))
                     })?;
+                Self::check_child_generation(&target_parent, id, &stored)?;
                 existing.push((id.clone(), agent, stored));
             }
         }
@@ -4883,19 +5007,38 @@ impl RuntimeAgent {
                 let child_storage = spawned.agent.storage().ok_or_else(|| {
                     AgentError::Config(format!("Child '{id}' has no storage for session restore"))
                 })?;
-                let stored = Self::load_session_restore(child_storage.as_ref(), session_id)
+                if target_parent.images.is_some() {
+                    self.check_image_child(&id, &spawned.agent)?;
+                }
+                let stored = spawned
+                    .agent
+                    .load_session_restore(child_storage.as_ref(), session_id)
                     .await?
                     .ok_or_else(|| {
                         AgentError::Persistence(format!(
                             "Child '{id}' has no saved session '{session_id}'"
                         ))
                     })?;
+                Self::check_child_generation(&target_parent, &id, &stored)?;
                 staged.push((spawned, stored));
             }
         } else if let Some(spawner) = spawner.as_ref() {
             spawner.reserve_restore_capacity(0, removal_count)?;
         }
 
+        // Retained children must not cross a root write while the restore set is applied.
+        let mut _child_gates = Vec::new();
+        if target_parent.images.is_some() {
+            for (_, child, _) in &existing {
+                _child_gates.push(
+                    child
+                        .root_turn_gate
+                        .clone()
+                        .try_lock_owned()
+                        .map_err(|_| AgentError::Persistence("child session busy".into()))?,
+                );
+            }
+        }
         let parent_before = self.capture_session_restore_point().await?;
         let mut existing_before = Vec::with_capacity(existing.len());
         for (id, agent, _) in &existing {
@@ -4960,7 +5103,30 @@ impl RuntimeAgent {
         Ok(target_ids.len())
     }
 
+    // Never splice a newer independent child save into an older parent.
+    fn check_child_generation(
+        parent: &StoredSessionRestore,
+        id: &str,
+        child: &StoredSessionRestore,
+    ) -> Result<()> {
+        if let Some((_, m)) = &parent.images
+            && (!m.children.contains_key(id)
+                || m.children.get(id) != child.images.as_ref().map(|(g, _)| g))
+        {
+            return Err(AgentError::Persistence(
+                "child session generation mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Unlink the selected version. External object recovery is a separate operation.
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+        if self.persistent_images()
+            && (self.delete_images(session_id).await? || self.image_host()?.scope.owner != "local")
+        {
+            return Ok(());
+        }
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => s.delete(session_id).await,
@@ -4970,7 +5136,22 @@ impl RuntimeAgent {
         }
     }
 
+    /// Only a dedicated local host may merge the legacy text namespace.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
+        if self.persistent_images() {
+            let h = self.image_host()?;
+            let mut names = h
+                .sessions
+                .list(&h.scope)
+                .await?
+                .into_iter()
+                .map(|r| r.session_id)
+                .collect::<Vec<_>>();
+            if h.scope.owner == "local" {
+                names.extend(h.storage.list_sessions().await?);
+            }
+            return Ok(names);
+        }
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => s.list_sessions().await,
@@ -20065,6 +20246,127 @@ states:
         assert!(Arc::ptr_eq(&live, &registry.get(&id).unwrap()));
         assert!(parent.current_session_id.read().is_none());
         assert_eq!(spawner.spawned_count(), 1);
+    }
+
+    // A full image session records exact child revisions, not the latest child bearing the same name.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn complete_restore_versioned_child_requires_namespace_and_exact_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            ai_agents_storage::SqliteStorage::new(tmp.path().join("children.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let make = || {
+            let mut llms = LLMRegistry::new();
+            llms.register("default", Arc::new(mock_with_response("done")));
+            let spawner = Arc::new(
+                crate::spawner::AgentSpawner::new()
+                    .with_shared_llms(llms)
+                    .with_shared_storage(storage.clone()),
+            );
+            let source = "name: parent\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}";
+            let parent = AgentBuilder::from_yaml(source)
+                .unwrap()
+                .llm(Arc::new(mock_with_response("done")))
+                .storage(storage.clone())
+                .build()
+                .unwrap()
+                .with_spawner_handles(spawner, Arc::new(crate::spawner::AgentRegistry::new()));
+            parent.enable_image_storage("local", None).unwrap();
+            parent.allow_local_child_sessions().unwrap();
+            parent
+        };
+        let parent = make();
+        let child = parent
+            .spawner()
+            .unwrap()
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        assert!(parent.check_image_child("other", &child.agent).is_err());
+        parent.check_image_child("a", &child.agent).unwrap();
+        let review = child.agent.review_image_save("group").await.unwrap();
+        let g = child
+            .agent
+            .save_reviewed_images(&review, ImageSaveChoice::TextOnly)
+            .await
+            .unwrap();
+        parent
+            .spawner_registry()
+            .unwrap()
+            .register(child)
+            .await
+            .unwrap();
+        // A pinned extra child forces the actual final registry reconciliation to reject removal.
+        parent.save_session("without-children").await.unwrap();
+        let pin = parent
+            .spawner_registry()
+            .unwrap()
+            .pin_task_target("a", "a")
+            .unwrap();
+        let now = chrono::Utc::now();
+        let original = ai_agents_core::attachments::Original {
+            id: uuid::Uuid::new_v4(),
+            version: uuid::Uuid::new_v4(),
+            digest: [0; 32],
+            mime: "image/png".into(),
+            dimensions: (1, 1),
+            len: 1,
+            first_saved: now,
+            expires: now + chrono::Duration::hours(1),
+            turn: 1,
+            position: 1,
+        };
+        parent.apply_image_record(
+            "before",
+            Some((
+                g,
+                Manifest {
+                    originals: vec![original],
+                    ..Default::default()
+                },
+            )),
+        );
+        let previous = parent.session_images()[0];
+        let failure = parent
+            .restore_session_full("without-children")
+            .await
+            .unwrap_err();
+        assert!(
+            failure.to_string().contains("task-reserved topology"),
+            "{failure}"
+        );
+        assert_eq!(parent.session_images().len(), 1);
+        assert_ne!(previous, parent.session_images()[0]);
+        assert!(parent.select_image_async(previous).await.is_err());
+        drop(pin);
+        // If even rollback cannot acquire state ownership, no catalog entry remains usable.
+        let before = parent.capture_session_restore_point().await.unwrap();
+        let reserved = parent.reserve_state_transition().unwrap();
+        let errors =
+            RuntimeAgent::rollback_session_restore_set(Some((&parent, &before)), &[]).await;
+        assert_eq!(errors.len(), 1);
+        assert!(parent.session_images().is_empty());
+        drop(reserved);
+        let review = parent.review_image_save("group").await.unwrap();
+        parent
+            .save_image_parent(
+                &review,
+                ImageSaveChoice::Originals,
+                [("a".into(), g)].into(),
+            )
+            .await
+            .unwrap();
+        let next = make();
+        assert_eq!(next.restore_session_full("group").await.unwrap(), 1);
+        let child = next.spawner_registry().unwrap().get("a").unwrap();
+        child.save_session("group").await.unwrap();
+        assert!(parent.restore_session_full("group").await.is_err());
+        assert!(parent.delete_session_full("group").await.is_err());
+        assert!(child.load_session("group").await.unwrap());
+        assert!(parent.load_session("group").await.unwrap());
     }
 
     #[tokio::test]

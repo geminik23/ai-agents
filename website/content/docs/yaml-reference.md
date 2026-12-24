@@ -362,7 +362,12 @@ attachments:
 
 | Field | Type and default | Meaning |
 | --- | --- | --- |
-| `retention` | string, `turn` | Current turn including tool follow-ups, or `session` for explicit reuse in the same running session. Neither saves originals. |
+| `retention` | string, `turn` | `turn` and `session` retain originals only in memory. `persistent` allows explicit session saves on a host that has enabled storage. |
+| `store.kind` | required for `persistent` only | `session` for an atomic binary commit with the session, or `external` for a registered attachment store. |
+| `store.name` | required only for `external` | Logical name (1–48 ASCII letters, digits, underscores or hyphens). Not a path, bucket or credential. |
+| `persistent.max_images` | positive integer, `32` | Distinct retained originals per saved session; repeated positions still count individually for requests. |
+| `persistent.max_total_bytes` | positive integer, `67108864` | Total retained original bytes; the host also controls storage quotas. |
+| `persistent.ttl_seconds` | positive integer, `604800` | Absolute lifetime from initial persistence. Saving under another name, restoring or reusing does not renew it. |
 | `session.max_images` | positive integer, `32` | Maximum retained images. Session settings require `retention: session`. |
 | `session.max_total_bytes` | positive integer, `67108864` | Total retained original bytes. No silent eviction. |
 | `session.ttl_seconds` | positive integer, `1800` | Lifetime from initial retention; selecting a reference does not extend it. |
@@ -380,6 +385,19 @@ attachments:
     retention: session
     session: { max_images: 8, max_total_bytes: 33554432, ttl_seconds: 600 }
 ```
+
+For [explicit restart reuse](@/docs/cli.md#saved-images), use a private file-backed database. This is a configuration excerpt:
+
+```yaml
+storage: { type: sqlite, path: ./data/sessions.db }
+attachments:
+  images:
+    retention: persistent
+    store: { kind: session }
+    persistent: { max_images: 32, max_total_bytes: 67108864, ttl_seconds: 604800 }
+```
+
+For a separate object store, replace the `store` line with `store: { kind: external, name: media }` and install `media` on the host. The `session` settings block is not valid with `persistent`. Before saving, unsaved originals are still volatile and bounded to 30 minutes. Persistent sessions allow up to 4,096 placements. These deadlines are independent of general session or fact retention.
 
 Numeric defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
 

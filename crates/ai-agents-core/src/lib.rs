@@ -1,5 +1,6 @@
 //! Core types and traits for AI Agents framework
 
+pub mod attachments;
 pub mod autonomy;
 pub mod dot_path;
 pub mod error;
