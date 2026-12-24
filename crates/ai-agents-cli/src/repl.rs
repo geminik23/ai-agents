@@ -800,6 +800,11 @@ impl CliRepl {
         println!("  /sessions --tag <tag>    Filter sessions by tag");
         println!("  /cleanup             Delete sessions past their TTL");
         println!("  /delete <name>       Delete a saved session");
+        if self.agent.persistent_images() {
+            println!(
+                "  A missing versioned child blocks group deletion without an exact unlink receipt."
+            );
+        }
         println!("  /context             Show current context values");
         println!("  /context set <k> <v> Set a context value");
         println!("  /context unset <k>   Remove a context value");

@@ -183,6 +183,8 @@ For manually wired `NamespacedStorage`, call `AgentStorage::bind_image_child` wi
 
 `ImageSessions::delete_local_text` is optional and unsupported by default. The file-backed SQLite implementation rechecks the local root snapshot, selected child snapshots and competing keys in one write transaction. This is separate from generation-checked deletion of versioned saves; it is not a cross-store transaction.
 
+`delete_session_full` checks every declared child before starting to unlink a versioned group. On retry, `ImageSessions::was_unlinked` defaults to `false`: absence alone is not evidence. Return `true` only for a durable unlink of the exact partition, name, instance and revision with no replacement at that address. SQLite writes a digest receipt in the same transaction as the child unlink. It does not prove physical erasure or make a group deletion atomic.
+
 ## Generation preflight (development) {#generation-preflight}
 
 Use `AgentSpec::explain_llms()` for a standalone declaration or `ai_agents_cli::run::validate_and_explain_llms` for file and host validation. Neither method constructs model clients. The binary [explanation flag](@/docs/cli.md#explain-llms) extends the executable's parser, not the embedded `Cli`, `ValidateArgs` or `Command` types.

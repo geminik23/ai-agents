@@ -42,6 +42,10 @@ fn fingerprint(r: &ImageCommit) -> Result<Vec<u8>> {
     }
     Ok(hash.finalize().to_vec())
 }
+// A child unlink receipt contains no session text or object data and survives process restart.
+fn unlink_key(p: &Partition, name: &str, generation: Generation) -> Result<Vec<u8>> {
+    Ok(Sha256::digest(serde_json::to_vec(&(p, name, generation)).map_err(error)?).to_vec())
+}
 const ORPHANS: &str = "DELETE FROM img1_objects AS o WHERE external IS NULL AND NOT EXISTS (SELECT 1 FROM img1_links l WHERE l.scope=o.scope AND l.version=o.version)";
 impl SqliteImages {
     pub(super) async fn open(pool: SqlitePool, path: &str) -> Result<Self> {
@@ -50,6 +54,7 @@ impl SqliteImages {
             "CREATE TABLE IF NOT EXISTS img1_sessions(scope TEXT,name TEXT,agent TEXT,actor TEXT,body TEXT NOT NULL,PRIMARY KEY(scope,name))",
             "CREATE TABLE IF NOT EXISTS img1_links(scope TEXT,name TEXT,version TEXT,PRIMARY KEY(scope,name,version),FOREIGN KEY(scope,name) REFERENCES img1_sessions(scope,name) ON DELETE CASCADE)",
             "CREATE TABLE IF NOT EXISTS img1_objects(scope TEXT,version TEXT,external TEXT,info TEXT NOT NULL,bytes BLOB,attempt TEXT,PRIMARY KEY(scope,version))",
+            "CREATE TABLE IF NOT EXISTS img1_unlinks(receipt BLOB PRIMARY KEY NOT NULL)",
             "CREATE TABLE IF NOT EXISTS img1_attempts(scope TEXT,id TEXT,hash BLOB NOT NULL,receipt TEXT,PRIMARY KEY(scope,id))",
         ] {
             sqlx::query(ddl).execute(&pool).await.map_err(error)?;
@@ -549,6 +554,13 @@ impl ImageSessions for SqliteImages {
         tx.commit().await.map_err(error)?;
         Ok(targets.len())
     }
+    async fn was_unlinked(&self, p: &Partition, name: &str, expected: Generation) -> Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM img1_unlinks WHERE receipt=?) AND NOT EXISTS(SELECT 1 FROM img1_sessions WHERE scope=? AND name=?)")
+            .bind(unlink_key(p, name, expected)?)
+            .bind(json(p)?)
+            .bind(name)
+            .fetch_one(&self.pool).await.map_err(error)
+    }
     async fn delete(&self, p: &Partition, name: &str, expected: Generation) -> Result<()> {
         let _pin = self.pin(true)?;
         let scope = json(p)?;
@@ -577,12 +589,23 @@ impl ImageSessions for SqliteImages {
         {
             return Err(error(()));
         }
-        sqlx::query("DELETE FROM img1_sessions WHERE scope=? AND name=?")
+        let removed = sqlx::query("DELETE FROM img1_sessions WHERE scope=? AND name=?")
             .bind(scope)
             .bind(name)
             .execute(&mut *tx)
             .await
             .map_err(error)?;
+        if removed.rows_affected() != 1 {
+            return Err(error(()));
+        }
+        // A rolled-back delete must never authorize skipping a missing child on retry.
+        if !p.namespace.is_empty() {
+            sqlx::query("INSERT INTO img1_unlinks(receipt) VALUES(?)")
+                .bind(unlink_key(p, name, expected)?)
+                .execute(&mut *tx)
+                .await
+                .map_err(error)?;
+        }
         sqlx::query(ORPHANS)
             .execute(&mut *tx)
             .await

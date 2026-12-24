@@ -2778,6 +2778,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn image_save_rejects_lost_unsaved_originals_and_embedded_confirmation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = ai_agents::SqliteStorage::new(tmp.path().join("draft.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let mut policy = ai_agents::ImagePolicy::default();
+        policy.retention = ai_agents::ImageRetention::Persistent;
+        policy.store = Some(ai_agents::ImageStore::Session {});
+        let mut app = test_app();
+        app.agent = Arc::new(
+            AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(UnusedLlm))
+                .storage(Arc::new(db))
+                .allow_image_input("default", policy)
+                .build()
+                .unwrap(),
+        );
+        app.agent.enable_image_storage("local", None).unwrap();
+        let action = app.composer.draft.inject_test_image(&app.agent);
+        app.attachment_result(Ok(action));
+        for command in ["/save old", "/save-confirm originals abcd1234"] {
+            let display = format!("{}{}", app.input.lines()[0], command);
+            assert!(app.composer.submit(&app.agent, &display).is_err());
+            assert!(app.composer.draft.has_items());
+            assert!(!app.composer.draft.waiting());
+        }
+        let mut data = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        let input = ai_agents::TurnInput::new()
+            .text("전")
+            .image(data.get_ref().clone())
+            .unwrap()
+            .text("후")
+            .image(data.into_inner())
+            .unwrap();
+        app.agent.chat_input(&input).await.unwrap();
+        let review = app.agent.review_image_save("lost").await.unwrap();
+        assert_eq!(review.count(), 2);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(1801)).await;
+        tokio::time::resume();
+        assert!(app.agent.session_images().is_empty());
+        assert!(
+            app.agent
+                .save_reviewed_images(&review, ai_agents::ImageSaveChoice::Originals)
+                .await
+                .is_err()
+        );
+        let missing = app.agent.review_image_save("lost").await.unwrap();
+        assert!(missing.unavailable);
+        assert_eq!(missing.expired_count(), 0);
+        assert!(app.agent.save_session("lost").await.is_err());
+        assert!(app.agent.list_sessions().await.unwrap().is_empty());
+        app.agent
+            .save_reviewed_images(&missing, ai_agents::ImageSaveChoice::TextOnly)
+            .await
+            .unwrap();
+        assert!(app.agent.load_session("lost").await.unwrap());
+        assert!(app.agent.session_images().is_empty());
+    }
+
+    #[tokio::test]
     async fn image_direct_editor_preserves_positions_and_checks_consent() {
         let mut app = test_app();
         let mut policy = ai_agents::ImagePolicy::default();

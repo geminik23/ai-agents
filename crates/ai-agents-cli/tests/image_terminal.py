@@ -67,6 +67,26 @@ class Peer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def saved_versions(root, external, originals):
+    # Verify both stored versions independently of which one the model receives.
+    with sqlite3.connect(root / 'images.db') as db:
+        scope, body = db.execute("SELECT scope,body FROM img1_sessions WHERE name='images'").fetchone()
+        manifest = json.loads(body)['manifest']
+        versions = [item['version'] for item in manifest['originals']]
+        assert len(set(versions)) == len(versions) == 2
+        assert [item['version'] for item in manifest['placements']] == versions
+        for version, item, expected in zip(versions, manifest['originals'], originals):
+            data, = db.execute('SELECT bytes FROM img1_objects JOIN img1_links USING(scope,version) '
+                               'WHERE scope=? AND version=? AND name=?', (scope, version, 'images')).fetchone()
+            if external:
+                assert data is None
+                key = json.dumps([json.loads(scope), version], separators=(',', ':')).encode()
+                data = (root / 'media' / (hashlib.sha256(key).hexdigest() + '.image')).read_bytes()
+            assert bytes(item['digest']) == hashlib.sha256(data).digest() == hashlib.sha256(expected).digest()
+            assert base64.b64encode(expected).decode() not in body
+        return versions
+
+
 def drive(root, server, plain, retention='session', store=None, jpeg=False):
     server.requests = []
     storage = '' if not store else f'    store: {store}'
@@ -162,13 +182,22 @@ attachments:
                     os.write(master, f'/save-confirm originals {permit}\r'.encode())
                 wait("Saved session 'images'")
             elif store:
+                os.write(master, b'/save cancelled\r')
+                cancel = wait(r'/save-confirm\s+originals\s+([a-f0-9]{8})')[1]
+                os.write(master, f'/save-confirm cancel {cancel}\r'.encode())
+                wait('Save cancelled')
                 os.write(master, b'/save images\r')
-                permit = wait(r'/save-confirm\s+originals\s+([a-f0-9]{8})')[1]
+                permit = wait(r'/save-confirm\s+originals\s+(?!' + cancel + r')([a-f0-9]{8})')[1]
                 os.write(master, f'/save-confirm originals {permit}\r'.encode())
                 wait("Saved session 'images'")
             os.write(master, b'/quit\r' if plain else b'\x03')
             assert proc.wait(timeout=6) == 0
             assert_terminal_restored(before, slave)
+            if store:
+                with sqlite3.connect(root / 'images.db') as db:
+                    assert not db.execute("SELECT 1 FROM img1_sessions WHERE name='cancelled'").fetchone()
+                originals = (png(1), second_bytes)
+                versions = saved_versions(root, 'external' in store, originals)
             if plain:
                 first, follow, second = server.requests
                 items = follow[1]['input']
@@ -187,6 +216,7 @@ attachments:
                 if store:
                     wait('#2 image turn')
                     assert len(server.requests) == 3
+                    assert saved_versions(root, 'external' in store, originals) == versions
                     os.write(master, b'/reuse 2\r')
                     wait('retained #2')
                     os.write(master, b'only second\r')
@@ -201,11 +231,6 @@ attachments:
                     prefix, encoded = urls[0].split(',', 1)
                     assert prefix == f'data:image/{mime};base64'
                     assert hashlib.sha256(base64.b64decode(encoded)).digest() == hashlib.sha256(second_bytes).digest()
-                    with sqlite3.connect(root / 'images.db') as db:
-                        assert db.execute('SELECT count(bytes) FROM img1_objects').fetchone()[0] == (0 if 'external' in store else 2)
-                        for body, in db.execute('SELECT body FROM img1_sessions'):
-                            for original in (png(1), second_bytes):
-                                assert base64.b64encode(original).decode() not in body
                     if 'external' in store:
                         for obj in (root / 'media').glob('*.image'):
                             obj.write_bytes(png(4))
@@ -264,7 +289,7 @@ def persistence_regressions(root, server):
     (root / 'a.png').write_bytes(png(1))
     (root / 'b.png').write_bytes(png(2))
 
-    def session(parent, commands, persistent=True):
+    def session(parent, commands, persistent=True, eof=False):
         config = f"""name: {parent}
 system_prompt: compare
 llm:
@@ -279,13 +304,15 @@ spawner:
   auto_spawn:
     - {{id: worker, agent: ./child.yaml}}
 """
+        if parent == 'siblings':
+            config += '    - {id: second, agent: ./child.yaml}\n'
         if persistent:
             config += 'attachments: {images: {retention: persistent, store: {kind: session}}}\n'
         (root / 'test.yaml').write_text(config)
         with terminal_session() as (master, slave, child):
             proc = subprocess.Popen([sys.argv[1], 'run', 'test.yaml', '--plain'], cwd=root,
                                     stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
-                                    env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
+                                    env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'ai_agents=debug'})
 
             def prompt(line=None):
                 if line:
@@ -296,6 +323,9 @@ spawner:
                     assert proc.poll() is None and time.monotonic() < end, output[-800:]
                     if select.select([master], [], [], 0.1)[0]:
                         output += os.read(master, 65536)
+                for value in (png(1), png(2), png(3)):
+                    assert base64.b64encode(value) not in output
+                assert b'data:image/' not in output
                 return output.decode(errors='replace')
 
             try:
@@ -317,12 +347,59 @@ spawner:
                             (root / 'b.png').write_bytes(png(3))
                         result = prompt('/allow-image once ' + code[1])
                     assert expected in result, (line, result)
-                os.write(master, b'/quit\r')
+                if eof:
+                    assert '/save-confirm originals' in prompt('/save unconfirmed')
+                    os.write(master, b'\x04')
+                else:
+                    os.write(master, b'/quit\r')
                 assert proc.wait(timeout=6) == 0
             finally:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
+
+    session('parentA', [('/help', 'unlink receipt')], eof=True)
+    with sqlite3.connect(root / 'test.db') as db:
+        for table in ('img1_sessions', 'img1_objects', 'img1_links', 'img1_attempts'):
+            assert not db.execute(f'SELECT 1 FROM {table}').fetchone()
+
+    # Model the pre-lineage layout without building an old binary in every CI job.
+    session('parentA', [('/save previous', 'Saved session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        scope, = db.execute("SELECT scope FROM img1_sessions WHERE name='previous' AND agent='helper'").fetchone()
+        old = json.loads(scope)
+        assert old['namespace'] == ['parentA', 'worker']
+        old['namespace'] = ['worker']
+        for table in ('img1_sessions', 'img1_attempts'):
+            db.execute(f'UPDATE {table} SET scope=? WHERE scope=?', (json.dumps(old, separators=(',', ':')), scope))
+        before = db.execute("SELECT scope,body FROM img1_sessions WHERE name='previous' ORDER BY scope").fetchall()
+    session('parentA', [('/load previous', '[Error]'), ('/delete previous', 'parent retained')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert before == db.execute("SELECT scope,body FROM img1_sessions WHERE name='previous' ORDER BY scope").fetchall()
+
+    # A missing last child must block the entire operation, not only the parent delete.
+    session('siblings', [('/save pair', 'Saved session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        body, = db.execute("SELECT body FROM img1_sessions WHERE name='pair' AND agent='siblings'").fetchone()
+        last = json.loads(body)['snapshot']['spawned_agents'][-1]['id']
+        assert db.execute("DELETE FROM img1_sessions WHERE name='pair' AND json_extract(scope,'$.namespace[1]')=?", (last,)).rowcount == 1
+        before = db.execute("SELECT scope,body FROM img1_sessions WHERE name='pair' ORDER BY scope").fetchall()
+        assert len(before) == 2
+    session('siblings', [('/delete pair', 'parent retained')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert before == db.execute("SELECT scope,body FROM img1_sessions WHERE name='pair' ORDER BY scope").fetchall()
+
+    # A durable, exact unlink must allow retry even after losing the deleting process.
+    session('parentA', [('/save retry', 'Saved session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        db.execute("CREATE TRIGGER fail_parent BEFORE DELETE ON img1_sessions WHEN OLD.agent='parentA' AND OLD.name='retry' BEGIN SELECT RAISE(ABORT,'stop'); END")
+    session('parentA', [('/delete retry', '[Error]')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert db.execute("SELECT agent FROM img1_sessions WHERE name='retry'").fetchall() == [('parentA',)]
+        db.execute('DROP TRIGGER fail_parent')
+    session('parentA', [('/delete retry', 'Unlinked session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert not db.execute("SELECT 1 FROM img1_sessions WHERE name='retry'").fetchone()
 
     session('parentA', [('/save agent worker single', 'Saved session'), ('/save group', 'Saved session'),
                         ('/load group', 'Loaded session')])

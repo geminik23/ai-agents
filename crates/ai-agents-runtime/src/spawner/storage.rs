@@ -104,6 +104,11 @@ impl ImageSessions for ChildImages {
         self.check(p)?;
         self.inner.delete(p, name, g).await
     }
+    // Retry evidence is scoped like the unlink itself, not shared between siblings.
+    async fn was_unlinked(&self, p: &Partition, name: &str, expected: Generation) -> Result<bool> {
+        self.check(p)?;
+        self.inner.was_unlinked(p, name, expected).await
+    }
     // The owning host, not the child, runs recovery.
     async fn cleanup(&self, _: &Partition, _: Option<Arc<dyn AttachmentStore>>) -> Result<usize> {
         Err(AgentError::UnsupportedStorageCapability(

@@ -265,7 +265,8 @@ impl RuntimeAgent {
             .delete_local_text(&h.scope, name, &snapshot, &keys)
             .await
     }
-    /// Unlink the exact saved child generations first. A failed child leaves the parent manifest for retry.
+    /// Verify the whole group before unlinking. Only an exact durable receipt distinguishes a prior
+    /// partial deletion from missing data or an older layout with no proven parent lineage.
     pub async fn delete_session_full(&self, name: &str) -> Result<usize> {
         let h = self.image_host()?;
         let Some(r) = self.image_record(name).await? else {
@@ -279,13 +280,17 @@ impl RuntimeAgent {
         {
             return Err(invalid("stale session deletion"));
         }
-        let mut deleted = 0;
-        for entry in r.snapshot.spawned_agents.unwrap_or_default() {
-            let expected = *r
-                .manifest
-                .children
-                .get(&entry.id)
-                .ok_or_else(|| invalid("missing saved child generation"))?;
+        let mut targets = Vec::new();
+        let children = r.snapshot.spawned_agents.unwrap_or_default();
+        let mut generations = r.manifest.children;
+        if children.len() != generations.len() {
+            return Err(invalid("child manifest mismatch; parent retained"));
+        }
+        for entry in children {
+            // Consume each ID once so duplicate entries cannot mask a missing sibling.
+            let expected = generations
+                .remove(&entry.id)
+                .ok_or_else(|| invalid("missing saved child generation; parent retained"))?;
             // A serialized child ID is not a grant. Detached children require a host-authorized local tree.
             if !h.local_children.load(Ordering::Acquire) {
                 let child = self
@@ -307,6 +312,18 @@ impl RuntimeAgent {
                 {
                     return Err(invalid("child changed; parent retained"));
                 }
+                targets.push((scope, Some(expected)));
+            } else if h.sessions.was_unlinked(&scope, name, expected).await? {
+                targets.push((scope, None));
+            } else {
+                return Err(invalid(
+                    "child missing without an unlink receipt; parent retained",
+                ));
+            }
+        }
+        let mut deleted = 0;
+        for (scope, generation) in targets {
+            if let Some(expected) = generation {
                 h.sessions.delete(&scope, name, expected).await?;
                 deleted += 1;
             }

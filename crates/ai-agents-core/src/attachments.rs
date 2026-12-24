@@ -150,6 +150,15 @@ pub trait ImageSessions: Send + Sync {
         external: Option<Arc<dyn AttachmentStore>>,
     ) -> Result<ImageRead>;
     async fn delete(&self, scope: &Partition, name: &str, expected: Generation) -> Result<()>;
+    /// A missing child is not proof of deletion. Only acknowledge the exact committed unlink.
+    async fn was_unlinked(
+        &self,
+        _scope: &Partition,
+        _name: &str,
+        _expected: Generation,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Delete only a verified local text snapshot and its selected child keys in one transaction.
     /// The caller must resolve child identities through its installed namespace adapter.
     async fn delete_local_text(

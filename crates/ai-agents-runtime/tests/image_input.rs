@@ -556,7 +556,12 @@ async fn persistent_originals_and_reversed_placements_survive_actorless_restore(
     assert_eq!(usage.total.priced, 5);
     assert!((usage.total.estimated_usd.unwrap() - 0.115).abs() < 1e-10);
     let observed = serde_json::to_string(&manager.raw_events()).unwrap();
-    let snapshot = serde_json::to_string(&restored.save_state_full().await.unwrap()).unwrap();
+    let checkpoint = ai_agents_runtime::autonomy::TaskRuntimeCheckpoint::between_turns(
+        restored.save_state_full().await.unwrap(),
+    )
+    .unwrap();
+    let snapshot = serde_json::to_string(&checkpoint).unwrap();
+    assert!(!snapshot.contains("data:image/"));
     for format in [ImageFormat::Png, ImageFormat::Jpeg] {
         let raw = STANDARD.encode(picture(format));
         assert!(!observed.contains(&raw) && !snapshot.contains(&raw));
@@ -580,6 +585,170 @@ async fn persistent_originals_and_reversed_placements_survive_actorless_restore(
     assert!(
         restored
             .save_reviewed_images(&review, ai_agents_runtime::ImageSaveChoice::Originals)
+            .await
+            .is_err()
+    );
+}
+
+// Independent connections share durable objects, never a runtime catalog or a path.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn pathless_reopen_preserves_both_versions_and_rejects_missing_objects() {
+    use ai_agents_core::{
+        AgentError, AgentStorage,
+        attachments::{AttachmentStore, OriginalBytes, Partition},
+    };
+    use uuid::Uuid;
+    #[derive(Clone)]
+    struct Media {
+        id: Uuid,
+        owner: Partition,
+        data: Arc<parking_lot::Mutex<std::collections::BTreeMap<Uuid, OriginalBytes>>>,
+        reads: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl AttachmentStore for Media {
+        // The installed identity, not the logical name, must survive reopening.
+        fn binding(&self) -> Uuid {
+            self.id
+        }
+        // Only immutable versions from this partition belong in this fixture.
+        async fn put(
+            &self,
+            p: &Partition,
+            v: Uuid,
+            b: OriginalBytes,
+        ) -> ai_agents_core::Result<()> {
+            assert!(p == &self.owner);
+            assert!(self.data.lock().insert(v, b).is_none());
+            Ok(())
+        }
+        // Count reads separately from catalog operations.
+        async fn get(
+            &self,
+            p: &Partition,
+            v: Uuid,
+            limit: usize,
+        ) -> ai_agents_core::Result<OriginalBytes> {
+            assert!(p == &self.owner);
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.data
+                .lock()
+                .get(&v)
+                .filter(|b| b.0.len() <= limit)
+                .cloned()
+                .ok_or_else(|| AgentError::Persistence("missing version".into()))
+        }
+        // Reclamation must not cross the owner boundary.
+        async fn remove(&self, p: &Partition, v: Uuid) -> ai_agents_core::Result<()> {
+            assert!(p == &self.owner);
+            self.data.lock().remove(&v);
+            Ok(())
+        }
+    }
+    let media = Media {
+        id: Uuid::new_v4(),
+        owner: Partition {
+            owner: "alice".into(),
+            agent: "demo".into(),
+            namespace: vec![],
+        },
+        data: Default::default(),
+        reads: Default::default(),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("store.db");
+    let open = || ai_agents_storage::SqliteStorage::new(path.to_str().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = provider(&listener, false, false);
+    let yaml = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: external, name: media}}}";
+    let spec = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(yaml).unwrap();
+    let make = |db: Arc<ai_agents_storage::SqliteStorage>, handle: Media| {
+        let a = AgentBuilder::from_prepared_spec(spec.clone())
+            .llm(model.clone())
+            .allow_image_input("default", spec.image_policy().unwrap())
+            .storage(db)
+            .build()
+            .unwrap();
+        a.enable_image_storage("alice", Some(("media", Arc::new(handle))))
+            .unwrap();
+        a
+    };
+    let first = make(Arc::new(open().await.unwrap()), media.clone());
+    let server = tokio::spawn(async move {
+        let (socket, text, _) = receive(&listener, "/v1/chat/completions").await;
+        assert!(!text.to_string().contains("data:image/"));
+        answer(socket, false, false, false).await;
+        let (socket, body, _) = receive(&listener, "/v1/chat/completions").await;
+        inspect(&body, false, false);
+        answer(socket, false, false, false).await;
+        listener
+    });
+    first.chat("전후").await.unwrap();
+    let stale = first.review_image_save("pair").await.unwrap();
+    first.chat_input(&input()).await.unwrap();
+    let listener = server.await.unwrap();
+    assert!(
+        first
+            .save_reviewed_images(&stale, ai_agents_runtime::ImageSaveChoice::Originals)
+            .await
+            .is_err()
+    );
+    assert!(media.data.lock().is_empty());
+    assert!(first.list_sessions().await.unwrap().is_empty());
+    let pending = TurnInput::new()
+        .validated_image(first.select_image(first.session_images()[0]).unwrap())
+        .unwrap();
+    first.save_session("pair").await.unwrap();
+    // A volatile selection cannot silently become a pinned read after a save.
+    assert!(first.check_image_submission(&pending).is_err());
+    drop(pending);
+    drop(first);
+    let db = Arc::new(open().await.unwrap());
+    let wrong = make(
+        db.clone(),
+        Media {
+            id: Uuid::new_v4(),
+            ..media.clone()
+        },
+    );
+    assert!(wrong.load_session("pair").await.is_err());
+    let next = make(db.clone(), media.clone());
+    assert!(next.load_session("pair").await.unwrap());
+    let refs = next.available_images();
+    assert_eq!(refs.len(), 2);
+    let record = db
+        .image_sessions()
+        .unwrap()
+        .load(&media.owner, "pair")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(media.reads.load(Ordering::SeqCst), 0);
+    for (index, format) in [ImageFormat::Png, ImageFormat::Jpeg]
+        .into_iter()
+        .enumerate()
+    {
+        let o = &record.manifest.originals[index];
+        assert_eq!(record.manifest.placements[index].version, o.version);
+        assert_eq!(o.digest[..], Sha256::digest(picture(format))[..]);
+        assert_eq!(
+            next.select_image_async(refs[index])
+                .await
+                .unwrap()
+                .mime_type(),
+            o.mime
+        );
+    }
+    assert_eq!(media.reads.load(Ordering::SeqCst), 2);
+    media
+        .data
+        .lock()
+        .remove(&record.manifest.originals[1].version)
+        .unwrap();
+    assert!(next.select_image_async(refs[1]).await.is_err());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
             .await
             .is_err()
     );

@@ -53,6 +53,73 @@ async fn open(tmp: &tempfile::TempDir) -> SqliteStorage {
         .unwrap()
 }
 #[tokio::test]
+async fn child_unlink_receipt_requires_exact_scope_name_generation_and_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    let mut r = request(sessions, None);
+    r.partition = r.partition.child("worker", "a");
+    let p = &r.partition;
+    let g = r.record.generation;
+    assert_eq!(
+        sessions.commit(&r, None).await.unwrap(),
+        Outcome::Committed(g)
+    );
+    sqlx::query("CREATE TRIGGER reject_receipt BEFORE INSERT ON img1_unlinks BEGIN SELECT RAISE(ABORT,'reject'); END").execute(&db.pool).await.unwrap();
+    assert!(sessions.delete(p, &r.name, g).await.is_err());
+    assert!(sessions.load(p, &r.name).await.unwrap().is_some());
+    assert!(!sessions.was_unlinked(p, &r.name, g).await.unwrap());
+    sqlx::query("DROP TRIGGER reject_receipt")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    sessions.delete(p, &r.name, g).await.unwrap();
+    let reopened = open(&tmp).await;
+    let sessions = reopened.images.as_ref().unwrap();
+    assert!(sessions.was_unlinked(p, &r.name, g).await.unwrap());
+    assert!(!sessions.was_unlinked(p, "other", g).await.unwrap());
+    assert!(
+        !sessions
+            .was_unlinked(
+                &Partition {
+                    owner: "bob".into(),
+                    ..p.clone()
+                },
+                &r.name,
+                g
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sessions
+            .was_unlinked(p, &r.name, Generation { revision: 2, ..g })
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sessions
+            .was_unlinked(
+                p,
+                &r.name,
+                Generation {
+                    instance: Uuid::new_v4(),
+                    ..g
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let mut fresh = request(sessions, None);
+    fresh.partition = p.clone();
+    assert_eq!(
+        sessions.commit(&fresh, None).await.unwrap(),
+        Outcome::Committed(fresh.record.generation)
+    );
+    assert!(!sessions.was_unlinked(p, &r.name, g).await.unwrap());
+}
+
+#[tokio::test]
 async fn local_text_deletion_rejects_replacement_or_competing_version() {
     let tmp = tempfile::tempdir().unwrap();
     let db = open(&tmp).await;
