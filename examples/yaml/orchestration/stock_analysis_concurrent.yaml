@@ -9,9 +9,8 @@ description: "Analyze stocks from fundamental, technical, and sentiment perspect
 #
 # For the dynamic tool variant, see game_world_dynamic.yaml (concurrent_ask tool).
 #
-# NOTE: Orchestration states (concurrent, group_chat, pipeline, handoff) only run when
-# a user message arrives in that state. Post-transition re-generation does NOT invoke
-# orchestration handlers. Design so the user's message lands directly in the orchestration state.
+# The initial state handles the first request directly. When a transition enables
+# regeneration, the destination orchestration handler can also process that same input.
 #
 # Flow: user input -> concurrent [fundamental, technical, sentiment] (parallel)
 #                  -> LLM synthesis -> response

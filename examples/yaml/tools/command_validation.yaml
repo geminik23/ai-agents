@@ -20,10 +20,9 @@ llm:
   protocol: responses
   reasoning_effort: low
 
-# Only the controlled command tool and todo helper are needed here.
+# Only the controlled command tool is needed here.
 tools:
   - command
-  - todo
 
 # Keep command execution non-interactive and allowlisted.
 tool_security:

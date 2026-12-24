@@ -29,11 +29,10 @@ llm:
   protocol: responses
   reasoning_effort: low
 
-# file_read provides target context. delete_path performs the deletion, dry_run true requests a preview, and todo tracks multi-step cleanup workflows.
+# file_read provides target context. delete_path performs the deletion. Set dry_run to true for a preview.
 tools:
   - file_read
   - delete_path
-  - todo
 
 # Keep delete operations inside the committed example fixture sandbox.
 # Tool security narrows runtime behavior. It does not grant tool access.

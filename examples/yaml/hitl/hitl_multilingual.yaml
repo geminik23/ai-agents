@@ -18,7 +18,7 @@ description: "HITL with localized approval messages driven by detected user lang
 # Flow: user input -> process pipeline detects language -> store in context
 #       -> LLM calls http -> HITL check -> strategy: user reads context
 #       -> picks matching approval_message -> render template -> prompt (y/N)
-#       -> y: execute tool -> N: HITLRejected -> agent explains rejection
+#       -> y: execute if allowed; N: cancel without another model call
 system_prompt: |
   You are a multilingual assistant that can make HTTP requests.
   Respond in the same language the user writes in.
@@ -82,7 +82,7 @@ hitl:
   # Per-tool approval. The key must match the tool ID (e.g. "http", "file").
   #
   # approval_message as a map: each key is a language code, each value is a
-  # Jinja2 template rendered with the tool's flat argument names.
+  # message with exact {{ key }} placeholders for flat arguments. Keep the spaces; filters and conditionals are not supported.
   # Variable names are flat keys - use {{ method }}, not {{ args.method }}.
   # description is an internal label for logs and audit - not shown to the human.
   tools:

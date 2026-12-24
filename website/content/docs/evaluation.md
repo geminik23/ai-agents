@@ -206,6 +206,8 @@ Evaluation configuration is strict where a silent mistake could create false evi
 
 Use `--dry-config-check` to validate the complete non-empty suite, deferred mock routes, and referenced agent without selecting scenarios, constructing providers, or writing reports. Use `--real-llm` or `--record <FILE>` to explicitly authorize provider-backed execution. Record destinations are created and opened before a provider is constructed or called, and aliases targeting the same cassette share one synchronized writer. Record-mode streaming is rejected before the provider call because atomic stream recording is not implemented.
 
+In development builds the dry check also reads static `spawner.auto_spawn` child files relative to the parent agent, not the suite. For `{{ eval.workspace }}/child.yaml` it checks the `child.yaml` source in `fixtures.files` without creating the workspace. Other paths that require an attempt-specific substitution may be deferred. This is a declaration check, not proof that a live registry, provider or storage backend can be initialized.
+
 Mock and replay use the configured preset's tool capabilities without opening a provider connection. For native-only presets, a JSON string in a text fixture remains text. Replay uses the recorded native tool request and response.
 
 Scenario env overlays mutate the process environment only while holding an exclusive guard and restore all values before releasing it. Attempts without env overlays share a read guard, so they can run together but cannot observe another attempt's temporary env values.

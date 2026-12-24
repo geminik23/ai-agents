@@ -83,17 +83,12 @@ impl AutonomyRunner {
         self
     }
 
-    // Invalid persistence requests fail before reserving runtime ownership or creating any task journal.
+    // Recheck merged controls and live host capabilities before reserving ownership or creating a journal.
     pub(super) fn preflight_persistence(&self, settings: &AutonomyProfile) -> Result<()> {
-        if let Some(policy) = &settings.persistence {
-            if !enabled(settings)
-                && (policy.save_after_each_step == Some(true)
-                    || policy.resume_on_start == Some(true))
-            {
-                return Err(AgentError::Config(
-                    "disabled task persistence conflicts with enabled persistence controls".into(),
-                ));
-            }
+        if let Some(reason) = crate::autonomy::config::persistence_conflict(settings) {
+            return Err(AgentError::Config(reason.into()));
+        }
+        if settings.persistence.is_some() {
             if enabled(settings)
                 && (self.restore_host.is_none() || !self.store.supports_reconstruction())
             {

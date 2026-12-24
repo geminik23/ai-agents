@@ -535,6 +535,40 @@ impl EvalRunner {
                 error
             ))
         })?;
+        let agent_dir = agent_path.parent().unwrap_or_else(|| Path::new("."));
+        spec.validate_standalone_spawner(|child| {
+            // The attempt workspace and mock server do not exist during a dry check.
+            if child.contains("{{ mock_server.base_url }}") {
+                if !suite
+                    .fixtures
+                    .mock_server
+                    .as_ref()
+                    .is_some_and(|server| server.enabled)
+                {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                return Ok(None);
+            }
+            if let Some(relative) = child.strip_prefix("{{ eval.workspace }}/") {
+                return suite
+                    .fixtures
+                    .files
+                    .get(relative)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into());
+            }
+            if child.contains("{{ eval.workspace }}") {
+                return Ok(None);
+            }
+            std::fs::read_to_string(agent_dir.join(child)).map(Some)
+        })
+        .map_err(|error| {
+            EvalError::Config(format!(
+                "invalid agent configuration '{}': {error}",
+                agent_path.display()
+            ))
+        })?;
         suite.validate_agent(&spec)
     }
 

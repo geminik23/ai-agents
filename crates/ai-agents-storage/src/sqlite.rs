@@ -404,6 +404,21 @@ impl SqliteStorage {
             .map_err(|e| AgentError::Persistence(e.to_string()))
     }
 
+    // Compare instants at SQLite's date precision, not RFC3339 text against a space-separated datetime.
+    // Keep the existing strict boundary and leave missing or unrepresentable expiry values untouched.
+    async fn cleanup_expired_before(&self, now: DateTime<Utc>) -> Result<usize> {
+        let result = sqlx::query(
+            r#"DELETE FROM sessions
+               WHERE json_type(metadata, '$.ttl_seconds') = 'integer'
+                 AND julianday(updated_at, '+' || json_extract(metadata, '$.ttl_seconds') || ' seconds') < julianday(?)"#,
+        )
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Ok(result.rows_affected() as usize)
+    }
+
     pub async fn get_metadata(&self, session_id: &str) -> Result<Option<SqliteMetadata>> {
         let row: Option<(Option<String>,)> =
             sqlx::query_as("SELECT metadata FROM sessions WHERE session_id = ?")
@@ -886,24 +901,7 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn cleanup_expired(&self) -> Result<usize> {
-        // Find sessions with TTL set where last_active + TTL < now.
-        let now = Utc::now().to_rfc3339();
-        let result = sqlx::query(
-            r#"
-            DELETE FROM sessions
-            WHERE session_id IN (
-                SELECT s.session_id FROM sessions s
-                WHERE json_extract(s.metadata, '$.ttl_seconds') IS NOT NULL
-                AND datetime(s.updated_at, '+' || json_extract(s.metadata, '$.ttl_seconds') || ' seconds') < ?
-            )
-            "#,
-        )
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        Ok(result.rows_affected() as usize)
+        self.cleanup_expired_before(Utc::now()).await
     }
 
     async fn save_facts(&self, agent_id: &str, actor_id: &str, facts: &[KeyFact]) -> Result<()> {
@@ -1456,6 +1454,56 @@ mod tests {
 
         let sessions = storage.list_sessions().await.unwrap();
         assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expiry_uses_instants_and_preserves_future_sessions_and_tags() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let snapshot = create_test_snapshot().await;
+        for (id, updated, ttl) in [
+            ("past", "2026-12-25T10:59:59Z", Some(3600)),
+            ("equal", "2026-12-25T11:00:00Z", Some(3600)),
+            ("future", "2026-12-25T17:00:00Z", Some(3600)),
+            ("offset", "2026-12-25T20:00:00.500+09:00", Some(3600)),
+            ("next", "2026-12-25T23:00:00Z", Some(3600)),
+            ("unset", "2025-12-25T00:00:00Z", None),
+            ("invalid", "not-a-date", Some(1)),
+            ("overflow", "2025-12-25T00:00:00Z", Some(u64::MAX)),
+        ] {
+            let meta = SessionMetadata {
+                ttl_seconds: ttl,
+                tags: vec!["sample".into()],
+                ..Default::default()
+            };
+            storage
+                .save_snapshot_with_metadata(id, &snapshot, &meta)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE sessions SET updated_at=? WHERE session_id=?")
+                .bind(updated)
+                .bind(id)
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+        }
+        let now = "2026-12-25T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(storage.cleanup_expired_before(now).await.unwrap(), 1);
+        assert_eq!(storage.cleanup_expired_before(now).await.unwrap(), 0);
+        assert!(storage.load("past").await.unwrap().is_none());
+        for id in [
+            "equal", "future", "offset", "next", "unset", "invalid", "overflow",
+        ] {
+            assert!(storage.load(id).await.unwrap().is_some(), "{id}");
+            assert_eq!(
+                storage.load_metadata(id).await.unwrap().unwrap().tags,
+                ["sample"]
+            );
+        }
+        let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_tags WHERE tag='sample'")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, 7);
     }
 
     #[tokio::test]

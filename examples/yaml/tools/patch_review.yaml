@@ -24,7 +24,6 @@ llm:
 tools:
   - file_read
   - patch
-  - todo
 
 # Enable approval handling for non-dry-run patch application.
 hitl:

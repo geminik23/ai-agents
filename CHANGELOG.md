@@ -18,6 +18,9 @@
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Configuration checks: diagnose invalid standalone child declarations, missing orchestration targets and conflicting persistence controls before running an agent
+- SQLite sessions: preserve sessions that expire later on the same day during TTL cleanup
+- Streaming CLI: distinguish repeated tool requests and their results by call ID and omit unknown transition sources
 - Tool execution: prevent an exclusive operation selected by approval changes or fallback from overlapping active calls in the same parallel batch
 - Model attribution: use the registered provider instead of an inactive default when estimating costs
 - Evaluation budgets: reject missing prices even under zero display policy and retain allowances for uncertain retries

@@ -410,6 +410,10 @@ async fn validate_spec(
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");
     }
+    if !repository {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        spec.validate_standalone_spawner(|child| fs::read_to_string(base.join(child)).map(Some))?;
+    }
     if explain {
         print!("{}", spec.explain_llms()?);
     }

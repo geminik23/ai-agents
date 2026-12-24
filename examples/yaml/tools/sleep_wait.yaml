@@ -22,7 +22,6 @@ llm:
 # sleep is a bounded wait primitive, not a shell escape hatch.
 tools:
   - sleep
-  - todo
 
 # Trusted hosts can tune the maximum duration through tool-specific config.
 tool_security:

@@ -9,7 +9,8 @@ description: "Scoped code work with command and diagnostics completion evidence"
 # Customize authorized paths and exact validation argv first; the fixture does not execute cargo or access your project files.
 system_prompt: Inspect relevant source before mutation, fix only the requested issue, and use validation evidence rather than completion claims.
 llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium}
-tools: [glob, grep, file_read, file_edit, patch, diagnostics, command, git_status, git_diff, todo]
+# Expose only the operations covered by the policies below. Workspace fixtures narrow their paths.
+tools: [grep, file_read, file_edit, diagnostics, command]
 # Empty write grants refuse mutation until the attempt overlay or host supplies paths; empty read filters do not deny all reads.
 # The suite adds its attempt workspace as a read allowlist; application hosts should explicitly narrow reads as needed.
 tool_security:

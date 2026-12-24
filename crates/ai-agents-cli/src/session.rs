@@ -1680,37 +1680,35 @@ pub(crate) async fn chat_work(
                 content.push_str(&text);
                 events.send(text).await.ok();
             }
-            AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolCallStart { name, .. }) => {
+            AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolCallStart { name, id }) => {
                 if !observed_tools.contains(&name) {
                     observed_tools.push(name.clone());
                 }
                 if config.show_tool_calls {
-                    events.send(format!("\n[Tool: {name}... ")).await.ok();
+                    let line = crate::stream_reconcile::tool_line(&id, &name, None);
+                    events.send(format!("\n{line}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolResult {
-                output, success, ..
+                id,
+                name,
+                output,
+                success,
             }) => {
                 if config.show_tool_calls {
-                    events
-                        .send(if success {
-                            "ok]\n".into()
-                        } else {
-                            format!("failed: {output}]\n")
-                        })
-                        .await
-                        .ok();
+                    let line = crate::stream_reconcile::tool_line(&id, &name, Some(success));
+                    let detail = if success {
+                        String::new()
+                    } else {
+                        format!(": {output}")
+                    };
+                    events.send(format!("{line}{detail}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::StateTransition { from, to }) => {
                 if config.show_state_transitions {
-                    events
-                        .send(format!(
-                            "\n[State: {} -> {to}]\n",
-                            from.as_deref().unwrap_or("none")
-                        ))
-                        .await
-                        .ok();
+                    let line = crate::stream_reconcile::state_line(from.as_deref(), &to);
+                    events.send(format!("\n{line}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::Error { message }) => {
@@ -1821,6 +1819,43 @@ mod tests {
                 "configured review field lost: {name}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn plain_stream_pairs_repeated_calls_with_real_results() {
+        let mut provider = ai_agents_llm::mock::MockLLMProvider::new("plain");
+        provider.set_responses(vec![r#"[{"id":"first","tool":"calculator","arguments":{"expression":"1+1"}},{"id":"second","tool":"calculator","arguments":{"expression":"invalid +"}}]"#.into(), "finished".into()],false);
+        let agent = Arc::new(
+            ai_agents::AgentBuilder::from_yaml(
+                "name: Test\nsystem_prompt: test\ntools: [calculator]\n",
+            )
+            .unwrap()
+            .llm(Arc::new(provider))
+            .auto_configure_features()
+            .unwrap()
+            .build()
+            .unwrap(),
+        );
+        let config = crate::repl::CliReplConfig {
+            mode: crate::repl::ReplMode::Streaming,
+            show_tool_calls: true,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        chat_work(agent.clone(), String::from("both").into(), config, tx)
+            .await
+            .unwrap();
+        let mut output = String::new();
+        while let Some(text) = rx.recv().await {
+            output.push_str(&text);
+        }
+        assert!(
+            output.contains("(first) ok]") && output.contains("(second) failed]"),
+            "{output}"
+        );
+        assert!(output.contains("finished"));
+        assert_eq!(agent.tool_call_history().len(), 2);
     }
 
     struct DoneProvider;

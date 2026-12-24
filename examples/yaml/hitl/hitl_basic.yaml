@@ -5,11 +5,11 @@ description: "HTTP tool with human approval required before every request"
 # Tool approval - the simplest form of human oversight.
 #
 # When the agent calls a tool with require_approval: true, the framework pauses and asks the human for permission before running it.
-# On approval the tool runs normally. On rejection the agent receives a HITLRejected error and explains the outcome to the user.
+# Approval still requires final policy checks. Rejection ends this turn with a cancellation response, without another model call.
 #
 # Flow: LLM decides to call http -> HITL check -> require_approval: true
 #       -> approval prompt (y/N) -> y: execute tool, return result
-#                                -> N: HITLRejected -> agent explains rejection
+#                                -> N: HITLRejected -> cancellation response
 system_prompt: |
   You are a helpful assistant that can fetch data from the web using HTTP.
   When the user asks you to fetch something, use the http tool immediately.
@@ -26,7 +26,7 @@ llm:
 # approval_context controls which tool arguments appear in the approval box.
 # When empty (the default), all arguments are shown.
 #
-# approval_message is a Jinja2 template rendered with the tool's arguments.
+# approval_message replaces exact {{ key }} placeholders, including the spaces. Filters and conditionals are not supported.
 # Variable names are flat argument keys - use {{ method }}, not {{ args.method }}.
 # Default message when omitted: "Approve execution of tool '<id>'?"
 hitl:

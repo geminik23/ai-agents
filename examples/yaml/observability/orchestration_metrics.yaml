@@ -31,7 +31,7 @@ llm:
   default: default
 
 # Pre-spawn specialist agents from the orchestration examples folder.
-# shared_llms lets child agents reuse the parent's observed providers.
+# shared_llms binds child aliases to the parent's observed providers, not independent child models.
 # That keeps parent and child LLM calls in the same ObservabilityManager.
 spawner:
   shared_llms: true                # child agents reuse parent LLM connections. default: false
@@ -55,13 +55,13 @@ states:
           when: "User reports an error, bug, outage, setup issue, or technical problem"
     billing_help:
       delegate: billing
-      delegate_context: summary    # summarize parent history before calling child. default: input_only
+      delegate_context: summary    # no summary model here: forward the input only
       transitions:
         - to: routing
           when: "The billing issue is resolved or the user asks a different question"
     technical_help:
       delegate: technical
-      delegate_context: summary    # summary uses an LLM call with purpose = summarization
+      delegate_context: summary    # a summary needs both history and a summary model
       transitions:
         - to: routing
           when: "The technical issue is resolved or the user asks a different question"
@@ -69,7 +69,7 @@ states:
 observability:
   enabled: true
   latency:
-    track_llm: true            # record parent, transition, summary, and child LLM calls. default: true
+    track_llm: true            # record actual parent and child model calls. default: true
     track_tools: true          # record tool calls if any child agent uses tools. default: true
     track_orchestration: true  # record delegate lifecycle events. default: true
 

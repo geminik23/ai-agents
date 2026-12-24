@@ -1706,7 +1706,7 @@ memory:
       categories:                  # only inject these categories (when mode: category)
         - user_preference
     privacy:
-      retention_days: 365          # auto-delete facts after N days. null = keep forever
+      retention_days: 365          # intended retention period; see the enforcement warning below
       allow_deletion: true         # actor can request full data wipe. default: true
 ```
 
@@ -1717,8 +1717,10 @@ memory:
 | `identification.context_path` | string | - | Dot path into context to read actor ID (when method is `from_context`) |
 | `injection.mode` | string | `all` | `all` = inject all facts. `category` = inject only listed categories. `on_demand` = no auto-injection |
 | `injection.max_tokens` | int | `800` | Maximum tokens for injected facts in the prompt |
-| `privacy.retention_days` | int | - | Auto-delete facts older than N days. Omit for no expiry |
+| `privacy.retention_days` | int | - | Requested maximum age in days. Omit for no expiry. See the enforcement warning below. |
 | `privacy.allow_deletion` | bool | `true` | Whether actors can request deletion of all their data |
+
+> **Retention warning (development):** `memory.actor_memory.privacy.retention_days` is parsed, but old facts can still be loaded after restart. Do not rely on this setting alone to enforce deletion or prevent prompt injection of expired facts. `/actor delete` is a whole-actor operation, not an age filter.
 
 ### `facts` (Key Facts Extraction)
 
@@ -1880,7 +1882,9 @@ memory:
     ttl_seconds: 86400               # session expiration (24h). null = no expiry
 ```
 
-Tags and TTL are persisted alongside each session snapshot when `save_session()` is called and the backend supports `SessionMetadata`. Filtered listings require `SessionFiltering`, and explicit cleanup requires `ExpiryCleanup`; unwrapped SQLite currently provides all three among built-ins. File and Redis save snapshots without generic session metadata. Redis's top-level `storage.ttl_seconds` independently applies native key TTL and does not enable generic filtered listing or cleanup.
+> **Development limitation:** The YAML defaults above can be absent from a saved session. Verify the stored metadata before relying on a tag filter or TTL cleanup. A Rust host can set `SessionMetadata` explicitly before `save_session()` on a capable backend. A plain CLI full save includes the child manifest but can omit new parent metadata or retain old metadata when overwriting a name.
+
+`save_session()` persists runtime metadata with the snapshot when the backend supports `SessionMetadata`. Filtered listings require `SessionFiltering`, and explicit cleanup requires `ExpiryCleanup`; unwrapped SQLite currently provides all three among built-ins. File and Redis save snapshots without generic session metadata. Redis's top-level `storage.ttl_seconds` independently applies native key TTL and does not enable generic filtered listing or cleanup.
 
 ### Complete Actor Memory Example
 
@@ -2487,7 +2491,7 @@ The runtime starts each deadline when it issues the request, not when a prompt a
 |-------|------|---------|-------------|
 | `require_approval` | `bool` | `false` | Block until human decides |
 | `approval_context` | `list` | all args | Which tool args to show in the prompt |
-| `approval_message` | `string` or `map` | auto-generated | Jinja2 template or multi-language map |
+| `approval_message` | `string` or `map` | auto-generated | Message or language map. Use exact `{{ key }}` placeholders with spaces and flat argument names; Jinja2 filters and conditionals are not evaluated. |
 
 ```yaml
 hitl:
