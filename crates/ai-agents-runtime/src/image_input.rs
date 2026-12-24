@@ -406,11 +406,10 @@ impl ImageTurn {
         provider: &Arc<dyn LLMProvider>,
         request: GenerationRequest<'a>,
     ) -> Result<ImageRequest<'a>> {
-        if self
-            .images
-            .iter()
-            .any(|i| i.deadline.is_some_and(|d| d <= chrono::Utc::now()))
-            || agent.image_epoch() != Some(self.scope)
+        if self.images.iter().any(|i| {
+            i.deadline.is_some_and(|d| d <= chrono::Utc::now())
+                || agent.image_version_expired(i.version)
+        }) || agent.image_epoch() != Some(self.scope)
             || !Arc::ptr_eq(provider, &self.destination)
             || !Arc::ptr_eq(&agent.get_state_llm()?, provider)
         {

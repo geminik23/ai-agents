@@ -420,6 +420,23 @@ async fn repeated_draft_original_counts_once_in_catalog_and_twice_on_wire() {
 }
 
 #[cfg(feature = "sqlite")]
+#[derive(Default)]
+struct ImageAudit(AtomicUsize);
+
+#[cfg(feature = "sqlite")]
+#[async_trait]
+impl ai_agents_hooks::AgentHooks for ImageAudit {
+    // Inspect actual hook payloads separately from provider envelopes.
+    async fn on_llm_start(&self, messages: &[ai_agents_core::ChatMessage]) {
+        let text = serde_json::to_string(messages).unwrap();
+        for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+            assert!(!text.contains(&STANDARD.encode(picture(format))));
+        }
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn persistent_originals_and_reversed_placements_survive_actorless_restore() {
     use ai_agents_core::{AgentStorage, attachments::Partition};
@@ -435,9 +452,25 @@ async fn persistent_originals_and_reversed_placements_survive_actorless_restore(
     let policy = prepared.image_policy().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let model = provider(&listener, false, false);
+    let audit = Arc::new(ImageAudit::default());
+    let mut config = ObservabilityConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.cost.enabled = true;
+    config.cost.pricing.insert(
+        "fixture".into(),
+        ai_agents_observability::ModelPricing {
+            input_per_1k: 1.0,
+            output_per_1k: 2.0,
+        },
+    );
+    let manager = ObservabilityManager::new(config);
     let make = |grant: bool, owner: &str| {
         let builder = AgentBuilder::from_prepared_spec(prepared.clone())
             .llm(model.clone())
+            .hooks(audit.clone())
+            .observability(manager.clone())
             .storage(db.clone());
         let a = if grant {
             builder.allow_image_input("default", policy)
@@ -515,6 +548,19 @@ async fn persistent_originals_and_reversed_placements_survive_actorless_restore(
         .await
         .unwrap();
     server.await.unwrap();
+    assert_eq!(audit.0.load(Ordering::SeqCst), 5);
+    let usage = manager.provider_usage();
+    assert_eq!(usage.calls.len(), 5);
+    assert_eq!(usage.total.known_http_attempts, 5);
+    assert_eq!(usage.total.reported_tokens, 100);
+    assert_eq!(usage.total.priced, 5);
+    assert!((usage.total.estimated_usd.unwrap() - 0.115).abs() < 1e-10);
+    let observed = serde_json::to_string(&manager.raw_events()).unwrap();
+    let snapshot = serde_json::to_string(&restored.save_state_full().await.unwrap()).unwrap();
+    for format in [ImageFormat::Png, ImageFormat::Jpeg] {
+        let raw = STANDARD.encode(picture(format));
+        assert!(!observed.contains(&raw) && !snapshot.contains(&raw));
+    }
     restored.save_session("copy").await.unwrap();
     agent.delete_session("review").await.unwrap();
     assert!(
@@ -537,6 +583,222 @@ async fn persistent_originals_and_reversed_placements_survive_actorless_restore(
             .await
             .is_err()
     );
+}
+
+// Exercise authorized Rust children independently of the CLI's local text-child grant.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn child_originals_are_scoped_by_parent_for_both_stores() {
+    use ai_agents_core::{
+        AgentStorage,
+        attachments::{AttachmentStore, Partition},
+    };
+    use ai_agents_runtime::spawner::NamespacedStorage;
+    for external in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            ai_agents_storage::SqliteStorage::new(tmp.path().join("children.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let media = tmp.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let files = Arc::new(ai_agents_storage::FileAttachmentStore::open(media).unwrap())
+            as Arc<dyn AttachmentStore>;
+        let kind = if external {
+            "kind: external, name: media"
+        } else {
+            "kind: session"
+        };
+        let yaml = format!(
+            "name: helper\nsystem_prompt: test\nattachments: {{images: {{retention: persistent, store: {{{kind}}}}}}}"
+        );
+        let spec = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&yaml).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = Partition {
+            owner: "alice".into(),
+            agent: "A".into(),
+            namespace: vec![],
+        };
+        let b = Partition {
+            agent: "B".into(),
+            ..a.clone()
+        };
+        let make = |parent: &Partition| {
+            let adapter = Arc::new(NamespacedStorage::new(db.clone(), "worker"));
+            adapter
+                .bind_image_child(parent, "worker", "helper")
+                .unwrap();
+            let agent = AgentBuilder::from_prepared_spec(spec.clone())
+                .llm(provider(&listener, false, false))
+                .allow_image_input("default", spec.image_policy().unwrap())
+                .storage(adapter.clone())
+                .build()
+                .unwrap();
+            agent
+                .enable_image_storage("alice", external.then(|| ("media", files.clone())))
+                .unwrap();
+            (agent, adapter)
+        };
+        let (first, adapter) = make(&a);
+        let (other, _) = make(&b);
+        assert!(adapter.bind_image_child(&b, "worker", "helper").is_err());
+        let scoped = adapter.image_sessions().unwrap();
+        let child = a.child("worker", "helper");
+        for foreign in [
+            b.child("worker", "helper"),
+            a.child("other", "helper"),
+            Partition {
+                owner: "bob".into(),
+                ..child.clone()
+            },
+        ] {
+            assert!(scoped.list(&foreign).await.is_err());
+        }
+        let nested = NamespacedStorage::new(adapter, "nested");
+        nested.bind_image_child(&child, "nested", "helper").unwrap();
+        assert_eq!(
+            nested.image_namespace(),
+            ["A", "worker", "helper", "nested"]
+        );
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (socket, _, _) = receive(&listener, "/v1/chat/completions").await;
+                answer(socket, false, false, false).await;
+            }
+        });
+        first.chat_input(&input()).await.unwrap();
+        first.save_session("shared").await.unwrap();
+        assert!(!other.load_session("shared").await.unwrap());
+        assert!(other.list_sessions().await.unwrap().is_empty());
+        other.chat_input(&input()).await.unwrap();
+        other.save_session("shared").await.unwrap();
+        other.delete_session("shared").await.unwrap();
+        db.image_sessions()
+            .unwrap()
+            .cleanup(&b.child("worker", "helper"), external.then_some(files))
+            .await
+            .unwrap();
+        assert!(first.load_session("shared").await.unwrap());
+        assert!(
+            first
+                .select_image_async(first.session_images()[1])
+                .await
+                .is_ok()
+        );
+        server.await.unwrap();
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn exported_expiry_releases_capacity_without_rebinding() {
+    expiry_releases_capacity(true).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn saved_expiry_releases_capacity_and_prunes_only_expired_placements() {
+    expiry_releases_capacity(false).await;
+}
+
+// A volatile export and a bound save must agree on absolute expiry and reviewed exclusions.
+#[cfg(feature = "sqlite")]
+async fn expiry_releases_capacity(export: bool) {
+    use ai_agents_core::{AgentStorage, attachments::Partition};
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        ai_agents_storage::SqliteStorage::new(tmp.path().join("export.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    let source = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}, persistent: {max_images: 1, ttl_seconds: 1}}}";
+    let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(source).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = AgentBuilder::from_yaml(source)
+        .unwrap()
+        .llm(provider(&listener, false, false))
+        .allow_image_input("default", prepared.image_policy().unwrap())
+        .storage(db.clone())
+        .build()
+        .unwrap();
+    agent.enable_image_storage("alice", None).unwrap();
+    let server = tokio::spawn(async move {
+        for mime in ["png", "jpeg"] {
+            let (socket, body, _) = receive(&listener, "/v1/chat/completions").await;
+            assert!(body.to_string().contains(&format!("data:image/{mime}")));
+            answer(socket, false, false, false).await;
+        }
+    });
+    let one = |format| {
+        TurnInput::new()
+            .text("describe")
+            .image(picture(format))
+            .unwrap()
+    };
+    agent.chat_input(&one(ImageFormat::Png)).await.unwrap();
+    let old = agent.session_images()[0];
+    let draft = TurnInput::new()
+        .validated_image(agent.select_image(old).unwrap())
+        .unwrap();
+    if export {
+        agent.save_to(db.as_ref(), "export").await.unwrap();
+    } else {
+        agent.save_session("review").await.unwrap();
+    }
+    let stale = agent.review_image_save("review").await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert!(agent.image_expired(old));
+    assert!(agent.available_images().is_empty());
+    assert!(agent.select_image_async(old).await.is_err());
+    assert!(agent.check_image_submission(&draft).is_err());
+    assert!(
+        agent
+            .save_reviewed_images(&stale, ai_agents_runtime::ImageSaveChoice::Originals)
+            .await
+            .is_err()
+    );
+    agent.cleanup_expired_sessions().await.unwrap();
+    agent.chat_input(&one(ImageFormat::Jpeg)).await.unwrap();
+    let epoch = agent.image_epoch();
+    let new = *agent.session_images().last().unwrap();
+    let review = agent.review_image_save("review").await.unwrap();
+    assert_eq!(review.count(), 1);
+    assert_eq!(review.expired_count(), 1);
+    agent
+        .save_reviewed_images(&review, ai_agents_runtime::ImageSaveChoice::Originals)
+        .await
+        .unwrap();
+    assert_eq!(agent.image_epoch(), epoch);
+    assert_eq!(agent.session_images(), [new]);
+    assert_ne!(old.id, new.id);
+    let p = Partition {
+        owner: "alice".into(),
+        agent: "demo".into(),
+        namespace: vec![],
+    };
+    let m = db
+        .image_sessions()
+        .unwrap()
+        .load(&p, "review")
+        .await
+        .unwrap()
+        .unwrap()
+        .manifest;
+    assert_eq!(m.originals.len(), 1);
+    assert_eq!(m.originals[0].mime, "image/jpeg");
+    assert_eq!(m.placements.len(), 1);
+    assert_eq!(m.placements[0].version, m.originals[0].version);
+    assert!(agent.select_image_async(old).await.is_err());
+    assert!(agent.load_session("review").await.unwrap());
+    assert_eq!(agent.session_images().len(), 1);
+    assert!(
+        agent
+            .select_image_async(agent.session_images()[0])
+            .await
+            .is_ok()
+    );
+    server.await.unwrap();
 }
 
 #[cfg(feature = "sqlite")]

@@ -17,6 +17,8 @@ pub struct ImageSaveReview {
     epoch: Uuid,
     expected: Option<Generation>,
     versions: Vec<Uuid>,
+    excluded: Vec<Uuid>,
+    source: Option<(String, Generation)>,
     conversation: [u8; 32],
     turn: u64,
     actor: Option<String>,
@@ -31,6 +33,10 @@ impl ImageSaveReview {
     /// Count originals rather than repeated placements.
     pub fn count(&self) -> usize {
         self.versions.len()
+    }
+    /// Previously persisted originals to omit, never lost unsaved entries.
+    pub fn expired_count(&self) -> usize {
+        self.excluded.len()
     }
     /// A text-only replacement unlinks the previous original set.
     pub fn overwrites(&self) -> bool {
@@ -55,6 +61,21 @@ impl ImageSession {
         for (i, _) in &mut self.saved {
             i.scope = self.epoch;
         }
+    }
+    // Preserve live draft identity and numbering, but shed resident bytes and old storage bindings.
+    fn publish(
+        &mut self,
+        name: &str,
+        generation: Generation,
+        manifest: Manifest,
+        handles: Vec<ImageReference>,
+    ) {
+        self.saved = handles.into_iter().zip(manifest.originals).collect();
+        self.source = Some((name.to_owned(), generation));
+        self.placements = manifest.placements;
+        self.entries.clear();
+        self.exported.clear();
+        self.missing = false;
     }
     // Keep references lazy even for a newly committed local image.
     fn from_record(name: &str, generation: Generation, manifest: Manifest) -> Self {
@@ -164,19 +185,18 @@ impl RuntimeAgent {
     /// Full saves require independent child authority within the same installed partition tree.
     pub fn check_image_child(&self, id: &str, child: &RuntimeAgent) -> Result<()> {
         let h = self.image_host()?;
-        let mut namespace = h.scope.namespace.clone();
-        namespace.push(id.into());
+        let expected = h.scope.child(id, &child.info.id);
         if child.image_host.get().is_none() && h.local_children.load(Ordering::Acquire) {
             let actual = child
                 .storage()
                 .ok_or_else(|| invalid("missing child storage"))?;
-            if actual.image_namespace() != namespace
-                || actual
-                    .image_sessions()
-                    .is_none_or(|s| s.binding() != h.sessions.binding())
+            if actual
+                .image_sessions()
+                .is_none_or(|s| s.binding() != h.sessions.binding())
             {
                 return Err(invalid("incompatible child namespace"));
             }
+            actual.bind_image_child(&h.scope, id, &child.info.id)?;
             let logical = match child.image_policy.and_then(|p| p.store) {
                 Some(ImageStore::External { name })
                     if child.image_policy.and_then(|p| p.store)
@@ -193,19 +213,63 @@ impl RuntimeAgent {
                 .enable_image_storage(&h.scope.owner, logical.as_deref().zip(h.external.clone()))?;
         }
         let c = child.image_host()?;
-        if h.sessions.binding() != c.sessions.binding()
-            || h.scope.owner != c.scope.owner
-            || namespace != c.scope.namespace
-        {
+        if h.sessions.binding() != c.sessions.binding() || c.scope != expected {
             return Err(invalid("incompatible child storage binding"));
         }
         Ok(())
+    }
+    // Resolve only an unambiguous local root. The backend rechecks the snapshot and all keys under its write lock.
+    pub(in crate::runtime) async fn delete_local_text(
+        &self,
+        name: &str,
+        full: bool,
+    ) -> Result<usize> {
+        let h = self.image_host()?;
+        if h.scope.owner != "local"
+            || !h.scope.namespace.is_empty()
+            || self
+                .image_session
+                .as_ref()
+                .is_some_and(|s| s.read().source.as_ref().is_some_and(|(n, _)| n == name))
+        {
+            return Err(invalid("no authorized local text session"));
+        }
+        let snapshot = h
+            .storage
+            .load(name)
+            .await?
+            .ok_or_else(|| invalid("session not found"))?;
+        if snapshot.agent_id != h.scope.agent {
+            return Err(invalid("legacy session owner mismatch"));
+        }
+        let mut keys = BTreeMap::new();
+        if full {
+            for entry in snapshot.spawned_agents.as_deref().unwrap_or_default() {
+                if !h.local_children.load(Ordering::Acquire) {
+                    return Err(invalid("legacy child storage not authorized"));
+                }
+                let adapter =
+                    crate::spawner::storage::NamespacedStorage::new(h.storage.clone(), &entry.id);
+                if keys
+                    .insert(
+                        entry.id.clone(),
+                        adapter.text_deletion_target(name, &entry.name).await?,
+                    )
+                    .is_some()
+                {
+                    return Err(invalid("duplicate legacy child"));
+                }
+            }
+        }
+        h.sessions
+            .delete_local_text(&h.scope, name, &snapshot, &keys)
+            .await
     }
     /// Unlink the exact saved child generations first. A failed child leaves the parent manifest for retry.
     pub async fn delete_session_full(&self, name: &str) -> Result<usize> {
         let h = self.image_host()?;
         let Some(r) = self.image_record(name).await? else {
-            return Err(invalid("no versioned session to delete"));
+            return self.delete_local_text(name, true).await;
         };
         if self
             .image_session
@@ -233,9 +297,7 @@ impl RuntimeAgent {
                     return Err(invalid("child binding changed"));
                 }
             }
-            let mut scope = h.scope.clone();
-            scope.namespace.push(entry.id);
-            scope.agent = entry.name;
+            let scope = h.scope.child(&entry.id, &entry.name);
             if let Some(child) = h.sessions.load(&scope, name).await? {
                 if child.generation != expected
                     || child.database != h.sessions.binding()
@@ -281,26 +343,13 @@ impl RuntimeAgent {
         }
         Ok(())
     }
-    // Effective limits may shorten, never renew, an original's lifetime.
-    fn image_deadline(&self, o: &Original) -> chrono::DateTime<Utc> {
-        let ttl = self
-            .image_policy
-            .and_then(|p| p.persistent)
-            .unwrap_or_default()
-            .ttl_seconds;
-        o.expires.min(
-            o.first_saved
-                .checked_add_signed(chrono::Duration::seconds(ttl as i64))
-                .unwrap_or(o.first_saved),
-        )
-    }
-    /// This is a metadata check only. Actual availability is established by the bounded read.
+    /// Metadata only. An export can shorten a still-resident original's lifetime.
     pub fn image_expired(&self, reference: ImageReference) -> bool {
         self.image_session.as_ref().is_some_and(|s| {
-            s.read()
-                .saved
-                .iter()
-                .any(|(i, o)| *i == reference && self.image_deadline(o) <= Utc::now())
+            s.read().catalog().any(|(i, _, o)| {
+                i == reference
+                    && o.is_some_and(|o| !self.image_policy.unwrap_or_default().live(o, Utc::now()))
+            })
         })
     }
     /// Resolve a retained original asynchronously. The returned handle pins the read through dispatch.
@@ -330,7 +379,7 @@ impl RuntimeAgent {
             let policy = self
                 .image_policy
                 .ok_or_else(|| invalid("image policy unavailable"))?;
-            let deadline = self.image_deadline(o);
+            let deadline = policy.deadline(o);
             if o.first_saved > Utc::now() || deadline <= Utc::now() || o.len > policy.max_bytes {
                 return Err(invalid("image expired or over limit; attach again"));
             }
@@ -450,26 +499,34 @@ impl RuntimeAgent {
             .image_policy
             .and_then(|p| p.persistent)
             .unwrap_or_default();
-        let versions: Vec<_> = s
-            .saved
-            .iter()
-            .map(|(_, o)| o.version)
-            .chain(s.entries.iter().map(|e| e.image.version))
-            .collect();
-        let bytes = s.saved.iter().map(|(_, o)| o.len).sum::<usize>()
-            + s.entries.iter().map(|e| e.info.bytes).sum::<usize>();
-        let unavailable = s.missing
+        let policy = self.image_policy.unwrap_or_default();
+        let now = Utc::now();
+        let mut versions = vec![];
+        let mut excluded = vec![];
+        let mut bytes = 0;
+        let mut unavailable = s.missing;
+        for (info, version, original) in s.catalog() {
+            if let Some(o) = original {
+                unavailable |= o.first_saved > now;
+                if policy.deadline(o) <= now {
+                    excluded.push(version);
+                    continue;
+                }
+            }
+            versions.push(version);
+            bytes += info.bytes;
+        }
+        unavailable |= (versions.is_empty() && !excluded.is_empty())
             || versions.len() > limits.max_images
-            || bytes > limits.max_total_bytes
-            || s.saved
-                .iter()
-                .any(|(_, o)| self.image_deadline(o) <= Utc::now() || o.first_saved > Utc::now());
+            || bytes > limits.max_total_bytes;
         Ok(ImageSaveReview {
             name: name.into(),
             epoch: s.epoch,
             turn: s.turn,
             actor: self.actor_id(),
             versions,
+            excluded,
+            source: s.source.clone(),
             conversation,
             expected,
             bytes,
@@ -560,6 +617,7 @@ impl RuntimeAgent {
             return Err(invalid("stale image save review"));
         }
         let mut originals = BTreeMap::new();
+        let mut handles = Vec::new();
         let session = self
             .image_session
             .as_ref()
@@ -572,14 +630,26 @@ impl RuntimeAgent {
                     "missing original; reattach or explicitly save text only",
                 ));
             }
-            manifest
-                .originals
-                .extend(s.saved.iter().map(|(_, o)| o.clone()));
             let now = Utc::now();
+            let policy = self.image_policy.unwrap_or_default();
+            for (info, o) in &s.saved {
+                if review.excluded.contains(&o.version) {
+                    continue;
+                }
+                if !policy.live(o, now) {
+                    return Err(invalid("image expired; review again"));
+                }
+                handles.push(*info);
+                manifest.originals.push(o.clone());
+            }
             for entry in &s.entries {
                 let i = &entry.image;
+                if review.excluded.contains(&i.version) {
+                    continue;
+                }
+                handles.push(entry.info);
                 if let Some(exported) = s.exported.get(&i.version) {
-                    if self.image_deadline(exported) <= now {
+                    if !policy.live(exported, now) {
                         return Err(invalid("exported image expired"));
                     }
                     manifest.originals.push(exported.clone());
@@ -599,10 +669,25 @@ impl RuntimeAgent {
                 });
                 originals.insert(i.version, OriginalBytes(i.bytes.clone()));
             }
+            if !manifest
+                .originals
+                .iter()
+                .map(|o| o.version)
+                .eq(review.versions.iter().copied())
+            {
+                return Err(invalid("image catalog changed; review again"));
+            }
             manifest.placements = s
                 .placements
                 .iter()
                 .filter(|p| {
+                    if !manifest
+                        .originals
+                        .iter()
+                        .any(|o| o.id == p.original && o.version == p.version)
+                    {
+                        return false;
+                    }
                     let mut found = snapshot.memory.messages.iter().filter(|m| {
                         m.timestamp == Some(p.message) && m.role == ai_agents_core::Role::User
                     });
@@ -670,11 +755,20 @@ impl RuntimeAgent {
             }
             return Ok(generation);
         }
-        if bind && self.image_epoch() == Some(review.epoch) && self.actor_id() == review.actor {
-            let changed = self.current_session_id.read().as_ref() != Some(name);
-            *self.current_session_id.write() = Some(name.clone());
-            *self.session_metadata.write() = request.record.metadata;
-            *session.write() = ImageSession::from_record(name, generation, request.record.manifest);
+        if bind && self.actor_id() == review.actor {
+            let changed = {
+                let mut current = session.write();
+                // A reset during backend I/O cannot publish an old catalog into the new conversation.
+                if current.epoch != review.epoch {
+                    return Ok(generation);
+                }
+                let changed = self.current_session_id.read().as_ref() != Some(name);
+                *self.current_session_id.write() = Some(name.clone());
+                *self.session_metadata.write() = request.record.metadata;
+                // A save does not replace the conversation. Never recycle a visible number within this epoch.
+                current.publish(name, generation, request.record.manifest, handles);
+                changed
+            };
             drop(_root);
             if changed {
                 self.hooks.on_session_created(name).await;

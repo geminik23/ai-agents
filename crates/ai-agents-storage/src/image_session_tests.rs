@@ -53,6 +53,51 @@ async fn open(tmp: &tempfile::TempDir) -> SqliteStorage {
         .unwrap()
 }
 #[tokio::test]
+async fn local_text_deletion_rejects_replacement_or_competing_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    let request = request(sessions, None);
+    let p = &request.partition;
+    let first = &request.record.snapshot;
+    let keys = Default::default();
+    db.save("review", first).await.unwrap();
+    let mut replacement = first.clone();
+    replacement.context.insert("changed".into(), true.into());
+    db.save("review", &replacement).await.unwrap();
+    assert!(
+        sessions
+            .delete_local_text(p, "review", first, &keys)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db.load("review").await.unwrap().unwrap().context,
+        replacement.context
+    );
+    db.delete("review").await.unwrap();
+    assert!(matches!(
+        sessions.commit(&request, None).await.unwrap(),
+        Outcome::Committed(_)
+    ));
+    db.save("review", first).await.unwrap();
+    assert!(
+        sessions
+            .delete_local_text(p, "review", first, &keys)
+            .await
+            .is_err()
+    );
+    assert!(db.load("review").await.unwrap().is_some());
+    assert!(
+        sessions
+            .delete(p, "review", request.record.generation)
+            .await
+            .is_err()
+    );
+    assert!(sessions.load(p, "review").await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn conditional_commit_is_atomic_and_receipts_survive_replacement() {
     let tmp = tempfile::tempdir().unwrap();
     let db = open(&tmp).await;

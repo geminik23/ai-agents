@@ -59,13 +59,61 @@ impl Default for ImageSession {
     }
 }
 
+impl ImagePolicy {
+    // A stricter host policy can shorten a saved lifetime, never extend it.
+    fn deadline(&self, o: &Original) -> chrono::DateTime<Utc> {
+        let ttl = self.persistent.unwrap_or_default().ttl_seconds;
+        o.expires.min(
+            o.first_saved
+                .checked_add_signed(chrono::Duration::seconds(ttl as i64))
+                .unwrap_or(o.first_saved),
+        )
+    }
+
+    // Reject future first-save times, including after a host clock regression.
+    fn live(&self, o: &Original, now: chrono::DateTime<Utc>) -> bool {
+        o.first_saved <= now && self.deadline(o) > now
+    }
+}
+
 impl ImageSession {
+    // Export does not rebind the session, but the exported versions still have absolute deadlines.
+    fn original(&self, version: Uuid) -> Option<&Original> {
+        self.exported.get(&version).or_else(|| {
+            self.saved
+                .iter()
+                .map(|(_, o)| o)
+                .find(|o| o.version == version)
+        })
+    }
+
+    // Retain expired descriptors for display, but never charge them to new submissions or approvals.
+    fn catalog(&self) -> impl Iterator<Item = (ImageReference, Uuid, Option<&Original>)> {
+        self.saved
+            .iter()
+            .map(|(info, o)| (*info, o.version, Some(o)))
+            .chain(
+                self.entries
+                    .iter()
+                    .map(|e| (e.info, e.image.version, self.exported.get(&e.image.version))),
+            )
+    }
+
     // Removing the catalog entry revokes new reads without invalidating the current dispatch's Arc.
     fn prune(&mut self) {
         let now = tokio::time::Instant::now();
-        let before = self.entries.len();
-        self.entries.retain(|e| e.expires > now);
-        self.missing |= before != self.entries.len();
+        let wall = Utc::now();
+        self.entries.retain(|e| {
+            if let Some(o) = self.exported.get(&e.image.version)
+                && o.expires <= wall
+            {
+                self.saved.push((e.info, o.clone()));
+                self.exported.remove(&e.image.version);
+                return false;
+            }
+            self.missing |= e.expires <= now;
+            e.expires > now
+        });
     }
 
     // Check the entire batch before inserting anything. Duplicated positions still count on the wire.
@@ -74,16 +122,23 @@ impl ImageSession {
         if scope != self.epoch {
             return Err(invalid("image session changed"));
         }
-        let mut count = self.entries.len() + self.saved.len();
+        let now = Utc::now();
+        let (mut count, mut bytes) = self
+            .catalog()
+            .filter(|(_, _, o)| o.is_none_or(|o| policy.live(o, now)))
+            .fold((0usize, 0usize), |(n, b), (i, _, _)| (n + 1, b + i.bytes));
         let mut seen: std::collections::HashSet<_> = self
             .entries
             .iter()
             .map(|e| e.image.id)
             .chain(self.saved.iter().map(|(_, o)| o.id))
             .collect();
-        let mut bytes: usize = self.entries.iter().map(|e| e.info.bytes).sum();
         for image in images {
-            if image.deadline.is_some_and(|d| d <= Utc::now()) {
+            if image.deadline.is_some_and(|d| d <= now)
+                || self
+                    .original(image.version)
+                    .is_some_and(|o| !policy.live(o, now))
+            {
                 return Err(invalid("image expired"));
             }
             if let Some((epoch, id)) = image.reuse {
@@ -110,7 +165,6 @@ impl ImageSession {
         let limits = policy.session.unwrap_or_default();
         if policy.retention == ImageRetention::Persistent {
             let p = policy.persistent.unwrap_or_default();
-            bytes += self.saved.iter().map(|(_, o)| o.len).sum::<usize>();
             if count > p.max_images
                 || bytes > p.max_total_bytes
                 || self.placements.len() + images.len() > 4096
@@ -166,6 +220,30 @@ impl RuntimeAgent {
             .collect()
     }
 
+    /// Offer only live references; actual reads and submission still revalidate the version.
+    pub fn available_images(&self) -> Vec<ImageReference> {
+        let Some(session) = &self.image_session else {
+            return vec![];
+        };
+        let mut s = session.write();
+        s.prune();
+        let now = Utc::now();
+        let policy = self.image_policy.unwrap_or_default();
+        s.catalog()
+            .filter(|(_, _, o)| o.is_none_or(|o| policy.live(o, now)))
+            .map(|(info, _, _)| info)
+            .collect()
+    }
+
+    // Drafts selected before export have no embedded deadline. Check the live version before each dispatch.
+    pub(super) fn image_version_expired(&self, version: Uuid) -> bool {
+        self.image_session.as_ref().is_some_and(|s| {
+            s.read()
+                .original(version)
+                .is_some_and(|o| !self.image_policy.unwrap_or_default().live(o, Utc::now()))
+        })
+    }
+
     /// Select a live version. Submission checks it again, including after waiting for root ownership.
     pub fn select_image(&self, reference: ImageReference) -> Result<ValidatedImage> {
         let mut session = self
@@ -180,6 +258,13 @@ impl RuntimeAgent {
             .find(|e| e.info == reference)
             .ok_or_else(|| invalid("image unavailable; attach it again"))?;
         let mut image = entry.image.clone();
+        if let Some(o) = session.exported.get(&image.version) {
+            let policy = self.image_policy.unwrap_or_default();
+            if !policy.live(o, Utc::now()) {
+                return Err(invalid("exported image expired"));
+            }
+            image.deadline = Some(policy.deadline(o));
+        }
         image.reuse = Some((reference.scope, reference.id));
         Ok(image)
     }
@@ -224,7 +309,7 @@ impl RuntimeAgent {
         {
             return String::new();
         }
-        let entries = self.session_images();
+        let entries = self.available_images();
         if entries.is_empty() {
             return String::new();
         }

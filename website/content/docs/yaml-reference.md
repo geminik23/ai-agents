@@ -399,6 +399,8 @@ attachments:
 
 For a separate object store, replace the `store` line with `store: { kind: external, name: media }` and install `media` on the host. The `session` settings block is not valid with `persistent`. Before saving, unsaved originals are still volatile and bounded to 30 minutes. Persistent sessions allow up to 4,096 placements. These deadlines are independent of general session or fact retention.
 
+The earlier of the saved expiry and the current TTL measured from first persistence wins. Expired originals may still be listed, but do not consume `persistent.max_images` or `persistent.max_total_bytes`. A new attachment is a new original, not a replacement for a historical position. When saving a mix of live and expired originals, review the exclusions. If none remain, choose text-only explicitly or cancel. See [saved images](@/docs/cli.md#saved-images) for draft and deletion behavior.
+
 Numeric defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
 
 Use `AgentBuilder::from_yaml`, `from_yaml_file` or `PreparedAgentSpec::from_yaml_strict` for the full declaration. Preserve it with `from_prepared_spec` or `into_complete_parts`. The legacy `into_parts` projection contains only the text schema and loop policy. `AgentSpec::from_yaml_strict` and loaders returning only the legacy schema reject the new section.

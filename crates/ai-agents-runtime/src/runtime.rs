@@ -5120,11 +5120,12 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Unlink the selected version. External object recovery is a separate operation.
+    /// Unlink only the selected kind and generation. A local legacy delete requires atomic target verification.
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
-        if self.persistent_images()
-            && (self.delete_images(session_id).await? || self.image_host()?.scope.owner != "local")
-        {
+        if self.persistent_images() {
+            if !self.delete_images(session_id).await? && self.image_host()?.scope.owner == "local" {
+                self.delete_local_text(session_id, false).await?;
+            }
             return Ok(());
         }
         let storage = self.storage.read().clone();

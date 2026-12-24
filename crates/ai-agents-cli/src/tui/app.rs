@@ -995,6 +995,14 @@ impl App {
 
         // Ctrl+S quick-saves the session.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+            if self.agent.persistent_images()
+                && (self.composer.draft.has_items()
+                    || self.composer.draft.waiting()
+                    || !self.input.lines().join("\n").is_empty())
+            {
+                self.add_toast("Finish editing before saving; draft retained");
+                return UpdateResult::Continue;
+            }
             self.schedule_command("/save default");
             return UpdateResult::Continue;
         }

@@ -14,6 +14,19 @@ pub struct Partition {
     pub namespace: Vec<String>,
 }
 
+impl Partition {
+    /// Preserve each parent and registry edge independently of the child's agent name.
+    pub fn child(&self, id: &str, agent: &str) -> Self {
+        let mut namespace = self.namespace.clone();
+        namespace.extend([self.agent.clone(), id.into()]);
+        Self {
+            owner: self.owner.clone(),
+            agent: agent.into(),
+            namespace,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Generation {
     pub instance: Uuid,
@@ -103,6 +116,14 @@ pub struct ImageRead {
     pub pin: Arc<dyn Send + Sync>,
 }
 
+/// A local adapter's exact text deletion target and the competing key which must remain absent.
+/// This snapshot is compared inside the backend transaction; neither key grants authority.
+pub struct LocalTextChild {
+    pub key: String,
+    pub alternate: String,
+    pub expected: AgentSnapshot,
+}
+
 /// Optional extension, obtained only from the installed session backend.
 /// Implementations must isolate partitions, check expected generations and never fetch bytes on load.
 #[async_trait]
@@ -129,6 +150,19 @@ pub trait ImageSessions: Send + Sync {
         external: Option<Arc<dyn AttachmentStore>>,
     ) -> Result<ImageRead>;
     async fn delete(&self, scope: &Partition, name: &str, expected: Generation) -> Result<()>;
+    /// Delete only a verified local text snapshot and its selected child keys in one transaction.
+    /// The caller must resolve child identities through its installed namespace adapter.
+    async fn delete_local_text(
+        &self,
+        _scope: &Partition,
+        _name: &str,
+        _snapshot: &AgentSnapshot,
+        _children: &BTreeMap<String, LocalTextChild>,
+    ) -> Result<usize> {
+        Err(crate::AgentError::Persistence(
+            "conditional legacy deletion unsupported".into(),
+        ))
+    }
     /// Return expired session count, not the number of objects reclaimed.
     async fn cleanup(
         &self,

@@ -282,9 +282,7 @@ impl ImageSessions for SqliteImages {
         }
         // No other session writer can enter while this pin is held, including during object preparation.
         for child in rec.snapshot.spawned_agents.as_deref().unwrap_or_default() {
-            let mut partition = p.clone();
-            partition.agent = child.name.clone();
-            partition.namespace.push(child.id.clone());
+            let partition = p.child(&child.id, &child.name);
             let child_record = Self::current(&mut tx, &json(&partition)?, &r.name).await?;
             if child_record
                 .is_none_or(|row| Some(&row.generation) != rec.manifest.children.get(&child.id))
@@ -467,6 +465,90 @@ impl ImageSessions for SqliteImages {
         };
         Ok(ImageRead { bytes, pin })
     }
+    // Legacy keys carry no generation. Compare the complete parent snapshot and inspect both child encodings
+    // under one writer transaction so a conflicting child or failed delete rolls back the entire operation.
+    async fn delete_local_text(
+        &self,
+        p: &Partition,
+        name: &str,
+        snapshot: &ai_agents_core::AgentSnapshot,
+        children: &std::collections::BTreeMap<String, LocalTextChild>,
+    ) -> Result<usize> {
+        if p.owner != "local" || !p.namespace.is_empty() || snapshot.agent_id != p.agent {
+            return Err(error(()));
+        }
+        let _pin = self.pin(true)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(error)?;
+        let (agent, data): (String, String) =
+            sqlx::query_as("SELECT agent_id,data FROM sessions WHERE session_id=?")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(error)?;
+        let current: ai_agents_core::AgentSnapshot = serde_json::from_str(&data).map_err(error)?;
+        if agent != p.agent
+            || serde_json::to_value(current)? != serde_json::to_value(snapshot)?
+            || Self::current(&mut tx, &json(p)?, name).await?.is_some()
+        {
+            return Err(error(()));
+        }
+        let mut targets = Vec::new();
+        for child in snapshot.spawned_agents.as_deref().unwrap_or_default() {
+            let Some(target) = children.get(&child.id) else {
+                continue;
+            };
+            if Self::current(&mut tx, &json(&p.child(&child.id, &child.name))?, name)
+                .await?
+                .is_some()
+            {
+                return Err(error(()));
+            }
+            let rows: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT session_id,agent_id,data FROM sessions WHERE session_id IN (?,?)",
+            )
+            .bind(&target.key)
+            .bind(&target.alternate)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(error)?;
+            let [(actual, owner, body)] = rows.as_slice() else {
+                return Err(error(()));
+            };
+            let saved: ai_agents_core::AgentSnapshot = serde_json::from_str(body).map_err(error)?;
+            if actual != &target.key
+                || saved.agent_id != *owner
+                || serde_json::to_value(saved)? != serde_json::to_value(&target.expected)?
+            {
+                return Err(error(()));
+            }
+            targets.push(actual.clone());
+        }
+        if targets.len() != children.len() {
+            return Err(error(()));
+        }
+        for key in targets
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name))
+        {
+            if sqlx::query("DELETE FROM sessions WHERE session_id=?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await
+                .map_err(error)?
+                .rows_affected()
+                != 1
+            {
+                return Err(error(()));
+            }
+        }
+        tx.commit().await.map_err(error)?;
+        Ok(targets.len())
+    }
     async fn delete(&self, p: &Partition, name: &str, expected: Generation) -> Result<()> {
         let _pin = self.pin(true)?;
         let scope = json(p)?;
@@ -475,6 +557,19 @@ impl ImageSessions for SqliteImages {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(error)?;
+        // A legacy writer may have created a conflicting root after the runtime's lookup.
+        if p.owner == "local"
+            && p.namespace.is_empty()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE session_id=?)",
+            )
+            .bind(name)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(error)?
+        {
+            return Err(error(()));
+        }
         if Self::current(&mut tx, &scope, name)
             .await?
             .map(|c| c.generation)

@@ -586,7 +586,7 @@ pub(crate) fn suggestion(agent: &RuntimeAgent, answer: &str) -> Option<String> {
     let ids = serde_json::from_str::<Proposal>(answer)
         .ok()?
         .request_image_reference;
-    let live = agent.session_images();
+    let live = agent.available_images();
     Some(match ids.as_slice() {
         [id] if live.iter().any(|i| i.id == *id) => format!(
             "Use previous image #{id}? /reuse {id} adds it to the next draft only; ignore to decline."

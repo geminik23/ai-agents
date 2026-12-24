@@ -169,6 +169,13 @@ impl Composer {
             start = pos + chip.len();
         }
         text.push_str(&display[start..]);
+        if agent.persistent_images()
+            && text.split_whitespace().next().is_some_and(|cmd| {
+                cmd.eq_ignore_ascii_case("/save-confirm") || cmd.eq_ignore_ascii_case("/save")
+            })
+        {
+            anyhow::bail!("Storage commands cannot submit an attachment draft");
+        }
         self.draft.submit(agent, &text, Some(&positions))
     }
     pub fn paste(&mut self, input: &mut TextArea<'static>, text: &str) {

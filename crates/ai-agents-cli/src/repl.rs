@@ -368,7 +368,11 @@ impl CliRepl {
                 .to_ascii_lowercase();
             if command == "/save-confirm" || (command == "/save" && self.agent.persistent_images())
             {
-                let message = if self.config.builtin_commands {
+                let cancelling =
+                    command == "/save-confirm" && input.split_whitespace().nth(1) == Some("cancel");
+                let message = if draft.waiting() && !cancelling {
+                    "Confirm the pending image request or /cancel-image before saving".into()
+                } else if self.config.builtin_commands {
                     save_dialog
                         .command(&self.agent, input, true)
                         .await

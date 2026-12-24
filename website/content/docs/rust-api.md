@@ -171,9 +171,17 @@ agent.save_reviewed_images(&review, ai_agents::ImageSaveChoice::Originals).await
 
 Use `TextOnly` for an explicit text replacement, or drop the review to cancel. The trusted Rust `save_session` call explicitly includes originals in persistent mode. `save_to` exports without rebinding; persistent `save_to` and `load_from` require the installed storage handle. `save_state` and `save_state_full` remain ordinary snapshots without originals or live grants. Session saves do not resume tasks.
 
+When presenting a review, show `count()`, `bytes` and `expired_count()` separately. A mixed save excludes expired originals and their positions. If `unavailable` is true, do not offer `Originals` or silently substitute `TextOnly`. Get a fresh review after a conflict. Exporting with `save_to` starts the original's persistent lifetime even if its bytes are still in memory.
+
+A successful bound save updates the stored generation without replacing the running conversation. Surviving references keep their display numbers, but already prepared selections must still pass submission checks. A restore creates a new reference scope. `available_images()` filters the catalog by lifetime for suggestions; it does not prove that a read will succeed.
+
 On a fresh agent install the same storage and authenticated scope, then call `load_session("review").await?`. `session_images()` lists descriptors even without model permission. Resolve a selected entry with `select_image_async(entry).await?` and use `validated_image` for the new input after checking disclosure. The synchronous `select_image` is for volatile originals. Drop selected originals and their input handles when done: they hold a read pin that can delay a write or deletion. `local` denotes the CLI's dedicated single-user partition with legacy text access; never take it from user input.
 
 Extensions live under `ai_agents::persistence::attachments`. `AgentStorage::image_sessions()` defaults to unsupported. `ImageSessions` commits an `ImageRecord`, expected generation, attempt and immutable binary payloads together; a custom document store must reject oversize or non-atomic replacements. `resolve` checks the same immutable attempt after lost acknowledgement. For separate storage, use `ImageStore::External` with a validated `StoreName` and pass `Some(("media", store))` to `enable_image_storage`. Implement `AttachmentStore` or open `ai_agents::persistence::FileAttachmentStore` on a dedicated private directory. Stable UUID bindings and immutable versions must survive reopening. Do not log these records or treat saved metadata as authentication.
+
+For manually wired `NamespacedStorage`, call `AgentStorage::bind_image_child` with the trusted parent `Partition`, registry ID and child agent ID **before** enabling image storage on that child. Each adapter binds once. Use `Partition::child` to derive the same owner and full lineage for backend generation checks. A name or partition value is not authorization. Do not fall back to child records from earlier builds that omit parent lineage. The CLI's local child grant does not grant model access.
+
+`ImageSessions::delete_local_text` is optional and unsupported by default. The file-backed SQLite implementation rechecks the local root snapshot, selected child snapshots and competing keys in one write transaction. This is separate from generation-checked deletion of versioned saves; it is not a cross-store transaction.
 
 ## Generation preflight (development) {#generation-preflight}
 

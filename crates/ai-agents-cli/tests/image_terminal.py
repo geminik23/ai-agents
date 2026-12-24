@@ -1,10 +1,12 @@
 """A real foreground terminal and synthetic image receiver. No display server or secrets needed."""
 import base64
+import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import select
 import struct
 import subprocess
@@ -23,6 +25,16 @@ def png(color):
         return struct.pack('>I', len(data)) + name + data + struct.pack('>I', zlib.crc32(name + data))
     return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 0))
             + chunk(b'IDAT', zlib.compress(bytes([0, color, 0, 0]))) + chunk(b'IEND', b''))
+
+
+# Synthetic 3x2 JPEG; the test runner needs only Python's standard library.
+JPEG = base64.b64decode(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIs'
+    'IxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQgJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy'
+    'MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAACAAMDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAA'
+    'AAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAH/xAAUEQEAAAAAAAAAAAAAAAAA'
+    'AAAA/9oADAMBAAIRAxEAPwCAACv/2Q=='
+)
 
 
 class Peer(http.server.BaseHTTPRequestHandler):
@@ -55,13 +67,14 @@ class Peer(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
-def drive(root, server, plain, retention='session', store=None):
+def drive(root, server, plain, retention='session', store=None, jpeg=False):
     server.requests = []
     storage = '' if not store else f'    store: {store}'
     server.tools = plain
     extra = '  tool_choice: auto\ntools: [calculator]' if plain else ''
     (root / 'a.png').write_bytes(png(1))
-    (root / 'b.png').write_bytes(png(2))
+    second_file, second_bytes, mime = ('b.jpg', JPEG, 'jpeg') if jpeg else ('b.png', png(2), 'png')
+    (root / second_file).write_bytes(second_bytes)
     protocol = 'responses' if plain else 'chat-completions'
     (root / 'agent.yaml').write_text(f'''name: demo
 system_prompt: compare
@@ -110,12 +123,12 @@ attachments:
         try:
             if plain:
                 wait('You >')
-                os.write(master, b'/attach b.png\r')
+                os.write(master, f'/attach {second_file}\r'.encode())
                 wait('Draft: #1')
                 os.write(master, b'/replace 1 a.png\r')
                 wait('#1 a.png')
-                os.write(master, b'/attach b.png\r')
-                wait('#2 b.png')
+                os.write(master, f'/attach {second_file}\r'.encode())
+                wait('#2 ' + second_file)
                 os.write(master, b'/compose Before@image:1After@image:2\r')
             else:
                 wait('Type a message')
@@ -123,6 +136,10 @@ attachments:
                 wait(r'Before\[Image 1\]')
                 os.write(master, b'After@\tb.png\r')
                 wait(r'After\[Image 2\]')
+                if store:
+                    os.write(master, b'\x13')
+                    wait('Finish editing')
+                    assert not server.requests
                 os.write(master, b'\r')
             code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
             assert not server.requests
@@ -159,7 +176,7 @@ attachments:
                 assert len(outputs) == 1 and outputs[0]['call_id'] == 'calc1' and '42' in outputs[0]['output']
                 assert next(v for v in items if v.get('role') == 'user') == next(v for v in first[1]['input'] if v.get('role') == 'user')
                 (root / 'a.png').unlink()
-                (root / 'b.png').unlink()
+                (root / second_file).unlink()
                 text = ''
                 proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                         env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
@@ -180,7 +197,15 @@ attachments:
                     request = server.requests[-1][1]
                     urls = [part['image_url'] for msg in request['input'] if isinstance(msg.get('content'), list)
                             for part in msg['content'] if part.get('type') == 'input_image']
-                    assert urls == ['data:image/png;base64,' + base64.b64encode(png(2)).decode()]
+                    assert len(urls) == 1
+                    prefix, encoded = urls[0].split(',', 1)
+                    assert prefix == f'data:image/{mime};base64'
+                    assert hashlib.sha256(base64.b64decode(encoded)).digest() == hashlib.sha256(second_bytes).digest()
+                    with sqlite3.connect(root / 'images.db') as db:
+                        assert db.execute('SELECT count(bytes) FROM img1_objects').fetchone()[0] == (0 if 'external' in store else 2)
+                        for body, in db.execute('SELECT body FROM img1_sessions'):
+                            for original in (png(1), second_bytes):
+                                assert base64.b64encode(original).decode() not in body
                     if 'external' in store:
                         for obj in (root / 'media').glob('*.image'):
                             obj.write_bytes(png(4))
@@ -195,7 +220,7 @@ attachments:
                 first, second = server.requests
                 if store:
                     (root / 'a.png').unlink()
-                    (root / 'b.png').unlink()
+                    (root / second_file).unlink()
                     screen = Screen()
                     proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                             env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
@@ -223,7 +248,8 @@ attachments:
             for i in (1, 2):
                 url = parts[i * 2 - 1]['image_url']
                 url = url if plain else url['url']
-                assert url.startswith('data:image/png;base64,') and base64.b64decode(url.split(',')[1]) == png(i)
+                expected_mime, data = ('png', png(1)) if i == 1 else (mime, second_bytes)
+                assert url.startswith(f'data:image/{expected_mime};base64,') and base64.b64decode(url.split(',')[1]) == data
             assert 'data:image' not in json.dumps(second)
         finally:
             if proc.poll() is None:
@@ -231,10 +257,111 @@ attachments:
                 proc.wait()
 
 
+def persistence_regressions(root, server):
+    server.requests = []
+    server.tools = False
+    (root / 'child.yaml').write_text('name: helper\nsystem_prompt: work\n')
+    (root / 'a.png').write_bytes(png(1))
+    (root / 'b.png').write_bytes(png(2))
+
+    def session(parent, commands, persistent=True):
+        config = f"""name: {parent}
+system_prompt: compare
+llm:
+  provider: openai
+  model: fixture
+  base_url: http://127.0.0.1:{server.server_port}/v1
+  api_key_env: IMAGE_FIXTURE_TOKEN
+storage: {{type: sqlite, path: ./test.db}}
+spawner:
+  shared_llms: true
+  shared_storage: {{type: sqlite, path: ./test.db}}
+  auto_spawn:
+    - {{id: worker, agent: ./child.yaml}}
+"""
+        if persistent:
+            config += 'attachments: {images: {retention: persistent, store: {kind: session}}}\n'
+        (root / 'test.yaml').write_text(config)
+        with terminal_session() as (master, slave, child):
+            proc = subprocess.Popen([sys.argv[1], 'run', 'test.yaml', '--plain'], cwd=root,
+                                    stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
+                                    env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
+
+            def prompt(line=None):
+                if line:
+                    os.write(master, (line + '\r').encode())
+                output = b''
+                end = time.monotonic() + 12
+                while b'You >' not in output:
+                    assert proc.poll() is None and time.monotonic() < end, output[-800:]
+                    if select.select([master], [], [], 0.1)[0]:
+                        output += os.read(master, 65536)
+                return output.decode(errors='replace')
+
+            try:
+                prompt()
+                for line, expected in commands:
+                    result = prompt(line)
+                    if persistent and line.startswith('/save '):
+                        code = re.search(r'/save-confirm originals (\w+)', result)
+                        assert code, result
+                        result = prompt('/save-confirm originals ' + code[1])
+                    elif not line.startswith('/'):
+                        code = re.search(r'/allow-image once (\w+)', result)
+                        assert code, result
+                        if line == 'describe a':
+                            assert 'pending image request' in prompt('/save blocked')
+                            assert not server.requests
+                        if line == 'describe b':
+                            assert len(server.requests) == 1
+                            (root / 'b.png').write_bytes(png(3))
+                        result = prompt('/allow-image once ' + code[1])
+                    assert expected in result, (line, result)
+                os.write(master, b'/quit\r')
+                assert proc.wait(timeout=6) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+    session('parentA', [('/save agent worker single', 'Saved session'), ('/save group', 'Saved session'),
+                        ('/load group', 'Loaded session')])
+    session('parentB', [('/load agent worker single', 'No saved session'), ('/save group', 'Saved session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        rows = db.execute("SELECT scope, body FROM img1_sessions WHERE name='group'").fetchall()
+        assert len(rows) == 4 and all(json.loads(body)['generation']['revision'] == 1 for _, body in rows)
+    session('parentB', [('/delete group', 'Unlinked session'), ('/cleanup', 'session')])
+    session('parentA', [('/load group', 'Loaded session'), ('/delete group', 'Unlinked session')])
+    session('parentA', [('/attach a.png', 'Draft:'), ('describe a', 'accepted-image'),
+                        ('/attach b.png', 'Draft:'), ('/save review', 'Saved session'),
+                        ('/attachments', 'b.png'), ('describe b', 'accepted-image')])
+    assert len(server.requests) == 2
+    for n, (_, body) in enumerate(server.requests, 1):
+        assert json.dumps(body).count('data:image') == 1 and base64.b64encode(png(n)).decode() in json.dumps(body)
+    session('parentA', [('/load review', 'Loaded session'), ('/images', '#1 image turn')])
+    session('parentA', [('/save self old', 'Saved session'), ('/save textgroup', 'parent + 1 agents')], False)
+    with sqlite3.connect(root / 'test.db') as db:
+        db.execute("CREATE TRIGGER fail_child BEFORE DELETE ON sessions WHEN OLD.session_id LIKE 'a7ns1%' BEGIN SELECT RAISE(ABORT,'stop'); END")
+    session('parentA', [('/delete textgroup', '[Error]')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert db.execute('SELECT count(*) FROM sessions').fetchone()[0] == 3
+        db.execute('DROP TRIGGER fail_child')
+    session('parentB', [('/delete old', 'owner mismatch')])
+    session('parentA', [('/delete textgroup', '1 children')])
+    session('parentA', [('/load self old', 'Loaded session'), ('/delete old', 'Unlinked session')])
+    with sqlite3.connect(root / 'test.db') as db:
+        assert not db.execute('SELECT 1 FROM sessions').fetchone()
+        body, = db.execute("SELECT body FROM img1_sessions WHERE name='review' AND agent='parentA'").fetchone()
+        assert len(json.loads(body)['manifest']['originals']) == 1
+        assert not db.execute("SELECT 1 FROM img1_sessions WHERE name='blocked'").fetchone()
+    assert len(server.requests) == 2
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 0), Peer) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
+            persistence_regressions(Path(tmp), server)
             drive(Path(tmp), server, True)
             drive(Path(tmp), server, True, 'turn')
             drive(Path(tmp), server, False)
@@ -242,6 +369,9 @@ if __name__ == '__main__':
                 root = Path(tmp) / str(n)
                 root.mkdir()
                 drive(root, server, True, 'persistent', store)
+                mixed = root / 'mixed'
+                mixed.mkdir()
+                drive(mixed, server, True, 'persistent', store, jpeg=True)
             root = Path(tmp) / 'tui'
             root.mkdir()
             drive(root, server, False, 'persistent', '{kind: session}')

@@ -105,6 +105,9 @@ impl SaveDialog {
         };
         let mut message = format!("Save '{name}' ({target}): {count} originals, {bytes} B.");
         for (a, r) in p.targets() {
+            if r.expired_count() > 0 {
+                message.push_str(&format!(" {}: excluding {} expired original(s) and their placements; overwrite removes these links.", a.info().name.escape_debug(), r.expired_count()));
+            }
             message.push_str(&format!(
                 " {}: {}, up to {}s; {}{}",
                 a.info().name.escape_debug(),
