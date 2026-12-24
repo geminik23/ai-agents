@@ -1117,6 +1117,10 @@ Branch observability labels use `RuntimeOptimizationKind` and `RuntimeCommitBeha
 
 `Tool::id()` is the canonical ID used by YAML `tools:`, `tool_security.tools`, `hitl.tools`, eval evidence, recovery policy, and aliases. Display names and localized aliases may be shown to the model, but runtime policy resolves them back to the canonical ID before execution.
 
+In development builds, the runtime can reuse a free [parallel tool slot](@/docs/yaml-reference.md#parallel-tools) before a slower sibling finishes. Implement `Tool::classify_call` when concurrency safety depends on the arguments. Set `concurrency_safe` only when the operation can overlap other safe calls. Being read-only or safe to retry is not by itself a concurrency guarantee. Approval changes and fallback calls are checked against the actual operation before execution.
+
+Completion hooks can run out of request order. Use the call ID and source in `ToolExecutionRecord` to distinguish a failed call from its fallback, which can share an ID. The model receives one final result per position on normal completion. A start event alone does not prove that the tool body ran.
+
 Implement the `Tool` trait to give your agent new capabilities:
 
 ```rust
