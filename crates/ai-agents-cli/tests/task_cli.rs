@@ -2993,6 +2993,33 @@ fn task_subprocess_input_syntax_errors_do_not_stop_or_rebind_the_paused_run() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 2);
 }
 
+// Keep stdin open until each prompt arrives. A pipe must not enable image commands or stall terminal detection.
+#[test]
+fn repl_piped_image_commands_fail_closed_without_waiting_for_eof() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("tools: []\nattachments:\n  images: {retention: turn}");
+    let mut sent = 0;
+    let out = f.interact(&["run", agent.to_str().unwrap(), "--plain"], |text, _| {
+        let commands = [
+            "/attachments\n",
+            "/save-confirm originals invalid\n",
+            "/quit\n",
+        ];
+        if sent < commands.len() && text.matches("You > ").count() > sent {
+            sent += 1;
+            Some(commands[sent - 1].into())
+        } else {
+            None
+        }
+    });
+    assert_exit(&out, 0);
+    assert_eq!(sent, 3);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("image commands require an interactive terminal"));
+    assert!(stdout.contains("interactive storage confirmation required"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn repl_subprocess_lost_output_rejects_an_outstanding_ordinary_callback() {
     let f = Fixture::new(&[
@@ -3013,14 +3040,27 @@ fn repl_subprocess_lost_output_rejects_an_outstanding_ordinary_callback() {
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"research\n").unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let mut initial = String::new();
-    while !initial.contains("You > ") {
-        let mut bytes = [0; 256];
-        let n = stdout.read(&mut bytes).unwrap();
-        assert!(n > 0);
-        initial.push_str(&String::from_utf8_lossy(&bytes[..n]));
+    // The post-disconnect deadline cannot catch a deadlock before the first prompt.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut initial = String::new();
+        while !initial.contains("You > ") {
+            let mut bytes = [0; 256];
+            match stdout.read(&mut bytes) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => initial.push_str(&String::from_utf8_lossy(&bytes[..n])),
+            }
+        }
+        drop(stdout);
+        let _ = tx.send(());
+    });
+    if let Err(error) = rx.recv_timeout(Duration::from_secs(25)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        reader.join().unwrap();
+        panic!("REPL did not deliver its initial prompt: {error}");
     }
-    drop(stdout);
+    reader.join().unwrap();
     f.gate.store(false, Ordering::Release);
     let started = Instant::now();
     let status = loop {

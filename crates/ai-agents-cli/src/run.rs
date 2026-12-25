@@ -612,6 +612,7 @@ pub(crate) async fn build_frontend_agent(
     let mut builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
     // The interactive editor still needs an explicit disclosure decision for this exact live binding.
     if let Some(policy) = images
+        && bridge.terminal_input
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
     {

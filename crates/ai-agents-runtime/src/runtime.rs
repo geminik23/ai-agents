@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -226,12 +227,9 @@ impl ToolFallbackState {
         None
     }
 
-    //
-    // Extends ancestry only after the current canonical request passes cycle and hop admission.
-    //
-    fn with_current(mut self, canonical_id: String) -> Self {
+    // Extend only this hop after cycle and hop admission; a parked request retains its original cursor.
+    fn push_current(&mut self, canonical_id: String) {
         self.visited_canonical_ids.push(canonical_id);
-        self
     }
 
     //
@@ -258,6 +256,25 @@ impl ToolFallbackState {
             "Tool canonical target changed after initial admission from '{admitted_canonical_id}' to '{final_canonical_id}'"
         ))
     }
+}
+
+// A batch permit borrows the exact gate that must close before release on an unsettled effect.
+// Resource guards stay with the admitted request through attempt settlement, including cancellation by drop.
+struct AdmittedTool<'a> {
+    request: ToolExecutionRequest,
+    tool: Arc<dyn ai_agents_core::Tool>,
+    backend: Option<ai_agents_core::HostToolBinding>,
+    executed_arguments: Value,
+    tool_context: ToolExecutionContext,
+    timeout: ValidatedToolTimeout,
+    approval_deadline: Option<Instant>,
+    tool_config: ai_agents_recovery::ToolRetryConfig,
+    start: Instant,
+    versions: ToolDecisionVersions,
+    metadata: HashMap<String, Value>,
+    choice_digest: Option<Value>,
+    resource_guards: ToolResourceGuards,
+    batch_permit: Option<(&'a BatchGate, tokio::sync::SemaphorePermit<'a>)>,
 }
 
 //
@@ -8014,19 +8031,13 @@ impl RuntimeAgent {
             && (rule.check)(&prompt, &choice, args)
     }
 
-    // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
-    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
-    // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
-    // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
-    // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
-    // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
-    async fn execute_tool_record_scoped(
+    // Finish policy, review and lock admission before polling a potentially nested tool.
+    // Denials publish their record here; only the live, locked binding can continue to attempt admission.
+    async fn prepare_tool_execution<'a>(
         &self,
         request: ToolExecutionRequest,
-        fallback_state: ToolFallbackState,
-    ) -> Result<ToolExecutionRecord> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_operation()?;
+        fallback_state: &'a mut ToolFallbackState,
+    ) -> Result<ControlFlow<ToolExecutionRecord, Box<AdmittedTool<'a>>>> {
         // Retained responses restrict preparation even when the current approval gate disappeared while paused.
         // A known pre-body denial still follows ordinary record/cleanup handling rather than abandoning a safely retained caller.
         if let Err(error) = crate::autonomy::response::check_response_admission()
@@ -8050,7 +8061,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                Ok(record)
+                Ok(ControlFlow::Break(record))
             })
             .await;
         }
@@ -8091,7 +8102,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         let Some(resolved) = self.tools.resolve(&request.requested_name) else {
@@ -8114,7 +8125,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         };
 
         let canonical_id = resolved.identity.canonical_id.clone();
@@ -8159,7 +8170,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         let approval_control_snapshot = self.runtime_safety_snapshot();
@@ -8186,7 +8197,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let reviewed_backend = resolved.tool.bind_host_operation();
         // Capture before hooks or approval localization can yield. Runtime control version also covers live policy replacement.
@@ -8208,7 +8219,7 @@ impl RuntimeAgent {
                 !matches!(request.source, ToolCallSource::Fallback { .. }) || *op == canonical_id
             });
         let admitted_canonical_id = canonical_id.clone();
-        let fallback_state = fallback_state.with_current(canonical_id.clone());
+        fallback_state.push_current(canonical_id.clone());
         let bindings = resolved.tool.policy_bindings();
         let mut executed_arguments = security_engine.prepare_tool_arguments_with_bindings(
             &canonical_id,
@@ -8299,7 +8310,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         security_result =
             Self::check_tool_input(security_result, resolved.tool.as_ref(), &executed_arguments);
@@ -8360,7 +8371,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Unavailable { reason } => {
                 let record = self.record_from_parts(
@@ -8379,7 +8390,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::RequireConfirmation { message } => {
                 if self.hitl_engine.is_none() {
@@ -8404,7 +8415,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
 
                 let check_result = HITLCheckResult::required(
@@ -8468,7 +8479,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8499,7 +8510,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         approval_record = Some(ToolApprovalRecord {
@@ -8523,7 +8534,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -8557,7 +8568,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             let check_result = HITLCheckResult::required(
                 ApprovalTrigger::tool(&canonical_id, executed_arguments.clone()),
@@ -8618,7 +8629,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     approval_record = Some(ToolApprovalRecord {
                         status: ToolApprovalStatus::Modified,
@@ -8648,7 +8659,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
                 ApprovalResult::Timeout => {
                     let record = self.record_from_parts(
@@ -8671,7 +8682,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
             }
         }
@@ -8744,7 +8755,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8774,7 +8785,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         let record = self.record_from_parts(
@@ -8797,7 +8808,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -8863,7 +8874,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8893,7 +8904,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         let record = self.record_from_parts(
@@ -8916,7 +8927,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -9008,7 +9019,7 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
         };
 
@@ -9044,7 +9055,7 @@ impl RuntimeAgent {
                 versions,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let bindings = resolved.tool.policy_bindings();
         let final_arguments = control_snapshot
@@ -9098,7 +9109,7 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
         };
         let policy_snapshot = security_engine.policy_snapshot(&canonical_id);
@@ -9159,7 +9170,7 @@ impl RuntimeAgent {
                 versions,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         let backend = if approval_binding.is_some() {
@@ -9190,7 +9201,7 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             };
             // Waiting cannot transfer the reviewed operation to a refreshed alias or implementation.
             if self
@@ -9211,9 +9222,9 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
-            Some(permit)
+            Some((batch.as_ref(), permit))
         } else {
             None
         };
@@ -9265,7 +9276,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         //
@@ -9291,7 +9302,7 @@ impl RuntimeAgent {
                 );
                 drop(batch_permit);
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Unavailable { reason } => {
                 let record = final_denial(
@@ -9303,7 +9314,7 @@ impl RuntimeAgent {
                 );
                 drop(batch_permit);
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Warn { message } => {
                 warn!(tool = %canonical_id, message = %message, "Tool security warning after approval");
@@ -9324,7 +9335,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let final_confirmation_required = reviewed_choice
             || crate::autonomy::validation_requires_approval(&request)
@@ -9355,7 +9366,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         if final_confirmation_required && approval_binding.is_none() {
             let reason = "Final policy requires fresh approval".to_string();
@@ -9368,7 +9379,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         if let Some(reason) = Self::host_tool_unavailability(backend.as_ref(), observing) {
@@ -9381,7 +9392,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         // Rejecting a question supplies no fabricated answer and consumes no invocation slot; independent escalation can still satisfy task gates.
@@ -9399,7 +9410,7 @@ impl RuntimeAgent {
             );
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         // Park validated questions before locks and atomic rate admission, which belong only to an actual invocation.
         // The answer is bound to final approved arguments and is consumed only after resumed authorization succeeds.
@@ -9437,7 +9448,7 @@ impl RuntimeAgent {
         // Hold conflict locks across final generation admission and invocation.
         // Completion hooks and fallback execution run only after these guards are released.
         //
-        let Some(mut resource_guards) = self.acquire_tool_resource_locks(&resource_lock_keys).await
+        let Some(resource_guards) = self.acquire_tool_resource_locks(&resource_lock_keys).await
         else {
             //
             // Cancellation while lock admission waits is terminal runtime-control evidence, even though the non-executed result retains its denial policy outcome.
@@ -9454,7 +9465,7 @@ impl RuntimeAgent {
             record.cancellation_reason = Some("runtime control cancellation".to_string());
             drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         };
 
         //
@@ -9483,7 +9494,7 @@ impl RuntimeAgent {
             drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let admission = self.admit_tool_execution(
             versions.runtime_control,
@@ -9529,7 +9540,7 @@ impl RuntimeAgent {
             drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let executed_arguments = final_arguments;
 
@@ -9564,7 +9575,7 @@ impl RuntimeAgent {
             started_at,
             deadline: None,
             permission: ToolPolicyDecisionRecord::allow(),
-            approval: approval_record.clone(),
+            approval: approval_record,
             classification: classification.clone(),
             safety,
             limits: limits.clone(),
@@ -9572,6 +9583,61 @@ impl RuntimeAgent {
             custom_config: security_engine.custom_config(&canonical_id),
             admitted_write_footprint: None,
         };
+        Ok(ControlFlow::Continue(Box::new(AdmittedTool {
+            request,
+            tool: resolved.tool,
+            backend,
+            executed_arguments,
+            tool_context,
+            timeout,
+            approval_deadline,
+            tool_config,
+            start,
+            versions,
+            metadata,
+            choice_digest,
+            resource_guards,
+            batch_permit,
+        })))
+    }
+
+    // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
+    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
+    // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
+    // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
+    // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
+    // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
+    async fn execute_tool_record_scoped(
+        &self,
+        request: ToolExecutionRequest,
+        mut fallback_state: ToolFallbackState,
+    ) -> Result<ToolExecutionRecord> {
+        let _mutations = self.autonomy_mutations.read().await;
+        self.check_autonomy_operation()?;
+        // Keep the mutation barrier across both phases, but not the preparation poll frame during child dispatch.
+        let AdmittedTool {
+            request,
+            tool,
+            backend,
+            executed_arguments,
+            tool_context,
+            timeout,
+            approval_deadline,
+            tool_config,
+            start,
+            versions,
+            mut metadata,
+            choice_digest,
+            mut resource_guards,
+            batch_permit,
+        } = match Box::pin(self.prepare_tool_execution(request, &mut fallback_state)).await? {
+            ControlFlow::Break(record) => return Ok(record),
+            ControlFlow::Continue(admitted) => *admitted,
+        };
+        let started_at = tool_context.started_at;
+        let canonical_id = tool_context.canonical_id.clone();
+        let approval_record = tool_context.approval.clone();
+        let output_cap = tool_context.limits.max_output_chars;
         // Arm custody only on the first implementation poll; progress or capability denial is proven non-invocation.
         let actual_operation = backend.as_ref().map(|b| b.operation);
         let outcome = TOOL_EFFECT_CUSTODY
@@ -9581,7 +9647,7 @@ impl RuntimeAgent {
                     backend.iter().map(|b| b.guard.clone()).collect(),
                     Box::pin(self.run_tool_with_retries(
                         approval_deadline,
-                        backend.map_or_else(|| resolved.tool.clone(), |b| b.tool),
+                        backend.map_or_else(|| tool.clone(), |b| b.tool),
                         executed_arguments.clone(),
                         tool_context,
                         timeout,
@@ -9592,7 +9658,7 @@ impl RuntimeAgent {
             .await;
         // Close before releasing the permit, including failed settlement. Dropping a future is not an acknowledgement.
         if resource_guards.effect_custody.load(Ordering::SeqCst)
-            && let Some(batch) = &fallback_state.batch
+            && let Some((batch, _)) = &batch_permit
         {
             batch.permits.close();
         }
@@ -9624,7 +9690,6 @@ impl RuntimeAgent {
             None
         };
 
-        let output_cap = limits.max_output_chars;
         let (output, output_truncated) =
             Self::truncate_tool_output(result.output.clone(), output_cap);
         if let Some(result_metadata) = result.metadata {
@@ -16090,8 +16155,41 @@ Respond in JSON format:
         self.run_accepted_input(input_data).await
     }
 
+    // Select from one state snapshot. Construct optional orchestration futures outside the ordinary model poll frame.
+    // Only the selected handler owns its configuration and it still runs in the caller's task and gate scope.
+    fn declared_state_dispatch<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> Option<futures::future::BoxFuture<'a, Result<AgentResponse>>> {
+        let def = self.state_machine.as_ref()?.current_definition()?;
+        if let Some(id) = def.delegate.clone() {
+            return Some(Box::pin(async move {
+                self.handle_delegated_state(input, &id, &def).await
+            }));
+        }
+        if let Some(config) = def.concurrent {
+            return Some(Box::pin(async move {
+                self.handle_concurrent_state(input, &config).await
+            }));
+        }
+        if let Some(config) = def.group_chat {
+            return Some(Box::pin(async move {
+                self.handle_group_chat_state(input, &config).await
+            }));
+        }
+        if let Some(config) = def.pipeline {
+            return Some(Box::pin(async move {
+                self.handle_pipeline_state(input, &config).await
+            }));
+        }
+        let config = def.handoff?;
+        Some(Box::pin(async move {
+            self.handle_handoff_state(input, &config).await
+        }))
+    }
+
     /// Continues an accepted input after a saved transition without repeating processing or semantic transition selection.
-    /// Erasure isolates optional orchestration construction from the enclosing input pipeline's nested polling frame.
+    /// The ordinary path does not retain state configuration or handler construction frames while polling child tools.
     fn run_accepted_input(
         &self,
         input_data: ProcessData,
@@ -16109,37 +16207,9 @@ Respond in JSON format:
             // Controller continuation works from committed aggregate history, not by rerunning completed initial child flows.
             if !crate::autonomy::current_turn_input(&self.root_turn_gate)
                 .is_some_and(|turn| !turn.initial_work())
-                && let Some(ref sm) = self.state_machine
-                && let Some(def) = sm.current_definition()
+                && let Some(dispatch) = self.declared_state_dispatch(processed_input)
             {
-                if let Some(ref delegate_id) = def.delegate {
-                    return Box::pin(self.handle_delegated_state(
-                        processed_input,
-                        delegate_id,
-                        &def,
-                    ))
-                    .await;
-                }
-                if let Some(ref concurrent_config) = def.concurrent {
-                    return Box::pin(
-                        self.handle_concurrent_state(processed_input, concurrent_config),
-                    )
-                    .await;
-                }
-                if let Some(ref group_chat_config) = def.group_chat {
-                    return Box::pin(
-                        self.handle_group_chat_state(processed_input, group_chat_config),
-                    )
-                    .await;
-                }
-                if let Some(ref pipeline_config) = def.pipeline {
-                    return Box::pin(self.handle_pipeline_state(processed_input, pipeline_config))
-                        .await;
-                }
-                if let Some(ref handoff_config) = def.handoff {
-                    return Box::pin(self.handle_handoff_state(processed_input, handoff_config))
-                        .await;
-                }
+                return dispatch.await;
             }
 
             crate::autonomy::interaction::scope_prepared_input(

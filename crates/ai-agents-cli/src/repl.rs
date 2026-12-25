@@ -334,7 +334,8 @@ impl CliRepl {
 
         // The foreground adapter and ordinary callbacks share exactly one bounded input reader.
         use crate::attachments::{Action, Draft, suggestion};
-        let mut draft = Draft::new(self.config.builtin_commands);
+        let terminal_input = io.bridge().terminal_input;
+        let mut draft = Draft::new(self.config.builtin_commands && terminal_input);
         let save_dialog = crate::image_save::SaveDialog::default();
         if draft.active(&self.agent) {
             io.write(format!("{}\n", crate::attachments::HELP)).await?;
@@ -372,6 +373,8 @@ impl CliRepl {
                     command == "/save-confirm" && input.split_whitespace().nth(1) == Some("cancel");
                 let message = if draft.waiting() && !cancelling {
                     "Confirm the pending image request or /cancel-image before saving".into()
+                } else if self.config.builtin_commands && !terminal_input {
+                    "[Error] interactive storage confirmation required".into()
                 } else if self.config.builtin_commands {
                     save_dialog
                         .command(&self.agent, input, true)

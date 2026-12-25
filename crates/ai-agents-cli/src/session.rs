@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     future::Future,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -71,6 +71,8 @@ enum Callback {
 /// One input bridge is shared by ordinary callback UI; task responses never enter this callback protocol.
 #[derive(Clone)]
 pub(crate) struct InputBridge {
+    // A negative result rules out interactive image commands without probing a pipe during a pending read.
+    pub(crate) terminal_input: bool,
     tx: mpsc::Sender<Callback>,
     show_context: Arc<std::sync::atomic::AtomicBool>,
     auto_approval: Arc<std::sync::atomic::AtomicU8>,
@@ -204,6 +206,9 @@ pub(crate) struct FrontendSession {
 
 impl FrontendSession {
     pub(crate) fn terminal(json: bool, input_available: bool) -> Self {
+        // On Windows, querying a synchronous pipe for terminal information can wait behind read_line.
+        // Check before the reader starts; this is not a substitute for live disclosure or save approval.
+        let terminal_input = input_available && io::stdin().is_terminal();
         let (tx, input) = mpsc::channel(16);
         if input_available {
             // The single read-only OS input thread cannot keep Tokio shutdown waiting for an uninterruptible stdin read.
@@ -285,6 +290,7 @@ impl FrontendSession {
             queued: VecDeque::new(),
             callbacks,
             bridge: Arc::new(InputBridge {
+                terminal_input,
                 tx: callback_tx,
                 show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -315,6 +321,7 @@ impl FrontendSession {
                 queued: VecDeque::new(),
                 callbacks,
                 bridge: Arc::new(InputBridge {
+                    terminal_input: io::stdin().is_terminal(),
                     tx: callback_tx,
                     show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -2004,6 +2011,7 @@ mod tests {
             queued: VecDeque::new(),
             callbacks,
             bridge: Arc::new(InputBridge {
+                terminal_input: false,
                 tx: callback_tx,
                 show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),
