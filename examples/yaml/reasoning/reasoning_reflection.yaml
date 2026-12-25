@@ -12,11 +12,11 @@ description: "Self-evaluation and retry with domain-specific quality criteria"
 # In practice you can combine reflection with any reasoning mode.
 #
 # max_retries is the number of retries after the initial attempt.
-# max_retries: 2 means up to 3 total LLM calls (1 original + 2 retries).
+# max_retries: 2 allows up to three drafts plus separate evaluator calls.
 # The retry prompt tells the LLM which criteria it failed, then asks for improvement.
 #
 # pass_threshold gates evaluation: the LLM must say PASS and report confidence at or above this value.
-# When the LLM says PASS but omits a confidence score, confidence defaults to 0.8.
+# Missing CONFIDENCE is a report error, even when the evaluator says PASS.
 #
 # Use domain-specific criteria.
 # The defaults ("addresses the question", "complete and not cut off", "accurate and helpful") are generic.
@@ -25,7 +25,7 @@ description: "Self-evaluation and retry with domain-specific quality criteria"
 # Flow: user input -> LLM response -> evaluator checks criteria
 #                  -> pass: return response
 #                  -> fail: feedback injected -> LLM retries -> re-evaluate
-#                  -> after max_retries: return best attempt
+#                  -> after max_retries: return the latest draft, not a ranked selection
 
 system_prompt: |
   You are a technical writing assistant.

@@ -1710,10 +1710,13 @@ agent.delete_actor_data("customer_42").await?;
 
 // Session metadata APIs.
 let meta = agent.session_metadata();              // current SessionMetadata
-agent.set_session_metadata(meta);                 // overwrite tags, ttl, custom
+agent.set_session_metadata(meta)?;                // explicit tags and TTL override restored defaults
 
-// TTL cleanup and filtered listings (sqlite backend).
+// Development: run only when the host has authenticated and authorized this actor.
+// Initialize storage first. Bind once, independently of the mutable actor selector.
+agent.authorize_session_cleanup("customer_42")?;
 let removed = agent.cleanup_expired_sessions().await?;
+let expired_facts = agent.cleanup_expired_facts().await?;
 let filter = ai_agents::facts::SessionFilter {
     actor_id: Some("customer_42".to_string()),
     tags: None,
@@ -1727,7 +1730,9 @@ let summaries = agent.list_sessions_filtered(&filter).await?;
 
 When `auto_extract: true` (the default), extraction runs after every turn - no manual calls needed. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
 
-Switching actors mid-session via `set_actor_id()` (or via `from_context` resolution when the configured context path changes) clears the cached facts and reloads on the next turn, so prompt injection always reflects the current actor.
+Switching actors selects a different cache entry; it does not authorize a different cleanup scope. In development builds `save_parent_with_manifest()` preserves the child manifest, while `save_session()` saves only the parent. A metadata-capable backend must acknowledge the snapshot and metadata together before the runtime publishes a new ordinary session binding. Raw `AgentStorage::save` is a separate host operation.
+
+`AgentStorage::cleanup_expired()` remains database-wide administrative maintenance. Implement `cleanup_expired_for` to support actor-scoped expiration. A host enabling fact retention needs `supports_fact_retention()` and `retain_actor_facts()` in addition to `ActorFacts`. Actor-specific reads can sweep managed facts. Cross-actor queries filter without globally deleting data; synchronous cache reads do not perform storage I/O.
 
 ---
 

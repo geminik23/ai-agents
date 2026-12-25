@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     future::Future,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     sync::Arc,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -71,6 +71,8 @@ enum Callback {
 /// One input bridge is shared by ordinary callback UI; task responses never enter this callback protocol.
 #[derive(Clone)]
 pub(crate) struct InputBridge {
+    // A negative result rules out interactive image commands without probing a pipe during a pending read.
+    pub(crate) terminal_input: bool,
     tx: mpsc::Sender<Callback>,
     show_context: Arc<std::sync::atomic::AtomicBool>,
     auto_approval: Arc<std::sync::atomic::AtomicU8>,
@@ -204,6 +206,9 @@ pub(crate) struct FrontendSession {
 
 impl FrontendSession {
     pub(crate) fn terminal(json: bool, input_available: bool) -> Self {
+        // On Windows, querying a synchronous pipe for terminal information can wait behind read_line.
+        // Check before the reader starts; this is not a substitute for live disclosure or save approval.
+        let terminal_input = input_available && io::stdin().is_terminal();
         let (tx, input) = mpsc::channel(16);
         if input_available {
             // The single read-only OS input thread cannot keep Tokio shutdown waiting for an uninterruptible stdin read.
@@ -285,6 +290,7 @@ impl FrontendSession {
             queued: VecDeque::new(),
             callbacks,
             bridge: Arc::new(InputBridge {
+                terminal_input,
                 tx: callback_tx,
                 show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -315,6 +321,7 @@ impl FrontendSession {
                 queued: VecDeque::new(),
                 callbacks,
                 bridge: Arc::new(InputBridge {
+                    terminal_input: io::stdin().is_terminal(),
                     tx: callback_tx,
                     show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -1680,37 +1687,35 @@ pub(crate) async fn chat_work(
                 content.push_str(&text);
                 events.send(text).await.ok();
             }
-            AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolCallStart { name, .. }) => {
+            AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolCallStart { name, id }) => {
                 if !observed_tools.contains(&name) {
                     observed_tools.push(name.clone());
                 }
                 if config.show_tool_calls {
-                    events.send(format!("\n[Tool: {name}... ")).await.ok();
+                    let line = crate::stream_reconcile::tool_line(&id, &name, None);
+                    events.send(format!("\n{line}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::ToolResult {
-                output, success, ..
+                id,
+                name,
+                output,
+                success,
             }) => {
                 if config.show_tool_calls {
-                    events
-                        .send(if success {
-                            "ok]\n".into()
-                        } else {
-                            format!("failed: {output}]\n")
-                        })
-                        .await
-                        .ok();
+                    let line = crate::stream_reconcile::tool_line(&id, &name, Some(success));
+                    let detail = if success {
+                        String::new()
+                    } else {
+                        format!(": {output}")
+                    };
+                    events.send(format!("{line}{detail}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::StateTransition { from, to }) => {
                 if config.show_state_transitions {
-                    events
-                        .send(format!(
-                            "\n[State: {} -> {to}]\n",
-                            from.as_deref().unwrap_or("none")
-                        ))
-                        .await
-                        .ok();
+                    let line = crate::stream_reconcile::state_line(from.as_deref(), &to);
+                    events.send(format!("\n{line}\n")).await.ok();
                 }
             }
             AgentStreamEvent::Chunk(ai_agents::StreamChunk::Error { message }) => {
@@ -1823,6 +1828,88 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn plain_stream_pairs_repeated_calls_with_real_results() {
+        #[derive(Default)]
+        struct Records(std::sync::Mutex<Vec<ai_agents_core::ToolExecutionRecord>>);
+        #[async_trait]
+        impl ai_agents::AgentHooks for Records {
+            async fn on_tool_execution_record(&self, record: &ai_agents_core::ToolExecutionRecord) {
+                self.0.lock().unwrap().push(record.clone());
+            }
+        }
+        for native in [false, true] {
+            for fail_first in [false, true] {
+                let records = Arc::new(Records::default());
+                let mut provider = ai_agents_llm::mock::MockLLMProvider::new("plain");
+                let calls:Vec<_> = ["first","second"].into_iter().map(|id|ai_agents_core::ToolCall {
+                    id:id.into(),name:"calculator".into(),arguments: json!({"expression": if (id=="first")==fail_first {"invalid +"} else {"1+1"}})
+                }).collect();
+                if native {
+                    provider.set_tool_choice(Some(ai_agents_core::ToolChoice::Required));
+                    provider.add_response(
+                        ai_agents_core::LLMResponse::new(
+                            "",
+                            ai_agents_core::FinishReason::ToolCall,
+                        )
+                        .with_tool_calls(calls)
+                        .unwrap(),
+                    );
+                } else {
+                    let batch: Vec<_> = calls
+                        .iter()
+                        .map(|c| json!({"tool":c.name,"id":c.id,"arguments":c.arguments}))
+                        .collect();
+                    provider.add_response(ai_agents_core::LLMResponse::new(
+                        json!(batch).to_string(),
+                        ai_agents_core::FinishReason::Stop,
+                    ));
+                }
+                provider.add_response(ai_agents_core::LLMResponse::new(
+                    "finished",
+                    ai_agents_core::FinishReason::Stop,
+                ));
+                let agent = Arc::new(
+                    ai_agents::AgentBuilder::from_yaml(
+                        "name: Test\nsystem_prompt: test\ntools: [calculator]\n",
+                    )
+                    .unwrap()
+                    .llm(Arc::new(provider))
+                    .hooks(records.clone())
+                    .auto_configure_features()
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                );
+                let config = crate::repl::CliReplConfig {
+                    mode: crate::repl::ReplMode::Streaming,
+                    show_tool_calls: true,
+                    ..Default::default()
+                };
+                let (tx, mut rx) = mpsc::channel(64);
+                chat_work(agent.clone(), String::from("both").into(), config, tx)
+                    .await
+                    .unwrap();
+                let mut output = String::new();
+                while let Some(text) = rx.recv().await {
+                    output.push_str(&text);
+                }
+                assert!(output.contains("finished"));
+                assert_eq!(agent.tool_call_history().len(), 2);
+                let actual = records.0.lock().unwrap();
+                assert_eq!(actual.len(), 2);
+                for (id, ok) in [("first", !fail_first), ("second", fail_first)] {
+                    let record = actual.iter().find(|r| r.call_id == id).unwrap();
+                    assert!(record.executed);
+                    assert_eq!(record.success, ok);
+                    let status = if ok { "ok" } else { "failed" };
+                    assert!(output.contains(&format!("({id}) {status}]")), "{output}");
+                }
+            }
+        }
+    }
+
     struct DoneProvider;
     #[async_trait]
     impl ai_agents::llm::LLMProvider for DoneProvider {
@@ -1924,6 +2011,7 @@ mod tests {
             queued: VecDeque::new(),
             callbacks,
             bridge: Arc::new(InputBridge {
+                terminal_input: false,
                 tx: callback_tx,
                 show_context: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 auto_approval: Arc::new(std::sync::atomic::AtomicU8::new(0)),

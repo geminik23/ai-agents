@@ -1398,6 +1398,14 @@ fn default_salience() -> f32 {
 }
 
 impl KeyFact {
+    /// A fact is no longer visible at the exact expiry instant. Reads never extend its lifetime.
+    pub fn is_current_at(&self, now: DateTime<Utc>, days: u32) -> bool {
+        days > 0
+            && chrono::Duration::try_days(i64::from(days))
+                .and_then(|age| now.checked_sub_signed(age))
+                .is_some_and(|cutoff| self.extracted_at > cutoff)
+    }
+
     /// Priority score used for ranking and eviction.
     pub fn priority(&self) -> f32 {
         self.salience * self.confidence

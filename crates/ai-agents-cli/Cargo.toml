@@ -36,6 +36,7 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -1,12 +1,12 @@
 {
   "mode": "mock",
   "scenario": "approve-reject-timeout",
-  "source_revision": "081b0e0abe6467ffd4fb61a9327e66051ec1c498",
+  "source_revision": "e65aa215d94f404ff03bd8c07a03fe7689accc9b",
   "source_suite": "examples/eval/mocked/hitl/hitl_basic_mocked.yaml",
   "source_agent": "examples/yaml/hitl/hitl_basic.yaml",
   "suite_sha256": "8103bb840c959d090d120f0a8b1f90b7ca82c57b185377d27bcdffbdec271083",
-  "agent_sha256": "7b7ace63965d38a9a524126258a6c6c6f723f8b6f7a1a790b62e49f944c4ba1d",
-  "report_sha256": "bed75964c7bbdb4f35890fa2943b9b51476a1c1ec15f63487d70b2f5fd8031af",
+  "agent_sha256": "515022e79212519345fdf2103a0e7e9b1afcca95a1083f6511c8b21c7e2ff003",
+  "report_sha256": "eb4647686068db01d7a4205c95eb46e30549df7fc5719439325181cad74d127d",
   "turns": [
     {
       "id": "approved",

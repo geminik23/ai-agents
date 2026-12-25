@@ -824,7 +824,42 @@ impl AgentSpec {
         Ok(spec)
     }
 
-    /// Validates structure, tool batch limits and autonomy references before providers or an invocation objective are needed.
+    /// Validate new declarations without reinterpreting a legacy stored TTL as permission to delete.
+    pub(crate) fn validate_retention(&self) -> Result<()> {
+        if self
+            .memory
+            .session
+            .as_ref()
+            .and_then(|s| s.ttl_seconds)
+            .is_some_and(|ttl| {
+                ttl == 0
+                    || i64::try_from(ttl)
+                        .ok()
+                        .and_then(chrono::Duration::try_seconds)
+                        .is_none()
+            })
+        {
+            return Err(AgentError::InvalidSpec(
+                "memory.session.ttl_seconds must be positive and within the supported time range"
+                    .into(),
+            ));
+        }
+        if self
+            .memory
+            .actor_memory
+            .as_ref()
+            .and_then(|a| a.privacy.retention_days)
+            .is_some_and(|days| days == 0 || chrono::Duration::try_days(i64::from(days)).is_none())
+        {
+            return Err(AgentError::InvalidSpec(
+                "memory.actor_memory.privacy.retention_days must be positive and representable"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates structure, retention, tool batch limits and autonomy references without creating providers.
     pub fn validate(&self) -> Result<()> {
         if let Some(config) = self.llm.router_roles() {
             config
@@ -853,6 +888,7 @@ impl AgentSpec {
             states.validate()?;
         }
 
+        self.validate_retention()?;
         self.error_recovery.validate()?;
         self.tool_security.validate()?;
         self.parallel_tools.validate()?;

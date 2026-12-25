@@ -12,7 +12,7 @@ description: "Condition-based HITL: GET proceeds freely, POST/PUT/DELETE/PATCH n
 # Flow: LLM calls http -> evaluate condition against tool args
 #       -> condition false (GET) -> execute tool immediately
 #       -> condition true (POST/DELETE/...) -> approval prompt (y/N)
-#          -> y: execute tool -> N: HITLRejected -> agent explains rejection
+#          -> y: execute if allowed; N: cancel without another model call
 #
 system_prompt: |
   You are a helpful assistant that can make HTTP requests.
@@ -34,7 +34,7 @@ llm:
 #     numeric  - >, <, >=, <=, ==, !=
 #     string   - in [...], not in [...]
 #
-# approval_message is a Jinja2 template rendered with the tool's arguments.
+# approval_message replaces exact {{ key }} placeholders, including the spaces. Filters and conditionals are not supported.
 # Variable names are flat argument keys - use {{ method }}, not {{ args.method }}.
 # Default message when omitted: "Condition '<name>' matched"
 hitl:

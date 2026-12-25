@@ -334,7 +334,8 @@ impl CliRepl {
 
         // The foreground adapter and ordinary callbacks share exactly one bounded input reader.
         use crate::attachments::{Action, Draft, suggestion};
-        let mut draft = Draft::new(self.config.builtin_commands);
+        let terminal_input = io.bridge().terminal_input;
+        let mut draft = Draft::new(self.config.builtin_commands && terminal_input);
         let save_dialog = crate::image_save::SaveDialog::default();
         if draft.active(&self.agent) {
             io.write(format!("{}\n", crate::attachments::HELP)).await?;
@@ -372,6 +373,8 @@ impl CliRepl {
                     command == "/save-confirm" && input.split_whitespace().nth(1) == Some("cancel");
                 let message = if draft.waiting() && !cancelling {
                     "Confirm the pending image request or /cancel-image before saving".into()
+                } else if self.config.builtin_commands && !terminal_input {
+                    "[Error] interactive storage confirmation required".into()
                 } else if self.config.builtin_commands {
                     save_dialog
                         .command(&self.agent, input, true)
@@ -798,7 +801,7 @@ impl CliRepl {
         println!("  /sessions            List saved sessions");
         println!("  /sessions --actor <id>   Filter sessions by actor ID");
         println!("  /sessions --tag <tag>    Filter sessions by tag");
-        println!("  /cleanup             Delete sessions past their TTL");
+        println!("  /cleanup             Clean expired sessions in the authorized scope only");
         println!("  /delete <name>       Delete a saved session");
         if self.agent.persistent_images() {
             println!(
@@ -931,28 +934,7 @@ impl CliRepl {
     }
 
     async fn save_all(&self, name: &str) {
-        if let Some(registry) = self.agent.spawner_registry()
-            && registry
-                .list()
-                .iter()
-                .any(|c| registry.get(&c.id).is_some_and(|a| a.persistent_images()))
-        {
-            eprintln!(
-                "[Error] Persistent child requires a versioned parent and separate storage confirmation"
-            );
-            return;
-        }
-        // Save parent with full snapshot (includes registry manifest).
-        let snapshot = match self.agent.save_state_full().await {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[Error] Failed to build snapshot: {}", e);
-                return;
-            }
-        };
-        if let Some(storage) = self.agent.storage()
-            && let Err(e) = storage.save(name, &snapshot).await
-        {
+        if let Err(e) = self.agent.save_parent_with_manifest(name).await {
             eprintln!("[Error] Failed to save parent session: {}", e);
             return;
         }

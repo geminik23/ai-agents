@@ -81,6 +81,7 @@ pub async fn run(cli: Cli) -> Result<()> {
                 args.trusted_workspace,
                 args.results,
                 args.attachment_store,
+                false,
             )
             .await
         }
@@ -94,7 +95,20 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None, None, None).await
+    run_with_host_options(options, false, None, None, None, false).await
+}
+
+/// The operator explicitly trusts this local configuration and startup actor, not subsequent REPL input.
+pub async fn run_with_session_cleanup(args: RunArgs) -> Result<()> {
+    run_with_host_options(
+        RunOptions::from_run_args(&args),
+        args.share_workspace,
+        args.trusted_workspace,
+        args.results,
+        args.attachment_store,
+        true,
+    )
+    .await
 }
 
 async fn run_with_host_options(
@@ -103,6 +117,7 @@ async fn run_with_host_options(
     trusted_workspace: Option<PathBuf>,
     results: Option<PathBuf>,
     attachment_store: Option<String>,
+    allow_session_cleanup: bool,
 ) -> Result<()> {
     let (yaml, prepared) = read_prepared(&options.agent_path)?;
     let spec = prepared.spec().clone();
@@ -111,6 +126,25 @@ async fn run_with_host_options(
 
     let is_tui = !options.plain && std::io::stdout().is_terminal();
     let store = prepared.image_policy().and_then(|p| p.store);
+    let cleanup_actor = if allow_session_cleanup {
+        anyhow::ensure!(
+            matches!(spec.storage, ai_agents::spec::StorageConfig::Sqlite(_))
+                && store.is_none()
+                && !repository_host(&spec)?
+                && spec.autonomy.restoration_timeout_ms.is_none()
+                && !metadata.disable_builtin_commands.unwrap_or(false),
+            "--allow-session-cleanup requires an ordinary local SQLite agent with builtins and no task restoration"
+        );
+        Some(
+            options
+                .actor
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .context("--allow-session-cleanup requires a nonempty --actor")?,
+        )
+    } else {
+        None
+    };
     if store.is_some() {
         anyhow::ensure!(
             !repository_host(&spec)?
@@ -206,6 +240,9 @@ async fn run_with_host_options(
         )
         .await?;
         prepare_frontend(&agent, &options).await?;
+        if let Some(actor) = cleanup_actor {
+            agent.authorize_session_cleanup(actor)?;
+        }
         if store.is_some() {
             agent.enable_image_storage("local", external)?;
             if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
@@ -244,6 +281,9 @@ async fn run_with_host_options(
     let agent =
         build_frontend_agent(&options.agent_path, prepared, io.bridge(), Some(namespace)).await?;
     prepare_frontend(&agent, &options).await?;
+    if let Some(actor) = cleanup_actor {
+        agent.authorize_session_cleanup(actor)?;
+    }
     if store.is_some() {
         agent.enable_image_storage("local", external)?;
         if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
@@ -410,6 +450,12 @@ async fn validate_spec(
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");
     }
+    if !repository {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        spec.validate_standalone_spawner(|child| {
+            ai_agents::spec::PreparedAgentSpec::read_child_yaml(base, child).map(Some)
+        })?;
+    }
     if explain {
         print!("{}", spec.explain_llms()?);
     }
@@ -566,6 +612,7 @@ pub(crate) async fn build_frontend_agent(
     let mut builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
     // The interactive editor still needs an explicit disclosure decision for this exact live binding.
     if let Some(policy) = images
+        && bridge.terminal_input
         && std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
     {

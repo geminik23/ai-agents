@@ -2,7 +2,10 @@ use super::*;
 use crate::AgentBuilder;
 use crate::spawner::{AgentRegistry, AgentSpawner, SpawnedAgent};
 use serde_json::json;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 // Both distinct parents are admitted before the first parks, so this exercises actual shared-target dependency custody.
 #[tokio::test]
@@ -24,9 +27,10 @@ async fn shared_target_three_parents_serialize_successors_after_one_predecessor(
     Box::pin(shared_target_contract(false, "complete", 3)).await;
 }
 
+// The message implementation runs, but the held runtime must not start another root or reach dispatch queuing.
 #[tokio::test]
 async fn shared_target_held_ancestor_is_rejected_before_dependency_wait() {
-    let (runner, main, providers) = ancestor_fixture().await;
+    let (runner, main, providers) = nested_message_fixture(NestedEnd::Ancestor).await;
     let done = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         runner.run("objective", None),
@@ -41,14 +45,160 @@ async fn shared_target_held_ancestor_is_rejected_before_dependency_wait() {
             .all(|provider| provider.calls.load(Ordering::SeqCst) == 2)
     );
     assert_eq!(main.calls.load(Ordering::SeqCst), 2);
-    assert!(
-        done.run
+    assert_eq!(providers.len(), 2);
+    assert_message_chain(&done.run, "a", false);
+}
+
+// Match by model call ID, not by completion order: child evidence can precede its parent.
+fn assert_message_chain(run: &TaskRun, last_target: &str, delivered: bool) {
+    assert_eq!(run.counters.tool_attempts, 3);
+    assert_eq!(run.evidence.tool_calls.len(), 3);
+    for (id, target) in [("root-call", "a"), ("a-call", "b"), ("b-call", last_target)] {
+        let record = &run
             .evidence
             .tool_calls
             .iter()
-            .any(|capture| !capture.record.success
-                && capture.record.output.contains("held ancestor"))
+            .find(|c| c.record.call_id == id)
+            .unwrap()
+            .record;
+        assert_eq!(record.canonical_id, "send_agent_message");
+        assert_eq!(record.executed_arguments["to"], target);
+        assert!(record.executed);
+        if id == "b-call" && !delivered {
+            assert!(!record.success);
+            assert!(record.output.contains("held ancestor runtime"));
+        } else {
+            assert!(record.success, "{id}: {}", record.output);
+        }
+    }
+}
+
+// A fresh fourth runtime must finish its own model call, not just survive the third admission.
+#[tokio::test]
+async fn shared_target_stack_delivers_to_fresh_child() {
+    let (runner, main, providers) = nested_message_fixture(NestedEnd::Child).await;
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runner.run("objective", None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.run.status, TaskRunStatus::Completed);
+    assert_eq!(main.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        providers
+            .iter()
+            .map(|p| p.calls.load(Ordering::SeqCst))
+            .collect::<Vec<_>>(),
+        [2, 2, 1]
     );
+    assert_message_chain(&done.run, "c", true);
+}
+
+struct NestedProbe {
+    calls: AtomicUsize,
+    fail: bool,
+}
+
+#[async_trait::async_trait]
+impl ai_agents_core::Tool for NestedProbe {
+    // The probe is granted only by the final caller.
+    fn id(&self) -> &str {
+        "nested_probe"
+    }
+    // Use the same name as the grant so alias lookup is not a test variable.
+    fn name(&self) -> &str {
+        self.id()
+    }
+    // Keep both outcomes indistinguishable to the caller before dispatch.
+    fn description(&self) -> &str {
+        "Count local invocations"
+    }
+    // The outcome belongs to the fixture, not to model-controlled arguments.
+    fn input_schema(&self) -> serde_json::Value {
+        json!({"type":"object"})
+    }
+
+    // Count body entry independently of the model response and the execution record.
+    async fn execute(
+        &self,
+        _: serde_json::Value,
+        ctx: ai_agents_core::ToolExecutionContext,
+    ) -> ai_agents_core::ToolResult {
+        assert_eq!(ctx.call_id, "b-call");
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            ai_agents_core::ToolResult::error("probe failed")
+        } else {
+            ai_agents_core::ToolResult::ok("probe succeeded")
+        }
+    }
+}
+
+// Default error reporting returns the failed result to B without replaying the invocation.
+async fn check_nested_probe(fail: bool) {
+    let probe = Arc::new(NestedProbe {
+        calls: AtomicUsize::new(0),
+        fail,
+    });
+    let (runner, main, providers) = nested_message_fixture(NestedEnd::Probe(probe.clone())).await;
+    let done = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runner.run("objective", None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.run.status, TaskRunStatus::Completed);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(main.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        providers
+            .iter()
+            .all(|p| p.calls.load(Ordering::SeqCst) == 2)
+    );
+    assert_eq!(done.run.counters.tool_attempts, 3);
+    let record = &done
+        .run
+        .evidence
+        .tool_calls
+        .iter()
+        .find(|c| c.record.call_id == "b-call")
+        .unwrap()
+        .record;
+    assert_eq!(record.canonical_id, "nested_probe");
+    assert!(record.executed);
+    assert_eq!(record.success, !fail);
+    let expected = if fail {
+        "probe failed"
+    } else {
+        "probe succeeded"
+    };
+    assert!(record.output.contains(expected));
+    assert!(
+        providers[1].captured_messages()[1]
+            .iter()
+            .any(|m| m.content.contains(expected))
+    );
+}
+
+// Exercise the ordinary tool path without special message handling.
+#[tokio::test]
+async fn shared_target_stack_runs_local_tool_once() {
+    check_nested_probe(false).await;
+}
+
+// A reported failure is distinct from a denied or uninvoked tool.
+#[tokio::test]
+async fn shared_target_stack_reports_local_failure_once() {
+    check_nested_probe(true).await;
+}
+
+enum NestedEnd {
+    Ancestor,
+    Child,
+    Probe(Arc<NestedProbe>),
 }
 
 type AncestorFixture = (
@@ -58,32 +208,48 @@ type AncestorFixture = (
 );
 
 // Fixture construction is erased so its unused temporaries do not remain on the nested execution test stack.
-fn ancestor_fixture() -> std::pin::Pin<Box<dyn std::future::Future<Output = AncestorFixture> + Send>>
-{
-    Box::pin(async {
+fn nested_message_fixture(
+    end: NestedEnd,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = AncestorFixture> + Send>> {
+    Box::pin(async move {
         let registry = Arc::new(AgentRegistry::new());
         let mut providers = Vec::new();
-        for (name, target) in [("a", "b"), ("b", "a")] {
+        let last = if matches!(end, NestedEnd::Child) {
+            "c"
+        } else {
+            "a"
+        };
+        for (name, target) in [("a", "b"), ("b", last)] {
+            let (tool, arguments): (Arc<dyn ai_agents_core::Tool>, _) = match (&end, name) {
+                (NestedEnd::Probe(probe), "b") => (probe.clone(), json!({})),
+                _ => (
+                    Arc::new(crate::spawner::tools::SendMessageTool::new(
+                        registry.clone(),
+                        name,
+                    )),
+                    json!({"to":target,"message":"objective"}),
+                ),
+            };
             let marker = ai_agents_core::encode_native_tool_call_markers(
                 &[ai_agents_core::ToolCall {
                     id: format!("{name}-call"),
-                    name: "send_agent_message".into(),
-                    arguments: json!({"to":target,"message":"objective"}),
+                    name: tool.id().into(),
+                    arguments,
                 }],
                 None,
             )
             .unwrap();
             let provider = super::runner_tests::RecordingProvider::new(&[&marker, "done"]);
-            let yaml = format!("name: {name}\nsystem_prompt: child\ntools: [send_agent_message]\n");
+            let yaml = format!(
+                "name: {name}\nsystem_prompt: child\ntools: [{}]\n",
+                tool.id()
+            );
             let agent = AgentBuilder::from_yaml(&yaml)
                 .unwrap()
                 .llm(provider.clone())
                 .auto_configure_features()
                 .unwrap()
-                .tool(Arc::new(crate::spawner::tools::SendMessageTool::new(
-                    registry.clone(),
-                    name,
-                )))
+                .tool(tool)
                 .build()
                 .unwrap()
                 .with_spawner_handles(Arc::new(AgentSpawner::new()), registry.clone());
@@ -92,6 +258,24 @@ fn ancestor_fixture() -> std::pin::Pin<Box<dyn std::future::Future<Output = Ance
                     name.into(),
                     agent,
                     crate::spec::AgentSpec::from_yaml_strict(&yaml).unwrap(),
+                ))
+                .await
+                .unwrap();
+            providers.push(provider);
+        }
+        if matches!(end, NestedEnd::Child) {
+            let provider = super::runner_tests::RecordingProvider::new(&["done"]);
+            let yaml = "name: c\nsystem_prompt: leaf\n";
+            let agent = AgentBuilder::from_yaml(yaml)
+                .unwrap()
+                .llm(provider.clone())
+                .build()
+                .unwrap();
+            registry
+                .register(SpawnedAgent::from_runtime(
+                    "c".into(),
+                    agent,
+                    crate::spec::AgentSpec::from_yaml_strict(yaml).unwrap(),
                 ))
                 .await
                 .unwrap();

@@ -148,7 +148,7 @@ memory:
 
 # SQLite storage persists facts for all actors in one database.
 # Facts are keyed by (agent_id, actor_id) so player_1 and player_2 never mix.
-# File and Redis backends accept the configuration but do not store facts.
+# File and Redis lack ActorFacts; enabling actor memory with either fails initialization.
 storage:
   type: sqlite
   path: ./data/npc_sessions.db

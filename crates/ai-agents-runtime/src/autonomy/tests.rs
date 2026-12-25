@@ -300,6 +300,121 @@ async fn scoped_contract(storage: Arc<dyn AgentStorage>) {
     );
 }
 
+// A backend can acknowledge a valid-looking but different successor after the conditional write.
+struct ReceiptBackend(TaskRunSnapshot, TaskRunSnapshot);
+
+#[async_trait::async_trait]
+impl AgentStorage for ReceiptBackend {
+    // Only the task path is under test; ordinary session operations must not be reached.
+    fn supports(&self, capability: ai_agents_core::StorageCapability) -> bool {
+        capability == ai_agents_core::StorageCapability::TaskRuns
+    }
+    // Reject accidental use of session persistence instead of the task journal.
+    async fn save(&self, _: &str, _: &AgentSnapshot) -> ai_agents_core::Result<()> {
+        unreachable!()
+    }
+    // Session reads cannot supply the previous task revision.
+    async fn load(&self, _: &str) -> ai_agents_core::Result<Option<AgentSnapshot>> {
+        unreachable!()
+    }
+    // A rejected receipt must not be treated as permission to delete anything.
+    async fn delete(&self, _: &str) -> ai_agents_core::Result<()> {
+        unreachable!()
+    }
+    // Listings are not evidence for a conditional mutation.
+    async fn list_sessions(&self) -> ai_agents_core::Result<Vec<String>> {
+        unreachable!()
+    }
+    // Every case starts from the same claimed revision.
+    async fn load_task_run(
+        &self,
+        key: &TaskRunKey,
+    ) -> ai_agents_core::Result<Option<TaskRunSnapshot>> {
+        assert_eq!(key, &self.0.key);
+        Ok(Some(self.0.clone()))
+    }
+    // Supply an independent backend timestamp or a deliberately mismatched receipt.
+    async fn mutate_task_run(
+        &self,
+        key: &TaskRunKey,
+        _: &TaskRunMutation,
+    ) -> ai_agents_core::Result<TaskRunSnapshot> {
+        assert_eq!(key, &self.0.key);
+        Ok(self.1.clone())
+    }
+}
+
+// Backend time may differ from preflight, but cannot rewind, extend expiry or hide a different write.
+#[tokio::test]
+async fn task_scoped_receipt_checks_exact_successor_at_backend_time() {
+    let mut previous = checkpoint("run");
+    previous.created_at -= chrono::Duration::hours(2);
+    previous.updated_at = previous.created_at + chrono::Duration::hours(1);
+    previous.status = TaskRunStatus::Running;
+    previous.owner_token = Some("owner".into());
+    let expiry = chrono::Utc::now() + chrono::Duration::hours(1);
+    let mut payload: TaskCheckpointPayload =
+        serde_json::from_value(previous.payload.clone()).unwrap();
+    payload.clocks.expires_at = Some(expiry);
+    let previous = payload.bind(previous).unwrap();
+    let mutation = TaskRunMutation::Checkpoint {
+        expected_revision: previous.revision,
+        owner_token: "owner".into(),
+        status: TaskRunStatus::Completed,
+        payload: previous.payload.clone(),
+        release: true,
+    };
+    let good = previous.transition(&mutation, expiry).unwrap();
+    let check = async |saved: TaskRunSnapshot| {
+        let store = ScopedTaskRunStore::new(
+            Arc::new(ReceiptBackend(previous.clone(), saved)),
+            "agent".into(),
+            None,
+            "config-v1".into(),
+        )
+        .unwrap();
+        store.mutate("run", &mutation).await
+    };
+    assert_eq!(check(good.clone()).await.unwrap().updated_at, expiry);
+    let mut earlier = good.clone();
+    earlier.updated_at = previous.updated_at;
+    assert_eq!(
+        check(earlier).await.unwrap().updated_at,
+        previous.updated_at
+    );
+    let mut expired = good.clone();
+    expired.updated_at = expiry + chrono::Duration::seconds(1);
+    let mut rewound = good.clone();
+    rewound.updated_at = previous.updated_at - chrono::Duration::seconds(1);
+    let mut stale = good.clone();
+    stale.revision = previous.revision;
+    let mut rewritten = good.clone();
+    rewritten.payload["controller_state"] = json!({"unexpected": true});
+    let mut foreign = good.clone();
+    foreign.actor_id = Some("other".into());
+    let mut failed = good;
+    failed.status = TaskRunStatus::Failed;
+    for (case, bad) in [
+        ("expiry", expired),
+        ("clock rollback", rewound),
+        ("revision", stale),
+        ("payload", rewritten),
+        ("actor", foreign),
+        ("status", failed),
+    ] {
+        bad.validate().unwrap();
+        assert!(
+            matches!(
+                check(bad).await,
+                Err(AgentError::TaskRunStorage(
+                    TaskRunStorageError::InvalidCheckpoint
+                ))
+            ),
+            "case {case}"
+        );
+    }
+}
+
 // In-memory persistence validates exact data with the same adapter as durable backends.
 #[tokio::test]
 async fn task_scoped_memory_validates_recovery_and_monotonic_accounting() {

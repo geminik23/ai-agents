@@ -484,6 +484,7 @@ impl AgentSpawner {
         })
     }
 
+    // Live admission must still check host bindings and tool authority after declaration validation.
     // Model-generated child declarations cannot install their own prices or server limits inside a hard-priced run.
     // Only the spawner's host-installed authoritative registry may supply provider capabilities in that scope.
     fn validate_admission(&self, id: &str, spec: &AgentSpec) -> Result<()> {
@@ -496,19 +497,7 @@ impl AgentSpawner {
                     .into(),
             ));
         }
-        spec.validate()?;
-        validate_child_id(id)?;
-
-        if spec
-            .spawner
-            .as_ref()
-            .is_some_and(|config| config.is_configured())
-        {
-            return Err(AgentError::InvalidSpec(format!(
-                "Spawned agent '{}' cannot configure an active nested spawner",
-                id
-            )));
-        }
+        validate_child_spec(id, spec)?;
 
         self.validate_tool_allowlist(spec)?;
         self.validate_shared_llm_aliases(spec)
@@ -845,7 +834,24 @@ impl AgentSpawner {
     }
 }
 
-fn validate_child_id(id: &str) -> Result<()> {
+// Check declarations without reserving capacity, resolving providers or recursively spawning children.
+pub(crate) fn validate_child_spec(id: &str, spec: &AgentSpec) -> Result<()> {
+    spec.validate()?;
+    validate_child_id(id)?;
+    if spec
+        .spawner
+        .as_ref()
+        .is_some_and(|config| config.is_configured())
+    {
+        return Err(AgentError::InvalidSpec(format!(
+            "Spawned agent '{id}' cannot configure an active nested spawner"
+        )));
+    }
+    Ok(())
+}
+
+// Reject IDs that cannot safely identify a child across supported platforms.
+pub(crate) fn validate_child_id(id: &str) -> Result<()> {
     if id.is_empty() {
         return Err(AgentError::InvalidSpec(
             "Spawned agent ID cannot be empty".to_string(),

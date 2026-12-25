@@ -146,7 +146,7 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 ai-agents-cli validate examples/yaml/reasoning/hierarchical_routing.yaml --explain-llms
 ```
 
-From a development checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. This binary option is not in 1.2.1. Plain `validate` retains its existing scope. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
+From a development checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. This binary option is not in 1.2.1. For standalone agents in development builds, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
 
 Look for `process.input[0] [process.detect] -> structured (from process.input[0].config.llm)`. Remove just that local `llm` in a copy: the alias becomes `fast` from `llm.router.process.detect`, even though both names use the same model. This is [selection before the call](@/docs/yaml-reference.md#model-selection-diagnostics), not a retry sequence. Selecting an alias does not activate a feature.
 
@@ -340,9 +340,12 @@ Implementation notes:
 | `--hint <text>`           | Add a startup hint (can be repeated)                         |
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
-| `--actor <ID>`            | Set actor ID at startup for cross-session memory             |
+| `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--allow-session-cleanup` | Development binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
 | `--theme <name>`          | Color theme (one-dark, catppuccin-mocha, dracula, tokyo-night, vscode-dark, nord, gruvbox-dark, one-half-light, github-light) |
+
+The local operator must control the configuration, database and startup arguments. An actor ID is not authentication. For a shared service, bind an authenticated host scope rather than allowing users to choose launch arguments. Older binaries may run database-wide cleanup.
 
 ### Examples
 
@@ -436,7 +439,7 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/sessions`          | List saved sessions                                                  |
 | `/sessions --actor <id>` | List sessions for an actor (requires `SessionFiltering`; SQLite among built-ins) |
 | `/sessions --tag <tag>` | List sessions matching a tag (requires `SessionFiltering`; SQLite among built-ins) |
-| `/cleanup`           | Delete expired sessions (requires `ExpiryCleanup`; unwrapped SQLite among built-ins) |
+| `/cleanup`           | Development: ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
 | `/delete <name>`     | Delete a saved session                                               |
 | `/actor`             | Show current actor ID                                                |
 | `/actor set <id>`    | Set actor ID for cross-session memory                                |
@@ -704,20 +707,21 @@ metadata:
 
 ## Example Session
 
-**Output excerpt · `run` with `--plain --stream --show-tools`.** This run used the [tools example](@/examples/recipe-use-tools.md) with `gpt-5.4-nano`. Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
+**Illustrative development output · `run` with `--plain --stream --show-tools`.** Try the [tools example](@/examples/recipe-use-tools.md). Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
 
 ```text
 You > Use the calculator for 24 * 17.
-[Tool: Calculator... ok]
+[Tool: Calculator (call_1) requested]
+[Tool: Calculator (call_1) ok]
 24 * 17 = **408**.
 Agent (authoritative final): 24 * 17 = **408**.
 ```
 
-Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. A failed result uses `failed:` instead of `ok`.
+Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. Match requests to `ok` or `failed` results by call ID within a batch. Events may be delivered after the batch completes. A request without a result does not establish execution or rejection.
 
 **`Tools used:` is not proof of success.** Streaming lists calls not already displayed; the non-streaming list can include failed or rejected requests. Check [execution assertions](@/docs/test-and-observe.md#choose-the-evidence-that-proves-the-behavior) and the actual file or service state. A delegated reply can identify the participant with `[Delegated to …]`.
 
-**Illustrative prompts · `--show-state`.** Read the current state in the prompt. A streamed transition can show `none` for an unavailable previous state; that is not proof the conversation had no prior state.
+**Illustrative prompts · `--show-state`.** Read the current state in the prompt. Development builds show `[State: working]` if the previous state is unknown, and `[State: idle -> working]` when both states are available.
 
 ```text
 [idle] You > start a new task

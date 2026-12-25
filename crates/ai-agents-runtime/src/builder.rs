@@ -1438,7 +1438,7 @@ impl AgentBuilder {
             && let Some(ref spec) = self.spec
             && let Some(ref state_config) = spec.states
         {
-            let refs = collect_orchestration_refs(&state_config.states);
+            let refs = collect_orchestration_refs(&state_config.states, "states.states");
             let mut missing: Vec<String> = Vec::new();
 
             for (agent_id, state_name, pattern) in &refs {
@@ -1528,6 +1528,7 @@ impl AgentBuilder {
         )
     }
 
+    // Install YAML session defaults once, before host overrides and restored metadata replace them.
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
@@ -1593,6 +1594,10 @@ impl AgentBuilder {
         }
         let resource_locks = self.shared_resource_locks();
         // Capture actor memory and facts configs before partial moves of spec consume fields.
+        if let Some(spec) = &self.spec {
+            spec.validate_retention()?;
+        }
+        let session_config = self.spec.as_ref().and_then(|s| s.memory.session.clone());
         let actor_memory_config = self
             .spec
             .as_ref()
@@ -2153,6 +2158,9 @@ impl AgentBuilder {
         // once the storage backend is available. This avoids the sync/async
         // mismatch that caused the builder to silently skip facts setup when
         // storage was not yet initialized at build() time.
+        if let Some(session) = session_config {
+            agent.initialize_session_metadata(session);
+        }
         if actor_memory_config.is_some() || facts_config.is_some() {
             agent = agent.with_facts_config(actor_memory_config, facts_config);
         }
@@ -2175,13 +2183,70 @@ impl AgentBuilder {
     }
 }
 
-/// Collect all agent IDs referenced by orchestration state fields.
+impl AgentSpec {
+    /// Checks standalone startup declarations, not a host-supplied registry or a restored graph.
+    /// The caller resolves each child source relative to its parent or supplies fixture content.
+    /// None defers a source known only at execution; live admission remains mandatory.
+    pub fn validate_standalone_spawner(
+        &self,
+        mut read_child: impl FnMut(&str) -> std::io::Result<Option<String>>,
+    ) -> Result<()> {
+        use crate::spawner::spawner::{validate_child_id, validate_child_spec};
+        let mut ids = std::collections::HashSet::new();
+        if let Some(spawner) = &self.spawner {
+            for (index, entry) in spawner.auto_spawn.iter().enumerate() {
+                let field = format!("spawner.auto_spawn[{index}]");
+                validate_child_id(&entry.id).map_err(|_| {
+                    AgentError::InvalidSpec(format!("{field}.id: invalid child ID"))
+                })?;
+                if !ids.insert(entry.id.as_str()) {
+                    return Err(AgentError::InvalidSpec(format!(
+                        "{field}.id: duplicate child ID '{}'",
+                        entry.id
+                    )));
+                }
+                let context = format!("{field}.agent ({}, {})", entry.id, entry.agent);
+                let Some(source) = read_child(&entry.agent).map_err(|error| {
+                    AgentError::InvalidSpec(format!("{context}: {}", error.kind()))
+                })?
+                else {
+                    continue;
+                };
+                // A parser error may quote unrelated file contents. Never echo the raw input.
+                let child =
+                    crate::spec::PreparedAgentSpec::from_yaml_strict(&source).map_err(|_| {
+                        AgentError::InvalidSpec(format!(
+                            "{context}: invalid child YAML or unknown field"
+                        ))
+                    })?;
+                validate_child_spec(&entry.id, child.spec())
+                    .map_err(|error| AgentError::InvalidSpec(format!("{context}: {error}")))?;
+            }
+        }
+        if let Some(states) = &self.states {
+            let mut refs = collect_orchestration_refs(&states.states, "states.states");
+            refs.sort();
+            for (id, state, pattern) in refs {
+                if !ids.contains(id.as_str()) {
+                    return Err(AgentError::InvalidSpec(format!(
+                        "{state}.{pattern}: '{id}' is not declared in spawner.auto_spawn"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Preserve ancestry so identically named nested states have distinct diagnostics.
 fn collect_orchestration_refs(
     states: &std::collections::HashMap<String, ai_agents_state::StateDefinition>,
+    parent: &str,
 ) -> Vec<(String, String, &'static str)> {
     let mut refs = Vec::new();
 
-    for (state_name, def) in states {
+    for (name, def) in states {
+        let state_name = format!("{parent}.{name}");
         if let Some(ref delegate_id) = def.delegate {
             refs.push((delegate_id.clone(), state_name.clone(), "delegate"));
         }
@@ -2209,7 +2274,10 @@ fn collect_orchestration_refs(
 
         // Recurse into sub-states.
         if let Some(ref sub_states) = def.states {
-            refs.extend(collect_orchestration_refs(sub_states));
+            refs.extend(collect_orchestration_refs(
+                sub_states,
+                &format!("{state_name}.states"),
+            ));
         }
     }
 
@@ -2479,6 +2547,38 @@ llm:
         assert_eq!(builder.system_prompt.as_deref(), Some("Rewritten prompt"));
         assert_eq!(builder.max_iterations, Some(37));
         assert_eq!(builder.yaml_dir.as_deref(), Some(base_dir.as_path()));
+    }
+
+    // A standalone diagnostic must not turn a host-supplied registry into a mandatory YAML declaration.
+    #[tokio::test]
+    async fn host_registry_is_independent_of_standalone_file_validation() {
+        use crate::spawner::{AgentRegistry, AgentSpawner, SpawnedAgent};
+        use ai_agents_llm::mock::MockLLMProvider;
+        let parent = AgentSpec::from_yaml_strict("name: Parent\nsystem_prompt: test\nstates: {initial: help, states: {help: {delegate: worker}}}\n").unwrap();
+        parent.validate().unwrap();
+        assert!(
+            parent
+                .validate_standalone_spawner(|_| panic!("no declared files"))
+                .is_err()
+        );
+        let child = AgentSpec::from_yaml_strict("name: Child\nsystem_prompt: test\n").unwrap();
+        let registry = Arc::new(AgentRegistry::new());
+        let model = Arc::new(MockLLMProvider::new("host"));
+        let worker = AgentBuilder::from_spec(child.clone())
+            .llm(model.clone())
+            .build()
+            .unwrap();
+        registry
+            .register(SpawnedAgent::from_runtime("worker".into(), worker, child))
+            .await
+            .unwrap();
+        let agent = AgentBuilder::from_spec(parent)
+            .llm(model.clone())
+            .build()
+            .unwrap()
+            .with_spawner_handles(Arc::new(AgentSpawner::new()), registry);
+        assert!(agent.spawner_registry().unwrap().contains("worker"));
+        assert_eq!(model.call_count(), 0);
     }
 
     #[tokio::test]

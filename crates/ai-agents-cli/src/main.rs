@@ -16,6 +16,13 @@ async fn main() {
 async fn async_main() -> anyhow::Result<()> {
     // Keep existing embedded Cli, Command and ValidateArgs literals and exhaustive matches valid.
     let matches = Cli::command()
+        .mut_subcommand("run", |cmd| {
+            cmd.arg(Arg::new("allow-session-cleanup")
+                .long("allow-session-cleanup")
+                .requires("actor")
+                .action(ArgAction::SetTrue)
+                .help("Authorize /cleanup for this trusted local SQLite agent and startup --actor only"))
+        })
         .mut_subcommand("validate", |cmd| {
             let explain = Arg::new("explain-llms")
                 .long("explain-llms")
@@ -28,6 +35,13 @@ async fn async_main() -> anyhow::Result<()> {
         .subcommand_matches("validate")
         .is_some_and(|m| m.get_flag("explain-llms"));
     let args = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if matches
+        .subcommand_matches("run")
+        .is_some_and(|m| m.get_flag("allow-session-cleanup"))
+        && let ai_agents_cli::Command::Run(options) = args.command
+    {
+        return ai_agents_cli::run::run_with_session_cleanup(options).await;
+    }
     if explain && let ai_agents_cli::Command::Validate(validate) = args.command {
         ai_agents_cli::init_tracing();
         return ai_agents_cli::run::validate_and_explain_llms(

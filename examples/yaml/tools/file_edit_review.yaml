@@ -24,7 +24,6 @@ llm:
 tools:
   - file_read
   - file_edit
-  - todo
 
 # Enable approval handling for non-dry-run mutation.
 hitl:

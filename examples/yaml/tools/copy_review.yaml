@@ -26,11 +26,10 @@ llm:
   protocol: responses
   reasoning_effort: low
 
-# file_read provides source context. copy_path performs the copy, dry_run true requests a preview, and todo tracks multi-step copy workflows.
+# file_read provides source context. copy_path performs the copy. Set dry_run to true for a preview.
 tools:
   - file_read
   - copy_path
-  - todo
 
 # Keep copy operations inside the committed example fixture sandbox.
 # Tool security narrows runtime behavior. It does not grant tool access.

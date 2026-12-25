@@ -1452,7 +1452,10 @@ impl App {
                 current.push_str(&text);
                 self.chat.auto_scroll = true;
             }
-            StreamChunk::ToolCallStart { name, .. } => {
+            StreamChunk::ToolCallStart { name, id } => {
+                if self.chat.show_tool_calls {
+                    self.add_system_message(&crate::stream_reconcile::tool_line(&id, &name, None));
+                }
                 if !self.current_tools.contains(&name) {
                     self.current_tools.push(name.clone());
                 }
@@ -1466,7 +1469,7 @@ impl App {
                 name,
                 output,
                 success,
-                ..
+                id,
             } => {
                 let elapsed = self
                     .chat_start
@@ -1479,17 +1482,21 @@ impl App {
                     output_preview: preview,
                     duration_ms: elapsed,
                 });
-                let _ = success;
+                if self.chat.show_tool_calls {
+                    self.add_system_message(&crate::stream_reconcile::tool_line(
+                        &id,
+                        &name,
+                        Some(success),
+                    ));
+                }
             }
             StreamChunk::StateTransition { from, to } => {
-                let from_str = from.unwrap_or_else(|| "-".to_string());
-                self.chat.messages.push(DisplayMessage {
-                    role: Role::System,
-                    content: format!("State: {} -> {}", from_str, to),
-                    tools: Vec::new(),
-                    state_transition: Some((from_str, to)),
-                    timing_ms: None,
-                });
+                if self.config.show_state_transitions {
+                    self.add_system_message(&crate::stream_reconcile::state_line(
+                        from.as_deref(),
+                        &to,
+                    ));
+                }
             }
             StreamChunk::Done {} => {
                 // AgentStreamEvent::Final owns committed message and tool state.
@@ -2385,6 +2392,10 @@ impl App {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tool_display_tests.rs"]
+mod tool_display_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2775,6 +2786,41 @@ mod tests {
             Theme::default(),
             "dark".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn stream_outcomes_keep_ids_and_respect_display_settings() {
+        let mut app = test_app();
+        let start = app.chat.messages.len();
+        app.chat.show_tool_calls = false;
+        app.config.show_state_transitions = false;
+        app.handle_stream_chunk(StreamChunk::tool_start("hidden", "lookup"));
+        app.handle_stream_chunk(StreamChunk::tool_result("hidden", "lookup", "", false));
+        app.handle_stream_chunk(StreamChunk::state_transition(None, "hidden"));
+        assert_eq!(app.chat.messages.len(), start);
+        app.chat.show_tool_calls = true;
+        app.config.show_state_transitions = true;
+        for id in ["a", "b", "c"] {
+            app.handle_stream_chunk(StreamChunk::tool_start(id, "lookup"));
+        }
+        app.handle_stream_chunk(StreamChunk::tool_result("a", "lookup", "", true));
+        app.handle_stream_chunk(StreamChunk::tool_result("b", "lookup", "", false));
+        app.handle_stream_chunk(StreamChunk::state_transition(None, "ready"));
+        let lines: Vec<_> = app.chat.messages[start..]
+            .iter()
+            .map(|msg| msg.content.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "[Tool: lookup (a) requested]",
+                "[Tool: lookup (b) requested]",
+                "[Tool: lookup (c) requested]",
+                "[Tool: lookup (a) ok]",
+                "[Tool: lookup (b) failed]",
+                "[State: ready]"
+            ]
+        );
     }
 
     #[tokio::test]
