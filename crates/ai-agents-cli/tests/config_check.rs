@@ -89,6 +89,42 @@ fn config_checks_do_not_start_services_or_create_storage() {
     );
 }
 
+// Explicit output options and a real-provider suite must not turn a dry check into an attempt.
+#[test]
+fn dry_check_skips_real_attempt_and_report_even_with_output_options() {
+    let c = Case::new();
+    fs::write(
+        c.0.join("suite.yaml"),
+        format!("{SUITE}fixtures:\n  llm: {{mode: real}}\n"),
+    )
+    .unwrap();
+    let args = [
+        "eval",
+        "--scenarios",
+        "suite.yaml",
+        "--dry-config-check",
+        "--output",
+        "reports",
+        "--junit",
+    ];
+    for (yaml, expected) in [
+        (RESTART.to_owned(), &[][..]),
+        (
+            RESTART.replace(
+                "persistence:\n    enabled: true",
+                "persistence:\n    enabled: false",
+            ),
+            &["persistence.enabled", "resume_on_start"][..],
+        ),
+    ] {
+        fs::write(c.0.join("agents/root.yaml"), yaml).unwrap();
+        check_process(&c.0, &args, expected);
+        assert!(!c.0.join("reports").exists());
+        assert!(!c.0.join("data").exists());
+        assert!(!c.0.join("agents/data").exists());
+    }
+}
+
 #[test]
 fn nested_and_multi_agent_targets_are_checked() {
     let c = Case::new();

@@ -2392,6 +2392,10 @@ impl App {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tool_display_tests.rs"]
+mod tool_display_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
