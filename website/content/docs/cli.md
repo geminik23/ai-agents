@@ -340,9 +340,12 @@ Implementation notes:
 | `--hint <text>`           | Add a startup hint (can be repeated)                         |
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
-| `--actor <ID>`            | Set actor ID at startup for cross-session memory             |
+| `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--allow-session-cleanup` | Development binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
 | `--theme <name>`          | Color theme (one-dark, catppuccin-mocha, dracula, tokyo-night, vscode-dark, nord, gruvbox-dark, one-half-light, github-light) |
+
+The local operator must control the configuration, database and startup arguments. An actor ID is not authentication. For a shared service, bind an authenticated host scope rather than allowing users to choose launch arguments. Older binaries may run database-wide cleanup.
 
 ### Examples
 
@@ -436,7 +439,7 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/sessions`          | List saved sessions                                                  |
 | `/sessions --actor <id>` | List sessions for an actor (requires `SessionFiltering`; SQLite among built-ins) |
 | `/sessions --tag <tag>` | List sessions matching a tag (requires `SessionFiltering`; SQLite among built-ins) |
-| `/cleanup`           | Requires `ExpiryCleanup`. Ordinary SQLite cleanup checks persisted TTLs across the database, **not just the current actor or agent**. Do not run it on a shared database without authority over all affected sessions. |
+| `/cleanup`           | Development: ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
 | `/delete <name>`     | Delete a saved session                                               |
 | `/actor`             | Show current actor ID                                                |
 | `/actor set <id>`    | Set actor ID for cross-session memory                                |

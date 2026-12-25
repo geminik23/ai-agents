@@ -1027,6 +1027,9 @@ pub struct RuntimeAgentState {
     session_metadata: RwLock<ai_agents_core::SessionMetadata>,
     /// Session id currently bound to this runtime instance.
     current_session_id: RwLock<Option<String>>,
+    // Neither a restored Actor nor a YAML value can manufacture a cleanup grant.
+    cleanup_grant: std::sync::OnceLock<(Arc<dyn AgentStorage>, String)>,
+    metadata_override: RwLock<Option<(Vec<String>, Option<u64>)>>,
     /// Relationship manager for actor-scoped social memory.
     relationship_manager: Option<Arc<RelationshipManager>>,
     /// Observability manager for traces, metrics, reports, and exports.
@@ -1331,6 +1334,8 @@ impl RuntimeAgent {
                 facts_config: None,
                 session_metadata: RwLock::new(ai_agents_core::SessionMetadata::default()),
                 current_session_id: RwLock::new(None),
+                cleanup_grant: std::sync::OnceLock::new(),
+                metadata_override: RwLock::new(None),
                 relationship_manager: None,
                 observability_manager: None,
                 runtime_config: RuntimeConfig::default(),
@@ -2471,7 +2476,7 @@ impl RuntimeAgent {
         self
     }
 
-    /// Configure fact store and optional extractor for actor memory.
+    /// Bind the runtime retention policy to an injected store without changing the host copy.
     /// Pass `None` for `extractor` to load existing facts without running extraction.
     pub fn with_facts(
         mut self,
@@ -2480,9 +2485,13 @@ impl RuntimeAgent {
         actor_memory_config: Option<ai_agents_facts::ActorMemoryConfig>,
         facts_config: Option<ai_agents_facts::FactsConfig>,
     ) -> Self {
+        self.actor_memory_config = actor_memory_config;
+        let store = match self.fact_retention_days() {
+            Some(days) => Arc::new((*store).clone().with_retention(days)),
+            None => store,
+        };
         *self.fact_store.write() = Some(store);
         *self.fact_extractor.write() = extractor;
-        self.actor_memory_config = actor_memory_config;
         self.facts_config = facts_config;
         self
     }
@@ -2548,6 +2557,7 @@ impl RuntimeAgent {
         crate::autonomy::owned_maintenance("facts_load", self.load_actor_memory_owned()).await
     }
 
+    // A retention-enabled read may commit a sweep before returning. Account for this before awaiting it.
     // Cache publication and the loaded hook remain owned even after the storage read has returned.
     async fn load_actor_memory_owned(&self) -> Result<()> {
         let actor_id = match self.effective_actor_id() {
@@ -2557,9 +2567,14 @@ impl RuntimeAgent {
 
         let store_opt = self.fact_store.read().clone();
         if let Some(store) = store_opt {
+            if self.fact_retention_days().is_some() {
+                crate::autonomy::work::maintenance_effect();
+            }
             let facts = store.get_facts(&actor_id).await?;
             let count = facts.len();
-            crate::autonomy::work::maintenance_effect();
+            if self.fact_retention_days().is_none() {
+                crate::autonomy::work::maintenance_effect();
+            }
             self.actor_facts_cache
                 .write()
                 .insert(actor_id.clone(), facts);
@@ -2570,12 +2585,41 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Load actor memory only when the effective actor has no cached facts yet.
+    // Retention is an actor privacy setting, independent of automatic extraction and user-requested erasure.
+    fn fact_retention_days(&self) -> Option<u32> {
+        self.actor_memory_config
+            .as_ref()
+            .and_then(|config| config.privacy.retention_days)
+    }
+
+    /// Sweep managed facts only for the current actor; do not erase sessions or relationships.
+    pub async fn cleanup_expired_facts(&self) -> Result<usize> {
+        let _lease = self
+            .autonomy_mutations
+            .try_read()
+            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
+        self.check_autonomy_access()?;
+        let actor = self
+            .effective_actor_id()
+            .ok_or_else(|| AgentError::Config("fact cleanup requires an actor".into()))?;
+        let store = self
+            .fact_store()
+            .ok_or_else(|| AgentError::Config("initialize actor facts before cleanup".into()))?;
+        let count = store.cleanup_expired(&actor).await?;
+        if let Some(cache) = self.actor_facts_cache.write().get_mut(&actor) {
+            store.filter_current(cache);
+        }
+        Ok(count)
+    }
+
+    /// Reload retained facts on access so a warm cache cannot suppress durable cleanup.
     async fn maybe_load_actor_memory(&self) -> Result<()> {
         let Some(actor_id) = self.effective_actor_id() else {
             return Ok(());
         };
-        if self.actor_facts_cache.read().contains_key(&actor_id) {
+        if self.fact_retention_days().is_none()
+            && self.actor_facts_cache.read().contains_key(&actor_id)
+        {
             return Ok(());
         }
         match self.load_actor_memory().await {
@@ -2858,7 +2902,7 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Schedules actor facts from a provenance-filtered snapshot, never controller-derived history.
+    // A queued extraction must recheck age when it starts, not only when it captures the actor.
     async fn schedule_facts_background(&self) -> Result<()> {
         let policy = self.runtime_config.optimization.post_turn.facts.clone();
         let should_extract = self
@@ -2912,12 +2956,8 @@ impl RuntimeAgent {
         if recent.is_empty() {
             return Ok(());
         }
-        let existing = self
-            .actor_facts_cache
-            .read()
-            .get(&actor_id)
-            .cloned()
-            .unwrap_or_default();
+        let mut existing = self.current_actor_facts(&actor_id);
+        let retention = self.fact_retention_days();
         let categories = self
             .facts_config
             .as_ref()
@@ -2937,9 +2977,11 @@ impl RuntimeAgent {
         let actor_for_task = actor_id.clone();
         let task = async move {
             let run = async move {
-                let facts = extractor
+                Self::filter_facts(&mut existing, retention);
+                let mut facts = extractor
                     .extract(&recent, &existing, Some(&actor_for_task), &categories)
                     .await?;
+                Self::filter_facts(&mut facts, retention);
                 if !facts.is_empty() {
                     crate::autonomy::work::maintenance_effect();
                     if let Some(store) = store {
@@ -3237,15 +3279,30 @@ impl RuntimeAgent {
         }
     }
 
-    /// Get cached actor facts for the effective actor.
-    pub fn actor_facts(&self) -> Vec<ai_agents_core::KeyFact> {
-        let Some(actor_id) = self.effective_actor_id() else {
-            return Vec::new();
-        };
-        self.actor_facts_cache
+    // Synchronous consumers cannot sweep storage, but must stop disclosing expired facts immediately.
+    fn filter_facts(facts: &mut Vec<ai_agents_core::KeyFact>, days: Option<u32>) {
+        if let Some(days) = days {
+            let now = chrono::Utc::now();
+            facts.retain(|fact| fact.is_current_at(now, days));
+        }
+    }
+
+    // Snapshot only the requested actor, including when a background task retained its original identity.
+    fn current_actor_facts(&self, actor: &str) -> Vec<ai_agents_core::KeyFact> {
+        let mut facts = self
+            .actor_facts_cache
             .read()
-            .get(&actor_id)
+            .get(actor)
             .cloned()
+            .unwrap_or_default();
+        Self::filter_facts(&mut facts, self.fact_retention_days());
+        facts
+    }
+
+    /// Return only currently visible facts, even before the next asynchronous sweep.
+    pub fn actor_facts(&self) -> Vec<ai_agents_core::KeyFact> {
+        self.effective_actor_id()
+            .map(|actor| self.current_actor_facts(&actor))
             .unwrap_or_default()
     }
 
@@ -3271,7 +3328,7 @@ impl RuntimeAgent {
         .await
     }
 
-    // Extracts only actor-visible messages while retaining exact task/native history in the backing memory.
+    // Filter both deduplication input and extracted results without rewriting task or native history.
     async fn extract_facts_with_source(
         &self,
         last_n: usize,
@@ -3291,8 +3348,8 @@ impl RuntimeAgent {
 
         let actor_id = self.effective_actor_id();
         let existing = actor_id
-            .as_ref()
-            .and_then(|aid| self.actor_facts_cache.read().get(aid).cloned())
+            .as_deref()
+            .map(|id| self.current_actor_facts(id))
             .unwrap_or_default();
 
         let categories = self
@@ -3301,13 +3358,14 @@ impl RuntimeAgent {
             .map(|c| c.custom_categories.clone())
             .unwrap_or_default();
 
-        let facts = self
+        let mut facts = self
             .observe_purpose(
                 ObservationPurpose::FactsExtraction,
                 extractor.extract(&recent, &existing, actor_id.as_deref(), &categories),
             )
             .await?;
 
+        Self::filter_facts(&mut facts, self.fact_retention_days());
         // Save to storage and update the actor-scoped cache when an actor is known.
         if !facts.is_empty() {
             crate::autonomy::work::maintenance_effect();
@@ -3386,7 +3444,7 @@ impl RuntimeAgent {
         }
     }
 
-    /// Format actor facts for template injection.
+    /// Recheck retention before category selection and token budgeting for each model input.
     fn format_actor_facts_for_context(&self) -> String {
         // Respect inject_in_context: false.
         let should_inject = self
@@ -3402,12 +3460,7 @@ impl RuntimeAgent {
             return String::new();
         };
 
-        let facts = self
-            .actor_facts_cache
-            .read()
-            .get(&actor_id)
-            .cloned()
-            .unwrap_or_default();
+        let facts = self.current_actor_facts(&actor_id);
         if facts.is_empty() {
             return String::new();
         }
@@ -3833,6 +3886,7 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Check the live backend before invoking an extractor or relying on policy cleanup.
     // Persistent images require versioned commits, not merely a snapshot writer.
     fn validate_storage_requirements(&self, storage: Option<&dyn AgentStorage>) -> Result<()> {
         if self.persistent_images() && storage.and_then(AgentStorage::image_sessions).is_none() {
@@ -3878,6 +3932,12 @@ impl RuntimeAgent {
                 StorageCapability::ActorFacts,
             ));
         }
+        if facts_required
+            && self.fact_retention_days().is_some()
+            && !storage.supports_fact_retention()
+        {
+            return Err(AgentError::Config("memory.actor_memory.privacy.retention_days requires managed fact retention support".into()));
+        }
         if relationships_required && !storage.supports(StorageCapability::ActorRelationships) {
             return Err(AgentError::UnsupportedStorageCapability(
                 StorageCapability::ActorRelationships,
@@ -3888,7 +3948,7 @@ impl RuntimeAgent {
 
     /// Initialize fact store and extractor from stored config and current storage.
     /// Called from init_storage() so facts are ready before the first turn.
-    // Initializes captured fact extraction only after configuration has been validated.
+    // Bind privacy before any reads, even for a host that only loads facts and never extracts them.
     async fn complete_facts_init(&self) -> Result<()> {
         if self.fact_store.read().is_some() {
             return Ok(());
@@ -3914,11 +3974,11 @@ impl RuntimeAgent {
         }
 
         let fc = self.facts_config.clone().unwrap_or_default();
-        let store = Arc::new(ai_agents_facts::FactStore::new(
-            storage,
-            self.info.id.clone(),
-            fc.clone(),
-        ));
+        let mut store = ai_agents_facts::FactStore::new(storage, self.info.id.clone(), fc.clone());
+        if let Some(days) = self.fact_retention_days() {
+            store = store.with_retention(days);
+        }
+        let store = Arc::new(store);
 
         let extractor: Option<Arc<dyn ai_agents_facts::FactExtractor>> = if facts_enabled {
             let extractor_llm = self.optional_role_llm(
@@ -4389,19 +4449,53 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Overwrites session metadata only outside task ownership, without changing a reserved runtime's actor/session binding.
+    // Install defaults only at construction. Legacy restores must not silently acquire an expiry.
+    pub(crate) fn initialize_session_metadata(&self, config: ai_agents_facts::SessionConfig) {
+        let mut meta = self.session_metadata.write();
+        meta.tags = config.tags;
+        meta.ttl_seconds = config.ttl_seconds;
+    }
+
+    /// Explicit host tags and TTL override restored defaults, never the identity of a reserved task.
     pub fn set_session_metadata(&self, meta: ai_agents_core::SessionMetadata) -> Result<()> {
         let _mutations = self
             .autonomy_mutations
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_access()?;
+        *self.metadata_override.write() = Some((meta.tags.clone(), meta.ttl_seconds));
         *self.session_metadata.write() = meta;
         Ok(())
     }
 
-    /// Delete sessions whose TTL has expired. Returns number of sessions removed.
+    /// A trusted host may grant ordinary cleanup for one authenticated actor on the installed store.
+    /// Changing the active actor, replacing storage, or restoring serialized metadata never transfers this grant.
+    pub fn authorize_session_cleanup(&self, actor: &str) -> Result<()> {
+        let _lease = self
+            .autonomy_mutations
+            .try_write()
+            .map_err(|_| AgentError::Other("runtime is busy with another mutation".into()))?;
+        self.check_autonomy_access()?;
+        if actor.trim().is_empty() || self.persistent_images() {
+            return Err(AgentError::Config(
+                "ordinary cleanup requires a nonempty host actor".into(),
+            ));
+        }
+        let storage = self.storage().ok_or_else(|| {
+            AgentError::Config("initialize storage before granting cleanup".into())
+        })?;
+        self.cleanup_grant
+            .set((storage, actor.into()))
+            .map_err(|_| AgentError::Config("cleanup scope already bound".into()))
+    }
+
+    /// Clean only the authorized partition; global cleanup is reserved for direct storage administration.
     pub async fn cleanup_expired_sessions(&self) -> Result<usize> {
+        let _lease = self
+            .autonomy_mutations
+            .try_read()
+            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
+        self.check_autonomy_access()?;
         if self.persistent_images() {
             let h = self.image_host()?;
             if !h.scope.namespace.is_empty() {
@@ -4418,7 +4512,11 @@ impl RuntimeAgent {
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => {
-                let count = s.cleanup_expired().await?;
+                let (bound, actor) = self.cleanup_grant.get().ok_or_else(|| AgentError::Config("session cleanup requires a trusted host grant; actor selection alone is not authority".into()))?;
+                if !Arc::ptr_eq(bound, &s) || self.actor_id().as_ref() != Some(actor) {
+                    return Err(AgentError::Config("session cleanup scope mismatch".into()));
+                }
+                let count = s.cleanup_expired_for(&self.info.id, actor).await?;
                 if count > 0 {
                     self.hooks.on_sessions_expired(count).await;
                 }
@@ -4680,7 +4778,7 @@ impl RuntimeAgent {
         })
     }
 
-    // Protects this complete restore component, including actor/session identity after memory restoration.
+    // Restore identity from the snapshot but preserve host retention overrides, including an explicit no-expiry.
     async fn apply_session_restore_unchecked(
         &self,
         session_id: &str,
@@ -4695,13 +4793,18 @@ impl RuntimeAgent {
         } else {
             self.clear_actor_id()?;
         }
-        self.set_session_metadata(metadata)?;
+        let mut metadata = metadata;
+        if let Some((tags, ttl)) = self.metadata_override.read().as_ref() {
+            metadata.tags.clone_from(tags);
+            metadata.ttl_seconds = *ttl;
+        }
+        *self.session_metadata.write() = metadata;
         *self.current_session_id.write() = Some(session_id.to_string());
         self.apply_image_record(session_id, stored.images);
         Ok(())
     }
 
-    // Rollback uses the same reservation exclusion as forward restoration across all identity updates.
+    // Rollback restores prior live values without promoting them to explicit host overrides.
     async fn restore_session_restore_point(
         &self,
         restore_point: &RuntimeSessionRestorePoint,
@@ -4714,7 +4817,7 @@ impl RuntimeAgent {
         } else {
             self.clear_actor_id()?;
         }
-        self.set_session_metadata(restore_point.metadata.clone())?;
+        *self.session_metadata.write() = restore_point.metadata.clone();
         *self.current_session_id.write() = restore_point.session_id.clone();
         self.rollback_images(restore_point.images.clone());
         Ok(())
@@ -4798,8 +4901,7 @@ impl RuntimeAgent {
         Ok(true)
     }
 
-    /// Saves and binds an ordinary session under the mutation lease; task-owned runtimes cannot switch identity or run unrelated session hooks.
-    /// Snapshot export through save_to remains a separate host operation and is not executable task persistence.
+    /// Persist just this agent; versioned images still require their own review and commit.
     pub async fn save_session(&self, session_id: &str) -> Result<()> {
         if self.persistent_images() {
             let review = self.review_image_save(session_id).await?;
@@ -4808,57 +4910,81 @@ impl RuntimeAgent {
                 .await
                 .map(|_| ());
         }
-        let _mutations = self
-            .autonomy_mutations
-            .try_read()
-            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
-        self.check_autonomy_access()?;
-        let storage = self.storage.read().clone();
-        match storage {
-            Some(s) => {
-                // Fire on_session_created when this session id is first seen on this runtime.
-                let is_new = {
-                    let cur = self.current_session_id.read().clone();
-                    cur.as_deref() != Some(session_id)
-                };
-                if is_new {
-                    *self.current_session_id.write() = Some(session_id.to_string());
-                    self.hooks.on_session_created(session_id).await;
-                }
+        self.save_ordinary_session(session_id, false).await
+    }
 
-                // Update metadata before persisting.
-                {
-                    let now = chrono::Utc::now();
-                    let msg_count = self
-                        .memory
-                        .get_messages(None)
-                        .await
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    let mut meta = self.session_metadata.write();
-                    meta.last_active = now;
-                    meta.message_count = msg_count;
-                    if meta.actor_id.is_none() {
-                        meta.actor_id = self.actor_id.read().clone();
-                    }
-                }
-
-                let snapshot = self.save_state().await?;
-                //
-                // Metadata-capable backends own atomic snapshot and metadata persistence.
-                //
-                if s.supports(StorageCapability::SessionMetadata) {
-                    let metadata = self.session_metadata.read().clone();
-                    s.save_snapshot_with_metadata(session_id, &snapshot, &metadata)
-                        .await
-                } else {
-                    s.save(session_id, &snapshot).await
-                }
-            }
-            None => Err(AgentError::Config(
-                "No storage configured. Use with_storage_config() or with_storage() first".into(),
-            )),
+    /// Commit an ordinary parent and its manifest together. Children still acknowledge their own saves.
+    pub async fn save_parent_with_manifest(&self, session_id: &str) -> Result<()> {
+        if self.persistent_images()
+            || self.spawner_registry.as_ref().is_some_and(|registry| {
+                registry.list().iter().any(|entry| {
+                    registry
+                        .get(&entry.id)
+                        .is_some_and(|child| child.persistent_images())
+                })
+            })
+        {
+            return Err(AgentError::Config(
+                "persistent images require a reviewed versioned save".into(),
+            ));
         }
+        self.save_ordinary_session(session_id, true).await
+    }
+
+    // Exclude a live root turn and overlapping actor or restore mutations until storage acknowledges the snapshot.
+    // A failed save must not publish a new binding, activity timestamp or creation hook.
+    async fn save_ordinary_session(&self, session_id: &str, full: bool) -> Result<()> {
+        let root = self
+            .root_turn_gate
+            .try_lock()
+            .map_err(|_| AgentError::Persistence("session busy".into()))?;
+        let lease = self
+            .autonomy_mutations
+            .try_write()
+            .map_err(|_| AgentError::Other("runtime is busy with another mutation".into()))?;
+        self.check_autonomy_access()?;
+        let storage = self.storage().ok_or_else(|| {
+            AgentError::Config(
+                "No storage configured. Use with_storage_config() or with_storage() first".into(),
+            )
+        })?;
+        let mut metadata = self.session_metadata();
+        let actor = self.actor_id();
+        if actor.is_some() && metadata.actor_id.is_some() && metadata.actor_id != actor {
+            return Err(AgentError::Config(
+                "session actor does not match the runtime".into(),
+            ));
+        }
+        metadata.actor_id = metadata.actor_id.or(actor);
+        let snapshot = if full {
+            self.save_state_full().await?
+        } else {
+            self.save_state().await?
+        };
+        metadata.last_active = snapshot.timestamp;
+        metadata.message_count = snapshot.memory.messages.len();
+        if storage.supports(StorageCapability::SessionMetadata) {
+            storage
+                .save_snapshot_with_metadata(session_id, &snapshot, &metadata)
+                .await?;
+        } else {
+            storage.save(session_id, &snapshot).await?;
+        }
+        let previous = self
+            .current_session_id
+            .write()
+            .replace(session_id.to_owned());
+        {
+            let mut live = self.session_metadata.write();
+            live.last_active = metadata.last_active;
+            live.message_count = metadata.message_count;
+        }
+        drop(lease);
+        drop(root);
+        if previous.as_deref() != Some(session_id) {
+            self.hooks.on_session_created(session_id).await;
+        }
+        Ok(())
     }
 
     pub async fn load_session(&self, session_id: &str) -> Result<bool> {
@@ -20780,6 +20906,298 @@ states:
             .unwrap();
     }
 
+    // Hosts that only implement raw facts must not silently accept an unenforceable policy.
+    #[tokio::test]
+    async fn retention_needs_backend_support_before_first_turn() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::ActorFacts,
+        ]));
+        let agent=AgentBuilder::from_yaml("name: Host\nsystem_prompt: test\nmemory: {actor_memory: {enabled: true, privacy: {retention_days: 1}}}\n").unwrap().llm(Arc::new(mock_with_response("unused"))).storage(storage).build().unwrap();
+        assert!(
+            agent
+                .init_storage()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("retention_days")
+        );
+    }
+
+    // Test the same full save as the plain CLI, explicit overrides, and host-only cleanup authority.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_session_defaults_restore_and_cleanup_authority() {
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let make = || {
+            AgentBuilder::from_yaml("name: Demo\nsystem_prompt: test\nmemory: {session: {tags: [alpha, beta], ttl_seconds: 90}}\n").unwrap().llm(Arc::new(mock_with_response("done"))).storage(db.clone()).build().unwrap()
+        };
+        let agent = make();
+        agent.set_actor_id("one").unwrap();
+        agent.save_parent_with_manifest("full").await.unwrap();
+        agent.save_session("self").await.unwrap();
+        for id in ["full", "self"] {
+            let restored = make();
+            assert!(restored.load_session(id).await.unwrap());
+            assert_eq!(restored.actor_id().as_deref(), Some("one"));
+            assert_eq!(restored.session_metadata().tags, ["alpha", "beta"]);
+            assert_eq!(restored.session_metadata().ttl_seconds, Some(90));
+        }
+        let custom = make();
+        custom
+            .set_session_metadata(ai_agents_core::SessionMetadata {
+                tags: vec!["manual".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        custom.load_session("full").await.unwrap();
+        assert_eq!(custom.session_metadata().tags, ["manual"]);
+        assert_eq!(custom.session_metadata().ttl_seconds, None);
+        assert!(custom.cleanup_expired_sessions().await.is_err());
+        custom.authorize_session_cleanup("one").unwrap();
+        assert_eq!(custom.cleanup_expired_sessions().await.unwrap(), 0);
+        custom.set_actor_id("other").unwrap();
+        assert!(custom.cleanup_expired_sessions().await.is_err());
+        assert!(custom.save_session("full").await.is_err());
+        assert_eq!(
+            db.load_metadata("full")
+                .await
+                .unwrap()
+                .unwrap()
+                .actor_id
+                .as_deref(),
+            Some("one")
+        );
+    }
+
+    // A fresh host inherits the saved policy, including a legacy row with no TTL, not its new YAML defaults.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_reopens_original_policy_without_extending_or_enrolling_legacy_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.db");
+        let path = path.to_str().unwrap();
+        let make = |db: Arc<ai_agents_storage::SqliteStorage>, ttl: u64| {
+            AgentBuilder::from_yaml(&format!("name: Owner\nsystem_prompt: test\nmemory: {{session: {{ttl_seconds: {ttl}, tags: [one]}}}}\n")).unwrap().llm(Arc::new(mock_with_response("done"))).storage(db).build().unwrap()
+        };
+        let db = Arc::new(ai_agents_storage::SqliteStorage::new(path).await.unwrap());
+        let first = make(db.clone(), 120);
+        first.set_actor_id("owner").unwrap();
+        first.save_parent_with_manifest("saved").await.unwrap();
+        db.save("legacy", &first.save_state().await.unwrap())
+            .await
+            .unwrap();
+        drop(first);
+        db.close().await;
+        let reopened = Arc::new(ai_agents_storage::SqliteStorage::new(path).await.unwrap());
+        let next = make(reopened.clone(), 10);
+        assert!(next.load_session("saved").await.unwrap());
+        assert_eq!(next.session_metadata().ttl_seconds, Some(120));
+        assert_eq!(next.actor_id().as_deref(), Some("owner"));
+        assert!(next.load_session("legacy").await.unwrap());
+        assert_eq!(next.session_metadata().ttl_seconds, None);
+        next.save_session("legacy").await.unwrap();
+        assert_eq!(
+            reopened
+                .load_metadata("legacy")
+                .await
+                .unwrap()
+                .unwrap()
+                .ttl_seconds,
+            None
+        );
+        let root = next.root_turn_gate.lock().await;
+        assert!(next.save_session("busy").await.is_err());
+        assert!(reopened.load("busy").await.unwrap().is_none());
+        drop(root);
+        drop(next);
+        reopened.close().await;
+    }
+
+    // A cached fact can expire without another load; policy expiry must not become a whole-actor wipe.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_withholds_expired_cache_and_sweeps_only_managed_facts() {
+        use ai_agents_core::{FactCategory, FactFilter, KeyFact};
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let agent = AgentBuilder::from_yaml("name: Demo\nsystem_prompt: test\nmemory:\n  actor_memory: {enabled: true, privacy: {retention_days: 1, allow_deletion: false}}\n").unwrap().llm(Arc::new(mock_with_response("done"))).storage(db.clone()).build().unwrap();
+        agent.init_storage().await.unwrap();
+        agent.set_actor_id("one").unwrap();
+        let store = agent.fact_store().unwrap();
+        let now = chrono::Utc::now();
+        let old = KeyFact {
+            id: "old".into(),
+            actor_id: Some("one".into()),
+            category: FactCategory::Decision,
+            content: "expired secret".into(),
+            confidence: 1.0,
+            salience: 1.0,
+            extracted_at: now - chrono::Duration::days(1),
+            last_accessed: Some(now),
+            source_message_id: None,
+            source_language: None,
+        };
+        assert!(!old.is_current_at(now, 1));
+        let mut fresh = old.clone();
+        fresh.id = "fresh".into();
+        fresh.content = "current".into();
+        fresh.extracted_at = now;
+        fresh.confidence = 0.3;
+        db.save_facts("Demo", "one", std::slice::from_ref(&old))
+            .await
+            .unwrap();
+        store.add_facts("one", vec![fresh.clone()]).await.unwrap();
+        agent
+            .actor_facts_cache
+            .write()
+            .insert("one".into(), vec![old.clone(), fresh]);
+        assert_eq!(agent.actor_facts().len(), 1);
+        assert!(
+            !agent
+                .format_actor_facts_for_context()
+                .contains("expired secret")
+        );
+        assert!(agent.format_actor_facts_for_context().contains("current"));
+        let filter = FactFilter {
+            actor_id: Some("one".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(store.query(&filter).await.unwrap()[0].id, "fresh");
+        let mut enrolled = old;
+        enrolled.id = "managed".into();
+        db.retain_actor_facts("Demo", "one", &[enrolled], 3, 10)
+            .await
+            .unwrap();
+        assert!(agent.delete_actor_data("one").await.is_err());
+        assert_eq!(agent.cleanup_expired_facts().await.unwrap(), 1);
+        assert_eq!(db.load_facts("Demo", "one").await.unwrap().len(), 2);
+        agent.load_actor_memory().await.unwrap();
+        assert_eq!(agent.actor_facts()[0].id, "fresh");
+        assert_eq!(
+            store
+                .get_facts_by_category("one", &FactCategory::Decision)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // Delayed extraction must never publish a stale proposal or rebind a result to a different actor.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_rechecks_background_and_manual_extraction() {
+        use ai_agents_core::{FactCategory, KeyFact};
+        use ai_agents_facts::{
+            ActorMemoryConfig, CategoryDefinition, FactExtractor, FactStore, FactsConfig,
+        };
+        struct Delayed {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            old: KeyFact,
+        }
+        #[async_trait::async_trait]
+        impl FactExtractor for Delayed {
+            // Wait until cleanup has completed, then return both a stale and a fresh proposal.
+            async fn extract(
+                &self,
+                _: &[ai_agents_core::ChatMessage],
+                existing: &[KeyFact],
+                actor: Option<&str>,
+                _: &[CategoryDefinition],
+            ) -> ai_agents_core::Result<Vec<KeyFact>> {
+                assert_eq!(actor, Some("one"));
+                assert!(existing.iter().all(|fact| fact.id != "expired"));
+                self.entered.notify_one();
+                self.release.notified().await;
+                let fresh = KeyFact {
+                    id: "fresh".into(),
+                    extracted_at: chrono::Utc::now(),
+                    content: "current".into(),
+                    ..self.old.clone()
+                };
+                Ok(vec![self.old.clone(), fresh])
+            }
+        }
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let old = KeyFact {
+            id: "expired".into(),
+            actor_id: Some("one".into()),
+            category: FactCategory::Decision,
+            content: "old".into(),
+            confidence: 1.0,
+            salience: 1.0,
+            extracted_at: chrono::Utc::now() - chrono::Duration::days(2),
+            last_accessed: None,
+            source_message_id: None,
+            source_language: None,
+        };
+        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
+            .await
+            .unwrap();
+        let delayed = Arc::new(Delayed {
+            entered: Default::default(),
+            release: Default::default(),
+            old: old.clone(),
+        });
+        let config = FactsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut actor = ActorMemoryConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        actor.privacy.retention_days = Some(1);
+        let agent = runtime_storage_agent().with_storage(db.clone()).with_facts(
+            Arc::new(FactStore::new(db.clone(), "agent".into(), config.clone())),
+            Some(delayed.clone()),
+            Some(actor),
+            Some(config),
+        );
+        agent.set_actor_id("one").unwrap();
+        agent
+            .actor_facts_cache
+            .write()
+            .insert("one".into(), vec![old]);
+        agent
+            .memory
+            .add_message(ai_agents_core::ChatMessage::user("question"))
+            .await
+            .unwrap();
+        agent
+            .memory
+            .add_message(ai_agents_core::ChatMessage::assistant("reply"))
+            .await
+            .unwrap();
+        *agent.messages_since_extraction.write() = 2;
+        let exercise = async {
+            tokio::try_join!(agent.schedule_facts_background(), async {
+                delayed.entered.notified().await;
+                assert_eq!(agent.cleanup_expired_facts().await?, 1);
+                agent.set_actor_id("two")?;
+                delayed.release.notify_one();
+                Ok(())
+            })
+            .unwrap();
+            agent.flush_background_tasks().await.unwrap();
+            assert!(agent.actor_facts().is_empty());
+            agent.set_actor_id("one").unwrap();
+            assert_eq!(agent.actor_facts()[0].id, "fresh");
+            delayed.release.notify_one();
+            let result = agent.extract_facts(2).await.unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, "fresh");
+            assert_eq!(db.load_facts("agent", "one").await.unwrap().len(), 1);
+            assert!(db.load_facts("agent", "two").await.unwrap().is_empty());
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), exercise)
+            .await
+            .unwrap();
+    }
+
+    // Failed metadata writes must not publish a new session binding or advance its activity timestamp.
     #[tokio::test]
     async fn storage_session_metadata_backend_failures_propagate() {
         let storage = Arc::new(RuntimeStorage::new([
@@ -20800,11 +21218,15 @@ states:
         ));
         assert_eq!(agent.current_session_id.read().as_deref(), Some("session"));
 
+        let before = agent.session_metadata();
         storage.fail_metadata_save.store(true, Ordering::SeqCst);
         assert!(matches!(
-            agent.save_session("session").await,
+            agent.save_session("replacement").await,
             Err(AgentError::Persistence(message)) if message == "metadata save failed"
         ));
+        assert_eq!(agent.current_session_id.read().as_deref(), Some("session"));
+        assert_eq!(agent.session_metadata().last_active, before.last_active);
+        assert!(agent.save_session("session").await.is_err());
     }
 
     struct ProviderFutureDropSignal {

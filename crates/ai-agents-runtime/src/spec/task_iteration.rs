@@ -140,6 +140,19 @@ pub struct PreparedAgentSpec {
 }
 
 impl PreparedAgentSpec {
+    /// Resolve a declared child against its parent without opening a device, directory or named pipe for validation.
+    /// Live construction still performs its own admission; this metadata check is not a sandbox.
+    pub fn read_child_yaml(parent: &std::path::Path, child: &str) -> std::io::Result<String> {
+        let path = parent.join(child);
+        if !path.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a regular child file",
+            ));
+        }
+        std::fs::read_to_string(path)
+    }
+
     /// Strictly parses source without guessing whether a materialized default was explicit.
     pub fn from_yaml_strict(source: &str) -> Result<Self> {
         #[derive(Deserialize)]

@@ -95,7 +95,7 @@ memory:
                                     # llm: include existing facts in the extraction prompt
 
 # SQLite storage is required for facts to persist across sessions.
-# File and Redis backends accept the configuration but do not store facts.
+# File and Redis lack ActorFacts; enabling durable facts with either fails initialization.
 storage:
   type: sqlite
   path: ./data/facts_basic.db

@@ -120,6 +120,15 @@ fn standalone_checks_do_not_spawn_children() {
     let c = Case::new();
     c.check(ROUTER, &[]);
     c.check(
+        &ROUTER.replace("agents/technical_agent.yaml", "agents"),
+        &["spawner.auto_spawn[1].agent", "technical"],
+    );
+    #[cfg(unix)]
+    c.check(
+        &ROUTER.replace("agents/technical_agent.yaml", "/dev/null"),
+        &["spawner.auto_spawn[1].agent", "technical"],
+    );
+    c.check(
         &ROUTER.replace("delegate: billing ", "delegate: billingx "),
         &["states.states.billing_help.delegate", "billingx"],
     );
@@ -147,6 +156,52 @@ fn standalone_checks_do_not_spawn_children() {
     ] {
         fs::write(&path, format!("{CHILD}{suffix}\n")).unwrap();
         c.check(ROUTER, &[reason, "technical"]);
+    }
+}
+
+#[test]
+fn session_cleanup_is_an_explicit_local_operator_grant() {
+    let c = Case::new();
+    let path = c.0.join("agents/root.yaml");
+    fs::write(&path, CHILD).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ai-agents-cli"))
+            .env_clear()
+            .current_dir(&c.0)
+            .args([
+                "run",
+                "agents/root.yaml",
+                "--plain",
+                "--allow-session-cleanup",
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run(&[]).status.code(), Some(2));
+    let unsupported = run(&["--actor", "one"]);
+    assert_eq!(unsupported.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("ordinary local SQLite"));
+}
+
+#[test]
+fn retention_requires_positive_representable_durations() {
+    let c = Case::new();
+    for (field, value) in [
+        ("session: {ttl_seconds: 0}", "memory.session.ttl_seconds"),
+        (
+            "session: {ttl_seconds: 18446744073709551615}",
+            "memory.session.ttl_seconds",
+        ),
+        (
+            "actor_memory: {enabled: true, privacy: {retention_days: 0}}",
+            "retention_days",
+        ),
+    ] {
+        c.check(
+            &format!("name: Test\nsystem_prompt: test\nmemory:\n  {field}\n"),
+            &[value],
+        );
     }
 }
 

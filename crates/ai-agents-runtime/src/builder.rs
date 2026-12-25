@@ -1528,6 +1528,7 @@ impl AgentBuilder {
         )
     }
 
+    // Install YAML session defaults once, before host overrides and restored metadata replace them.
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
@@ -1593,6 +1594,10 @@ impl AgentBuilder {
         }
         let resource_locks = self.shared_resource_locks();
         // Capture actor memory and facts configs before partial moves of spec consume fields.
+        if let Some(spec) = &self.spec {
+            spec.validate_retention()?;
+        }
+        let session_config = self.spec.as_ref().and_then(|s| s.memory.session.clone());
         let actor_memory_config = self
             .spec
             .as_ref()
@@ -2153,6 +2158,9 @@ impl AgentBuilder {
         // once the storage backend is available. This avoids the sync/async
         // mismatch that caused the builder to silently skip facts setup when
         // storage was not yet initialized at build() time.
+        if let Some(session) = session_config {
+            agent.initialize_session_metadata(session);
+        }
         if actor_memory_config.is_some() || facts_config.is_some() {
             agent = agent.with_facts_config(actor_memory_config, facts_config);
         }

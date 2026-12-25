@@ -13,11 +13,14 @@
 - Provider checks: reject incompatible main and fallback requests before dispatch
 
 ### Changed
+- Session cleanup: require an explicit host grant for ordinary SQLite cleanup and limit it to the bound agent and actor
+- Actor memory: filter facts by their original extraction date and sweep managed rows on access without enrolling legacy records for deletion
 - Parallel tools: reuse free slots for independent calls while preserving result order and serial execution of mixed batches
 - Prompt tool calls: reject duplicate explicit IDs within a batch while continuing to generate omitted IDs
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Session metadata: apply YAML tags and TTL to new sessions, preserve parent metadata on full saves and reject conflicting SQLite owners
 - Configuration checks: diagnose invalid standalone child declarations, missing orchestration targets and conflicting persistence controls before running an agent
 - SQLite sessions: preserve sessions that expire later on the same day during TTL cleanup
 - Streaming CLI: distinguish repeated tool requests and their results by call ID and omit unknown transition sources

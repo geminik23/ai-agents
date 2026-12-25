@@ -3365,6 +3365,38 @@ fn task_subprocess_sqlite_inspection_is_provider_free_and_scoped() {
 }
 
 #[test]
+fn repl_session_cleanup_stays_bound_to_the_authorized_startup_actor() {
+    let f = Fixture::new(&[]);
+    let agent=f.agent("storage: {type: sqlite, path: sessions.db}\nmemory: {session: {ttl_seconds: 300, tags: [example]}}");
+    let path = agent.to_str().unwrap();
+    let plain = ["run", path, "--plain", "--actor", "one"];
+    let denied = f.run(&plain, "/save full\n/save self parent\n/cleanup\n/quit\n");
+    assert_exit(&denied, 0);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("trusted host grant"));
+    let granted = f.run(
+        &[
+            "run",
+            path,
+            "--plain",
+            "--actor",
+            "one",
+            "--allow-session-cleanup",
+        ],
+        "/sessions --tag example\n/cleanup\n/actor set two\n/cleanup\n/quit\n",
+    );
+    assert_exit(&granted, 0);
+    let output = String::from_utf8_lossy(&granted.stdout);
+    assert!(
+        output.contains("full")
+            && output.contains("parent")
+            && output.contains("No expired sessions"),
+        "{output}"
+    );
+    assert!(String::from_utf8_lossy(&granted.stderr).contains("scope mismatch"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn repl_subprocess_eof_and_ordinary_chat_are_not_a_busy_loop() {
     let f = Fixture::new(&["ordinary answer"]);
     let agent = f.agent("tools: []");

@@ -249,7 +249,35 @@ pub trait AgentStorage: Send + Sync {
         ))
     }
 
+    /// Delete expired sessions only in the host-authorized agent and actor partition.
+    /// Global ExpiryCleanup support alone does not authorize a scoped operation.
+    async fn cleanup_expired_for(&self, _agent: &str, _actor: &str) -> Result<usize> {
+        Err(AgentError::UnsupportedStorageCapability(
+            StorageCapability::ExpiryCleanup,
+        ))
+    }
+
     // --- Actor facts ---
+
+    /// ActorFacts alone does not promise atomic, age-based retention of newly written rows.
+    fn supports_fact_retention(&self) -> bool {
+        false
+    }
+
+    /// Apply retention to policy-managed facts only. Never delete legacy rows or refresh the original extraction date.
+    /// A write and its expiry sweep must share one storage transaction. Empty writes perform explicit cleanup.
+    async fn retain_actor_facts(
+        &self,
+        _agent: &str,
+        _actor: &str,
+        _facts: &[KeyFact],
+        _days: u32,
+        _max_facts: usize,
+    ) -> Result<usize> {
+        Err(AgentError::Config(
+            "storage does not support managed fact retention".into(),
+        ))
+    }
 
     /// Persist facts for an actor. Merges with existing facts.
     async fn save_facts(&self, _agent_id: &str, _actor_id: &str, _facts: &[KeyFact]) -> Result<()> {

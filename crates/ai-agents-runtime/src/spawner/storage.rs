@@ -513,6 +513,33 @@ impl AgentStorage for NamespacedStorage {
         ))
     }
 
+    // The child cannot advertise a retention contract its actual backend does not implement.
+    fn supports_fact_retention(&self) -> bool {
+        self.supports(StorageCapability::ActorFacts) && self.inner.supports_fact_retention()
+    }
+
+    // Expiry must use the same isolated keys as the original writes, including empty sweeps.
+    async fn retain_actor_facts(
+        &self,
+        agent_id: &str,
+        actor_id: &str,
+        facts: &[KeyFact],
+        days: u32,
+        max_facts: usize,
+    ) -> Result<usize> {
+        self.require(StorageCapability::ActorFacts)?;
+        let encoded: Vec<_> = facts.iter().map(|fact| self.encode_fact(fact)).collect();
+        self.inner
+            .retain_actor_facts(
+                &self.agent_key(agent_id),
+                &self.actor_key(actor_id),
+                &encoded,
+                days,
+                max_facts,
+            )
+            .await
+    }
+
     async fn save_facts(&self, agent_id: &str, actor_id: &str, facts: &[KeyFact]) -> Result<()> {
         self.require(StorageCapability::ActorFacts)?;
         let facts = facts

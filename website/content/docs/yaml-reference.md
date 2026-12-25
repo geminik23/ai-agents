@@ -1706,7 +1706,7 @@ memory:
       categories:                  # only inject these categories (when mode: category)
         - user_preference
     privacy:
-      retention_days: 365          # intended retention period; see the enforcement warning below
+      retention_days: 365          # positive days from first extraction; omit for no age limit
       allow_deletion: true         # actor can request full data wipe. default: true
 ```
 
@@ -1717,10 +1717,12 @@ memory:
 | `identification.context_path` | string | - | Dot path into context to read actor ID (when method is `from_context`) |
 | `injection.mode` | string | `all` | `all` = inject all facts. `category` = inject only listed categories. `on_demand` = no auto-injection |
 | `injection.max_tokens` | int | `800` | Maximum tokens for injected facts in the prompt |
-| `privacy.retention_days` | int | - | Requested maximum age in days. Omit for no expiry. See the enforcement warning below. |
+| `privacy.retention_days` | positive int | - | Maximum age in 24-hour days from the original `extracted_at`. Omit for no age limit. |
 | `privacy.allow_deletion` | bool | `true` | Whether actors can request deletion of all their data |
 
-> **Retention warning (development):** `memory.actor_memory.privacy.retention_days` is parsed, but old facts can still be loaded after restart. Do not rely on this setting alone to enforce deletion or prevent prompt injection of expired facts. `/actor delete` is a whole-actor operation, not an age filter.
+**Development behavior:** With retention enabled, expired facts are excluded from actor retrieval, prompt context and extraction inputs, including cached results. Reading a fact or updating the same ID does not renew its age. SQLite sweeps policy-managed rows on actor-specific store access, writes or explicit fact cleanup. There is no background deletion deadline. Records created outside the policy are filtered by age but are not enrolled for automatic deletion. Invalid extraction dates are withheld, not treated as fresh. Capacity eviction is separate.
+
+`allow_deletion: false` blocks requests for whole-actor deletion, not configured expiry. Expiring a fact does not remove related text from conversations, checkpoints, exports or backups. A custom backend must implement managed retention when this setting is used.
 
 ### `facts` (Key Facts Extraction)
 
@@ -1882,7 +1884,9 @@ memory:
     ttl_seconds: 86400               # session expiration (24h). null = no expiry
 ```
 
-> **Development limitation:** The YAML defaults above can be absent from a saved session. Verify the stored metadata before relying on a tag filter or TTL cleanup. A Rust host can set `SessionMetadata` explicitly before `save_session()` on a capable backend. A plain CLI full save includes the child manifest but can omit new parent metadata or retain old metadata when overwriting a name.
+**Development behavior:** Use a positive `ttl_seconds` or omit it for no expiry. New runtimes start with the YAML defaults. Restoring a session replaces those defaults, including when an older session has no TTL. Explicit Rust tags and TTL take precedence. Both plain `/save` and `/save self` persist the parent metadata on SQLite; only the full save includes the child manifest. Child saves are acknowledged separately. SQLite refuses metadata writes that would replace a different agent or actor under the same session name.
+
+Ordinary SQLite sessions become eligible for cleanup at the last successful save time plus TTL. Cleanup is explicit; the TTL is not a read barrier or a background timer. A missing, zero or invalid legacy TTL is not a deletion instruction. Use [CLI cleanup](@/docs/cli.md#run-options) only with a trusted configuration. Image originals have separate absolute deadlines.
 
 `save_session()` persists runtime metadata with the snapshot when the backend supports `SessionMetadata`. Filtered listings require `SessionFiltering`, and explicit cleanup requires `ExpiryCleanup`; unwrapped SQLite currently provides all three among built-ins. File and Redis save snapshots without generic session metadata. Redis's top-level `storage.ttl_seconds` independently applies native key TTL and does not enable generic filtered listing or cleanup.
 

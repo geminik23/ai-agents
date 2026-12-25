@@ -21,11 +21,11 @@ description: "Agent with cross-session actor memory - facts persist across sessi
 # Use mode: category to inject only selected categories.
 # Use mode: on_demand to store silently and inject manually via the Rust API.
 #
-# Do not rely on retention_days for automatic deletion in this checkout.
+# Retention hides expired facts. Actor access sweeps newly managed rows, not legacy facts.
 # allow_deletion gates /actor delete and delete_actor_data(), which wipe more than expired facts.
 #
-# Verify persisted TTL metadata before using /cleanup. Ordinary SQLite cleanup can affect
-# expired sessions across the database, not just sessions belonging to the current actor.
+# For a trusted local SQLite file, opt in with --allow-session-cleanup and --actor at startup.
+# Changing the active actor does not transfer that cleanup permission.
 #
 # Flow (first session):
 #   start -> no prior facts -> chat -> extract facts -> save to DB
@@ -128,7 +128,7 @@ memory:
 
   # Session metadata and TTL.
   # Tags and TTL are saved alongside the session snapshot on every save_session() call.
-  # Use /cleanup or cleanup_expired_sessions() to remove sessions past their TTL.
+  # Expiry is checked at authorized cleanup, not by a timer.
   session:
     ttl_seconds: 604800             # sessions older than 7 days are eligible for cleanup. null = no expiry
 
@@ -153,4 +153,4 @@ metadata:
       - "Use /actor facts to browse facts by category"
       - "Use /memory to see the token budget and how much facts are using"
       - "Exit and re-run with the same --actor flag to test persistence"
-      - "Use /cleanup to remove sessions past their TTL"
+      - "With --allow-session-cleanup and --actor, use /cleanup for this actor's expired sessions"

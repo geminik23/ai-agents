@@ -561,7 +561,7 @@ impl EvalRunner {
             if child.contains("{{ eval.workspace }}") {
                 return Ok(None);
             }
-            std::fs::read_to_string(agent_dir.join(child)).map(Some)
+            ai_agents_runtime::spec::PreparedAgentSpec::read_child_yaml(agent_dir, child).map(Some)
         })
         .map_err(|error| {
             EvalError::Config(format!(

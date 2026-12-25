@@ -1824,38 +1824,83 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn plain_stream_pairs_repeated_calls_with_real_results() {
-        let mut provider = ai_agents_llm::mock::MockLLMProvider::new("plain");
-        provider.set_responses(vec![r#"[{"id":"first","tool":"calculator","arguments":{"expression":"1+1"}},{"id":"second","tool":"calculator","arguments":{"expression":"invalid +"}}]"#.into(), "finished".into()],false);
-        let agent = Arc::new(
-            ai_agents::AgentBuilder::from_yaml(
-                "name: Test\nsystem_prompt: test\ntools: [calculator]\n",
-            )
-            .unwrap()
-            .llm(Arc::new(provider))
-            .auto_configure_features()
-            .unwrap()
-            .build()
-            .unwrap(),
-        );
-        let config = crate::repl::CliReplConfig {
-            mode: crate::repl::ReplMode::Streaming,
-            show_tool_calls: true,
-            ..Default::default()
-        };
-        let (tx, mut rx) = mpsc::channel(64);
-        chat_work(agent.clone(), String::from("both").into(), config, tx)
-            .await
-            .unwrap();
-        let mut output = String::new();
-        while let Some(text) = rx.recv().await {
-            output.push_str(&text);
+        #[derive(Default)]
+        struct Records(std::sync::Mutex<Vec<ai_agents_core::ToolExecutionRecord>>);
+        #[async_trait]
+        impl ai_agents::AgentHooks for Records {
+            async fn on_tool_execution_record(&self, record: &ai_agents_core::ToolExecutionRecord) {
+                self.0.lock().unwrap().push(record.clone());
+            }
         }
-        assert!(
-            output.contains("(first) ok]") && output.contains("(second) failed]"),
-            "{output}"
-        );
-        assert!(output.contains("finished"));
-        assert_eq!(agent.tool_call_history().len(), 2);
+        for native in [false, true] {
+            for fail_first in [false, true] {
+                let records = Arc::new(Records::default());
+                let mut provider = ai_agents_llm::mock::MockLLMProvider::new("plain");
+                let calls:Vec<_> = ["first","second"].into_iter().map(|id|ai_agents_core::ToolCall {
+                    id:id.into(),name:"calculator".into(),arguments: json!({"expression": if (id=="first")==fail_first {"invalid +"} else {"1+1"}})
+                }).collect();
+                if native {
+                    provider.set_tool_choice(Some(ai_agents_core::ToolChoice::Required));
+                    provider.add_response(
+                        ai_agents_core::LLMResponse::new(
+                            "",
+                            ai_agents_core::FinishReason::ToolCall,
+                        )
+                        .with_tool_calls(calls)
+                        .unwrap(),
+                    );
+                } else {
+                    let batch: Vec<_> = calls
+                        .iter()
+                        .map(|c| json!({"tool":c.name,"id":c.id,"arguments":c.arguments}))
+                        .collect();
+                    provider.add_response(ai_agents_core::LLMResponse::new(
+                        json!(batch).to_string(),
+                        ai_agents_core::FinishReason::Stop,
+                    ));
+                }
+                provider.add_response(ai_agents_core::LLMResponse::new(
+                    "finished",
+                    ai_agents_core::FinishReason::Stop,
+                ));
+                let agent = Arc::new(
+                    ai_agents::AgentBuilder::from_yaml(
+                        "name: Test\nsystem_prompt: test\ntools: [calculator]\n",
+                    )
+                    .unwrap()
+                    .llm(Arc::new(provider))
+                    .hooks(records.clone())
+                    .auto_configure_features()
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+                );
+                let config = crate::repl::CliReplConfig {
+                    mode: crate::repl::ReplMode::Streaming,
+                    show_tool_calls: true,
+                    ..Default::default()
+                };
+                let (tx, mut rx) = mpsc::channel(64);
+                chat_work(agent.clone(), String::from("both").into(), config, tx)
+                    .await
+                    .unwrap();
+                let mut output = String::new();
+                while let Some(text) = rx.recv().await {
+                    output.push_str(&text);
+                }
+                assert!(output.contains("finished"));
+                assert_eq!(agent.tool_call_history().len(), 2);
+                let actual = records.0.lock().unwrap();
+                assert_eq!(actual.len(), 2);
+                for (id, ok) in [("first", !fail_first), ("second", fail_first)] {
+                    let record = actual.iter().find(|r| r.call_id == id).unwrap();
+                    assert!(record.executed);
+                    assert_eq!(record.success, ok);
+                    let status = if ok { "ok" } else { "failed" };
+                    assert!(output.contains(&format!("({id}) {status}]")), "{output}");
+                }
+            }
+        }
     }
 
     struct DoneProvider;
