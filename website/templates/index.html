@@ -33,12 +33,26 @@
             {% include "partials/agent-demo.html" %}
             <div class="hero-install-bar">
                 <p>Rust 1.94+ · <a href="{{ start }}#option-3-from-source">Build the CLI from source</a> · <a href="#coding-and-order">Compare policies ↓</a></p>
-                <div><span>Once {{ config.extra.version }} is on crates.io:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
+                <div><span>Install the {{ config.extra.version }} CLI:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
             </div>
         </div>
     </section>
 
     {% include "partials/agent-growth.html" %}
+    <section class="home-section explore-home" aria-labelledby="explore-heading">
+        <div class="container">
+            <div class="home-section-intro">
+                <p class="home-eyebrow">Explore the examples</p>
+                <h2 class="section-heading" id="explore-heading">What changes when you change the YAML?</h2>
+                <p class="section-subtitle">Compare configurations here without a key. These diagrams don’t run agents.</p>
+            </div>
+            <div class="home-value-grid">
+                <div class="home-value"><h3>“I can’t sign in.”</h3><p>Should the same agent switch instructions or should a specialist answer? Find the setting that decides who handles the request.</p><a class="home-text-link" href="{{ get_url(path='@/explore/support.md') }}">Compare support paths →</a></div>
+                <div class="home-value"><h3>“Do you remember me?”</h3><p>Two players visit a harbor guard. See which facts follow a player and which messages a shared conversation can still contain.</p><a class="home-text-link" href="{{ get_url(path='@/explore/memory.md') }}">Compare memory lifetimes →</a></div>
+                <div class="home-value"><h3>“Can the team review this?”</h3><p>Follow a draft from writer to editor, or compare independent analyses with a shared discussion. Who produces the final answer?</p><a class="home-text-link" href="{{ get_url(path='@/explore/coordination.md') }}">Compare agent teams →</a></div>
+            </div>
+        </div>
+    </section>
     <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
         <div class="container">
             <div class="home-section-intro">

@@ -21,9 +21,7 @@
 
 ## Quick Start
 
-Use Rust **1.94 or newer**. Before the 1.3 packages are available, [build from source](website/content/docs/getting-started.md#option-3-from-source). Record the checkout with `git rev-parse HEAD` and check `target/release/ai-agents-cli --version` before adding `target/release` to your `PATH`.
-
-Once the 1.3 CLI is available on [crates.io](https://crates.io/crates/ai-agents-cli), install the latest patch in that series instead:
+Use Rust **1.94 or newer** to install the latest 1.3.x CLI from [crates.io](https://crates.io/crates/ai-agents-cli). For the exact 1.3.0 examples and CLI, [build from the release tag](website/content/docs/getting-started.md#option-3-from-source).
 
 ```sh
 cargo install ai-agents-cli --version '~1.3' --locked
@@ -56,7 +54,7 @@ Type a question at the prompt to see the model’s reply. No tools or task profi
 
 ### Use the same YAML from Rust
 
-After publication, add these dependencies to your application’s `Cargo.toml`. The `"1.3"` requirement allows later compatible 1.x releases. Use `"~1.3"` to stay on 1.3.x:
+Add these dependencies to your application’s `Cargo.toml`. The `"1.3"` requirement allows later compatible 1.x releases. Use `"~1.3"` to stay on 1.3.x:
 
 ```toml
 [dependencies]

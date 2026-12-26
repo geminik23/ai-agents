@@ -123,6 +123,6 @@ Done means implemented in the indicated series. Check the support table for prer
 | **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
 | **v1.2.0** | Autonomy Runner with reviewed actions and resumable tasks, native provider integrations, workspace diagnostics and two end-to-end examples. [Rust 1.94 and source migration](@/docs/migrating-from-1-1-2.md) |
 | **v1.2.1** | 2026-12-19 · [Maintenance update](#1-2-1-maintenance): Rust API documentation builds, parallel tool limit validation, streaming fallback fixes and updated OpenAI examples. |
-| **v1.3.0** | 2026-12-26 · [Image attachments, provider diagnostics and parallel tools](#highlights-of-v1-3). Review [migration steps](@/docs/migrating-from-1-2.md) or [build from source](@/docs/getting-started.md#option-3-from-source) if the packages are not yet available. |
+| **v1.3.0** | 2026-12-26 · [Image attachments, provider diagnostics and parallel tools](#highlights-of-v1-3). Review [migration steps](@/docs/migrating-from-1-2.md) or [build from the release tag](@/docs/getting-started.md#option-3-from-source). |
 
 ---

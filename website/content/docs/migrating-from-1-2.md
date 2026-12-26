@@ -16,7 +16,7 @@ lookup = [
 
 ## Update the application
 
-Keep your working source, manifests and lockfile together. Rust 1.94 remains the minimum for the libraries and CLI. For a candidate build use the [matching source checkout](@/docs/getting-started.md#option-3-from-source). For a registry upgrade, wait for all the framework crates you use to be available, then update them together. For example, to stay within the 1.3 series:
+Keep your working source, manifests and lockfile together. Rust 1.94 remains the minimum for the libraries and CLI. For an exact 1.3.0 source build use the [release tag](@/docs/getting-started.md#option-3-from-source). For a registry upgrade, update the framework crates you use together. For example, to stay within the 1.3 series:
 
 ```toml
 [dependencies]

@@ -3,6 +3,7 @@
 
 from collections import Counter
 from html.parser import HTMLParser
+import json
 from pathlib import Path
 import re
 import tomllib
@@ -51,7 +52,7 @@ class Page(HTMLParser):
         if key:
             require(key not in self.ids, f"Duplicate ID: {self.file}#{key}")
             self.ids.add(key)
-        if props.get("role") == "tab":
+        if props.get("role") == "tab" or "data-tab" in props:
             self.tabs[key] = (props["aria-controls"], props.get("aria-selected"))
         if "data-preset" in props:
             self.presets.append(props["data-preset"])
@@ -152,6 +153,29 @@ def check_navigation(pages, base):
     print(f"Checked {len(docs)} guides and {len(headings)} heading destinations")
 
 
+def check_comparisons(pages, base):
+    sources = json.loads((SITE / "catalog/explore.generated.json").read_text(encoding="utf-8"))
+    github = tomllib.loads((SITE / "config.toml").read_text(encoding="utf-8"))["extra"]["github"]
+    for name in ("support", "memory", "coordination"):
+        path = SITE / f"content/explore/{name}.md"
+        views = tomllib.loads(path.read_text(encoding="utf-8").split("+++", 2)[1])["extra"]["views"]
+        url = base + f"explore/{name}/"
+        page = pages[url]
+        require(url in pages[base].links and url in pages[base + "docs/"].links, f"Unlinked comparison: {name}")
+        require(len(page.tabs) == len(views) > 1, f"Missing choices: {name}")
+        for i, view in enumerate(views, 1):
+            panel = f"view-{i}"
+            require(panel in page.ids and page.tabs.get(f"choice-{i}") == (panel, str(i == 1).lower()),
+                    f"Missing or miswired choice: {name} {i}")
+            source = view["source"]
+            require(sources[source] == (SITE.parent / source).read_text(encoding="utf-8"), f"Stale input: {source}")
+            require(f"{github}/blob/main/{source}" in page.links, f"Missing example link: {source}")
+        for href in page.links:
+            if href.startswith(github + "/blob/main/examples/yaml/"):
+                require((SITE.parent / href.split("/blob/main/", 1)[1]).is_file(), f"Missing example: {href}")
+        print(f"Checked {len(views)} {name} views")
+
+
 def check_tables(pages, base):
     roadmap = pages[base + "roadmap/"]
     highlights = roadmap.tables.get("highlights-of-v1-3", [])
@@ -202,6 +226,7 @@ def main():
             else:
                 require((PUBLIC / dest.path.lstrip("/")).is_file(), f"Missing link from {url}: {href}")
     check_navigation(pages, base)
+    check_comparisons(pages, base)
     check_tables(pages, base)
     agents = tomllib.loads((SITE / "catalog/home-agents.toml").read_text(encoding="utf-8"))["agents"]
     expected = [(a["id"] + ".yaml", base + a["download_path"]) for a in agents]

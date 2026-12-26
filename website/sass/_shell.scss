@@ -19,7 +19,7 @@
 .nav-links { display: flex; gap: 1.4rem; list-style: none; padding: 0; margin: 0; align-items: center; }
 .nav-links a { color: var(--text-muted); font-size: 0.875rem; padding: 0.5rem 0; font-weight: 500; }
 .nav-links a:hover, .nav-links a[aria-current] { color: var(--text-heading); }
-.nav-links a[aria-current] { text-decoration: underline; text-underline-offset: 0.45em; text-decoration-color: var(--accent-text); }
+.nav-links a[aria-current], .dialog-navigation a[aria-current] { text-decoration: underline; text-underline-offset: 0.45em; text-decoration-color: var(--accent-text); }
 .header-actions { display: flex; align-items: center; gap: 0.5rem; }
 .theme-toggle, .mobile-menu-toggle, .search-trigger { align-items: center; justify-content: center; gap: 0.5rem; min-height: 36px; padding: 0.45rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: 0.8rem; }
 .theme-toggle:hover, .mobile-menu-toggle:hover, .search-trigger:hover { background: var(--bg-surface-2); color: var(--text-heading); border-color: var(--border-strong); }

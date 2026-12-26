@@ -12,7 +12,7 @@ Use multiple agents when a task benefits from distinct instructions, expertise, 
 
 ## Match the pattern to the task
 
-Follow the input, not the number of agents. The arrows describe routing or data flow, **not** a copy of every permission, budget or message.
+[Follow the input through four team patterns](@/explore/coordination.md) to see who receives the original request and who produces the result. The arrows describe routing or data flow, **not** a copy of every permission, budget or message.
 
 <dl class="pattern-map">
   <dt>Router</dt><dd><span>Parent → billing <b>or</b> support → parent</span>Choose one specialist, not both. <a href="#start-with-a-support-router">Try the support router</a>.</dd>

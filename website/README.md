@@ -153,6 +153,12 @@ YAML; Zola watches website sources but does not rerun the generator itself.
 
 Use `[[workflows]]` for a guide with its own commands, host or setup. Give it a Docs page stem and one or more routes with a distinct setup, requirements and real section ID. These entries link to guides; they do not generate recipes. Keep the request and result separate. A no-key check is an alternative route, not proof that the live path works without credentials.
 
+### Maintain the Explore comparisons
+
+`content/explore/{support,memory,coordination}.md` pairs each `extra.views` entry with a public example under `examples/yaml/`. The build wrapper stages these inputs in ignored `catalog/explore.generated.json` for `templates/compare.html`. Zola parses the YAML and renders selected fields, not a playable trace or a standalone agent definition. Edit the view descriptions alongside changes in the examples. Do not edit the generated JSON or add private inputs.
+
+Run the wrapper again after a source change. Check that the state, delegation target, memory policy and team inputs still match the linked definitions. Test arrows, Home and End in each tab list, narrow screens, both themes and the no-script view where all panels remain readable. Neither the comparisons nor the build run agents.
+
 ### Add a guide or search term
 
 Set `template = "docs.html"`, a unique `weight` and an `[extra]` `group` in the page frontmatter. Keep each group contiguous. Labels and end-of-group recommendations live in `content/docs/_index.md`. The hub, menus and pager all use the resulting section order. Keep published fragments when moving or retitling a section; use an explicit heading ID if necessary.

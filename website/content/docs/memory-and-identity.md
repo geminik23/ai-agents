@@ -12,6 +12,8 @@ Decide what must survive before choosing a memory feature. Recent messages, a sa
 
 ## Choose what to remember
 
+[Compare the next turn, a save, a restart and a player change](@/explore/memory.md) before choosing what to keep.
+
 | Information | Feature | Lifetime and scope |
 | --- | --- | --- |
 | Recent turns | In-memory conversation memory | The active runtime, bounded by its message window |
