@@ -167,6 +167,63 @@ impl SqliteImages {
             Some((_, None)) => Some(Outcome::NotCommitted),
         })
     }
+    // The writer transaction protects the generation checked by the caller through receipt publication.
+    async fn unlink(
+        tx: &mut SqliteConnection,
+        p: &Partition,
+        scope: &str,
+        name: &str,
+        generation: Generation,
+    ) -> Result<()> {
+        let removed = sqlx::query("DELETE FROM img1_sessions WHERE scope=? AND name=?")
+            .bind(scope)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .map_err(error)?;
+        if removed.rows_affected() != 1 {
+            return Err(error(()));
+        }
+        if !p.namespace.is_empty() {
+            sqlx::query("INSERT INTO img1_unlinks(receipt) VALUES(?)")
+                .bind(unlink_key(p, name, generation)?)
+                .execute(&mut *tx)
+                .await
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
+    // Read only cleanup metadata, not every snapshot or original. Invalid legacy rows confer no expiry authority.
+    async fn expire_sessions(
+        &self,
+        tx: &mut SqliteConnection,
+        p: &Partition,
+        scope: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<usize> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT name,json_extract(body,'$.metadata'),json_extract(body,'$.generation')
+             FROM img1_sessions WHERE scope=? AND agent=? AND CASE WHEN json_valid(body) THEN
+             json_extract(body,'$.database')=? AND json_type(body,'$.metadata.ttl_seconds')='integer'
+             AND json_type(body,'$.generation')='object' ELSE 0 END"
+        ).bind(scope).bind(&p.agent).bind(self.id.to_string()).fetch_all(&mut *tx).await.map_err(error)?;
+        let mut count = 0;
+        for (name, raw, generation) in rows {
+            let (Ok(meta), Ok(generation)) = (
+                serde_json::from_str::<crate::SessionMetadata>(&raw),
+                serde_json::from_str::<Generation>(&generation),
+            ) else {
+                continue;
+            };
+            if crate::sqlite::session_expired(meta.last_active, meta.ttl_seconds, now) {
+                Self::unlink(tx, p, scope, &name, generation).await?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     async fn reclaim(&self, p: &Partition, store: &dyn AttachmentStore) -> Result<()> {
         let scope = json(p)?;
         // The exclusive pin and preceding writer barrier exclude live prepares and delayed commits.
@@ -589,28 +646,58 @@ impl ImageSessions for SqliteImages {
         {
             return Err(error(()));
         }
-        let removed = sqlx::query("DELETE FROM img1_sessions WHERE scope=? AND name=?")
-            .bind(scope)
-            .bind(name)
-            .execute(&mut *tx)
-            .await
-            .map_err(error)?;
-        if removed.rows_affected() != 1 {
-            return Err(error(()));
-        }
-        // A rolled-back delete must never authorize skipping a missing child on retry.
-        if !p.namespace.is_empty() {
-            sqlx::query("INSERT INTO img1_unlinks(receipt) VALUES(?)")
-                .bind(unlink_key(p, name, expected)?)
-                .execute(&mut *tx)
-                .await
-                .map_err(error)?;
-        }
+        Self::unlink(&mut tx, p, &scope, name, expected).await?;
         sqlx::query(ORPHANS)
             .execute(&mut *tx)
             .await
             .map_err(error)?;
         tx.commit().await.map_err(error)
+    }
+    async fn delete_external_child(
+        &self,
+        p: &Partition,
+        name: &str,
+        expected: Generation,
+        store: Arc<dyn AttachmentStore>,
+    ) -> Result<bool> {
+        if p.namespace.is_empty() {
+            return Err(error(()));
+        }
+        let _pin = self.pin(true)?;
+        let scope = json(p)?;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(error)?;
+        let removed = if let Some(record) = Self::current(&mut tx, &scope, name).await? {
+            if record.generation != expected
+                || record.database != self.id
+                || record.external.is_some_and(|id| id != store.binding())
+            {
+                return Err(error(()));
+            }
+            Self::unlink(&mut tx, p, &scope, name, expected).await?;
+            sqlx::query(ORPHANS)
+                .execute(&mut *tx)
+                .await
+                .map_err(error)?;
+            true
+        } else {
+            let confirmed: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM img1_unlinks WHERE receipt=?)")
+                    .bind(unlink_key(p, name, expected)?)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(error)?;
+            if !confirmed {
+                return Err(error(()));
+            }
+            false
+        };
+        tx.commit().await.map_err(error)?;
+        self.reclaim(p, store.as_ref()).await?;
+        Ok(removed)
     }
     async fn cleanup(
         &self,
@@ -624,10 +711,7 @@ impl ImageSessions for SqliteImages {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(error)?;
-        let n=sqlx::query(
-            "DELETE FROM img1_sessions WHERE scope=? AND julianday(json_extract(body,'$.metadata.last_active'))
-             +json_extract(body,'$.metadata.ttl_seconds')/86400.0 <= julianday('now')"
-        ).bind(&scope).execute(&mut *tx).await.map_err(error)?.rows_affected();
+        let n = self.expire_sessions(&mut tx, p, &scope, Utc::now()).await?;
         sqlx::query(
             "DELETE FROM img1_links WHERE scope=? AND version IN
              (SELECT version FROM img1_objects WHERE scope=? AND julianday(json_extract(info,'$.expires'))<=julianday('now'))"
@@ -640,6 +724,6 @@ impl ImageSessions for SqliteImages {
         if let Some(store) = external {
             self.reclaim(p, store.as_ref()).await?;
         }
-        Ok(n as usize)
+        Ok(n)
     }
 }

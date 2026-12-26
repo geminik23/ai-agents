@@ -53,6 +53,210 @@ async fn open(tmp: &tempfile::TempDir) -> SqliteStorage {
         .unwrap()
 }
 #[tokio::test]
+async fn expiry_skips_legacy_and_invalid_rows_without_losing_live_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    let mut saved = Vec::new();
+    for (name, ttl) in [
+        ("zero", Some(0)),
+        ("absent", None),
+        ("overflow", Some(u64::MAX)),
+        ("string", None),
+        ("past", Some(1)),
+        ("other", Some(1)),
+    ] {
+        let mut r = request(sessions, None);
+        r.name = name.into();
+        if name == "other" {
+            r.partition.owner = "other".into();
+        }
+        r.record.metadata.last_active -= chrono::Duration::minutes(1);
+        r.record.metadata.ttl_seconds = ttl;
+        assert_eq!(
+            sessions.commit(&r, None).await.unwrap(),
+            Outcome::Committed(r.record.generation)
+        );
+        saved.push(r);
+    }
+    sqlx::query("UPDATE img1_sessions SET body=json_set(body,'$.metadata.ttl_seconds','1') WHERE name='string'")
+        .execute(&db.pool).await.unwrap();
+    db.close().await;
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    let scope = &saved[0].partition;
+    assert_eq!(sessions.cleanup(scope, None).await.unwrap(), 1);
+    assert_eq!(sessions.cleanup(scope, None).await.unwrap(), 0);
+    for r in &saved {
+        if r.name == "string" {
+            assert!(sessions.load(scope, &r.name).await.is_err());
+            continue;
+        }
+        let actual = sessions.load(&r.partition, &r.name).await.unwrap();
+        if r.name == "past" {
+            assert!(actual.is_none());
+            continue;
+        }
+        let row = actual.unwrap();
+        assert_eq!(row.generation, r.record.generation);
+        assert!(row.manifest.originals == r.record.manifest.originals);
+        let read = sessions
+            .read(
+                &r.partition,
+                &r.name,
+                row.generation,
+                &row.manifest.originals[0],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&*read.bytes.0, &[0, 255, 42]);
+    }
+}
+
+#[tokio::test]
+async fn expiry_uses_exact_instants_and_preserves_shared_objects_until_last_unlink() {
+    for external in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = open(&tmp).await;
+        let s = db.images.as_ref().unwrap();
+        let ext = Arc::new(Objects {
+            id: Uuid::new_v4(),
+            values: Default::default(),
+            fail: AtomicBool::new(false),
+            reads: Default::default(),
+        });
+        let store = external.then(|| ext.clone() as Arc<dyn AttachmentStore>);
+        let mut r = request(s, external.then_some(ext.id));
+        let p = r.partition.child("worker", "a");
+        r.partition = p.clone();
+        let scope = json(&p).unwrap();
+        r.record.metadata.ttl_seconds = Some(60);
+        for (name, time) in [
+            ("equal", "2026-12-25T21:00:00+09:00"),
+            ("future", "2026-12-25T12:00:00.000000001Z"),
+            ("invalid", "unknown"),
+        ] {
+            r.name = name.into();
+            r.attempt = Uuid::new_v4();
+            r.record.generation.instance = Uuid::new_v4();
+            assert_eq!(
+                s.commit(&r, store.clone()).await.unwrap(),
+                Outcome::Committed(r.record.generation)
+            );
+            r.originals.clear();
+            sqlx::query("UPDATE img1_sessions SET body=json_set(body,'$.metadata.last_active',?) WHERE name=?")
+                .bind(time).bind(name).execute(&db.pool).await.unwrap();
+        }
+        let now = "2026-12-25T12:01:00Z".parse().unwrap();
+        let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert_eq!(
+            s.expire_sessions(&mut tx, &p, &scope, now).await.unwrap(),
+            1
+        );
+        tx.commit().await.unwrap();
+        assert!(s.load(&p, "equal").await.unwrap().is_none());
+        assert!(s.load(&p, "invalid").await.is_err());
+        let future = s.load(&p, "future").await.unwrap().unwrap();
+        let original = &future.manifest.originals[0];
+        assert!(
+            s.read(&p, "future", future.generation, original, store.clone())
+                .await
+                .is_ok()
+        );
+        sqlx::query("UPDATE img1_sessions SET body=json_set(body,'$.metadata.last_active',?) WHERE name='invalid'")
+            .bind(Utc::now().to_rfc3339()).execute(&db.pool).await.unwrap();
+        s.delete(&p, "invalid", r.record.generation).await.unwrap();
+        if external {
+            ext.fail.store(true, Ordering::Release);
+            assert!(
+                s.delete_external_child(&p, "future", future.generation, ext.clone())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(ext.values.lock().unwrap().len(), 1);
+            ext.fail.store(false, Ordering::Release);
+            assert!(
+                !s.delete_external_child(&p, "future", future.generation, ext.clone())
+                    .await
+                    .unwrap()
+            );
+            assert!(ext.values.lock().unwrap().is_empty());
+        } else {
+            s.delete(&p, "future", future.generation).await.unwrap();
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM img1_objects")
+                .fetch_one(&db.pool)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn expiry_child_receipt_survives_external_failure_and_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    let ext = Arc::new(Objects {
+        id: Uuid::new_v4(),
+        values: Default::default(),
+        fail: AtomicBool::new(false),
+        reads: Default::default(),
+    });
+    let mut r = request(sessions, Some(ext.id));
+    r.partition = r.partition.child("worker", "a");
+    r.record.metadata.ttl_seconds = Some(1);
+    r.record.metadata.last_active -= chrono::Duration::minutes(1);
+    let g = r.record.generation;
+    assert_eq!(
+        sessions.commit(&r, Some(ext.clone())).await.unwrap(),
+        Outcome::Committed(g)
+    );
+    ext.fail.store(true, Ordering::Release);
+    assert!(
+        sessions
+            .cleanup(&r.partition, Some(ext.clone()))
+            .await
+            .is_err()
+    );
+    assert!(
+        sessions
+            .load(&r.partition, &r.name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(ext.values.lock().unwrap().len(), 1);
+    db.close().await;
+    let db = open(&tmp).await;
+    let sessions = db.images.as_ref().unwrap();
+    assert!(
+        sessions
+            .was_unlinked(&r.partition, &r.name, g)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !sessions
+            .was_unlinked(&r.partition, &r.name, Generation { revision: 2, ..g })
+            .await
+            .unwrap()
+    );
+    ext.fail.store(false, Ordering::Release);
+    assert_eq!(
+        sessions
+            .cleanup(&r.partition, Some(ext.clone()))
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(ext.values.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn child_unlink_receipt_requires_exact_scope_name_generation_and_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let db = open(&tmp).await;

@@ -16,6 +16,20 @@ use ai_agents_core::{
     FactCategory, FactFilter, KeyFact, SessionFilter, SessionMetadata, SessionSummary,
 };
 
+// Legacy zero and unrepresentable deadlines are not permission to discard a saved session.
+pub(super) fn session_expired(
+    start: DateTime<Utc>,
+    seconds: Option<u64>,
+    now: DateTime<Utc>,
+) -> bool {
+    seconds
+        .filter(|v| *v > 0)
+        .and_then(|v| i64::try_from(v).ok())
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|ttl| start.checked_add_signed(ttl))
+        .is_some_and(|end| end <= now)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SqliteMetadata {
     #[serde(default)]
@@ -494,15 +508,7 @@ impl SqliteStorage {
             ) else {
                 continue;
             };
-            let Some(ttl) = meta
-                .ttl_seconds
-                .filter(|v| *v > 0)
-                .and_then(|v| i64::try_from(v).ok())
-                .and_then(chrono::Duration::try_seconds)
-            else {
-                continue;
-            };
-            if start.checked_add_signed(ttl).is_some_and(|end| end <= now) {
+            if session_expired(start, meta.ttl_seconds, now) {
                 count += sqlx::query("DELETE FROM sessions WHERE session_id=?")
                     .bind(id)
                     .execute(&mut *tx)

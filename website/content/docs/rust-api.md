@@ -183,7 +183,9 @@ For manually wired `NamespacedStorage`, call `AgentStorage::bind_image_child` wi
 
 `ImageSessions::delete_local_text` is optional and unsupported by default. The file-backed SQLite implementation rechecks the local root snapshot, selected child snapshots and competing keys in one write transaction. This is separate from generation-checked deletion of versioned saves; it is not a cross-store transaction.
 
-`delete_session_full` checks every declared child before starting to unlink a versioned group. On retry, `ImageSessions::was_unlinked` defaults to `false`: absence alone is not evidence. Return `true` only for a durable unlink of the exact partition, name, instance and revision with no replacement at that address. SQLite writes a digest receipt in the same transaction as the child unlink. It does not prove physical erasure or make a group deletion atomic.
+`delete_session_full` checks every declared child before starting to unlink a versioned group. On retry, `ImageSessions::was_unlinked` defaults to `false`: absence alone is not evidence. Return `true` only for a durable unlink of the exact partition, name, instance and revision with no replacement at that address. SQLite writes a digest receipt in the same transaction as the child unlink, including explicit expiry cleanup. It does not prove physical erasure or make a group deletion atomic.
+
+Hosts supporting external group deletion must implement `ImageSessions::delete_external_child` (unsupported by default). Unlink only the expected child generation and retry unreferenced object collection on an exact receipt, without expiring other saves. A collection error can follow a committed unlink. Retry the group on the same binding. `cleanup` counts expired sessions, not recovered objects. SQLite compares the last saved activity plus a positive session TTL against the cleanup instant; missing, zero, invalid or overflowing deadlines cannot authorize deletion. Original expiry remains independent.
 
 ## Generation preflight (development) {#generation-preflight}
 

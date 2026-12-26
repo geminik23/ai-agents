@@ -116,6 +116,13 @@ attachments:
         args = [sys.argv[1], 'run', 'agent.yaml', '--plain' if plain else '--stream']
         if store and 'external' in store:
             (root / 'media').mkdir()
+            for binding, error in [(None, b'external image policy'), ('wrong=media', b'unregistered attachment store'),
+                                   ('media=', b'unregistered attachment store'), ('media', b'expected --attachment-store')]:
+                invalid = args if binding is None else args + ['--attachment-store', binding]
+                result = subprocess.run(invalid, cwd=root, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
+                                        env={'PATH': os.defpath, 'IMAGE_FIXTURE_TOKEN': 'fixture'}, timeout=10)
+                assert result.returncode != 0 and error in result.stderr, result.stderr
+                assert not server.requests and not list((root / 'media').iterdir())
             args.extend(['--attachment-store', 'media=media'])
         proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                 env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})

@@ -437,6 +437,224 @@ impl ai_agents_hooks::AgentHooks for ImageAudit {
 }
 
 #[cfg(feature = "sqlite")]
+#[derive(Default)]
+struct Batch {
+    events: parking_lot::Mutex<Vec<String>>,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(feature = "sqlite")]
+#[async_trait]
+impl Tool for Batch {
+    fn id(&self) -> &str {
+        "lookup"
+    }
+    fn name(&self) -> &str {
+        self.id()
+    }
+    fn description(&self) -> &str {
+        "Independent lookup"
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{}})
+    }
+    fn safety_metadata(&self) -> ai_agents_core::ToolSafetyMetadata {
+        ai_agents_core::ToolSafetyMetadata::compute()
+    }
+    async fn execute(&self, _: Value, ctx: ToolExecutionContext) -> ToolResult {
+        let id = ctx.call_id;
+        self.events.lock().push(id.clone());
+        if id == "A" {
+            self.release.notified().await;
+        }
+        self.events.lock().push(format!("{id}:end"));
+        if id == "C" {
+            self.release.notify_one();
+        }
+        ToolResult::ok(format!("result-{id}"))
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn persistent_images_follow_parallel_results_then_require_reselection() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("batch.db");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = provider(&listener, true, true);
+    let batch = Arc::new(Batch::default());
+    let mut config = ObservabilityConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    config.cost.enabled = true;
+    config.cost.pricing.insert(
+        "fixture".into(),
+        ai_agents_observability::ModelPricing {
+            input_per_1k: 1.0,
+            output_per_1k: 2.0,
+        },
+    );
+    let manager = ObservabilityManager::new(config);
+    let source = "name: demo\nsystem_prompt: test\ntools: [lookup]\nparallel_tools: {max_parallel: 2}\nattachments: {images: {retention: persistent, store: {kind: session}}}";
+    let spec = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(source).unwrap();
+    let make = |db| {
+        let agent = AgentBuilder::from_prepared_spec(spec.clone())
+            .llm(model.clone())
+            .auto_configure_features()
+            .unwrap()
+            .tool(batch.clone())
+            .observability(manager.clone())
+            .allow_image_input("default", spec.image_policy().unwrap())
+            .storage(Arc::new(db))
+            .build()
+            .unwrap();
+        agent.enable_image_storage("alice", None).unwrap();
+        agent
+    };
+    let server = tokio::spawn(async move {
+        for turn in 0..5 {
+            let (mut socket, body, _) = receive(&listener, "/v1/responses").await;
+            assert_eq!(body["model"], "fixture");
+            match turn {
+                1 => {
+                    inspect(&body, true, false);
+                    let calls = ["A", "B", "C"].map(|id| json!({"type":"function_call","id":format!("item-{id}"),"call_id":id,"name":"lookup","arguments":"{}"}));
+                    let response = json!({"id":"batch","status":"completed","output":calls,"usage":{"input_tokens":17,"output_tokens":3,"total_tokens":20}}).to_string();
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+                    continue;
+                }
+                2 => {
+                    inspect(&body, true, false);
+                    let outputs: Vec<_> = body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|v| v["type"] == "function_call_output")
+                        .collect();
+                    assert_eq!(outputs.len(), 3);
+                    for (output, id) in outputs.iter().zip(["A", "B", "C"]) {
+                        assert_eq!(output["call_id"], id);
+                        assert_eq!(
+                            serde_json::from_str::<String>(output["output"].as_str().unwrap())
+                                .unwrap(),
+                            format!("result-{id}")
+                        );
+                    }
+                }
+                4 => {
+                    let raw = body.to_string();
+                    assert_eq!(raw.matches("data:image/").count(), 1);
+                    assert!(raw.contains(&STANDARD.encode(picture(ImageFormat::Jpeg))));
+                }
+                _ => assert!(!body.to_string().contains("data:image/")),
+            }
+            answer(socket, true, false, false).await;
+        }
+    });
+    let agent = make(
+        ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    agent.chat("전후").await.unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        agent.chat_input(&input()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result.content, "done");
+    assert_eq!(
+        *batch.events.lock(),
+        ["A", "B", "B:end", "C", "C:end", "A:end"]
+    );
+    agent.save_session("review").await.unwrap();
+    drop(agent);
+    let restored = make(
+        ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    assert!(restored.load_session("review").await.unwrap());
+    restored.chat("next").await.unwrap();
+    let selected = restored
+        .select_image_async(restored.session_images()[1])
+        .await
+        .unwrap();
+    restored
+        .chat_input(&TurnInput::new().validated_image(selected).unwrap())
+        .await
+        .unwrap();
+    server.await.unwrap();
+    assert_eq!(batch.events.lock().len(), 6);
+    let totals = manager.provider_usage().total;
+    assert_eq!(
+        (
+            totals.known_http_attempts,
+            totals.reported_tokens,
+            totals.priced
+        ),
+        (5, 100, 5)
+    );
+    assert!((totals.estimated_usd.unwrap() - 0.115).abs() < 1e-10);
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn explicit_zero_session_ttl_preserves_persistent_images_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("zero.db");
+    let source = "name: demo\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}";
+    let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(source).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = provider(&listener, false, false);
+    let make = |db| {
+        let agent = AgentBuilder::from_prepared_spec(prepared.clone())
+            .llm(model.clone())
+            .allow_image_input("default", prepared.image_policy().unwrap())
+            .storage(Arc::new(db))
+            .build()
+            .unwrap();
+        agent.enable_image_storage("alice", None).unwrap();
+        agent
+    };
+    let server = tokio::spawn(async move {
+        let (socket, _, _) = receive(&listener, "/v1/chat/completions").await;
+        answer(socket, false, false, false).await;
+    });
+    let agent = make(
+        ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    agent
+        .set_session_metadata(ai_agents_core::SessionMetadata {
+            ttl_seconds: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+    agent.chat_input(&input()).await.unwrap();
+    agent.save_session("keep").await.unwrap();
+    server.await.unwrap();
+    drop(agent);
+    let restored = make(
+        ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(restored.cleanup_expired_sessions().await.unwrap(), 0);
+    assert!(restored.load_session("keep").await.unwrap());
+    assert_eq!(restored.session_metadata().ttl_seconds, Some(0));
+    assert_eq!(restored.session_images().len(), 2);
+    restored
+        .select_image_async(restored.session_images()[1])
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn persistent_originals_and_reversed_placements_survive_actorless_restore() {
     use ai_agents_core::{AgentStorage, attachments::Partition};

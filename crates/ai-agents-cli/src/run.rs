@@ -74,17 +74,7 @@ impl RunOptions {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        CliCommand::Run(args) => {
-            run_with_host_options(
-                RunOptions::from_run_args(&args),
-                args.share_workspace,
-                args.trusted_workspace,
-                args.results,
-                args.attachment_store,
-                false,
-            )
-            .await
-        }
+        CliCommand::Run(args) => run_with_binding(args, None, false).await,
         CliCommand::Task(args) => crate::task::run(args).await,
         CliCommand::Eval(args) => crate::eval::run_eval(args).await,
         CliCommand::Validate(args) => {
@@ -100,15 +90,27 @@ pub async fn run_agent(options: RunOptions) -> Result<()> {
 
 /// The operator explicitly trusts this local configuration and startup actor, not subsequent REPL input.
 pub async fn run_with_session_cleanup(args: RunArgs) -> Result<()> {
+    run_with_binding(args, None, true).await
+}
+
+/// Bind NAME=DIR for interactive use only when the agent declares the same external image store.
+pub async fn run_with_attachment_store(args: RunArgs, binding: String) -> Result<()> {
+    run_with_binding(args, Some(binding), false).await
+}
+
+fn run_with_binding(
+    args: RunArgs,
+    binding: Option<String>,
+    cleanup: bool,
+) -> impl Future<Output = Result<()>> {
     run_with_host_options(
         RunOptions::from_run_args(&args),
         args.share_workspace,
         args.trusted_workspace,
         args.results,
-        args.attachment_store,
-        true,
+        binding,
+        cleanup,
     )
-    .await
 }
 
 async fn run_with_host_options(

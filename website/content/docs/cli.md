@@ -341,6 +341,7 @@ Implementation notes:
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
 | `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--attachment-store NAME=DIR` | Development binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
 | `--allow-session-cleanup` | Development binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
 | `--theme <name>`          | Color theme (one-dark, catppuccin-mocha, dracula, tokyo-night, vscode-dark, nord, gruvbox-dark, one-half-light, github-light) |
@@ -507,7 +508,7 @@ Use the same database and directory on every run. Keep the identity file, databa
 
 **Older databases.** Back up the database and any external store together before changing development builds. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
 
-`/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save. `/cleanup` retries reclamation of expired or unlinked objects in the authorized scope. Shared originals remain while referenced. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
+`/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save without expiring other saves in its child partitions. `/cleanup` expires sessions and retries reclamation of expired or unlinked objects in the authorized scope. SQLite requires a valid last save time and positive session TTL; omitted or legacy zero TTL does not expire a session. Shared originals remain while referenced and unexpired. Saving again does not renew an original's lifetime. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
 
 ## TUI Mode
 

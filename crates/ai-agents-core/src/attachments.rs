@@ -172,6 +172,19 @@ pub trait ImageSessions: Send + Sync {
             "conditional legacy deletion unsupported".into(),
         ))
     }
+    /// Unlink only this child generation and collect unreferenced external objects without running expiry.
+    /// Retry collection on an exact durable unlink receipt. Return true only for a new unlink.
+    async fn delete_external_child(
+        &self,
+        _scope: &Partition,
+        _name: &str,
+        _expected: Generation,
+        _store: Arc<dyn AttachmentStore>,
+    ) -> Result<bool> {
+        Err(crate::AgentError::Persistence(
+            "scoped external child deletion unsupported".into(),
+        ))
+    }
     /// Return expired session count, not the number of objects reclaimed.
     async fn cleanup(
         &self,
