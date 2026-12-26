@@ -2,6 +2,13 @@ name: CompactingMemoryAgent
 version: "1.0.0"
 description: "Compacting memory with automatic LLM-based summarization"
 
+# From the repository root with OPENAI_API_KEY, run:
+# cargo run -p ai-agents-cli -- run examples/yaml/memory/memory_compacting.yaml
+# Flow: four short questions and replies -> summarize older messages -> inspect /memory.
+# Chat and summary requests send content to OpenAI and may cost money. Use synthetic text.
+# At exactly eight ordinary messages, six are protected, so only two can be summarized.
+# Change max_recent_messages to 4 and restart: expect four recent messages instead.
+# No persistent store is configured. Exit to discard this conversation.
 system_prompt: "You are a helpful assistant."
 
 llms:
@@ -19,10 +26,9 @@ llm:
   default: default
   router: router
 
-# compress_threshold: after this many messages, compression kicks in
-# summarize_batch_size: how many old messages to summarize at once
-# summarizer_llm: which LLM generates summaries (use a fast/cheap one)
-# max_recent_messages: how many recent messages to always keep unsummarized
+# Defaults (recent / threshold / batch): 50 / 30 / 10, protecting 20 at the threshold.
+# A batch is a target: complete native tool exchanges can move its boundary.
+# The router summarizes older messages; this is separate from the main reply.
 memory:
   type: compacting
   max_recent_messages: 6

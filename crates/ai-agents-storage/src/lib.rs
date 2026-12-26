@@ -1,5 +1,9 @@
 //! Storage backends for AI Agents framework
 
+mod attachment_files;
+pub use attachment_files::FileAttachmentStore;
+#[cfg(feature = "sqlite")]
+mod image_sessions;
 mod snapshot;
 mod storage;
 mod task_memory;
@@ -15,6 +19,21 @@ mod sqlite_tasks;
 pub use ai_agents_core::{
     FactCategory, FactFilter, KeyFact, SessionFilter, SessionMetadata, SessionSummary,
 };
+
+// RC snapshots omitted the count. Do not normalize away unknown fields or differences in stored data.
+#[cfg(any(feature = "sqlite", feature = "redis-storage"))]
+fn legacy_matches(raw: &str, expected: &AgentSnapshot) -> Result<bool> {
+    let mut value: serde_json::Value = serde_json::from_str(raw)?;
+    if let Some(memory) = value
+        .get_mut("memory")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        memory
+            .entry("summarized_count")
+            .or_insert(serde_json::json!(0));
+    }
+    Ok(value == serde_json::to_value(expected)?)
+}
 
 #[cfg(feature = "sqlite")]
 mod sqlite;

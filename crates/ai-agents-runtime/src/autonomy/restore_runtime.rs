@@ -310,8 +310,11 @@ impl RuntimeAgent {
             || self.relationship_manager.is_some()
         {
             value["actor_facts"] = serde_json::to_value(&*self.actor_facts_cache.read())?;
-            value["extraction_count"] =
-                serde_json::to_value(*self.messages_since_extraction.read())?;
+            let window = self.actor_window.read();
+            value["extraction_count"] = serde_json::to_value(*window.count.read())?;
+            if window.bounded {
+                value["extraction_window"] = serde_json::to_value((&window.owner, window.first))?;
+            }
         }
         Ok(value)
     }
@@ -427,8 +430,19 @@ impl RuntimeAgent {
         if let Some(facts) = session.get("actor_facts") {
             *self.actor_facts_cache.write() = serde_json::from_value(facts.clone())?;
         }
+        // Only an acknowledged checkpoint can restore the bounded input span; old counters carry no actor proof.
         if let Some(count) = session.get("extraction_count") {
-            *self.messages_since_extraction.write() = serde_json::from_value(count.clone())?;
+            let (owner, first) = if let Some(span) = session.get("extraction_window") {
+                serde_json::from_value(span.clone())?
+            } else {
+                (self.actor_id(), None)
+            };
+            *self.actor_window.write() = ActorWindow {
+                owner,
+                first,
+                bounded: true,
+                count: Arc::new(RwLock::new(serde_json::from_value(count.clone())?)),
+            };
         }
         *self.pending_skill_id.write() = serde_json::from_value(session["pending_skill"].clone())?;
         *self.current_plan.write() = serde_json::from_value(session["plan"].clone())?;

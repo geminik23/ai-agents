@@ -17,6 +17,7 @@ Decide what must survive before choosing a memory feature. Recent messages, a sa
 | Recent turns | In-memory conversation memory | The active runtime, bounded by its message window |
 | Older conversation context | Compacting memory | A summary plus a recent verbatim tail |
 | A conversation you can resume | Storage snapshots | Explicit save and load across runtime instances |
+| A picture to select again | [Persistent images](@/docs/cli.md#saved-images) | Explicitly saved originals, subject to their own expiry and disclosure checks |
 | A person's preferences and decisions | Actor facts | Keyed by agent and actor identity |
 | Trust, familiarity, and other dimensions | Relationship memory | Keyed by agent and actor identity |
 | The agent's character and presentation | Persona | The agent's configured identity |
@@ -43,9 +44,17 @@ A snapshot restores a conversation. Actor memory lets a new conversation retriev
 
 Use a stable actor ID from your application or, for explicit identification, the CLI's `--actor` option. Agents configured with `identification.method: from_context` instead read their configured context path. Facts and relationships are scoped by `(agent_id, actor_id)`. The host must associate that ID with the intended user; memory configuration does not authenticate the person.
 
+Changing an actor is not a conversation reset. A shared conversation can still contain earlier questions, answers and summaries. Use separate runtimes and authorized storage scopes for independent customers. With `from_context`, supply a nonblank string on every turn. A missing or invalid ID does not authorize reuse of the previous actor’s facts. A turn-specific binding or an admitted task retains its own identity.
+
 Among built-in storage backends, file and Redis support snapshot operations. SQLite additionally supports actor facts, actor relationships, and richer session metadata. Unsupported backend operations return capability errors. Select the backend for the operations you need, not only the storage format you prefer.
 
 Follow the [multi-actor session example](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/session/multi_actor.yaml) to study context-based actor identification and persistence. It reads `player.id`; use `--context player.id=player_1` for that example rather than `--actor`. Keep its storage configuration and required prompt variables when adapting it.
+
+### Can a saved conversation outlive a picture?
+
+Yes. A text snapshot can contain a description of a picture without the original bytes. In the [saved image example](@/examples/_index.md#yaml-session), reloading the catalog does not resend either picture. The original expires one hour after its first persistent save, even if you save the conversation again. After expiry the description can remain, but a new request cannot reuse that original.
+
+By contrast, a [SQLite session TTL](@/docs/yaml-reference.md#session-session-metadata) is measured from the last successful save. It determines eligibility for explicit cleanup, not when the session becomes unreadable. For ordinary SQLite sessions the trusted CLI operator must grant cleanup at startup. See [upgrading stored data](@/docs/migrating-from-1-2.md#stored-data) before trying it on a copy.
 
 ## Add relationship memory only when useful
 

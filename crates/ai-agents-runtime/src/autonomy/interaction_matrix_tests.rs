@@ -323,6 +323,112 @@ async fn interaction_missing_question_policy_stops_without_bypassing_clarity() {
     assert_eq!(f.router.calls.load(Ordering::SeqCst), 2);
 }
 
+// Deferred finalization follows the approved transition and one tool effect. A summary error must not reopen either.
+#[tokio::test]
+async fn memory_contract_deferred_final_compression_failure_preserves_effects() {
+    use ai_agents_memory::{CompactingMemory, CompactingMemoryConfig, Summarizer};
+    struct FailingSummary(AtomicUsize);
+    #[async_trait]
+    impl Summarizer for FailingSummary {
+        // This fixture does not start provider or detached work.
+        fn supports_task_admission(&self) -> bool {
+            true
+        }
+        // Count actual attempts, not only the error returned by the runner.
+        async fn summarize(
+            &self,
+            _: &[ai_agents_core::ChatMessage],
+        ) -> ai_agents_core::Result<String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(ai_agents_core::AgentError::MemoryError(
+                "summary failed after approval".into(),
+            ))
+        }
+        // No summary has been committed in this scenario.
+        async fn merge_summaries(&self, _: &[String]) -> ai_agents_core::Result<String> {
+            unreachable!()
+        }
+    }
+    let yaml = STATE.replace("regenerate_on_enter: false", "regenerate_on_enter: true");
+    let marker = ai_agents_core::encode_native_tool_call_markers(
+        &[ai_agents_core::ToolCall {
+            id: "regenerated".into(),
+            name: "probe".into(),
+            arguments: json!({}),
+        }],
+        None,
+    )
+    .unwrap();
+    let summary = Arc::new(FailingSummary(AtomicUsize::new(0)));
+    let memory = Arc::new(CompactingMemory::new(
+        summary.clone(),
+        CompactingMemoryConfig {
+            compress_threshold: 3,
+            max_recent_messages: 1,
+            summarize_batch_size: 1,
+            ..Default::default()
+        },
+    ));
+    let f = fixture_with_memory(
+        &yaml,
+        &["done draft", &marker, "done final"],
+        &[],
+        Some(memory),
+    );
+    let paused = f.runner.run("objective", None).await.unwrap();
+    assert_eq!(paused.run.status, TaskRunStatus::Paused);
+    let error = f
+        .runner
+        .resume(
+            &paused.run.key.run_id,
+            paused.run.revision,
+            TaskResumeInput::Approval {
+                request_id: paused.run.pending.as_ref().unwrap().id.clone(),
+                result: ApprovalResult::Approved,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, ai_agents_core::AgentError::MemoryError(ref message) if message == "summary failed after approval")
+    );
+    let saved = f.store.load(&paused.run.key.run_id).await.unwrap().unwrap();
+    // Before the resumed response is acknowledged the runner retains custody, not a releasable terminal failure.
+    assert_eq!(saved.status, TaskRunStatus::Running);
+    assert!(saved.owner_token.is_some());
+    assert!(f.agent.chat("unrelated").await.is_err());
+    assert!(saved.revision > paused.run.revision);
+    let payload: TaskCheckpointPayload = serde_json::from_value(saved.payload).unwrap();
+    assert_eq!(payload.counters.tool_attempts, 1);
+    // The ledger includes auxiliary calls before the pause as well as the two regenerated main requests.
+    assert_eq!(
+        payload.counters.llm_attempts,
+        paused.run.counters.llm_attempts + 2
+    );
+    assert_eq!(
+        payload.counters.llm_attempts,
+        (f.main.calls.load(Ordering::SeqCst) + f.router.calls.load(Ordering::SeqCst)) as u64
+    );
+    assert_eq!(payload.counters.charged_micro_usd, 0);
+    assert!(
+        f.runner
+            .resume(
+                &paused.run.key.run_id,
+                paused.run.revision,
+                TaskResumeInput::Approval {
+                    request_id: paused.run.pending.as_ref().unwrap().id.clone(),
+                    result: ApprovalResult::Approved
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(summary.0.load(Ordering::SeqCst), 1);
+    assert_eq!(f.effects.load(Ordering::SeqCst), 1);
+    assert_eq!(f.finalized.load(Ordering::SeqCst), 0);
+    assert_eq!(f.main.calls.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn interaction_post_transition_regeneration_keeps_one_finalization_and_prior_work() {
     let yaml = STATE.replace("regenerate_on_enter: false", "regenerate_on_enter: true");

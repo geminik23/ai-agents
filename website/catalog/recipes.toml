@@ -50,7 +50,7 @@ docs = ["built-in-tools", "yaml-reference", "evaluation"]
 slug = "support-states"
 request = "I cannot sign in."
 check = "Which support state did the conversation enter?"
-title = "Guide a support conversation"
+title = "Guide a support conversation with a state machine"
 summary = "Route requests through support states, nested troubleshooting, escalation, and clarification."
 goal = "Workflow"
 features = ["States", "Memory"]
@@ -124,7 +124,7 @@ source = "examples/yaml/reasoning/hierarchical_routing.yaml"
 eval = "examples/eval/mocked/reasoning/hierarchical_routing_mocked.yaml"
 prerequisites = ["Set OPENAI_API_KEY for interactive execution with the configured models.", "The mocked check provides responses for each alias and requires no model credentials."]
 flow = ["Detect language with an explicit local model override.", "Select a skill or reasoning path using its configured role.", "Generate the response with the main model.", "Evaluate the state transition with the state role's model."]
-customize = ["Assign provider/model settings to the llms aliases.", "Set local, role, group, or router defaults to control inheritance. A role alias does not enable a feature or provide error fallback."]
+customize = ["Assign provider/model settings to the llms aliases.", "[Explore model selection](@/explore/roles.md) by removing a local override. A role alias does not enable a feature or provide error fallback."]
 docs = ["yaml-reference", "providers", "evaluation"]
 
 # Guides have their own hosts and commands. Never generate a generic run command for them.
@@ -137,8 +137,20 @@ aliases = "coding repository repair regression"
 check = "Inspect the diff and a new test on the changed source."
 page = "verified-workflows"
 routes = [
-  {label = "Try the Linux CLI", setup = "Hosted model", needs = "Linux · 1.2 source · rustup · bubblewrap · paid model, shares source", anchor = "repair-a-repository-in-the-linux-cli"},
+  {label = "Try the Linux CLI", setup = "Hosted model", needs = "Linux · 1.3 source · rustup · bubblewrap · paid model, shares source", anchor = "repair-a-repository-in-the-linux-cli"},
   {label = "Reproduce the comparison", setup = "No-key check", needs = "Pinned source · Linux · rustup · Python · bubblewrap · real edits and tests", anchor = "coding-what-happens-after-a-test-fails"},
+]
+
+[[workflows]]
+title = "Images · Reuse one picture after restart"
+request = "Compare these pictures, then take another look at just the second one."
+goal = "Conversation"
+features = ["Images", "Memory"]
+aliases = "image pictures.yaml attachments photos sqlite"
+check = "Confirm storage separately. After restart, check that the sharing prompt lists just one image."
+page = "cli"
+routes = [
+  {label = "Save and reselect images", setup = "Hosted model", needs = "Interactive CLI · two PNGs · private folder · SQLite writes · approved images go to OpenAI and may incur charges", anchor = "saved-images"},
 ]
 
 [[workflows]]
@@ -150,7 +162,7 @@ aliases = "order shop replace cancel quote"
 check = "Read the same order ID after a decision. No real payments."
 page = "verified-workflows"
 routes = [
-  {label = "Start the demo shop", setup = "Hosted model", needs = "1.2 source · Cargo · Python 3.11+ · MCP · paid model", anchor = "manage-an-order"},
+  {label = "Start the demo shop", setup = "Hosted model", needs = "1.3 source · Cargo · Python 3.11+ · MCP · paid model", anchor = "manage-an-order"},
 ]
 
 [[workflows]]
@@ -163,7 +175,7 @@ check = "Compare fresh reads and citations. An unspecified fee is not zero."
 page = "verified-workflows"
 routes = [
   {label = "Compare two questions", setup = "No-key check", needs = "Pinned source · Rust host · synthetic catalog · fixed checks", anchor = "research-change-the-question-not-the-corpus"},
-  {label = "Try a follow-up", setup = "Hosted model", needs = "1.2 source · Rust host · synthetic catalog · paid model", anchor = "follow-a-reference-in-the-current-source-checkout"},
+  {label = "Try a follow-up", setup = "Hosted model", needs = "1.3 source · Rust host · synthetic catalog · paid model", anchor = "follow-a-reference-in-the-current-source-checkout"},
 ]
 
 [[workflows]]

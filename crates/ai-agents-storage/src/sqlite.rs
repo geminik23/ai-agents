@@ -11,10 +11,24 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentError, AgentSnapshot, AgentStorage, Result};
-use ai_agents_core::traits::storage::StorageCapability;
+use ai_agents_core::traits::storage::{ChildSessionMutation, StorageCapability};
 use ai_agents_core::{
     FactCategory, FactFilter, KeyFact, SessionFilter, SessionMetadata, SessionSummary,
 };
+
+// Legacy zero and unrepresentable deadlines are not permission to discard a saved session.
+pub(super) fn session_expired(
+    start: DateTime<Utc>,
+    seconds: Option<u64>,
+    now: DateTime<Utc>,
+) -> bool {
+    seconds
+        .filter(|v| *v > 0)
+        .and_then(|v| i64::try_from(v).ok())
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|ttl| start.checked_add_signed(ttl))
+        .is_some_and(|end| end <= now)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SqliteMetadata {
@@ -80,10 +94,75 @@ pub enum SessionOrderBy {
 pub struct SqliteStorage {
     pub(super) pool: sqlx::SqlitePool,
     durable_task_runs: bool,
+    pub(super) images: Option<std::sync::Arc<crate::image_sessions::SqliteImages>>,
 }
 
 #[cfg(feature = "sqlite")]
 impl SqliteStorage {
+    async fn write_snapshot(
+        conn: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        snapshot: &AgentSnapshot,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let data =
+            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let message_count = snapshot.memory.messages.len() as i64;
+        let current_state = snapshot
+            .state_machine
+            .as_ref()
+            .map(|state| state.current_state.clone());
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                agent_id = excluded.agent_id,
+                updated_at = excluded.updated_at,
+                message_count = excluded.message_count,
+                current_state = excluded.current_state,
+                data = excluded.data
+            "#,
+        )
+        .bind(session_id)
+        .bind(&snapshot.agent_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(message_count)
+        .bind(&current_state)
+        .bind(&data)
+        .execute(conn)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    // RC.16's plain save serialized a default SqliteMetadata. This shape is not ownership evidence.
+    // Both reads and retirement require the same independent host binding and reject extra fields or tags.
+    async fn legacy_candidate(
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<Option<AgentSnapshot>> {
+        let row: Option<(String, String, Option<String>, bool)> = sqlx::query_as(
+            "SELECT agent_id, data, metadata, EXISTS(SELECT 1 FROM session_tags WHERE session_id=?) FROM sessions WHERE session_id=?"
+        ).bind(id).bind(id).fetch_optional(conn).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let Some((owner, raw, metadata, tagged)) = row else {
+            return Ok(None);
+        };
+        let snapshot: AgentSnapshot = serde_json::from_str(&raw)?;
+        let empty = serde_json::to_string(&SqliteMetadata::default())?;
+        if tagged
+            || snapshot.agent_id != owner
+            || !crate::legacy_matches(&raw, &snapshot)?
+            || metadata.is_some_and(|value| value != empty)
+        {
+            return Err(AgentError::Persistence(
+                "legacy child ownership or data changed; original retained".into(),
+            ));
+        }
+        Ok(Some(snapshot))
+    }
+
     /// Opens the actual database and distinguishes file-backed durable commits from process-local SQLite databases.
     pub async fn new(path: &str) -> Result<Self> {
         let pool = Self::connect(path).await?;
@@ -100,11 +179,19 @@ impl SqliteStorage {
             .iter()
             .any(|(_, name, file)| name == "main" && !file.is_empty())
             && matches!(synchronous, 2 | 3);
-        let storage = Self {
+        let mut storage = Self {
             pool,
             durable_task_runs,
+            images: None,
         };
         storage.run_migrations().await?;
+        if durable_task_runs
+            && let Some((_, _, path)) = databases.iter().find(|(_, name, _)| name == "main")
+        {
+            storage.images = Some(std::sync::Arc::new(
+                crate::image_sessions::SqliteImages::open(storage.pool.clone(), path).await?,
+            ));
+        }
         Ok(storage)
     }
 
@@ -236,6 +323,13 @@ impl SqliteStorage {
         .await
         .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
+        // Membership is opt-in at first insertion. Opening an older database never enrolls existing facts.
+        sqlx::query("CREATE TABLE IF NOT EXISTS managed_fact_expiry (
+            agent_id TEXT NOT NULL, actor_id TEXT NOT NULL, id TEXT NOT NULL,
+            PRIMARY KEY(agent_id, actor_id, id),
+            FOREIGN KEY(agent_id, actor_id, id) REFERENCES actor_facts(agent_id, actor_id, id) ON DELETE CASCADE
+        )").execute(&self.pool).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS idx_actor_facts_agent_actor
@@ -334,6 +428,26 @@ impl SqliteStorage {
         metadata: &M,
         tags: &[String],
     ) -> Result<()> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        Self::write_record(&mut transaction, session_id, snapshot, metadata, tags).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
+    async fn write_record<M: Serialize>(
+        transaction: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        snapshot: &AgentSnapshot,
+        metadata: &M,
+        tags: &[String],
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let data =
             serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
@@ -344,13 +458,7 @@ impl SqliteStorage {
             .state_machine
             .as_ref()
             .map(|state| state.current_state.clone());
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        sqlx::query(
+        let saved = sqlx::query(
             r#"
             INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data, metadata)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -361,6 +469,8 @@ impl SqliteStorage {
                 current_state = excluded.current_state,
                 data = excluded.data,
                 metadata = excluded.metadata
+            WHERE sessions.agent_id = excluded.agent_id
+              AND json_extract(sessions.metadata, '$.actor_id') IS json_extract(excluded.metadata, '$.actor_id')
             "#,
         )
         .bind(session_id)
@@ -374,6 +484,12 @@ impl SqliteStorage {
         .execute(&mut *transaction)
         .await
         .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        if saved.rows_affected() != 1 {
+            return Err(AgentError::Persistence(
+                "session belongs to another agent or actor".into(),
+            ));
+        }
 
         sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
             .bind(session_id)
@@ -389,10 +505,135 @@ impl SqliteStorage {
                 .map_err(|e| AgentError::Persistence(e.to_string()))?;
         }
 
-        transaction
-            .commit()
+        Ok(())
+    }
+
+    async fn write_metadata(
+        transaction: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        metadata: &SessionMetadata,
+    ) -> Result<()> {
+        let meta_json =
+            serde_json::to_string(metadata).map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let update = sqlx::query("UPDATE sessions SET metadata = ? WHERE session_id = ?")
+            .bind(&meta_json)
+            .bind(session_id)
+            .execute(&mut *transaction)
             .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        if update.rows_affected() == 0 {
+            return Err(AgentError::Persistence(format!(
+                "session not found: {session_id}"
+            )));
+        }
+
+        sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        for tag in &metadata.tags {
+            sqlx::query("INSERT INTO session_tags (session_id, tag) VALUES (?, ?)")
+                .bind(session_id)
+                .bind(tag)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        }
+
+        Ok(())
+    }
+
+    // Preserve the original extraction timestamp on same-ID updates in both write paths.
+    async fn upsert_fact(
+        transaction: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+        actor_id: &str,
+        fact: &KeyFact,
+    ) -> Result<()> {
+        let category_str = fact.category.to_string();
+        let extracted_at = fact.extracted_at.to_rfc3339();
+        let last_accessed = fact.last_accessed.map(|dt| dt.to_rfc3339());
+
+        sqlx::query(
+            r#"
+                INSERT INTO actor_facts
+                    (id, agent_id, actor_id, category, content, confidence, salience,
+                     extracted_at, last_accessed, source_message_id, source_language)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(agent_id, actor_id, id) DO UPDATE SET
+                    category = excluded.category,
+                    content = excluded.content,
+                    confidence = excluded.confidence,
+                    salience = excluded.salience,
+                    last_accessed = excluded.last_accessed,
+                    source_message_id = excluded.source_message_id,
+                    source_language = excluded.source_language
+                "#,
+        )
+        .bind(&fact.id)
+        .bind(agent_id)
+        .bind(actor_id)
+        .bind(&category_str)
+        .bind(&fact.content)
+        .bind(fact.confidence)
+        .bind(fact.salience)
+        .bind(&extracted_at)
+        .bind(&last_accessed)
+        .bind(&fact.source_message_id)
+        .bind(&fact.source_language)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| AgentError::Persistence(error.to_string()))?;
+        Ok(())
+    }
+
+    // Compare exact RFC3339 instants without rounding future timestamps down to milliseconds.
+    // Take the writer lock before selecting so an intervening replacement cannot be deleted.
+    async fn cleanup_expired_before(
+        &self,
+        now: DateTime<Utc>,
+        scope: Option<(&str, &str)>,
+    ) -> Result<usize> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let (agent, actor) = scope.unzip();
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT session_id, updated_at, metadata FROM sessions WHERE metadata IS NOT NULL
+             AND (?1 IS NULL OR agent_id = ?1) AND CASE WHEN json_valid(metadata) THEN
+             json_type(metadata, '$.ttl_seconds') = 'integer' AND (?2 IS NULL OR json_extract(metadata, '$.actor_id') = ?2) ELSE 0 END",
+        )
+        .bind(agent)
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let mut count = 0;
+        for (id, timestamp, raw) in rows {
+            let (Ok(start), Ok(meta)) = (
+                timestamp.parse::<DateTime<Utc>>(),
+                serde_json::from_str::<SessionMetadata>(&raw),
+            ) else {
+                continue;
+            };
+            if session_expired(start, meta.ttl_seconds, now) {
+                count += sqlx::query("DELETE FROM sessions WHERE session_id=?")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?
+                    .rows_affected() as usize;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Ok(count)
     }
 
     pub async fn get_metadata(&self, session_id: &str) -> Result<Option<SqliteMetadata>> {
@@ -597,6 +838,11 @@ impl SqliteStorage {
 #[cfg(feature = "sqlite")]
 #[async_trait]
 impl AgentStorage for SqliteStorage {
+    fn image_sessions(
+        &self,
+    ) -> Option<std::sync::Arc<dyn ai_agents_core::attachments::ImageSessions>> {
+        self.images.as_ref().map(|s| s.clone() as _)
+    }
     /// SQL operations contain no provider invocations; commit acknowledgements and cancellation retain the existing backend contract.
     fn task_providers(&self) -> Option<Vec<std::sync::Arc<dyn ai_agents_core::LLMProvider>>> {
         Some(vec![])
@@ -637,6 +883,11 @@ impl AgentStorage for SqliteStorage {
 
     /// Distinguishes transactional task support from the lifetime of this actual database's backing file.
     fn supports(&self, capability: StorageCapability) -> bool {
+        if capability == StorageCapability::ActorDataDeletion
+            && self.images.as_ref().is_some_and(|s| s.has_external())
+        {
+            return false;
+        }
         if capability == StorageCapability::DurableTaskRuns {
             return self.durable_task_runs;
         }
@@ -654,37 +905,12 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn save(&self, session_id: &str, snapshot: &AgentSnapshot) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let data =
-            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
-        let message_count = snapshot.memory.messages.len() as i64;
-        let current_state = snapshot
-            .state_machine
-            .as_ref()
-            .map(|state| state.current_state.clone());
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET
-                agent_id = excluded.agent_id,
-                updated_at = excluded.updated_at,
-                message_count = excluded.message_count,
-                current_state = excluded.current_state,
-                data = excluded.data
-            "#,
-        )
-        .bind(session_id)
-        .bind(&snapshot.agent_id)
-        .bind(&now)
-        .bind(&now)
-        .bind(message_count)
-        .bind(&current_state)
-        .bind(&data)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AgentError::Persistence(e.to_string()))?;
-        Ok(())
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Self::write_snapshot(&mut conn, session_id, snapshot).await
     }
 
     async fn save_snapshot_with_metadata(
@@ -715,6 +941,129 @@ impl AgentStorage for SqliteStorage {
         }
     }
 
+    async fn load_session_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(AgentSnapshot, Option<SessionMetadata>)>> {
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT agent_id, data, metadata FROM sessions WHERE session_id=?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let Some((owner, raw, metadata)) = row else {
+            return Ok(None);
+        };
+        let snapshot: AgentSnapshot = serde_json::from_str(&raw)?;
+        if snapshot.agent_id != owner {
+            return Err(AgentError::Persistence("session owner mismatch".into()));
+        }
+        // A bare record has no binding. Do not synthesize a new timestamp on each conditional read.
+        let meta = metadata
+            .as_deref()
+            .map(|json| serde_json::from_str(json).unwrap_or_default());
+        Ok(Some((snapshot, meta)))
+    }
+
+    async fn mutate_child_session(
+        &self,
+        session_id: &str,
+        expected: Option<&(AgentSnapshot, Option<SessionMetadata>)>,
+        change: ChildSessionMutation<'_>,
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT agent_id, data, metadata FROM sessions WHERE session_id=?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        // Compare the original JSON, not just the deserialized owner. Unknown fields cannot authorize overwriting a record.
+        match (row, expected) {
+            (None, None) => {}
+            (Some((owner, data, raw)), Some((old, meta)))
+                if owner == old.agent_id
+                    && crate::legacy_matches(&data, old)?
+                    && raw
+                        .as_deref()
+                        .map(serde_json::from_str::<serde_json::Value>)
+                        .transpose()?
+                        == meta.as_ref().map(serde_json::to_value).transpose()? =>
+            {
+                let tags: Vec<String> = sqlx::query_scalar(
+                    "SELECT tag FROM session_tags WHERE session_id=? ORDER BY tag",
+                )
+                .bind(session_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+                let mut expected_tags = meta.as_ref().map(|m| m.tags.clone()).unwrap_or_default();
+                expected_tags.sort();
+                if tags != expected_tags {
+                    return Err(AgentError::Persistence("child session tags changed".into()));
+                }
+            }
+            _ => return Err(AgentError::Persistence("child session changed".into())),
+        }
+        match change {
+            ChildSessionMutation::Save(snapshot) => {
+                Self::write_snapshot(&mut tx, session_id, snapshot).await?
+            }
+            ChildSessionMutation::SaveWithMetadata(snapshot, meta) => {
+                Self::write_record(&mut tx, session_id, snapshot, meta, &meta.tags).await?
+            }
+            ChildSessionMutation::Metadata(meta) => {
+                Self::write_metadata(&mut tx, session_id, meta).await?
+            }
+            ChildSessionMutation::Delete => {
+                sqlx::query("DELETE FROM sessions WHERE session_id=?")
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
+    async fn load_legacy_child(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Self::legacy_candidate(&mut conn, session_id).await
+    }
+
+    async fn remove_legacy_child(&self, session_id: &str, expected: &AgentSnapshot) -> Result<()> {
+        // Recheck data and metadata under the writer lock, not on a separate connection.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let current = Self::legacy_candidate(&mut tx, session_id).await?;
+        if serde_json::to_value(current)? != serde_json::to_value(expected)? {
+            return Err(AgentError::Persistence(
+                "legacy child changed; original retained".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM sessions WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
     async fn delete(&self, session_id: &str) -> Result<()> {
         sqlx::query("DELETE FROM sessions WHERE session_id = ?")
             .bind(session_id)
@@ -737,42 +1086,13 @@ impl AgentStorage for SqliteStorage {
     // --- Session metadata extensions ---
 
     async fn save_metadata(&self, session_id: &str, metadata: &SessionMetadata) -> Result<()> {
-        let meta_json =
-            serde_json::to_string(metadata).map_err(|e| AgentError::Persistence(e.to_string()))?;
         let mut transaction = self
             .pool
             .begin()
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
-        let update = sqlx::query("UPDATE sessions SET metadata = ? WHERE session_id = ?")
-            .bind(&meta_json)
-            .bind(session_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        if update.rows_affected() == 0 {
-            return Err(AgentError::Persistence(format!(
-                "session not found: {session_id}"
-            )));
-        }
-
-        sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        for tag in &metadata.tags {
-            sqlx::query("INSERT INTO session_tags (session_id, tag) VALUES (?, ?)")
-                .bind(session_id)
-                .bind(tag)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|e| AgentError::Persistence(e.to_string()))?;
-        }
-
+        Self::write_metadata(&mut transaction, session_id, metadata).await?;
         transaction
             .commit()
             .await
@@ -867,24 +1187,15 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn cleanup_expired(&self) -> Result<usize> {
-        // Find sessions with TTL set where last_active + TTL < now.
-        let now = Utc::now().to_rfc3339();
-        let result = sqlx::query(
-            r#"
-            DELETE FROM sessions
-            WHERE session_id IN (
-                SELECT s.session_id FROM sessions s
-                WHERE json_extract(s.metadata, '$.ttl_seconds') IS NOT NULL
-                AND datetime(s.updated_at, '+' || json_extract(s.metadata, '$.ttl_seconds') || ' seconds') < ?
-            )
-            "#,
-        )
-        .bind(&now)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        self.cleanup_expired_before(Utc::now(), None).await
+    }
 
-        Ok(result.rows_affected() as usize)
+    async fn cleanup_expired_for(&self, agent: &str, actor: &str) -> Result<usize> {
+        if agent.is_empty() || actor.is_empty() {
+            return Err(AgentError::Config("empty cleanup scope".into()));
+        }
+        self.cleanup_expired_before(Utc::now(), Some((agent, actor)))
+            .await
     }
 
     async fn save_facts(&self, agent_id: &str, actor_id: &str, facts: &[KeyFact]) -> Result<()> {
@@ -895,40 +1206,7 @@ impl AgentStorage for SqliteStorage {
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
         for fact in facts {
-            let category_str = fact.category.to_string();
-            let extracted_at = fact.extracted_at.to_rfc3339();
-            let last_accessed = fact.last_accessed.map(|dt| dt.to_rfc3339());
-
-            sqlx::query(
-                r#"
-                INSERT INTO actor_facts
-                    (id, agent_id, actor_id, category, content, confidence, salience,
-                     extracted_at, last_accessed, source_message_id, source_language)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(agent_id, actor_id, id) DO UPDATE SET
-                    category = excluded.category,
-                    content = excluded.content,
-                    confidence = excluded.confidence,
-                    salience = excluded.salience,
-                    last_accessed = excluded.last_accessed,
-                    source_message_id = excluded.source_message_id,
-                    source_language = excluded.source_language
-                "#,
-            )
-            .bind(&fact.id)
-            .bind(agent_id)
-            .bind(actor_id)
-            .bind(&category_str)
-            .bind(&fact.content)
-            .bind(fact.confidence)
-            .bind(fact.salience)
-            .bind(&extracted_at)
-            .bind(&last_accessed)
-            .bind(&fact.source_message_id)
-            .bind(&fact.source_language)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| AgentError::Persistence(error.to_string()))?;
+            Self::upsert_fact(&mut transaction, agent_id, actor_id, fact).await?;
         }
 
         transaction
@@ -936,6 +1214,116 @@ impl AgentStorage for SqliteStorage {
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
         Ok(())
+    }
+
+    fn supports_fact_retention(&self) -> bool {
+        true
+    }
+
+    // Only a new write under a retention policy enrolls a fact. Never enroll an old row on read or update.
+    async fn retain_actor_facts(
+        &self,
+        agent: &str,
+        actor: &str,
+        facts: &[KeyFact],
+        days: u32,
+        max_facts: usize,
+    ) -> Result<usize> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let now = Utc::now();
+        let cutoff = chrono::Duration::try_days(i64::from(days))
+            .filter(|age| !age.is_zero())
+            .and_then(|age| now.checked_sub_signed(age))
+            .ok_or_else(|| AgentError::Config("invalid fact retention period".into()))?;
+        let existing: Vec<(String, String, bool, f64)> = sqlx::query_as(
+            "SELECT f.id, f.extracted_at, m.id IS NOT NULL, f.confidence * f.salience
+             FROM actor_facts f LEFT JOIN managed_fact_expiry m USING(agent_id,actor_id,id)
+             WHERE f.agent_id=? AND f.actor_id=? ORDER BY f.rowid",
+        )
+        .bind(agent)
+        .bind(actor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let mut count = 0;
+        let mut known = std::collections::HashMap::new();
+        let mut priorities = Vec::new();
+        for (id, raw, managed, priority) in existing {
+            let Ok(date) = raw.parse::<DateTime<Utc>>() else {
+                tracing::warn!("invalid fact extraction date; withholding fact without deletion");
+                known.insert(id, None);
+                continue;
+            };
+            if date <= cutoff {
+                if managed {
+                    count += sqlx::query(
+                        "DELETE FROM actor_facts WHERE agent_id=? AND actor_id=? AND id=?",
+                    )
+                    .bind(agent)
+                    .bind(actor)
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?
+                    .rows_affected() as usize;
+                }
+                known.insert(id, None);
+            } else {
+                known.insert(id.clone(), Some(priorities.len()));
+                priorities.push((id, priority));
+            }
+        }
+        let mut wrote = false;
+        for fact in facts {
+            if !fact.is_current_at(now, days) {
+                continue;
+            }
+            let priority = f64::from(fact.priority());
+            let new = match known.get(&fact.id) {
+                Some(None) => continue,
+                Some(Some(index)) => {
+                    priorities[*index].1 = priority;
+                    false
+                }
+                None => {
+                    known.insert(fact.id.clone(), Some(priorities.len()));
+                    priorities.push((fact.id.clone(), priority));
+                    true
+                }
+            };
+            Self::upsert_fact(&mut tx, agent, actor, fact).await?;
+            wrote = true;
+            if new {
+                sqlx::query("INSERT INTO managed_fact_expiry(agent_id,actor_id,id) VALUES(?,?,?)")
+                    .bind(agent)
+                    .bind(actor)
+                    .bind(&fact.id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?;
+            }
+        }
+        // Preserve capacity eviction on writes; a sweep alone must never trigger it.
+        if wrote && priorities.len() > max_facts {
+            priorities.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (id, _) in priorities.into_iter().skip(max_facts) {
+                sqlx::query("DELETE FROM actor_facts WHERE agent_id=? AND actor_id=? AND id=?")
+                    .bind(agent)
+                    .bind(actor)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Ok(count)
     }
 
     async fn load_facts(&self, agent_id: &str, actor_id: &str) -> Result<Vec<KeyFact>> {
@@ -966,7 +1354,7 @@ impl AgentStorage for SqliteStorage {
 
         Ok(rows
             .into_iter()
-            .map(
+            .filter_map(
                 |(
                     id,
                     category,
@@ -978,7 +1366,7 @@ impl AgentStorage for SqliteStorage {
                     source_msg,
                     source_lang,
                 )| {
-                    KeyFact {
+                    Some(KeyFact {
                         id,
                         actor_id: Some(actor_id.to_string()),
                         category: parse_fact_category(&category),
@@ -987,7 +1375,7 @@ impl AgentStorage for SqliteStorage {
                         salience: salience as f32,
                         extracted_at: DateTime::parse_from_rfc3339(&extracted_at)
                             .map(|dt| dt.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
+                            .ok()?,
                         last_accessed: last_accessed.and_then(|ref s| {
                             DateTime::parse_from_rfc3339(s)
                                 .ok()
@@ -995,7 +1383,7 @@ impl AgentStorage for SqliteStorage {
                         }),
                         source_message_id: source_msg,
                         source_language: source_lang,
-                    }
+                    })
                 },
             )
             .collect())
@@ -1048,7 +1436,7 @@ impl AgentStorage for SqliteStorage {
 
         Ok(rows
             .into_iter()
-            .map(
+            .filter_map(
                 |(
                     id,
                     actor_id,
@@ -1061,7 +1449,7 @@ impl AgentStorage for SqliteStorage {
                     source_msg,
                     source_lang,
                 )| {
-                    KeyFact {
+                    Some(KeyFact {
                         id,
                         actor_id: Some(actor_id),
                         category: parse_fact_category(&category),
@@ -1070,7 +1458,7 @@ impl AgentStorage for SqliteStorage {
                         salience: salience as f32,
                         extracted_at: DateTime::parse_from_rfc3339(&extracted_at)
                             .map(|dt| dt.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
+                            .ok()?,
                         last_accessed: last_accessed.and_then(|ref s| {
                             DateTime::parse_from_rfc3339(s)
                                 .ok()
@@ -1078,7 +1466,7 @@ impl AgentStorage for SqliteStorage {
                         }),
                         source_message_id: source_msg,
                         source_language: source_lang,
-                    }
+                    })
                 },
             )
             .collect())
@@ -1103,6 +1491,15 @@ impl AgentStorage for SqliteStorage {
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
+        let _images = if let Some(images) = &self.images {
+            Some(
+                images
+                    .delete_actor(&mut transaction, agent_id, actor_id)
+                    .await?,
+            )
+        } else {
+            None
+        };
         super::sqlite_tasks::delete_actor_tasks(&mut transaction, agent_id, actor_id).await?;
 
         sqlx::query("DELETE FROM actor_facts WHERE agent_id = ? AND actor_id = ?")
@@ -1329,6 +1726,172 @@ mod tests {
     use super::*;
     use ai_agents_core::{ChatMessage, MemorySnapshot, Role};
 
+    #[tokio::test]
+    async fn legacy_child_rc16_sqlite_preserves_unknown_fields_and_rechecks_tags() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        // RC.16 wrote a default SqliteMetadata object and no summarized_count.
+        let raw = r#"{"version":"1.0.0-rc.16","agent_id":"Reviewer","timestamp":"2026-01-01T00:00:00Z","state_machine":null,"memory":{"messages":[],"summary":null},"context":{}}"#;
+        sqlx::query("INSERT INTO sessions(session_id,agent_id,created_at,updated_at,message_count,data,metadata) VALUES ('worker/review','Reviewer','2026-01-01','2026-01-01',0,?,?)")
+            .bind(raw).bind(r#"{"tags":[],"user_id":null,"custom":{},"priority":null,"expires_at":null}"#)
+            .execute(&db.pool).await.unwrap();
+        let original = db
+            .load_legacy_child("worker/review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.memory.summarized_count, 0);
+        sqlx::query("UPDATE sessions SET data=json_set(data,'$.unknown',42)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.remove_legacy_child("worker/review", &original)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE sessions SET data=?")
+            .bind(raw)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_tags VALUES ('worker/review','foreign')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.remove_legacy_child("worker/review", &original)
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM session_tags")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.remove_legacy_child("worker/review", &original)
+            .await
+            .unwrap();
+        assert!(db.load("worker/review").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn child_metadata_only_replacement_invalidates_prior_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        let db = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let writer = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let snapshot = AgentSnapshot::new("reviewer".into());
+        let meta = SessionMetadata {
+            actor_id: Some("one".into()),
+            ..Default::default()
+        };
+        db.save_snapshot_with_metadata("review", &snapshot, &meta)
+            .await
+            .unwrap();
+        let observed = db.load_session_record("review").await.unwrap().unwrap();
+        let changed = SessionMetadata {
+            actor_id: Some("two".into()),
+            tags: vec!["keep".into()],
+            ttl_seconds: Some(900),
+            ..meta
+        };
+        writer.save_metadata("review", &changed).await.unwrap();
+        let stale = observed.1.as_ref().unwrap();
+        for change in [
+            ChildSessionMutation::Delete,
+            ChildSessionMutation::Save(&snapshot),
+            ChildSessionMutation::Metadata(stale),
+            ChildSessionMutation::SaveWithMetadata(&snapshot, stale),
+        ] {
+            assert!(
+                db.mutate_child_session("review", Some(&observed), change)
+                    .await
+                    .is_err()
+            );
+        }
+        let current = db.load_session_record("review").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&current).unwrap(),
+            serde_json::to_value((&snapshot, &changed)).unwrap()
+        );
+        // A changed index alone must also prevent retirement, even if the JSON still matches.
+        sqlx::query("INSERT INTO session_tags VALUES ('review','other')")
+            .execute(&writer.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.mutate_child_session("review", Some(&current), ChildSessionMutation::Delete)
+                .await
+                .is_err()
+        );
+        writer.save_metadata("review", &changed).await.unwrap();
+        let updated_at = db
+            .get_session_info("review")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+        let next = SessionMetadata {
+            tags: vec!["z".into(), "a".into()],
+            ..changed
+        };
+        db.mutate_child_session(
+            "review",
+            Some(&current),
+            ChildSessionMutation::Metadata(&next),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_session_info("review")
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            updated_at
+        );
+        let updated = writer.load_session_record("review").await.unwrap().unwrap();
+        assert_eq!(updated.1.as_ref().unwrap().tags, next.tags);
+        db.mutate_child_session("review", Some(&updated), ChildSessionMutation::Delete)
+            .await
+            .unwrap();
+        assert!(writer.load("review").await.unwrap().is_none());
+        writer.close().await;
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn child_replacement_rejects_stale_observations_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let db = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let writer = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let first = AgentSnapshot::new("first".into());
+        let replacement = AgentSnapshot::new("replacement".into());
+        db.mutate_child_session("key", None, ChildSessionMutation::Save(&first))
+            .await
+            .unwrap();
+        writer.save("key", &replacement).await.unwrap();
+        let inspected = (first.clone(), None);
+        for expected in [None, Some(&inspected)] {
+            for next in [
+                ChildSessionMutation::Delete,
+                ChildSessionMutation::Save(&first),
+            ] {
+                assert!(
+                    db.mutate_child_session("key", expected, next)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    writer.load("key").await.unwrap().unwrap().agent_id,
+                    "replacement"
+                );
+            }
+        }
+        writer.close().await;
+        db.close().await;
+    }
+
     async fn create_test_snapshot() -> AgentSnapshot {
         let mut snapshot = AgentSnapshot::new("test-agent".into());
         snapshot.memory = MemorySnapshot::new(vec![
@@ -1428,6 +1991,195 @@ mod tests {
 
         let sessions = storage.list_sessions().await.unwrap();
         assert_eq!(sessions.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn expiry_uses_instants_and_preserves_future_sessions_and_tags() {
+        let storage = SqliteStorage::in_memory().await.unwrap();
+        let snapshot = create_test_snapshot().await;
+        for (id, updated, ttl) in [
+            ("past", "2026-12-25T10:59:59Z", Some(3600)),
+            ("equal", "2026-12-25T11:00:00Z", Some(3600)),
+            ("future", "2026-12-25T17:00:00Z", Some(3600)),
+            ("offset", "2026-12-25T20:00:00.500+09:00", Some(3600)),
+            ("next", "2026-12-25T23:00:00Z", Some(3600)),
+            ("zero", "2025-12-25T00:00:00Z", Some(0)),
+            ("unset", "2025-12-25T00:00:00Z", None),
+            ("invalid", "not-a-date", Some(1)),
+            ("overflow", "2025-12-25T00:00:00Z", Some(u64::MAX)),
+        ] {
+            let meta = SessionMetadata {
+                ttl_seconds: ttl,
+                tags: vec!["sample".into()],
+                ..Default::default()
+            };
+            storage
+                .save_snapshot_with_metadata(id, &snapshot, &meta)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE sessions SET updated_at=? WHERE session_id=?")
+                .bind(updated)
+                .bind(id)
+                .execute(&storage.pool)
+                .await
+                .unwrap();
+        }
+        let now = "2026-12-25T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        assert_eq!(storage.cleanup_expired_before(now, None).await.unwrap(), 2);
+        assert_eq!(storage.cleanup_expired_before(now, None).await.unwrap(), 0);
+        assert!(storage.load("past").await.unwrap().is_none());
+        assert!(storage.load("equal").await.unwrap().is_none());
+        for id in [
+            "zero", "future", "offset", "next", "unset", "invalid", "overflow",
+        ] {
+            assert!(storage.load(id).await.unwrap().is_some(), "{id}");
+            assert_eq!(
+                storage.load_metadata(id).await.unwrap().unwrap().tags,
+                ["sample"]
+            );
+        }
+        let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_tags WHERE tag='sample'")
+            .fetch_one(&storage.pool)
+            .await
+            .unwrap();
+        assert_eq!(tags, 7);
+    }
+
+    #[tokio::test]
+    async fn scoped_cleanup_and_atomic_owner_checks_preserve_foreign_rows() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let mut snapshot = create_test_snapshot().await;
+        let mut meta = SessionMetadata {
+            ttl_seconds: Some(60),
+            tags: vec!["original".into()],
+            ..Default::default()
+        };
+        for (id, agent, actor) in [
+            ("ours", "a", Some("one")),
+            ("peer", "a", Some("two")),
+            ("foreign", "b", Some("one")),
+            ("legacy", "a", None),
+        ] {
+            snapshot.agent_id = agent.into();
+            meta.actor_id = actor.map(String::from);
+            db.save_snapshot_with_metadata(id, &snapshot, &meta)
+                .await
+                .unwrap();
+        }
+        meta.actor_id = Some("one".into());
+        meta.tags = vec!["replacement".into()];
+        for id in ["peer", "foreign", "legacy"] {
+            assert!(
+                db.save_snapshot_with_metadata(id, &snapshot, &meta)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                db.load_metadata(id).await.unwrap().unwrap().tags,
+                ["original"]
+            );
+        }
+        sqlx::query("UPDATE sessions SET updated_at='2000-01-01T00:00:00Z'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(db.cleanup_expired_for("a", "one").await.unwrap(), 1);
+        assert_eq!(db.cleanup_expired_for("a", "one").await.unwrap(), 0);
+        assert!(db.load("ours").await.unwrap().is_none());
+        assert_eq!(
+            db.list_sessions_filtered(&SessionFilter {
+                tags: Some(vec!["original".into()]),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .len(),
+            3
+        );
+        assert_eq!(db.cleanup_expired().await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn managed_expiry_never_enrolls_legacy_or_resurrects_stale_inputs() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let mut old = create_test_fact("one", "old");
+        old.extracted_at -= chrono::Duration::days(2);
+        old.last_accessed = Some(Utc::now());
+        let mut legacy = old.clone();
+        legacy.id = "legacy".into();
+        db.save_facts("a", "one", &[legacy]).await.unwrap();
+        for (agent, actor) in [("a", "one"), ("a", "two"), ("b", "one")] {
+            db.retain_actor_facts(agent, actor, std::slice::from_ref(&old), 5, 10)
+                .await
+                .unwrap();
+        }
+        let mut refreshed = old.clone();
+        refreshed.extracted_at = Utc::now();
+        db.retain_actor_facts("a", "one", &[refreshed], 5, 10)
+            .await
+            .unwrap();
+        let mut recent = create_test_fact("one", "fresh");
+        recent.id = "fresh".into();
+        recent.confidence = 0.1;
+        assert_eq!(
+            db.retain_actor_facts("a", "one", &[recent], 1, 1)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.retain_actor_facts("a", "one", &[old], 1, 1)
+                .await
+                .unwrap(),
+            0
+        );
+        let rows = db.load_facts("a", "one").await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| r.id == "legacy"));
+        assert!(rows.iter().any(|r| r.id == "fresh"));
+        assert_eq!(db.load_facts("b", "one").await.unwrap().len(), 1);
+        assert_eq!(db.load_facts("a", "two").await.unwrap().len(), 1);
+        sqlx::query("UPDATE actor_facts SET extracted_at='broken' WHERE id='fresh'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.retain_actor_facts("a", "one", &[], 1, 1).await.unwrap(),
+            0
+        );
+        assert_eq!(db.load_facts("a", "one").await.unwrap().len(), 1);
+        let physical: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM actor_facts WHERE id='fresh'")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(physical, 1);
+    }
+
+    #[tokio::test]
+    async fn managed_expiry_rollback_and_retry_are_atomic() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let mut old = create_test_fact("one", "old");
+        old.extracted_at -= chrono::Duration::days(2);
+        db.retain_actor_facts("a", "one", &[old], 3, 5)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER fail_insert BEFORE INSERT ON actor_facts BEGIN SELECT RAISE(ABORT,'failure'); END").execute(&db.pool).await.unwrap();
+        let mut fresh = create_test_fact("one", "fresh");
+        fresh.id = "fresh".into();
+        assert!(
+            db.retain_actor_facts("a", "one", &[fresh], 1, 5)
+                .await
+                .is_err()
+        );
+        assert_eq!(db.load_facts("a", "one").await.unwrap().len(), 1);
+        assert_eq!(
+            db.retain_actor_facts("a", "one", &[], 1, 5).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            db.retain_actor_facts("a", "one", &[], 1, 5).await.unwrap(),
+            0
+        );
     }
 
     #[tokio::test]

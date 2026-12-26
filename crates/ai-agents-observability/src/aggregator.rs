@@ -93,17 +93,6 @@ impl MetricsAggregator {
         self.window.read().events.iter().cloned().collect()
     }
 
-    /// Returns events at or after the cursor that are still retained in the rolling window.
-    pub(crate) fn events_since(&self, cursor: u64) -> Vec<ObservationEvent> {
-        let window = self.window.read();
-        let retained_start = window
-            .ingested_events
-            .saturating_sub(window.events.len() as u64);
-        let requested_start = cursor.max(retained_start).min(window.ingested_events);
-        let offset = requested_start.saturating_sub(retained_start) as usize;
-        window.events.iter().skip(offset).cloned().collect()
-    }
-
     /// Atomically captures a window cut and its completeness; a rolling eviction must not masquerade as an empty successful observation.
     pub(crate) fn checkpoint_since(&self, cursor: u64) -> (u64, Vec<ObservationEvent>, bool) {
         let window = self.window.read();
@@ -194,7 +183,11 @@ fn build_metrics(
             token_stats.missing_events += 1;
         }
 
-        if let Some(cost) = &event.cost {
+        if let Some(cost) = event
+            .cost
+            .as_ref()
+            .filter(|c| c.source != crate::CostSource::Unknown)
+        {
             cost_stats.total_usd += cost.total_usd;
             cost_stats.priced_events += 1;
         } else {
@@ -331,19 +324,20 @@ pub fn enrich_dimensions(event: &mut ObservationEvent) {
             alias,
             ..
         } => {
-            event
-                .dimensions
-                .entry("provider".to_string())
-                .or_insert_with(|| provider.clone());
-            event
-                .dimensions
-                .entry("model".to_string())
-                .or_insert_with(|| model.clone());
+            // Context tags describe the caller, not the selected provider binding.
+            event.dimensions.insert("provider".into(), provider.clone());
+            event.dimensions.insert(
+                "model".into(),
+                if model.is_empty() {
+                    "unknown".into()
+                } else {
+                    model.clone()
+                },
+            );
             if let Some(alias) = alias {
-                event
-                    .dimensions
-                    .entry("alias".to_string())
-                    .or_insert_with(|| alias.clone());
+                event.dimensions.insert("alias".into(), alias.clone());
+            } else {
+                event.dimensions.remove("alias");
             }
         }
         EventType::ToolCall { tool_id } => {

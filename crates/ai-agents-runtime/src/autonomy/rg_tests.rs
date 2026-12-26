@@ -195,7 +195,9 @@ impl AutonomyValidator for DomainCheck {
             _ => unreachable!(),
         };
         Ok(ValidationDecision::Complete {
-            outcome: if pass {
+            outcome: if input.config["domain"] == "health" && data["health"].is_null() {
+                GateOutcome::Unknown
+            } else if pass {
                 GateOutcome::Pass
             } else {
                 GateOutcome::Fail

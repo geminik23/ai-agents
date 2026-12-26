@@ -22,38 +22,45 @@ pub(crate) struct BudgetProviderConfig {
     pub provider: String,
     pub model: String,
     pub max_output_tokens: Option<u32>,
+    pub(crate) attempts: Option<u64>,
 }
 
 impl BudgetProviderConfig {
     pub(crate) fn from_declaration(config: &ai_agents_runtime::spec::LLMConfig) -> Self {
         // Real and recording fixtures require a registered preset before this wrapper is installed.
         // Synthetic-only provider names retain the explicit simulated request limit.
-        let max_output_tokens = match config
+        let (max_output_tokens, attempts) = match config
             .provider
             .parse::<ai_agents_llm::providers::ProviderType>()
         {
-            Ok(preset) => preset
-                .request_output_limit(&config.to_provider_config(preset))
-                .map(|limit| limit.get()),
-            Err(_) => config.max_tokens.filter(|limit| *limit > 0),
+            Ok(preset) => Self::limits(preset, &config.to_provider_config(preset)),
+            Err(_) => (config.max_tokens.filter(|limit| *limit > 0), Some(1)),
         };
         Self {
             provider: config.provider.clone(),
             model: config.model.clone(),
             max_output_tokens,
+            attempts,
         }
     }
 
-    fn output_limit(&self, override_config: Option<&LLMConfig>) -> Option<u32> {
+    fn limits(
+        preset: ai_agents_llm::providers::ProviderType,
+        config: &LLMConfig,
+    ) -> (Option<u32>, Option<u64>) {
+        (
+            preset.request_output_limit(config).map(|limit| limit.get()),
+            preset.request_attempt_limit(config),
+        )
+    }
+
+    fn request_limits(&self, override_config: Option<&LLMConfig>) -> (Option<u32>, Option<u64>) {
         let Some(config) = override_config else {
-            return self.max_output_tokens;
+            return (self.max_output_tokens, self.attempts);
         };
-        match self
-            .provider
-            .parse::<ai_agents_llm::providers::ProviderType>()
-        {
-            Ok(preset) => preset.request_output_limit(config).map(|limit| limit.get()),
-            Err(_) => config.max_tokens.filter(|limit| *limit > 0),
+        match self.provider.parse() {
+            Ok(preset) => Self::limits(preset, config),
+            Err(_) => (config.max_tokens.filter(|limit| *limit > 0), Some(1)),
         }
     }
 }
@@ -76,6 +83,7 @@ struct BudgetUsage {
 }
 
 struct BudgetReservation {
+    attempts: u64,
     tokens: u64,
     cost_usd: f64,
 }
@@ -162,7 +170,7 @@ impl ScenarioBudgetTracker {
         let input_tokens =
             upper_bound_message_tokens(messages).saturating_add(additional_input_tokens);
         // Per-call configs replace the provider defaults at dispatch. Reserve the same wire limit.
-        let ceiling = provider.output_limit(config);
+        let (ceiling, attempts) = provider.request_limits(config);
         if ceiling.is_none()
             && (self.budget.max_total_tokens.is_some() || self.budget.max_cost_usd.is_some())
         {
@@ -174,9 +182,30 @@ impl ScenarioBudgetTracker {
             ));
         }
         let output_tokens = u64::from(ceiling.unwrap_or_default());
-        let tokens = input_tokens.saturating_add(output_tokens);
+        // A call-only budget still counts one provider invocation. Token and cost
+        // reservations must cover every possible send, including lost responses.
+        let attempts =
+            if self.budget.max_total_tokens.is_some() || self.budget.max_cost_usd.is_some() {
+                attempts.ok_or_else(|| {
+                    mark_failed(
+                        &mut self.lock_state(),
+                        format!("{BUDGET_ERROR_PREFIX}: cannot bound internal retries"),
+                    )
+                })?
+            } else {
+                1
+            };
+        let tokens = input_tokens
+            .checked_add(output_tokens)
+            .and_then(|n| n.checked_mul(attempts))
+            .ok_or_else(|| {
+                mark_failed(
+                    &mut self.lock_state(),
+                    format!("{BUDGET_ERROR_PREFIX}: token reservation overflow"),
+                )
+            })?;
         let cost_usd = if self.budget.max_cost_usd.is_some() {
-            self.estimate_cost(provider, input_tokens, output_tokens)?
+            self.estimate_cost(provider, input_tokens, output_tokens)? * attempts as f64
         } else {
             0.0
         };
@@ -226,7 +255,11 @@ impl ScenarioBudgetTracker {
         usage.llm_calls += 1;
         usage.tokens_reserved = usage.tokens_reserved.saturating_add(tokens);
         usage.cost_reserved_usd += cost_usd;
-        Ok(BudgetReservation { tokens, cost_usd })
+        Ok(BudgetReservation {
+            tokens,
+            cost_usd,
+            attempts,
+        })
     }
 
     fn finish(
@@ -235,6 +268,16 @@ impl ScenarioBudgetTracker {
         reservation: BudgetReservation,
         usage: TokenUsage,
     ) -> Result<(), LLMError> {
+        // A total without a usable split cannot support a two-rate reconciliation.
+        if self.budget.max_cost_usd.is_some()
+            && usage.prompt_tokens.checked_add(usage.completion_tokens) != Some(usage.total_tokens)
+        {
+            self.finish_unknown(reservation);
+            return Err(mark_failed(
+                &mut self.lock_state(),
+                format!("{BUDGET_ERROR_PREFIX}: inconsistent usage for cost settlement"),
+            ));
+        }
         let tokens = usage.total_tokens as u64;
         let cost_usd = if self.budget.max_cost_usd.is_some() {
             match self.estimate_cost(
@@ -250,6 +293,16 @@ impl ScenarioBudgetTracker {
             }
         } else {
             0.0
+        };
+        // Only the final attempt has a receipt. Never return the earlier attempts' allowance.
+        let (tokens, cost_usd) = if reservation.attempts > 1 {
+            let previous = reservation.attempts - 1;
+            (
+                tokens.saturating_add((reservation.tokens / reservation.attempts) * previous),
+                cost_usd + reservation.cost_usd / reservation.attempts as f64 * previous as f64,
+            )
+        } else {
+            (tokens, cost_usd)
         };
         let mut state = self.lock_state();
         state.tokens_reserved = state.tokens_reserved.saturating_sub(reservation.tokens);
@@ -307,6 +360,12 @@ impl ScenarioBudgetTracker {
                     Some(&usage),
                 )
             })
+            // A display placeholder is not a rate, including when its numeric value is zero.
+            .filter(|cost| {
+                cost.source == ai_agents_observability::CostSource::Configured
+                    && cost.total_usd.is_finite()
+                    && cost.total_usd >= 0.0
+            })
             .map(|cost| cost.total_usd)
             .ok_or_else(|| {
                 let mut state = self.lock_state();
@@ -344,6 +403,14 @@ struct BudgetedLlmProvider {
 
 #[async_trait]
 impl LLMProvider for BudgetedLlmProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -431,8 +498,9 @@ impl LLMProvider for BudgetedLlmProvider {
                 inner: stream,
                 provider: self.provider.clone(),
                 pending,
-                input_tokens: estimate_message_tokens(messages),
+                input_tokens: Some(estimate_message_tokens(messages)),
                 output_chars: 0,
+                terminal: None,
                 done: false,
             })),
             Err(error) => {
@@ -450,6 +518,71 @@ impl LLMProvider for BudgetedLlmProvider {
         self.inner.supports(feature)
     }
 
+    // The eval text estimator cannot reserve a conservative bound for images.
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        if self.tracker.budget.max_total_tokens.is_some()
+            || self.tracker.budget.max_cost_usd.is_some()
+        {
+            return Err(LLMError::Other(format!(
+                "{BUDGET_ERROR_PREFIX}: no audited image token or cost bound"
+            )));
+        }
+        self.inner.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        input: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        input.check(self)?;
+        let req = input.generation();
+        let reservation = self
+            .tracker
+            .reserve(&self.provider, req.messages, req.config)?;
+        let mut pending = PendingBudgetReservation::new(self.tracker.clone(), reservation);
+        let result = self.inner.complete_images(input).await;
+        if let Ok(response) = &result
+            && let Some(usage) = response.usage
+        {
+            pending.finish(&self.provider, usage)?;
+        } else {
+            pending.finish_unknown();
+        }
+        result
+    }
+
+    async fn stream_images(
+        &self,
+        input: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        input.check(self)?;
+        let req = input.generation();
+        let reservation = self
+            .tracker
+            .reserve(&self.provider, req.messages, req.config)?;
+        let pending = PendingBudgetReservation::new(self.tracker.clone(), reservation);
+        let inner = self.inner.stream_images(input).await?;
+        Ok(Box::new(BudgetedLlmStream {
+            inner,
+            provider: self.provider.clone(),
+            pending,
+            input_tokens: None,
+            output_chars: 0,
+            terminal: None,
+            done: false,
+        }))
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        self.inner.validate_generation(request)
+    }
+
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.inner.validate_blocking_stream_fallback()
     }
@@ -459,18 +592,24 @@ struct BudgetedLlmStream {
     inner: Box<dyn Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>,
     provider: BudgetProviderConfig,
     pending: PendingBudgetReservation,
-    input_tokens: u64,
+    input_tokens: Option<u64>,
     output_chars: usize,
+    terminal: Option<Option<TokenUsage>>,
     done: bool,
 }
 
 impl BudgetedLlmStream {
     fn finish(&mut self, usage: Option<TokenUsage>) -> Result<(), LLMError> {
+        if self.input_tokens.is_none() && usage.is_none() {
+            self.finish_unknown();
+            return Ok(());
+        }
         let usage = usage.unwrap_or_else(|| TokenUsage {
-            prompt_tokens: self.input_tokens.min(u32::MAX as u64) as u32,
+            prompt_tokens: self.input_tokens.unwrap_or_default().min(u32::MAX as u64) as u32,
             completion_tokens: estimate_chars(self.output_chars).min(u32::MAX as u64) as u32,
             total_tokens: self
                 .input_tokens
+                .unwrap_or_default()
                 .saturating_add(estimate_chars(self.output_chars))
                 .min(u32::MAX as u64) as u32,
         });
@@ -492,11 +631,16 @@ impl Stream for BudgetedLlmStream {
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(chunk))) => {
                 self.output_chars += chunk.delta.chars().count();
-                if chunk.is_final {
+                if self.terminal.is_some() {
                     self.done = true;
-                    if let Err(error) = self.finish(chunk.usage) {
-                        return Poll::Ready(Some(Err(error)));
-                    }
+                    self.finish_unknown();
+                    return Poll::Ready(Some(Err(mark_failed(
+                        &mut self.pending.tracker.lock_state(),
+                        format!("{BUDGET_ERROR_PREFIX}: unexpected data after final chunk"),
+                    ))));
+                }
+                if chunk.is_final {
+                    self.terminal = Some(chunk.usage);
                 }
                 Poll::Ready(Some(Ok(chunk)))
             }
@@ -507,7 +651,11 @@ impl Stream for BudgetedLlmStream {
             }
             Poll::Ready(None) => {
                 self.done = true;
-                match self.finish(None) {
+                let Some(usage) = self.terminal.take() else {
+                    self.finish_unknown();
+                    return Poll::Ready(None);
+                };
+                match self.finish(usage) {
                     Ok(()) => Poll::Ready(None),
                     Err(error) => Poll::Ready(Some(Err(error))),
                 }
@@ -601,6 +749,44 @@ mod tests {
             provider: "openai".to_string(),
             model: "test".to_string(),
             max_output_tokens: Some(10),
+            attempts: Some(1),
+        }
+    }
+
+    #[tokio::test]
+    async fn image_budget_never_prices_the_text_projection_alone() {
+        let messages = [ChatMessage::user("compare")];
+        let parts = [
+            ai_agents_core::InputPart::Text("compare".into()),
+            ai_agents_core::InputPart::Image {
+                mime_type: "image/png",
+                bytes: Arc::from([0u8; 4]),
+            },
+        ];
+        for budget in [
+            ScenarioBudget {
+                max_total_tokens: Some(1000),
+                ..Default::default()
+            },
+            ScenarioBudget {
+                max_cost_usd: Some(1.0),
+                ..Default::default()
+            },
+        ] {
+            let tracker = ScenarioBudgetTracker::new(budget, None);
+            let wrapped = tracker.wrap(provider(), provider_config());
+            let mut req = ai_agents_core::GenerationRequest::new(&messages);
+            for stream in [false, true] {
+                req.streaming = stream;
+                let input = ai_agents_core::ImageRequest::new(req, 0, &parts).unwrap();
+                let err = if stream {
+                    wrapped.stream_images(input).await.err()
+                } else {
+                    wrapped.complete_images(input).await.err()
+                };
+                assert!(is_budget_error(&err.unwrap()));
+            }
+            assert_eq!(tracker.lock_state().llm_calls, 0);
         }
     }
 
@@ -848,6 +1034,37 @@ mod tests {
         assert!(error.to_string().contains("projected reserved cost"));
     }
 
+    #[test]
+    fn provider_usage_reserves_retries_without_spending_another_logical_call() {
+        let cfg=BudgetProviderConfig::from_declaration(&serde_yaml::from_str("provider: openai-compatible\nmodel: test\nmax_tokens: 10\nresilient: true\nresilient_attempts: 2").unwrap());
+        assert_eq!(cfg.attempts, Some(2));
+        let tracker = ScenarioBudgetTracker::new(
+            ScenarioBudget {
+                max_llm_calls: Some(1),
+                max_total_tokens: Some(100),
+                ..Default::default()
+            },
+            None,
+        );
+        let reservation = tracker.reserve(&cfg, &[], None).unwrap();
+        let one = reservation.tokens / 2;
+        assert!(one >= 10);
+        tracker
+            .finish(&cfg, reservation, TokenUsage::new(1, 2))
+            .unwrap();
+        assert_eq!(tracker.lock_state().tokens_used, one + 3);
+        assert_eq!(tracker.lock_state().llm_calls, 1);
+        let bounded = ScenarioBudgetTracker::new(
+            ScenarioBudget {
+                max_total_tokens: Some(one),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(bounded.reserve(&cfg, &[], None).is_err());
+        assert_eq!(bounded.lock_state().llm_calls, 0);
+    }
+
     #[tokio::test]
     async fn cost_budget_fails_closed_when_model_pricing_is_missing() {
         let tracker = ScenarioBudgetTracker::new(
@@ -868,6 +1085,32 @@ mod tests {
                 .to_string()
                 .contains("requires pricing for openai/test")
         );
+        assert!(tracker.has_failed());
+    }
+
+    #[tokio::test]
+    async fn provider_usage_zero_placeholder_never_admits_a_cost_budget() {
+        let tracker = ScenarioBudgetTracker::new(
+            ScenarioBudget {
+                max_cost_usd: Some(1.0),
+                ..Default::default()
+            },
+            Some(CostEstimator::new(CostConfig {
+                pricing: HashMap::from([(
+                    "other".into(),
+                    ModelPricing {
+                        input_per_1k: 1.0,
+                        output_per_1k: 1.0,
+                    },
+                )]),
+                unknown_price_policy: ai_agents_observability::UnknownPricePolicy::Zero,
+                ..Default::default()
+            })),
+        );
+        let inner = MockLLMProvider::new("no-dispatch");
+        let wrapped = tracker.wrap(Arc::new(inner.clone()), provider_config());
+        assert!(wrapped.complete(&[], None).await.is_err());
+        assert_eq!(inner.call_count(), 0);
         assert!(tracker.has_failed());
     }
 

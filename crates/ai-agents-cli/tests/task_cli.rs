@@ -554,6 +554,7 @@ impl Fixture {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if args.first() == Some(&"run")
+            || args.first() == Some(&"eval")
             || (args.first() == Some(&"task") && matches!(args.get(1), Some(&"run" | &"resume")))
         {
             command.env("TASK_FIXTURE_TOKEN", "isolated-test-placeholder");
@@ -627,6 +628,236 @@ impl Fixture {
     }
 }
 
+#[test]
+fn provider_usage_follows_the_dispatched_model_with_or_without_a_selector() {
+    let fixture = Fixture::serve(
+        &[],
+        |body| {
+            assert_eq!(body["model"], "gpt-6.1-terra");
+            assert!(body["input"].is_array());
+        },
+        |body, _, _| {
+            let response = json!({"id":"r","model":"server-snapshot","status":"completed",
+            "output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"done"}]}],
+            "usage":{"input_tokens":30,"output_tokens":2,"total_tokens":32,
+            "input_tokens_details":{"cached_tokens":10},"output_tokens_details":{"reasoning_tokens":1}}});
+            if body["stream"] == true {
+                let added = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}});
+                let delta = json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"done"});
+                let completed = json!({"type":"response.completed","response":response});
+                Some((
+                    "text/event-stream",
+                    format!("data: {added}\n\ndata: {delta}\n\ndata: {completed}\n\n"),
+                ))
+            } else {
+                Some(("application/json", response.to_string()))
+            }
+        },
+    );
+    let pricing = include_str!("../../../examples/yaml/observability/pricing.yaml");
+    std::fs::write(fixture.dir.join("pricing.yaml"), pricing).unwrap();
+    std::fs::write(
+        fixture.dir.join("suite.yaml"),
+        r#"name: attribution
+agent: agent.yaml
+observability:
+  enabled: true
+  cost: {pricing_file: pricing.yaml, unknown_price_policy: error}
+  export: {write_report: false}
+scenarios:
+  - id: attribution
+    turns:
+      - input: hello
+        assert: {response_contains: done}
+"#,
+    )
+    .unwrap();
+    for (i, selection) in [
+        "llm: {default: default}\nllms:\n  default:",
+        "llms:\n  default:",
+        "llm:",
+        "llm: {default: other}\nllms:\n  other:",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let yaml = format!(
+            "name: Attribution\nsystem_prompt: Test\n{selection}\n    provider: openai\n    model: gpt-6.1-terra\n    protocol: responses\n    reasoning_effort: low\n    base_url: {}\n    api_key_env: TASK_FIXTURE_TOKEN\n",
+            fixture.url
+        );
+        std::fs::write(fixture.dir.join("agent.yaml"), yaml).unwrap();
+        let output = fixture.run(
+            &[
+                "eval",
+                "--scenarios",
+                "suite.yaml",
+                "--real-llm",
+                "--output",
+                "out",
+                "--json",
+            ],
+            "",
+        );
+        assert_exit(&output, 0);
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let row = report["observability"]["by_model"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["tokens"]["total_tokens"] == 32)
+            .unwrap();
+        let call = &report["provider_usage"]["calls"][0];
+        assert_eq!(call["requested_model"], "gpt-6.1-terra");
+        assert_eq!(call["reported_model"], "server-snapshot");
+        assert_eq!(call["model_mismatch"], true);
+        assert_eq!(report["provider_usage"]["total"]["reported_tokens"], 32);
+        assert_eq!(
+            report,
+            serde_json::from_slice::<Value>(
+                &std::fs::read(fixture.dir.join("out/summary.json")).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(call["pricing_key"], "openai/gpt-6.1-terra");
+        assert_eq!(call["http_attempts"], 1);
+        assert_eq!(call["cached_input"], 10);
+        assert_eq!(call["reasoning_output"], 1);
+        assert_eq!(report["provider_usage"]["total"]["priced"], 1);
+        assert_eq!(report["provider_usage"]["total"]["calls"], 1);
+        assert_eq!(fixture.calls.load(Ordering::SeqCst), i + 1);
+        assert_eq!(row["dimensions"]["model"], "gpt-6.1-terra", "{selection}");
+        assert_eq!(row["tokens"]["total_tokens"], 32);
+        assert!((row["cost"]["total_usd"].as_f64().unwrap() - 0.00004).abs() < 1e-12);
+    }
+    let agent = fixture.dir.join("agent.yaml");
+    let yaml = std::fs::read_to_string(&agent).unwrap();
+    std::fs::write(agent,format!("{yaml}observability:\n  enabled: true\n  cost: {{pricing_file: pricing.yaml}}\n  export: {{path: ./stats/}}\n")).unwrap();
+    let result = fixture.run(&["run", "agent.yaml", "--plain", "--stream"], "hello\n");
+    assert_exit(&result, 0);
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(fixture.dir.join("stats/report.json")).unwrap())
+            .unwrap();
+    let call = &report["provider_usage"]["calls"][0];
+    assert_eq!(call["streaming"], true);
+    assert_eq!(call["tokens"]["source"], "stream_final_chunk");
+    assert_eq!(call["cached_input"], 10);
+    assert_eq!(call["reasoning_output"], 1);
+    assert_eq!(call["reported_model"], "server-snapshot");
+    assert_eq!(fixture.calls.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn provider_usage_chat_attempts_and_fallback_keep_separate_prices() {
+    for streaming in [false, true] {
+        for fallback in [false, true] {
+            let fixture = Fixture::serve_http(
+                &[],
+                |_| {},
+                move |body, index, _| {
+                    assert_eq!(
+                        body["model"],
+                        if fallback && index == 2 {
+                            "secondary"
+                        } else {
+                            "primary"
+                        }
+                    );
+                    if index == 0 {
+                        return Some(("503 Service Unavailable", "application/json", "{}".into()));
+                    }
+                    if fallback && index == 1 {
+                        return None;
+                    }
+                    assert_eq!(body["stream"], streaming);
+                    let usage = json!({"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":60},"completion_tokens_details":{"reasoning_tokens":3}});
+                    if streaming {
+                        let first =
+                            json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+                        let last = json!({"model":"snapshot","choices":[],"usage":usage});
+                        Some((
+                            "200 OK",
+                            "text/event-stream",
+                            format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n"),
+                        ))
+                    } else {
+                        Some(("200 OK","application/json",json!({"model":"snapshot","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":usage}).to_string()))
+                    }
+                },
+            );
+            let yaml = format!(
+                r#"name: attempts
+system_prompt: Test
+llms:
+  default:
+    provider: openai-compatible
+    model: primary
+    api_key_env: TASK_FIXTURE_TOKEN
+    base_url: {base}
+    resilient: true
+    resilient_attempts: 2
+    resilient_base_delay_ms: 1
+  backup:
+    provider: openai-compatible
+    model: secondary
+    api_key_env: TASK_FIXTURE_TOKEN
+    base_url: {base}
+error_recovery:
+  default: {{max_retries: 0}}
+  llm:
+    on_failure: {{action: fallback_llm, fallback_llm: backup}}
+observability:
+  enabled: true
+  cost:
+    pricing:
+      openai-compatible/primary: {{input_per_1k: 1, output_per_1k: 2}}
+      "@cached-input/openai-compatible/primary": {{input_per_1k: 0.5, output_per_1k: 0}}
+      secondary: {{input_per_1k: 3, output_per_1k: 2}}
+  export: {{formats: [json], path: ./stats/, write_report: true}}
+"#,
+                base = fixture.url
+            );
+            std::fs::write(fixture.dir.join("agent.yaml"), yaml).unwrap();
+            let mut args = vec!["run", "agent.yaml", "--plain"];
+            if streaming {
+                args.push("--stream");
+            }
+            let result = fixture.run(&args, "hello\n");
+            assert_exit(&result, 0);
+            let report: Value = serde_json::from_slice(
+                &std::fs::read(fixture.dir.join("stats/report.json")).unwrap(),
+            )
+            .unwrap();
+            let usage = &report["provider_usage"];
+            assert_eq!(
+                fixture.calls.load(Ordering::SeqCst),
+                if fallback { 3 } else { 2 }
+            );
+            assert_eq!(usage["total"]["calls"], if fallback { 2 } else { 1 });
+            assert_eq!(
+                usage["total"]["known_http_attempts"],
+                if fallback { 3 } else { 2 }
+            );
+            assert_eq!(usage["calls"][0]["http_attempts"], 2);
+            let success = &usage["calls"][usize::from(fallback)];
+            assert_eq!(success["reported_model"], "snapshot");
+            assert_eq!(success["cached_input"], 60);
+            assert_eq!(success["reasoning_output"], 3);
+            assert_eq!(success["tokens"]["total_tokens"], 110);
+            assert_eq!(
+                success["pricing_key"],
+                if fallback {
+                    "secondary"
+                } else {
+                    "openai-compatible/primary"
+                }
+            );
+            let expected = if fallback { 0.32 } else { 0.09 };
+            assert!((usage["total"]["estimated_usd"].as_f64().unwrap() - expected).abs() < 1e-12);
+            assert_eq!(usage["total"]["partial"], true);
+        }
+    }
+}
+
 // A router and a tool-using main agent share the preset, not the wire protocol or reasoning options.
 #[test]
 fn openai_aliases_route_chat_detection_and_responses_tool_results() {
@@ -695,6 +926,9 @@ process:
     - type: detect
       config: {{llm: fast, detect: [language], store_in_context: {{language: language}}}}
 tools: [calculator]
+observability:
+  enabled: true
+  export: {{formats: [json], path: ./mixed/, write_report: true}}
 "#,
             base = fixture.url
         ),
@@ -706,6 +940,18 @@ tools: [calculator]
     );
     assert_exit(&result, 0);
     assert!(String::from_utf8_lossy(&result.stdout).contains("Result: 408"));
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(fixture.dir.join("mixed/report.json")).unwrap())
+            .unwrap();
+    let calls = report["provider_usage"]["calls"].as_array().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| c["alias"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["fast", "main", "main"]
+    );
+    assert_eq!(report["provider_usage"]["total"]["known_http_attempts"], 3);
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 3);
 }
 
@@ -2747,6 +2993,33 @@ fn task_subprocess_input_syntax_errors_do_not_stop_or_rebind_the_paused_run() {
     assert_eq!(f.calls.load(Ordering::SeqCst), 2);
 }
 
+// Keep stdin open until each prompt arrives. A pipe must not enable image commands or stall terminal detection.
+#[test]
+fn repl_piped_image_commands_fail_closed_without_waiting_for_eof() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("tools: []\nattachments:\n  images: {retention: turn}");
+    let mut sent = 0;
+    let out = f.interact(&["run", agent.to_str().unwrap(), "--plain"], |text, _| {
+        let commands = [
+            "/attachments\n",
+            "/save-confirm originals invalid\n",
+            "/quit\n",
+        ];
+        if sent < commands.len() && text.matches("You > ").count() > sent {
+            sent += 1;
+            Some(commands[sent - 1].into())
+        } else {
+            None
+        }
+    });
+    assert_exit(&out, 0);
+    assert_eq!(sent, 3);
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("image commands require an interactive terminal"));
+    assert!(stdout.contains("interactive storage confirmation required"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn repl_subprocess_lost_output_rejects_an_outstanding_ordinary_callback() {
     let f = Fixture::new(&[
@@ -2767,14 +3040,27 @@ fn repl_subprocess_lost_output_rejects_an_outstanding_ordinary_callback() {
     let mut input = child.stdin.take().unwrap();
     input.write_all(b"research\n").unwrap();
     let mut stdout = child.stdout.take().unwrap();
-    let mut initial = String::new();
-    while !initial.contains("You > ") {
-        let mut bytes = [0; 256];
-        let n = stdout.read(&mut bytes).unwrap();
-        assert!(n > 0);
-        initial.push_str(&String::from_utf8_lossy(&bytes[..n]));
+    // The post-disconnect deadline cannot catch a deadlock before the first prompt.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut initial = String::new();
+        while !initial.contains("You > ") {
+            let mut bytes = [0; 256];
+            match stdout.read(&mut bytes) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => initial.push_str(&String::from_utf8_lossy(&bytes[..n])),
+            }
+        }
+        drop(stdout);
+        let _ = tx.send(());
+    });
+    if let Err(error) = rx.recv_timeout(Duration::from_secs(25)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        reader.join().unwrap();
+        panic!("REPL did not deliver its initial prompt: {error}");
     }
-    drop(stdout);
+    reader.join().unwrap();
     f.gate.store(false, Ordering::Release);
     let started = Instant::now();
     let status = loop {
@@ -3116,6 +3402,38 @@ fn task_subprocess_sqlite_inspection_is_provider_free_and_scoped() {
     );
     assert_exit(&wrong, 2);
     assert_eq!(f.calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn repl_session_cleanup_stays_bound_to_the_authorized_startup_actor() {
+    let f = Fixture::new(&[]);
+    let agent=f.agent("storage: {type: sqlite, path: sessions.db}\nmemory: {session: {ttl_seconds: 300, tags: [example]}}");
+    let path = agent.to_str().unwrap();
+    let plain = ["run", path, "--plain", "--actor", "one"];
+    let denied = f.run(&plain, "/save full\n/save self parent\n/cleanup\n/quit\n");
+    assert_exit(&denied, 0);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("trusted host grant"));
+    let granted = f.run(
+        &[
+            "run",
+            path,
+            "--plain",
+            "--actor",
+            "one",
+            "--allow-session-cleanup",
+        ],
+        "/sessions --tag example\n/cleanup\n/actor set two\n/cleanup\n/quit\n",
+    );
+    assert_exit(&granted, 0);
+    let output = String::from_utf8_lossy(&granted.stdout);
+    assert!(
+        output.contains("full")
+            && output.contains("parent")
+            && output.contains("No expired sessions"),
+        "{output}"
+    );
+    assert!(String::from_utf8_lossy(&granted.stderr).contains("scope mismatch"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

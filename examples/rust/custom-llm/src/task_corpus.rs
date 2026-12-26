@@ -15,6 +15,10 @@ use std::sync::{
 
 pub const VERSION: &str = "synthetic-alerts-v1";
 
+fn listing(docs: &Value) -> Value {
+    json!({"version":VERSION,"sources":docs.as_array().unwrap().iter().map(|d|json!({"id":d["id"],"title":d["title"]})).collect::<Vec<_>>()})
+}
+
 /// Immutable, invented service facts; these are not current product claims or public network sources.
 pub fn documents() -> Value {
     json!([
@@ -92,17 +96,30 @@ impl Tool for Catalog {
         }
         let docs = documents();
         match args["op"].as_str() {
-            Some("list") if args.get("id").is_none() => ToolResult::ok(json!({"version":VERSION,"sources":docs.as_array().unwrap().iter().map(|d|json!({"id":d["id"],"title":d["title"]})).collect::<Vec<_>>()} ).to_string()),
+            Some("list") if args.get("id").is_none() => ToolResult::ok(listing(&docs).to_string()),
             Some("read") => {
-                let Some(doc) = docs.as_array().unwrap().iter().find(|d|d["id"].is_string() && d["id"] == args["id"]) else { return ToolResult::error("unknown synthetic source ID"); };
-                let id=doc["id"].as_str().unwrap();
-                let mut receipts=self.0.read.lock().unwrap();
-                if let Some(previous)=receipts.get(&ctx.call_id) {
-                    if previous!=id {return ToolResult::error("catalog call identity conflict");}
+                let Some(doc) = docs
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|d| d["id"].is_string() && d["id"] == args["id"])
+                else {
+                    return ToolResult::error("unknown synthetic source ID");
+                };
+                let id = doc["id"].as_str().unwrap();
+                let mut receipts = self.0.read.lock().unwrap();
+                if let Some(previous) = receipts.get(&ctx.call_id) {
+                    if previous != id {
+                        return ToolResult::error("catalog call identity conflict");
+                    }
                 } else {
-                    if receipts.len()>=4096 {return ToolResult::error("catalog receipt capacity reached; start a fresh host");}
-                    receipts.insert(ctx.call_id,id.to_owned());
-                    self.0.revision.fetch_add(1,Ordering::SeqCst);
+                    if receipts.len() >= 4096 {
+                        return ToolResult::error(
+                            "catalog receipt capacity reached; start a fresh host",
+                        );
+                    }
+                    receipts.insert(ctx.call_id, id.to_owned());
+                    self.0.revision.fetch_add(1, Ordering::SeqCst);
                 }
                 ToolResult::ok(json!({"version":VERSION,"source":doc}).to_string())
             }
@@ -116,6 +133,16 @@ struct CorpusConfig {
     llm: String,
     pass_threshold: f64,
     question: Option<String>,
+    // Omission keeps open-ended comparisons. An explicit report is a list-first, whole-catalog task.
+    #[serde(default, deserialize_with = "deserialize_fields")]
+    catalog_report_fields: Option<Vec<String>>,
+}
+
+// Reject explicit null instead of silently turning off a required report.
+fn deserialize_fields<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -251,6 +278,9 @@ impl AutonomyValidator for CorpusValidator {
         if result.outcome == GateOutcome::Unknown {
             return Some(ValidationRework::Clarify);
         }
+        if result.metrics["read_before_list"] == true {
+            return Some(ValidationRework::Stop);
+        }
         Some(match result.metrics.get("missing_reads") {
             Some(value) => serde_json::from_value(value.clone())
                 .map(ValidationRework::Evidence)
@@ -262,9 +292,22 @@ impl AutonomyValidator for CorpusValidator {
         &self.descriptor
     }
     fn validate_config(&self, config: &Value) -> Result<()> {
-        let config: CorpusConfig = serde_json::from_value(config.clone()).map_err(|_| {
-            AgentError::Config("host.corpus requires llm and pass_threshold".into())
-        })?;
+        let config: CorpusConfig = serde_json::from_value(config.clone())
+            .map_err(|_| AgentError::Config("invalid host.corpus settings; check llm, pass_threshold and optional catalog_report_fields".into()))?;
+        if let Some(fields) = &config.catalog_report_fields {
+            let docs = documents();
+            let names: BTreeSet<_> = fields.iter().map(String::as_str).collect();
+            if !names.contains("id")
+                || names.len() != fields.len()
+                || docs
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|doc| names.iter().any(|key| doc.get(*key).is_none()))
+            {
+                return Err(AgentError::Config("catalog_report_fields must include id and contain only distinct fields present in every document".into()));
+            }
+        }
         if config
             .question
             .as_deref()
@@ -338,6 +381,51 @@ impl CorpusValidator {
         let read = observed;
         let config: CorpusConfig = serde_json::from_value(input.config.clone())
             .map_err(|e| AgentError::Config(e.to_string()))?;
+        // A later list cannot repair a read made before discovery. Only an actual list of this catalog counts.
+        if config.catalog_report_fields.is_some() {
+            let docs = documents();
+            let listing = listing(&docs);
+            let mut listed = false;
+            let calls = input.evidence.tools.iter().filter(|e| {
+                e.identity.eligible(input.scope, false, false)
+                    && e.value.canonical_id == "research_catalog"
+                    && e.value.executed
+            });
+            let first_read = calls
+                .clone()
+                .filter(|e| e.value.executed_arguments["op"] == "read")
+                .map(|e| e.identity.sequence)
+                .min();
+            for entry in calls {
+                let record = &entry.value;
+                if first_read.is_some_and(|seq| entry.identity.sequence >= seq) {
+                    continue;
+                }
+                listed |= entry.complete
+                    && tool_record_eligible(record)
+                    && record.success
+                    && !record.output_truncated
+                    && record.executed_arguments == json!({"op":"list"})
+                    && serde_json::from_str::<Value>(&record.output).ok().as_ref()
+                        == Some(&listing);
+            }
+            if !listed {
+                if first_read.is_some() {
+                    return Ok(ValidationDecision::Complete {
+                        outcome: GateOutcome::Fail,
+                        reason: "catalog read preceded the required list".into(),
+                        metrics: json!({"unique":read.len(),"score":0.0,"read_before_list":true}),
+                        evidence_refs: vec![],
+                    });
+                }
+                return Ok(ValidationDecision::Complete {
+                    outcome: GateOutcome::Fail,
+                    reason: "list the current catalog before reading".into(),
+                    metrics: json!({"unique":0,"score":0.0,"missing_reads":[ReworkCall::new("research_catalog", &json!({"op":"list"}))?]}),
+                    evidence_refs: vec![],
+                });
+            }
+        }
         let objective = task
             .map(|t| t.objective)
             .or(config.question.as_deref())
@@ -369,7 +457,7 @@ impl CorpusValidator {
                         r#"Extract requirements only, without answering. Return exactly one JSON object: {"reference":"independent|prior|missing","scope":"catalog|selection|sample","budget":"none|current|prior|missing","selected":[]}. Choose one value per classification."#.into(),
                         "A reference to a previous user constraint requires the actual value in prior_operator_objective. Use missing if absent or ambiguous. Use prior for a comparison of old and new limits even when the new limit is explicit. Otherwise current values override old ones. An unrelated new question is independent.".into(),
                         "For budget, use none ONLY when the question does not require a spending limit. Use current for an explicit amount in the question or clarification, prior for an earlier amount needed now, and missing if the amount is required but unavailable. An implicit earlier budget is never a request to ignore price.".into(),
-                        "Choose scope by the set the operator asked to compare, not the subset you predict will qualify. Default to catalog, including price, feature or eligibility questions without named alternatives. A constraint is not a selection. Use selection ONLY if you can list at least two distinct requested service names or IDs in selected. Use sample only for an explicitly unrestricted sample. For catalog and sample return selected: []. The catalog itself is not a prior user constraint.".into(),
+                        "Choose scope by the set the operator asked to compare, not the subset you predict will qualify. Default to catalog, including price, feature or eligibility questions without named alternatives. A constraint is not a selection. When the user names the alternatives to compare, a price limit or feature filters those alternatives; it does not expand the comparison to the whole catalog. Use selection ONLY if you can list at least two distinct requested service names or IDs in selected. Use sample only for an explicitly unrestricted sample. For catalog and sample return selected: []. The catalog itself is not a prior user constraint.".into(),
                     ],
                 },
                 objective: objective.to_owned(),
@@ -436,6 +524,17 @@ impl CorpusValidator {
                     "Prior operator objective (reference only): {goal}\nCurrent question: {objective}"
                 );
             }
+            // A narrower interpretation is not authority to change the specified report or widen a conflicting request.
+            if config.catalog_report_fields.is_some()
+                && !matches!(requirements.scope, ComparisonScope::Catalog)
+            {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "question conflicts with whole-catalog report",
+                ));
+            }
             let Some(required) = requirements.required_sources(&documents()) else {
                 return Ok(decision(
                     GateOutcome::Unknown,
@@ -487,6 +586,27 @@ impl CorpusValidator {
             }
         }
         // Coverage is independent of the reply. A malformed answer may still need missing reads first.
+        if let Some(fields) = &config.catalog_report_fields {
+            if read.len() != documents().as_array().unwrap().len() {
+                return Ok(decision(
+                    GateOutcome::Unknown,
+                    read.len(),
+                    0.0,
+                    "whole catalog unavailable",
+                ));
+            }
+            if answer["sources"].as_array().is_none_or(|rows| {
+                rows.iter()
+                    .any(|row| fields.iter().any(|key| row.get(key).is_none()))
+            }) {
+                return Ok(decision(
+                    GateOutcome::Fail,
+                    read.len(),
+                    0.0,
+                    "required source field missing",
+                ));
+            }
+        }
         if !factual_answer(&answer, &read) {
             return Ok(decision(
                 GateOutcome::Fail,
@@ -601,6 +721,9 @@ mod tests {
         invented["sources"][1]["sms_fee"] = json!(5);
         assert!(!factual_answer(&invented, &read));
         let mut wrong_type = answer.clone();
+        wrong_type["sources"][0]["monthly_usd"] = json!("20");
+        assert!(!factual_answer(&wrong_type, &read));
+        wrong_type = answer.clone();
         wrong_type["comparison"] = json!(["a comparison"]);
         assert!(!factual_answer(&wrong_type, &read));
         wrong_type = answer.clone();

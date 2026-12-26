@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 
 use ai_agents_eval::{EvalRunner, EvalSuite};
 use ai_agents_runtime::spawner::{AgentSpawner, resolve_templates};
-use ai_agents_runtime::spec::{AgentSpec, TemplateSource};
+use ai_agents_runtime::spec::{AgentSpec, PreparedAgentSpec, TemplateSource};
 use ai_agents_skills::{SkillDefinition, SkillLoader, SkillRef};
 use ai_agents_tools::builtin::{all_builtin_tools, get_builtin_tool};
 use ai_agents_tools::create_builtin_registry;
@@ -634,15 +634,19 @@ fn validate_spawner_template(
     let rendered = compiled
         .render(minijinja::Value::from_serialize(Value::Object(values)))
         .context("template render failed")?;
-    let spec = AgentSpec::from_yaml_strict(&rendered).context("rendered template is invalid")?;
-    spec.validate()
+    let prepared =
+        PreparedAgentSpec::from_yaml_strict(&rendered).context("rendered template is invalid")?;
+    prepared
+        .spec()
+        .validate()
         .context("rendered template validation failed")
 }
 
 fn load_agent_spec(path: &Path) -> Result<AgentSpec> {
     let content = read_text(path)?;
-    let spec = AgentSpec::from_yaml_strict(&content)
+    let prepared = PreparedAgentSpec::from_yaml_strict(&content)
         .with_context(|| format!("strict AgentSpec parsing failed for '{}'", path.display()))?;
+    let spec = prepared.spec().clone();
     spec.validate()
         .with_context(|| format!("AgentSpec validation failed for '{}'", path.display()))?;
     Ok(spec)
@@ -848,8 +852,8 @@ fn classify_fence_content(content: &str) -> FenceKind {
 fn validate_fence(kind: FenceKind, content: &str) -> Result<()> {
     match kind {
         FenceKind::CompleteAgent => {
-            let spec = AgentSpec::from_yaml_strict(content)?;
-            spec.validate()?;
+            let prepared = PreparedAgentSpec::from_yaml_strict(content)?;
+            prepared.spec().validate()?;
             Ok(())
         }
         FenceKind::CompleteEval => {

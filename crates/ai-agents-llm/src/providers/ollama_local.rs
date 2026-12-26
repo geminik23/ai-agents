@@ -150,6 +150,12 @@ fn finish(reason: Option<Finish>) -> FinishReason {
 }
 
 fn usage(output: &LocalChatOutput) -> Option<TokenUsage> {
+    if let Some(model) = output.model.as_deref() {
+        ai_agents_core::usage::reported_model(model);
+    }
+    if let Some(usage) = &output.usage {
+        ai_agents_core::usage::token_details(usage.cached_prompt_tokens, None);
+    }
     output.usage.map(|usage| TokenUsage {
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,

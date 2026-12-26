@@ -185,7 +185,7 @@ pub struct ObservationTokenUsage {
     pub input_tokens: u64,
     /// Output or completion tokens after token config filters are applied.
     pub output_tokens: u64,
-    /// Sum of input and output tokens.
+    /// Provider total when available; filtered counts and estimates use the visible sum.
     pub total_tokens: u64,
     /// Where the token numbers came from.
     pub source: TokenUsageSource,

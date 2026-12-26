@@ -11,17 +11,20 @@ description: "NPC guard that tracks facts about multiple actors independently us
 # The hosting application sets player.id before each turn (or the --context flag sets it at CLI startup).
 # When the context value changes between turns, the runtime automatically switches to the new actor's fact store.
 #
-# This pattern is designed for game engines, multi-tenant apps, or any case where the same agent instance handles many actors in a single process.
+# A shared NPC conversation keeps its transcript and summary across actor changes.
+# Use separate runtimes and authorized storage scopes for independent customers.
+# Run from the repository root with synthetic data. Chat and maintenance calls send data to OpenAI and may incur charges.
+# Compare /facts in each new process. After exiting, remove only your disposable demo database.
 #
 # identification.method: from_context reads the actor ID from a dotted context path.
 # context_path: player.id resolves the nested field player -> id from ContextManager.
-# When the resolved value changes between turns, the fact cache is cleared and reloaded for the new actor before the next LLM call.
+# The cache is keyed by actor. A missing or blank player ID is not permission to reuse the prior identity.
 #
 # Custom categories extend the built-in set (user_preference, user_context, decision, agreement) with domain-specific labels.
 # The extractor LLM receives your category names and descriptions so it knows what to look for.
 # Custom categories work like built-in ones: facts are stored, deduplicated, injected, and evicted exactly the same way.
 #
-# The facts budget is set to 30% of the total context window here because the NPC may carry memories about many actors and needs enough room to surface them.
+# Only the current actor's facts are selected. Their injection cap is separate from the model context limit.
 #
 # Flow: --context player.id=player_1
 #       -> agent resolves actor_id from context path player.id
@@ -30,7 +33,7 @@ description: "NPC guard that tracks facts about multiple actors independently us
 #
 # Switch actor mid-process:
 #       -> set context player.id=player_2 (or new --context on next run)
-#       -> cache cleared -> player_2 facts loaded -> prompt updated
+#       -> select player_2 facts -> prompt updated; ordinary chat is not reset
 #
 # Prerequisites:
 #   - OPENAI_API_KEY set in environment
@@ -116,7 +119,7 @@ memory:
                                     # top-level keys also work: e.g. "actor_id"
     injection:
       mode: all                     # inject all stored facts for the current actor
-      max_tokens: 600               # slightly lower cap than default because budget is tighter
+      max_tokens: 600               # fallback only: the positive facts allocation above overrides this with 900
 
   # Fact extraction with domain-specific custom categories.
   # Built-in categories (user_context, decision, agreement) are listed alongside
@@ -148,7 +151,7 @@ memory:
 
 # SQLite storage persists facts for all actors in one database.
 # Facts are keyed by (agent_id, actor_id) so player_1 and player_2 never mix.
-# File and Redis backends accept the configuration but do not store facts.
+# File and Redis lack ActorFacts; enabling actor memory with either fails initialization.
 storage:
   type: sqlite
   path: ./data/npc_sessions.db

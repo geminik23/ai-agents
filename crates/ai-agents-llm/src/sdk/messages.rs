@@ -330,6 +330,8 @@ impl UsageUpdate {
             output_tokens: self.output_tokens?,
         };
         result.totals()?;
+        ai_agents_core::usage::token_details(self.cache_read_input_tokens, None);
+        ai_agents_core::usage::cache_creation(self.cache_creation_input_tokens);
         Some(result)
     }
 }

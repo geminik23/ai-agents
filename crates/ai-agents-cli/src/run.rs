@@ -74,15 +74,7 @@ impl RunOptions {
 
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        CliCommand::Run(args) => {
-            run_with_host_options(
-                RunOptions::from_run_args(&args),
-                args.share_workspace,
-                args.trusted_workspace,
-                args.results,
-            )
-            .await
-        }
+        CliCommand::Run(args) => run_with_binding(args, None, false).await,
         CliCommand::Task(args) => crate::task::run(args).await,
         CliCommand::Eval(args) => crate::eval::run_eval(args).await,
         CliCommand::Validate(args) => {
@@ -93,7 +85,32 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None, None).await
+    run_with_host_options(options, false, None, None, None, false).await
+}
+
+/// The operator explicitly trusts this local configuration and startup actor, not subsequent REPL input.
+pub async fn run_with_session_cleanup(args: RunArgs) -> Result<()> {
+    run_with_binding(args, None, true).await
+}
+
+/// Bind NAME=DIR for interactive use only when the agent declares the same external image store.
+pub async fn run_with_attachment_store(args: RunArgs, binding: String) -> Result<()> {
+    run_with_binding(args, Some(binding), false).await
+}
+
+fn run_with_binding(
+    args: RunArgs,
+    binding: Option<String>,
+    cleanup: bool,
+) -> impl Future<Output = Result<()>> {
+    run_with_host_options(
+        RunOptions::from_run_args(&args),
+        args.share_workspace,
+        args.trusted_workspace,
+        args.results,
+        binding,
+        cleanup,
+    )
 }
 
 async fn run_with_host_options(
@@ -101,6 +118,8 @@ async fn run_with_host_options(
     share_workspace: bool,
     trusted_workspace: Option<PathBuf>,
     results: Option<PathBuf>,
+    attachment_store: Option<String>,
+    allow_session_cleanup: bool,
 ) -> Result<()> {
     let (yaml, prepared) = read_prepared(&options.agent_path)?;
     let spec = prepared.spec().clone();
@@ -108,6 +127,56 @@ async fn run_with_host_options(
         .merge_overrides(options.to_overrides());
 
     let is_tui = !options.plain && std::io::stdout().is_terminal();
+    let store = prepared.image_policy().and_then(|p| p.store);
+    let cleanup_actor = if allow_session_cleanup {
+        anyhow::ensure!(
+            matches!(spec.storage, ai_agents::spec::StorageConfig::Sqlite(_))
+                && store.is_none()
+                && !repository_host(&spec)?
+                && spec.autonomy.restoration_timeout_ms.is_none()
+                && !metadata.disable_builtin_commands.unwrap_or(false),
+            "--allow-session-cleanup requires an ordinary local SQLite agent with builtins and no task restoration"
+        );
+        Some(
+            options
+                .actor
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .context("--allow-session-cleanup requires a nonempty --actor")?,
+        )
+    } else {
+        None
+    };
+    if store.is_some() {
+        anyhow::ensure!(
+            !repository_host(&spec)?
+                && prepared.spec().autonomy.restoration_timeout_ms.is_none()
+                && std::io::stdin().is_terminal()
+                && std::io::stdout().is_terminal()
+                && !metadata.disable_builtin_commands.unwrap_or(false),
+            "persistent images require an interactive ordinary host with builtins"
+        );
+    }
+    let external = match (store, attachment_store.as_deref()) {
+        (Some(ai_agents::ImageStore::External { name }), Some(binding)) => {
+            let (key, path) = binding
+                .split_once('=')
+                .context("expected --attachment-store NAME=DIR")?;
+            anyhow::ensure!(
+                String::from(name) == key && !path.is_empty(),
+                "unregistered attachment store"
+            );
+            Some((
+                key,
+                Arc::new(ai_agents::persistence::FileAttachmentStore::open(path)?)
+                    as Arc<dyn ai_agents::persistence::attachments::AttachmentStore>,
+            ))
+        }
+        (Some(ai_agents::ImageStore::External { .. }), _) | (_, Some(_)) => {
+            anyhow::bail!("external image policy and --attachment-store NAME=DIR must match")
+        }
+        _ => None,
+    };
     if repository_host(&spec)? {
         #[cfg(target_os = "linux")]
         {
@@ -173,6 +242,15 @@ async fn run_with_host_options(
         )
         .await?;
         prepare_frontend(&agent, &options).await?;
+        if let Some(actor) = cleanup_actor {
+            agent.authorize_session_cleanup(actor)?;
+        }
+        if store.is_some() {
+            agent.enable_image_storage("local", external)?;
+            if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
+                agent.allow_local_child_sessions()?;
+            }
+        }
         let config = resolve_cli_config(&spec, &metadata);
         return CliRepl::new(agent)
             .with_config(config)
@@ -205,6 +283,15 @@ async fn run_with_host_options(
     let agent =
         build_frontend_agent(&options.agent_path, prepared, io.bridge(), Some(namespace)).await?;
     prepare_frontend(&agent, &options).await?;
+    if let Some(actor) = cleanup_actor {
+        agent.authorize_session_cleanup(actor)?;
+    }
+    if store.is_some() {
+        agent.enable_image_storage("local", external)?;
+        if agent.spawner().and_then(|s| s.shared_storage()).is_some() {
+            agent.allow_local_child_sessions()?;
+        }
+    }
     let config = resolve_cli_config(&spec, &metadata);
     crate::tui::run_prepared(agent, config, metadata.theme.clone(), io, input, output)
         .await
@@ -326,6 +413,22 @@ pub async fn validate_agent(path: &Path) -> Result<()> {
 }
 
 async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> Result<()> {
+    validate_spec(path, trusted_workspace, false).await
+}
+
+/// Explain the file's declared selections without constructing providers or probing accounts.
+pub async fn validate_and_explain_llms(
+    path: &Path,
+    trusted_workspace: Option<PathBuf>,
+) -> Result<()> {
+    validate_spec(path, trusted_workspace, true).await
+}
+
+async fn validate_spec(
+    path: &Path,
+    trusted_workspace: Option<PathBuf>,
+    explain: bool,
+) -> Result<()> {
     let (yaml, prepared) = read_prepared(path)?;
     let spec = prepared.spec();
     let repository = repository_host(spec)?;
@@ -349,6 +452,15 @@ async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> 
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");
     }
+    if !repository {
+        let base = path.parent().unwrap_or_else(|| Path::new("."));
+        spec.validate_standalone_spawner(|child| {
+            ai_agents::spec::PreparedAgentSpec::read_child_yaml(base, child).map(Some)
+        })?;
+    }
+    if explain {
+        print!("{}", spec.explain_llms()?);
+    }
     println!(
         "Valid agent spec: {} v{} ({})",
         spec.name,
@@ -359,7 +471,7 @@ async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> 
 }
 
 pub fn load_spec(path: &Path) -> Result<AgentSpec> {
-    Ok(load_prepared_spec(path)?.into_parts().0)
+    Ok(load_prepared_spec(path)?.try_into_spec()?)
 }
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
@@ -497,7 +609,17 @@ pub(crate) async fn build_frontend_agent(
         let host = configured_restore_host(path, prepared, bridge, scope, timeout)?;
         return host.build().await.map_err(Into::into);
     }
-    let builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
+    let alias = prepared.spec().llm.get_default_alias();
+    let images = prepared.image_policy();
+    let mut builder = configured_builder(path, prepared, Some(bridge.clone()), scope).await?;
+    // The interactive editor still needs an explicit disclosure decision for this exact live binding.
+    if let Some(policy) = images
+        && bridge.terminal_input
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+    {
+        builder = builder.allow_image_input(alias, policy);
+    }
     let agent = builder.build_task_host().await?;
     agent.set_question_handler(Some(bridge));
     Ok(agent)
@@ -597,6 +719,40 @@ mod tests {
         fs::remove_file(&path).unwrap();
         let error = result.unwrap_err();
         assert!(error.to_string().contains("parallel_tools.max_parallel"));
+    }
+
+    #[tokio::test]
+    async fn image_policy_validation_preserves_limits_without_a_provider() {
+        let path = std::env::temp_dir().join(format!(
+            "ai-agents-image-policy-{}.yaml",
+            std::process::id()
+        ));
+        fs::write(
+            &path,
+            "name: test\nsystem_prompt: brief\nattachments: {images: {max_images: 2}}\n",
+        )
+        .unwrap();
+        validate_agent(&path).await.unwrap();
+        assert_eq!(
+            load_prepared_spec(&path)
+                .unwrap()
+                .image_policy()
+                .unwrap()
+                .max_images,
+            2
+        );
+        assert!(load_spec(&path).is_err());
+        fs::write(
+            &path,
+            "name: test\nsystem_prompt: brief\nattachments: {images: {max_iamges: 2}}\n",
+        )
+        .unwrap();
+        let error = validate_agent(&path).await.unwrap_err().to_string();
+        fs::remove_file(path).unwrap();
+        assert!(
+            error.contains("attachments.images") && error.contains("max_iamges"),
+            "{error}"
+        );
     }
 
     #[test]

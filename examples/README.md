@@ -7,7 +7,7 @@ Examples are organized by usage style:
 
 Browse by goal: [YAML agents](#yaml-examples), [Rust integration](#rust-examples), or [evaluation suites](#evaluation-examples).
 
-Within YAML: [start small](#yaml-basic), [state workflows](#yaml-state-machine), [tools](#yaml-tools), [human approvals](#yaml-hitl), and [multi-agent orchestration](#yaml-orchestration).
+Within YAML: [start small](#yaml-basic), [compare pictures](#yaml-session), [state workflows](#yaml-state-machine), [tools](#yaml-tools), [human approvals](#yaml-hitl), and [multi-agent orchestration](#yaml-orchestration).
 
 ## Quick Start
 
@@ -15,9 +15,10 @@ The OpenAI examples use GPT-6.1 Terra on Responses for main answers and GPT-6 Lu
 
 ### Run a YAML example
 
-From the framework root:
+From the framework root, inspect the declared model first. The first command is local; the second sends messages to the provider and may incur charges.
 
 ```sh
+cargo run -p ai-agents-cli --locked -- validate examples/yaml/basic/simple_chat.yaml --explain-llms
 cargo run -p ai-agents-cli -- run examples/yaml/basic/simple_chat.yaml
 ```
 
@@ -221,7 +222,7 @@ Top-level `tools:` is an explicit ordinary-tool grant. Omitted or empty top-leve
 | `delete_review.yaml` | Delete a file or directory with `delete_path`, recursive-delete gating, dry-run review, and explicit write policy |
 | `web_search_research.yaml` | Host-provided web search with an unavailable result when no provider is installed; separately grants `web_fetch` for known-URL retrieval |
 | `math_and_random.yaml` | Statistical math and random value generation with required tool selection |
-| `multi_tool_agent.yaml` | Selected general-purpose built-ins with parallel execution and required tool selection |
+| `multi_tool_agent.yaml` | Require at least one tool and run up to three safe calls concurrently; the model decides how many to request |
 | `http_tool.yaml` | Raw HTTP API client tool for external API calls (makes real network requests) |
 | `mcp_agent.yaml` | MCP-backed filesystem tool with views - one MCP server scoped into `fs_read` and `fs_write` view tools for per-state least-privilege access |
 
@@ -257,6 +258,8 @@ cargo run -p ai-agents-cli -- run examples/yaml/tools/multi_tool_agent.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/http_tool.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/mcp_agent.yaml
 ```
+
+In 1.3, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
 
 ### `yaml/process/`
 
@@ -364,6 +367,8 @@ Observability and tracing examples - latency, token usage, cost estimates, priva
 | `language_breakdown.yaml` | Process pipeline language detection with metrics grouped by detected language |
 | `tools_and_skills_metrics.yaml` | Skill routing, skill prompt, and tool-call telemetry in one run |
 | `orchestration_metrics.yaml` | Parent and delegated child agent traces in a multi-agent support flow |
+
+For `pricing_file.yaml`, compare `provider_usage.total.priced` with `provider_usage.total.calls` in `target/observability/pricing_file/report.json`. A partial estimate is not a bill.
 
 Note: Observability is disabled by default. These examples write reports under `target/observability/` after each turn. Raw prompts, responses, tool args, and tool outputs stay off unless a `privacy.include_*` field explicitly enables them.
 
@@ -536,15 +541,25 @@ cargo run -p ai-agents-cli -- run examples/yaml/relationships/persona_trust_secr
 
 ### `yaml/session/`
 
-Cross-session actor memory and key facts extraction - the agent remembers structured facts about each actor across separate sessions without any application code.
+Choose what to keep across sessions: actor facts, conversation metadata or explicitly saved images. A saved image is not a grant to send it to a model.
 
 | File | Description |
 |------|-------------|
+| `pictures.yaml` | Save selected PNG or JPEG originals in SQLite and explicitly reuse one after restart. |
 | `facts_basic.yaml` | Minimal facts extraction setup. Shows `memory.facts` categories, `auto_extract`, `dedup`, and `{{ actor_facts }}` template injection. Run twice with the same `--actor` to verify facts survive the session. |
 | `cross_session.yaml` | Full cross-session memory with `actor_memory` + `facts` + `session` blocks. Demonstrates `injection.mode`, `privacy`, token budget allocation for facts, and session TTL. Run twice with `--actor customer_42` to see prior facts loaded on the second session. |
 | `multi_actor.yaml` | NPC guard that tracks facts about each player independently using `identification.method: from_context`. Custom categories (suspicion, favor, contraband) show how to extend the built-in category set for domain-specific extraction. |
 
-Note: Facts are extracted automatically after each turn by the router LLM and stored in English for consistent cross-language deduplication. SQLite is the only built-in backend that persists facts and generic session metadata. File and Redis are snapshot-only, and configurations requiring unsupported capabilities fail explicitly before execution. The `--actor` flag sets the actor ID explicitly; `identification.method: from_context` reads it from a dotted context path on every turn so a game engine or multi-tenant app can switch actors by updating the context value. Use `/facts` or `/actor facts` in the REPL to inspect extracted facts. Use `/cleanup` to remove sessions past their TTL.
+**Compare pictures and reuse one (1.3).** Copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs named `before.png` and `after.png` into a new private folder. Use an interactive terminal in that folder. The example creates `review.db` locally. It uses OpenAI Responses; approved originals and metadata leave your machine and calls can incur charges. Set `OPENAI_API_KEY` only for live use.
+
+```sh
+ai-agents-cli validate pictures.yaml --explain-llms
+ai-agents-cli run pictures.yaml --plain
+```
+
+Enter `/attach before.png`, `/attach after.png`, then `/compose Before: @image:1 After: @image:2 What changed?`. Review the destination before confirming with the displayed code. After the answer, enter `/save review` and explicitly confirm originals. Restart in the same folder, `/load review`, then `/images`. Within one hour of the first save, enter `/reuse 2` and ask a new question. Check that the prompt names just one image. Loading alone does not share it. The `examples/fixtures/provider-consumer/tests/image_storage.rs` consumer exercises binary persistence without a local path or a service SDK.
+
+In the actor facts examples, automatic extraction uses the router LLM. The image comparison example does not enable fact extraction. SQLite is the only built-in backend that persists facts and generic session metadata. File and Redis are snapshot-only, and configurations requiring unsupported capabilities fail explicitly before execution. The `--actor` flag sets the actor ID explicitly; `identification.method: from_context` reads it from a dotted context path on every turn so a game engine or multi-tenant app can switch actors by updating the context value. Use `/facts` or `/actor facts` in the REPL to inspect extracted facts. For ordinary SQLite sessions, `/cleanup` requires a trusted startup grant with `--allow-session-cleanup --actor ID`. Persistent image sessions use a separate partition; do not combine the grant with image storage.
 
 Examples:
 
@@ -594,7 +609,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/orchestration/team_coordinator.y
 
 ### `yaml/autonomy/`
 
-The 1.2 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
+The 1.3 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
 
 | File | Description |
 |------|-------------|
@@ -634,9 +649,11 @@ Configured restoration of the shared ticket/source/corpus integration is checked
 
 For intentional provider-backed checks, run `sh examples/eval/live/run_live_example_evals.sh --dry-config-check --category autonomy`, then explicitly choose `--yes-live`. Four suites cover tool-free analysis, synthetic corpus comparison, retained support confirmation and reviewed incident escalation. The domain executable reads `metadata.domain_eval_contract` from the recipe before execution, not from scenario IDs. Its in-memory checks and suite assertions must both pass; `acceptance.json` names the contract without exporting source text. Source-ID research remains a separate deterministic contract.
 
-In the support demo, `ticket_source` records context. The host supplies the question and options through `ticket_choice`. Select `yes` to review `ticket_resolve`, `escalate` to review `ticket_escalate`, or `no` to leave the ticket open. A choice is not approval. An unrelated answer, a missing choice or another task's selection cannot open the change review. Only an independently approved matching change can consume the open ticket. The service must check the target version and apply the change atomically. A report must have a matching write in the current task, not just a valid record left in the host.
+In the support demo, `ticket_source` records context. The host supplies the question and options through `ticket_choice`. Select `yes` to review `ticket_resolve`, `escalate` to review `ticket_escalate`, or `no` to leave the ticket open. A choice is not approval. Selecting `no` without a change leaves the resolution task incomplete. Rejecting a proposed change stops it with `approval_rejected`. The stop notice is not a ticket report, and an unverified draft is not delivered in its place. An unrelated answer, a missing choice or another task's selection cannot open the change review. Only an independently approved matching change can consume the open ticket. The service must check the target version and apply the change atomically. A report must have a matching write in the current task, not just a valid record left in the host.
 
 To choose how a failed check is handled, set `premature_finish.rework` in the active profile. For example, `rework: {response: continue, evidence: ask_user, repair: ask_user}` lets the agent revise an incomplete report without rerunning its generation command. A missing check still needs evidence, and a new tool call still needs its normal authorization. See `examples/yaml/autonomy/research_corpus_task.yaml` for a policy that continues with missing reads but stops on unresolved input.
+
+Use the default `research` profile for questions that change between turns. It checks the accuracy of submitted fields, not whether every requested field is present. The `catalog_report` profile requires a successful list before any read, every catalog entry and the fields `id`, `monthly_usd`, `events_per_minute` and `p95_ms` on each source. A missing field can be corrected without reading again. A read before the list cannot be undone. The full comparison suite (`examples/eval/live/examples/autonomy/research_corpus_task_live.yaml`) declares the same public requirements for an independent check. The two-source mock (`examples/eval/mocked/autonomy/research_corpus_mocked.yaml`) still uses `research`.
 
 In the current corpus host, a managed model call checks references, budget source and comparison scope before the comparison judge sees the candidate. A catalog-wide conclusion requires fresh reads of every entry. A named comparison needs current reads of the requested services, not just the right number of reads. For example, reading Aster and Birch cannot establish a comparison of Birch and Cedar. An unrestricted sample needs at least two sources. The check may receive the preceding operator objective and current clarification; it does not receive an earlier answer as evidence. A missing reference can leave the task incomplete. Restate the budget in the new question when necessary, especially with `task_only`. A second task must read its own sources even if it refers to the first task.
 
@@ -654,7 +671,7 @@ The helper's fixed host marker selects that Rust application only where adapters
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
 | `workspace-root.yaml` | Host-bound task over a whole workspace root with protected checker inputs and a trusted external checker |
 
-The standard development CLI owns the `repository.yaml` host; the example binary also exposes a compatibility wrapper. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
+The standard CLI owns the `repository.yaml` host; the example binary also exposes a compatibility wrapper. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
 
 ## Rust Examples
 
@@ -670,7 +687,7 @@ Start the database-free demo HTTP API using `examples/rust/order-resolution/READ
 
 Open a trusted repository once. Ask the agent to compare two approaches, say “implement the second one”, then ask for the relevant tests or an update to the README. Each request uses the same conversation. The host shows the proposed edit or Cargo operands before execution. A request to save a design uses an ordinary file of your choosing.
 
-Use the development CLI on Linux with rustup, Python 3 and bubblewrap installed. From the framework checkout, build the CLI and try the example in a disposable repository:
+Use the CLI on Linux with rustup, Python 3 and bubblewrap installed. From the framework checkout, build the CLI and try the example in a disposable repository:
 
 ```bash
 export CARGO_TARGET_DIR="$PWD/target/repository-build"
@@ -685,7 +702,7 @@ printf '# Range repair\n\nMerge half-open integer ranges.\n' > "$trial/project/R
 python3 examples/rust/code-agent/repository/test_session.py -v
 ```
 
-With the development binary on your PATH, open your trusted repository and run `ai-agents-cli run /absolute/path/to/repository.yaml`. The CLI asks before sharing source and test output with the configured provider. For a recorded trial using the sample and `OPENAI_API_KEY`:
+With the CLI binary on your PATH, open your trusted repository and run `ai-agents-cli run /absolute/path/to/repository.yaml`. The CLI asks before sharing source and test output with the configured provider. For a recorded trial using the sample and `OPENAI_API_KEY`:
 
 ```bash
 (cd "$trial/project" && "$AI_AGENTS_CLI_BIN" run "$agent" --results "$trial/results")
@@ -698,7 +715,7 @@ Open `$trial/session.md` for requests, answers, approvals, applied diffs and tes
 
 By default the host supports UTF-8 text edits and a read-only source projection for offline Cargo tests. Use a project whose dependencies are available in the projection, such as this dependency-free sample. Tests run in bubblewrap with the installed toolchain and a disposable target directory. Hidden entries, links and target directories are excluded from the test inputs. The example assumes a trusted local workspace and trustworthy tests. A named passing case and a complete command receipt attest to execution; their relevance to the request is judged separately. Asking for two passes requires two distinct successful calls for that target, not a repeated report of the first pass. In a copy of the YAML, change `premature_finish.action` from `ask_user` to `continue` to request rework after a failed completion check. Further edits and test execution still require approval.
 
-For a trusted project that needs its own tools or dependencies, pass `--trusted-workspace /absolute/path/to/operator.yaml` to the development CLI's `validate` and `run` commands. The operator file must be outside the workspace. Local processes run with your OS privileges after review. An empty policy permits proposals without pre-registering programs; register checks separately to verify named test output or fresh artifacts. Asking for two passes requires two distinct current executions, while a request just to report the exit code can be satisfied by accurately reporting a nonzero exit. See the [CLI policy example](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli). Omitting the flag keeps the restricted runner.
+For a trusted project that needs its own tools or dependencies, pass `--trusted-workspace /absolute/path/to/operator.yaml` to the CLI's `validate` and `run` commands. The operator file must be outside the workspace. Local processes run with your OS privileges after review. An empty policy permits proposals without pre-registering programs; register checks separately to verify named test output or fresh artifacts. Asking for two passes requires two distinct current executions, while a request just to report the exit code can be satisfied by accurately reporting a nonzero exit. See the [CLI policy example](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli). Omitting the flag keeps the restricted runner.
 
 #### Fixed-checker integrations
 
@@ -870,11 +887,11 @@ Custom LLM provider examples - from implementing `LLMProvider` from scratch to m
 | `custom-provider` | Implement `LLMProvider` from scratch with an offline echo/rule-based provider - no API key needed |
 | `openai-compatible` | HTTP adapter for any OpenAI-compatible server (LM Studio, Ollama, vLLM, LocalAI, TGI) |
 | `multi-provider` | Multi-provider routing with `MultiLLMRouter` - expensive model for users, cheap model for internal tasks |
-| `task-events` | Development-only offline task events with run-local settings, a retained question and explicit resume; no API key or tools |
-| `automatic-tasks` | Development-only YAML state/skill automatic task entry, safe events and explicit host resume through the same controller; offline with no tools or API key |
+| `task-events` | Offline task events with run-local settings, a retained question and explicit resume; no API key or tools |
+| `automatic-tasks` | YAML state/skill automatic task entry, safe events and explicit host resume through the same controller; offline with no tools or API key |
 | `task-domain-live` | Explicitly authorized provider-backed task REPL with the same synthetic domain and user-configured limits; provider-free dry checking |
 | `task-domain-host` | Offline embedded support round trip with actual ticket evidence and the same runtime-only domain installation as eval |
-| `task-domain-evals` | Explicit Rust validator/progress/tool integration for the same development EvalRunner; isolated business state and default-redacted reports; no-key mock default, explicit live and provider-free dry options |
+| `task-domain-evals` | Explicit Rust validator/progress/tool integration for the same EvalRunner; isolated business state and default-redacted reports; no-key mock default, explicit live and provider-free dry options |
 
 
 Note: For a zero-code YAML alternative, see `yaml/basic/openai_compatible.yaml` which uses the built-in `provider: openai-compatible` with `base_url` - no custom Rust code needed.
@@ -887,7 +904,7 @@ cd examples/rust/custom-llm
 # No API key needed - runs entirely offline
 cargo run --bin custom-provider
 
-# Development-only task API: offline, finite and no external effects
+# Task API: offline, finite and no external effects
 cargo run --bin task-events
 cargo run --bin automatic-tasks
 

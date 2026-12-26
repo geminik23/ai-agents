@@ -415,6 +415,87 @@ class RepositorySession(unittest.TestCase):
                     for private in [str(self.root), objective, "contained_then_overlapping", "last.1", "offline-test"]:
                         self.assertNotIn(private, json.dumps(decisions))
 
+    def test_guided_repair_runs_the_named_check_again(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        original = self.lib.read_text()
+        events, _ = self.session(
+            [self.command, "The regression failed.", self.read, self.edit, self.command, "The repair passed."],
+            [
+                ("You > ", "Check the regression and repair the failure."),
+                ("Reply > ", "yes"),
+                ("Question: Completion is not proven", "Repair the source and rerun the same test."),
+                ("Reply > ", "yes"),
+                ("Reply > ", "yes"),
+            ],
+        )
+        tests = [e for e in events if e["event"] == "test"]
+        self.assertEqual([e["verified"] for e in tests], [False, True])
+        self.assertNotEqual(tests[0]["call"], tests[1]["call"])
+        for test, outcome in zip(tests, ["FAILED", "ok"]):
+            self.assertEqual(test["args"], self.command[1])
+            self.assertIn(f"test contained_then_overlapping ... {outcome}", json.loads(test["output"])["stdout"].splitlines())
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(self.lib.read_text(), original.replace("last.1 = end;", "last.1 = last.1.max(end);"))
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+        self.assertIn("Agent: The repair passed.", (self.work / "session/terminal.txt").read_text())
+
+    def test_restricted_public_check_receipts(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        original = self.lib.read_bytes()
+        (self.root / "tests/public.rs").write_text(
+            "#[test] fn boundary() { assert!(range_repair::merge_ranges(vec![]).is_empty()); }\n"
+        )
+        command = "cargo test --locked --offline --test public"
+        objective = "Keep files unchanged. Run the public test target and verify boundary."
+        for mode in ("argv", "command", "zero", "compile_error"):
+            with self.subTest(mode=mode):
+                if mode == "compile_error":
+                    (self.root / "tests/public.rs").write_text('compile_error!("invalid fixture");\n')
+                verified = mode in ("argv", "command")
+                argv = command.split() + (["absent_case"] if mode == "zero" else [])
+                args = {"cwd": str(self.root), "expected_test": "boundary"}
+                args.update({"command": command} if mode == "command" else {"argv": argv})
+                steps = [("You > ", objective), ("Reply > ", "yes")]
+                if not verified:
+                    steps.append(("Question: Completion is not proven", "stop"))
+                reply = "The public boundary test passed." if verified else "The boundary test did not run."
+                self.outcomes[objective] = lambda ctx: [
+                    {"kind": "check", "id": c["id"], "count": 1}
+                    for c in ctx["checks"] if c["argv"] == command.split() and c["expected_test"] == "boundary"
+                ]
+                events, _ = self.session([("command", args), reply], steps, label=mode)
+                review, = [e for e in events if e["event"] == "review"]
+                tool, = [e for e in events if e["event"] == "tool" and e["tool"] == "command"]
+                test, = [e for e in events if e["event"] == "test"]
+                answer = events[-1]
+                self.assertEqual(review["run"], answer["task"]["run_id"])
+                self.assertLess(review["revision"], answer["task"]["revision"])
+                self.assertEqual(review["proposal"]["args"], args)
+                self.assertEqual(test["args"], args)
+                self.assertTrue(tool["executed"])
+                self.assertEqual(tool["approval"]["status"], "approved")
+                self.assertEqual(tool["call"], test["call"])
+                receipt = json.loads(test["output"])
+                self.assertEqual(receipt["argv"], argv)
+                self.assertEqual(receipt["exit_code"], 101 if mode == "compile_error" else 0)
+                self.assertEqual(receipt["execution_state"], "finished")
+                self.assertFalse(receipt["truncated"])
+                self.assertEqual(test["verified"], verified)
+                self.assertEqual(answer["task"]["status"] == "completed", verified)
+                if mode == "compile_error":
+                    self.assertNotIn("test boundary ...", receipt["stdout"])
+                    self.assertIn("invalid fixture", receipt["stderr"])
+                elif mode == "zero":
+                    self.assertIn("running 0 tests", receipt["stdout"].splitlines())
+                else:
+                    self.assertEqual(receipt["stdout"].splitlines().count("test boundary ... ok"), 1)
+                    self.assertEqual(answer["text"], reply)
+                    self.assertIn("Agent: " + reply, (self.work / mode / "terminal.txt").read_text())
+                self.assertFalse(any(e["event"] == "mutation" for e in events))
+                self.assertEqual(self.lib.read_bytes(), original)
+
     def test_restricted_repeated_named_check(self):
         objective = "Run cargo test --locked --offline --test acceptance twice and require contained_then_overlapping to pass both times."
         argv = self.command[1]["command"].split()

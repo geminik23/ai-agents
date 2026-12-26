@@ -110,6 +110,8 @@ storage:
 
 ## The YAML Spec
 
+In 1.3, [image limits](@/docs/yaml-reference.md#image-policy) describe a policy, not input or permission. A [Rust host](@/docs/rust-api.md#image-turns) supplies immutable originals for one user turn. The runtime keeps their order through tool follow-ups while ordinary conversation history retains the text projection. The [interactive CLI](@/docs/cli.md#image-drafts) separates acquisition from disclosure. Optional running-session retention permits explicit reuse, not automatic attachment. Neither volatile mode saves originals. With [persistent storage](@/docs/cli.md#saved-images), a separate storage decision can preserve verified originals and their ordered positions. Reopening the catalog does not grant permission to share an image with a model.
+
 Agent behavior is YAML-first, not YAML-only. The runtime/spec layer parses the root document into `AgentSpec`, while referenced skills, child files, templates, MCP services, and Rust host integrations remain explicit external dependencies.
 
 The major sections of a spec are: identity (`name`, `system_prompt`), LLM configuration (`llm` / `llms`), tools (including MCP servers), skills, state machine, context sources, memory, storage, process pipeline, reasoning, reflection, disambiguation, error recovery, HITL, spawner, and metadata.

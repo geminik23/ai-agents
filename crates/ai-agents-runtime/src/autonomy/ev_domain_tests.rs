@@ -2,6 +2,80 @@
 use super::*;
 use futures::StreamExt;
 
+// Keep the host check outside the completion expression so only required aggregation can veto a passing score.
+#[tokio::test]
+async fn required_health_is_independent_of_the_judge_gate() {
+    use GateOutcome::{Fail, Pass, Unknown};
+    for (health, required, score, expected_health, expected_score, completed) in [
+        (Some("up"), true, 0.80, Pass, Pass, true),
+        (Some("down"), true, 0.80, Fail, Pass, false),
+        (None, true, 0.80, Unknown, Pass, false),
+        (Some("down"), false, 0.80, Fail, Pass, true),
+        (Some("up"), true, 0.79, Pass, Fail, false),
+    ] {
+        let state = DomainState::new();
+        state.data.lock()["health"] = json!(health);
+        let reply = json!({"overall_score":score}).to_string();
+        let agent = domain_agent(
+            state.clone(),
+            RecordingProvider::new(&["ready", &reply]),
+            false,
+        );
+        let yaml = format!(
+            "validation:\n  checks:\n    - {{id: health, adapter: host.records, required: {required}, config: {{domain: health}}}}\n    - {{id: quality, adapter: builtin.judge, config: {{criteria: [Clear], pass_threshold: 0.8}}}}\ncompletion: {{validator_passed: quality}}\npremature_finish: {{action: summarize_and_stop}}\n"
+        );
+        let (runner, _) = runner(agent, config(&yaml), false).await;
+        let result = runner.run("Report health", None).await.unwrap();
+        assert_eq!(result.run.counters.llm_attempts, 2);
+        assert_eq!(state.observed.lock().len(), 1);
+        let inspection = runner
+            .task_inspection(&result.run.key.run_id, result.run.revision)
+            .await
+            .unwrap();
+        let scope = inspection.scope.as_ref().unwrap();
+        let results = &inspection.evidence.validations;
+        for (id, expected) in [("health", expected_health), ("quality", expected_score)] {
+            let check = latest_validation(results, id, scope).unwrap();
+            assert_eq!(check.identity.cycle, scope.cycle);
+            assert_eq!(check.outcome, expected);
+        }
+        assert_eq!(
+            inspection.run.status,
+            if completed {
+                TaskRunStatus::Completed
+            } else {
+                TaskRunStatus::Incomplete
+            }
+        );
+        assert_eq!(result.final_response.unwrap().content == "ready", completed);
+        if completed && required {
+            // Keep the actual passing judge receipt fixed while replacing only the host proof.
+            let mut replaced = results.clone();
+            let mut newer = latest_validation(results, "health", scope).unwrap().clone();
+            newer.identity.sequence += 1;
+            newer.outcome = Fail;
+            replaced.push(newer);
+            assert_eq!(
+                latest_validation(&replaced, "health", scope)
+                    .unwrap()
+                    .outcome,
+                Fail
+            );
+            let mut changed = scope.clone();
+            changed
+                .target_revisions
+                .insert("business-state".into(), "newer".into());
+            assert!(latest_validation(&replaced, "health", &changed).is_none());
+            assert_eq!(
+                latest_validation(&replaced, "quality", &changed)
+                    .unwrap()
+                    .outcome,
+                Pass
+            );
+        }
+    }
+}
+
 // The shared controller publishes real validation/progress across distinct domains without requiring todos or local files.
 #[tokio::test]
 async fn ev_real_domain_validation_and_repair_streams() {

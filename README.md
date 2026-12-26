@@ -7,11 +7,10 @@
 
 **One YAML = Any Agent.** Define an agent’s behavior in YAML, run it with the CLI, or embed the same definition in a Rust application with your own tools and data.
 
-> Status: **1.2**
+> Status: **1.3**
 >
-> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. This release breaks Rust source compatibility even for some Stable APIs. Keep a copy of your working `Cargo.lock` and [upgrade all framework crates together](https://ai-agents.rs/docs/migrating-from-1-1-2/).
+> [Upgrading from 1.2?](website/content/docs/migrating-from-1-2.md) Text agents need no image settings. Check session cleanup permissions, tool ordering and usage reports. If you are coming from 1.1.x, first review the [1.2 Rust source changes](website/content/docs/migrating-from-1-1-2.md).
 
-For the [1.2.1 patch](CHANGELOG.md), check [streaming fallback](https://ai-agents.rs/docs/providers/#streaming-and-fallback) if you wrap a provider, and use a positive [parallel tool limit](https://ai-agents.rs/docs/yaml-reference/#parallel-tools) when parallel execution is enabled.
 
 ## What can you build?
 
@@ -22,10 +21,12 @@ For the [1.2.1 patch](CHANGELOG.md), check [streaming fallback](https://ai-agent
 
 ## Quick Start
 
-Install the CLI with Rust **1.94 or newer**:
+Use Rust **1.94 or newer**. Before the 1.3 packages are available, [build from source](website/content/docs/getting-started.md#option-3-from-source). Record the checkout with `git rev-parse HEAD` and check `target/release/ai-agents-cli --version` before adding `target/release` to your `PATH`.
+
+Once the 1.3 CLI is available on [crates.io](https://crates.io/crates/ai-agents-cli), install the latest patch in that series instead:
 
 ```sh
-cargo install ai-agents-cli --version '~1.2' --locked
+cargo install ai-agents-cli --version '~1.3' --locked
 ```
 
 For the example below, set `OPENAI_API_KEY` in your environment. Chat sends your messages to OpenAI and may incur charges. To use a local model instead, follow the [Ollama quick start](https://ai-agents.rs/docs/getting-started/#start-with-a-local-model).
@@ -55,11 +56,11 @@ Type a question at the prompt to see the model’s reply. No tools or task profi
 
 ### Use the same YAML from Rust
 
-Add these dependencies to your application’s `Cargo.toml`:
+After publication, add these dependencies to your application’s `Cargo.toml`. The `"1.3"` requirement allows later compatible 1.x releases. Use `"~1.3"` to stay on 1.3.x:
 
 ```toml
 [dependencies]
-ai-agents = "1.2"
+ai-agents = "1.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -92,6 +93,12 @@ Prefer to build entirely in Rust? See the [Rust API guide](https://ai-agents.rs/
 - **Verify work beyond chat.** [Task profiles](https://ai-agents.rs/docs/task-autonomy/) can pause for a question or approval and check completion against evidence from the host. [Scenario evals](https://ai-agents.rs/docs/evaluation/) let you test those workflows separately.
 
 Model-callable tools require explicit grants. Tool policy and human review are not an OS sandbox: the host remains responsible for filesystem and network isolation, credentials and custom integrations. For platform limits and configured restart prerequisites, see [Support and compatibility](https://ai-agents.rs/docs/compatibility/).
+
+Run `ai-agents-cli validate agent.yaml --explain-llms` to [trace declared model selections](website/content/docs/cli.md#explain-llms) without a provider call. With observability enabled, inspect `provider_usage` in the JSON report to compare request and reported models, estimated versus reported tokens, and the share of calls with a price. These are estimates for observed calls, not a bill. See [evaluation reports](website/content/docs/evaluation.md#observability-results).
+
+A Rust host can [send ordered text and images](website/content/docs/rust-api.md#image-turns) to an explicitly authorized OpenAI binding. The agent does not automatically attach the originals to later turns. The [interactive CLI](website/content/docs/cli.md#image-drafts) can also attach images mid-conversation, ask before sharing them and optionally keep originals in memory for explicit reuse. With [explicit persistent storage](website/content/docs/cli.md#saved-images), save originals in a private SQLite database or registered directory and select them again after restart. Storage consent is separate from sending an image to a model.
+
+The runtime also reuses capacity in [independent tool batches](website/content/docs/yaml-reference.md#parallel-tools). When one call finishes, another can start without waiting for a slower sibling. The model still receives results in request order.
 
 ## Documentation
 

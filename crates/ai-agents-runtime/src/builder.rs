@@ -48,42 +48,30 @@ fn feature_overrides_from_config(config: &crate::spec::LLMConfig) -> HashMap<LLM
     overrides
 }
 
-/// Builds alias-to-model metadata used by observed LLM wrappers.
-fn model_by_alias_from_spec(spec: Option<&AgentSpec>) -> HashMap<String, String> {
-    spec.map(|spec| {
-        let mut models: HashMap<String, String> = spec
-            .llms
-            .iter()
-            .map(|(alias, config)| (alias.clone(), config.model.clone()))
-            .collect();
-        if let Some(config) = spec.llm.as_config() {
-            models.insert("default".to_string(), config.model.clone());
-        }
-        models
-    })
-    .unwrap_or_default()
+// The registered handle may have replaced a YAML declaration or belong to a shared parent.
+// An alias identifies the route, but cannot supply a missing model or authorize a price.
+fn observe_provider(
+    alias: &str,
+    provider: Arc<dyn LLMProvider>,
+    manager: Arc<ObservabilityManager>,
+) -> Arc<dyn LLMProvider> {
+    let name = provider.provider_name().to_owned();
+    let model = provider.configured_model().unwrap_or_default().to_owned();
+    Arc::new(ObservedLLMProvider::new(
+        provider,
+        manager,
+        Some(alias.into()),
+        name,
+        model,
+    ))
 }
 
-/// Wraps every provider in a registry while preserving aliases and router/default settings.
+// Preserve routing and the original bindings when installing the one observation layer.
 fn wrap_registry_with_observability(
     registry: LLMRegistry,
     manager: Arc<ObservabilityManager>,
-    model_by_alias: &HashMap<String, String>,
 ) -> LLMRegistry {
-    registry.map_providers(|alias, provider| {
-        let provider_name = provider.provider_name().to_string();
-        let model = model_by_alias
-            .get(alias)
-            .cloned()
-            .unwrap_or_else(|| alias.to_string());
-        Arc::new(ObservedLLMProvider::new(
-            provider,
-            Arc::clone(&manager),
-            Some(alias.to_string()),
-            provider_name,
-            model,
-        )) as Arc<dyn LLMProvider>
-    })
+    registry.map_providers(|alias, provider| observe_provider(alias, provider, manager.clone()))
 }
 
 // This unpublished configuration accompanies the finalized runtime so storage preparation cannot duplicate component construction.
@@ -91,6 +79,13 @@ struct PreparedTaskHosting {
     config: ai_agents_core::autonomy::AutonomyConfig,
     options: crate::autonomy::AutomaticTaskOptions,
     interaction_delivery: bool,
+}
+
+// The grant follows the installed provider, not a later registration under the same alias.
+struct ImageGrant {
+    alias: String,
+    expected: Option<Arc<dyn LLMProvider>>,
+    limits: crate::ImagePolicy,
 }
 
 pub struct AgentBuilder {
@@ -109,6 +104,8 @@ pub struct AgentBuilder {
     auto_tools_prompt: bool,
     max_iterations: Option<u32>,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<crate::ImagePolicy>,
+    image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
     tool_security: Option<ToolSecurityEngine>,
@@ -165,6 +162,7 @@ impl AgentBuilder {
             .map(serde_json::to_value)
             .transpose()?;
         if !same_host
+            || self.image_policy != prepared.image_policy()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
             || self.automatic_options.config_identity != options.config_identity
@@ -211,6 +209,8 @@ impl AgentBuilder {
             auto_tools_prompt: true,
             max_iterations: None,
             task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
+            image_policy: None,
+            image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
             tool_security: None,
@@ -342,6 +342,8 @@ impl AgentBuilder {
             auto_tools_prompt: true,
             max_iterations,
             task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
+            image_policy: None,
+            image_binding: None,
             max_context_tokens,
             recovery_manager: None,
             tool_security: None,
@@ -380,8 +382,9 @@ impl AgentBuilder {
 
     /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
     pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
-        let (spec, policy) = prepared.into_parts();
+        let (spec, policy, images) = prepared.into_complete_parts();
         let mut builder = Self::from_spec(spec);
+        builder.image_policy = images;
         builder.task_iteration_policy = policy;
         builder
     }
@@ -396,12 +399,43 @@ impl AgentBuilder {
         builder
     }
 
+    // Mirror the builder's precedence for a raw registry entry and a late default.
+    fn image_target(&self, alias: &str) -> Option<Arc<dyn LLMProvider>> {
+        self.llm_registry
+            .as_ref()
+            .and_then(|r| r.get(alias).ok())
+            .or_else(|| {
+                if alias == "default" {
+                    self.llm.clone()
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Grant ordinary main responses access to submitted images after installing the chosen provider.
+    /// Neither YAML nor auxiliary calls inherit this authority. Host ceilings intersect with the declaration.
+    pub fn allow_image_input(
+        mut self,
+        alias: impl Into<String>,
+        limits: crate::ImagePolicy,
+    ) -> Self {
+        let alias = alias.into();
+        self.image_binding = Some(Box::new(ImageGrant {
+            expected: self.image_target(&alias),
+            alias,
+            limits,
+        }));
+        self
+    }
+
     /// Explicitly sets task-loop semantics for typed callers; numeric chat settings and host resource ceilings are unchanged.
     pub fn task_iteration_policy(mut self, policy: crate::spec::TaskIterationPolicy) -> Self {
         self.task_iteration_policy = policy;
         self
     }
 
+    /// Parse a complete declaration, retaining source-dependent policies apart from the legacy text schema.
     pub fn from_yaml(yaml_content: &str) -> Result<Self> {
         let prepared = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml_content)?;
         prepared.spec().validate()?;
@@ -1167,8 +1201,7 @@ impl AgentBuilder {
         let Some(registry) = self.llm_registry.take() else {
             return Ok(());
         };
-        let model_by_alias = model_by_alias_from_spec(self.spec.as_deref());
-        let wrapped = wrap_registry_with_observability(registry, manager, &model_by_alias);
+        let wrapped = wrap_registry_with_observability(registry, manager);
         let wrapped_arc = Arc::new(wrapped.clone());
         if let Some(processor) = self.process_processor.take() {
             self.process_processor = Some(processor.with_llm_registry(wrapped_arc));
@@ -1405,7 +1438,7 @@ impl AgentBuilder {
             && let Some(ref spec) = self.spec
             && let Some(ref state_config) = spec.states
         {
-            let refs = collect_orchestration_refs(&state_config.states);
+            let refs = collect_orchestration_refs(&state_config.states, "states.states");
             let mut missing: Vec<String> = Vec::new();
 
             for (agent_id, state_name, pattern) in &refs {
@@ -1463,8 +1496,12 @@ impl AgentBuilder {
         let spec = self.spec.as_ref().ok_or_else(|| {
             AgentError::Config("declarative task scope requires an agent spec".into())
         })?;
-        self.automatic_options.config_identity =
-            Some(scope.validate_prepared(spec, &self.skills, &self.task_iteration_policy)?);
+        self.automatic_options.config_identity = Some(scope.validate_prepared(
+            spec,
+            &self.skills,
+            &self.task_iteration_policy,
+            self.image_policy,
+        )?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
         Ok(self)
@@ -1491,11 +1528,26 @@ impl AgentBuilder {
         )
     }
 
+    // Install YAML session defaults once, before host overrides and restored metadata replace them.
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
+    // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
+        }
+        if let Some(grant) = &self.image_binding {
+            grant.limits.validate()?;
+            if !self
+                .image_target(&grant.alias)
+                .zip(grant.expected.as_ref())
+                .is_some_and(|(live, expected)| Arc::ptr_eq(&live, expected))
+            {
+                return Err(AgentError::Config(
+                    "install the image destination before authorizing it and do not replace it"
+                        .into(),
+                ));
+            }
         }
         // Routing validation is conditional and cannot protect plain Rust specs.
         self.validate_parallel_tools()?;
@@ -1505,7 +1557,12 @@ impl AgentBuilder {
             let spec = self.spec.as_ref().ok_or_else(|| {
                 AgentError::Config("declarative task scope requires an agent spec".into())
             })?;
-            scope.validate_prepared(spec, &self.skills, &self.task_iteration_policy)?;
+            scope.validate_prepared(
+                spec,
+                &self.skills,
+                &self.task_iteration_policy,
+                self.image_policy,
+            )?;
             let reasoning_matches = self
                 .reasoning
                 .as_ref()
@@ -1537,6 +1594,10 @@ impl AgentBuilder {
         }
         let resource_locks = self.shared_resource_locks();
         // Capture actor memory and facts configs before partial moves of spec consume fields.
+        if let Some(spec) = &self.spec {
+            spec.validate_retention()?;
+        }
+        let session_config = self.spec.as_ref().and_then(|s| s.memory.session.clone());
         let actor_memory_config = self
             .spec
             .as_ref()
@@ -1610,16 +1671,7 @@ impl AgentBuilder {
         {
             let provider = if self.llm_registry_observed {
                 if let Some(ref manager) = observability_manager {
-                    Arc::new(ObservedLLMProvider::new(
-                        llm.clone(),
-                        Arc::clone(manager),
-                        Some("default".to_string()),
-                        llm.provider_name().to_string(),
-                        model_by_alias_from_spec(self.spec.as_deref())
-                            .get("default")
-                            .cloned()
-                            .unwrap_or_else(|| "default".to_string()),
-                    )) as Arc<dyn LLMProvider>
+                    observe_provider("default", llm.clone(), manager.clone())
                 } else {
                     llm.clone()
                 }
@@ -1642,12 +1694,7 @@ impl AgentBuilder {
         if let Some(ref manager) = observability_manager
             && !self.llm_registry_observed
         {
-            let model_by_alias = model_by_alias_from_spec(self.spec.as_deref());
-            llm_registry = wrap_registry_with_observability(
-                llm_registry,
-                Arc::clone(manager),
-                &model_by_alias,
-            );
+            llm_registry = wrap_registry_with_observability(llm_registry, manager.clone());
             self.llm_registry_observed = true;
         }
 
@@ -2111,12 +2158,19 @@ impl AgentBuilder {
         // once the storage backend is available. This avoids the sync/async
         // mismatch that caused the builder to silently skip facts setup when
         // storage was not yet initialized at build() time.
+        if let Some(session) = session_config {
+            agent.initialize_session_metadata(session);
+        }
         if actor_memory_config.is_some() || facts_config.is_some() {
             agent = agent.with_facts_config(actor_memory_config, facts_config);
         }
 
         // Install the source policy after typed component setters, which conservatively mark their numeric inputs explicit.
         agent = agent.with_task_iteration_policy(self.task_iteration_policy);
+        agent = agent.with_image_binding(
+            self.image_policy,
+            self.image_binding.map(|grant| (grant.alias, grant.limits)),
+        )?;
         if let Some(source) = self.configured_task_source {
             agent = agent.with_configured_task_source(source, self.configured_route)?;
         }
@@ -2129,13 +2183,70 @@ impl AgentBuilder {
     }
 }
 
-/// Collect all agent IDs referenced by orchestration state fields.
+impl AgentSpec {
+    /// Checks standalone startup declarations, not a host-supplied registry or a restored graph.
+    /// The caller resolves each child source relative to its parent or supplies fixture content.
+    /// None defers a source known only at execution; live admission remains mandatory.
+    pub fn validate_standalone_spawner(
+        &self,
+        mut read_child: impl FnMut(&str) -> std::io::Result<Option<String>>,
+    ) -> Result<()> {
+        use crate::spawner::spawner::{validate_child_id, validate_child_spec};
+        let mut ids = std::collections::HashSet::new();
+        if let Some(spawner) = &self.spawner {
+            for (index, entry) in spawner.auto_spawn.iter().enumerate() {
+                let field = format!("spawner.auto_spawn[{index}]");
+                validate_child_id(&entry.id).map_err(|_| {
+                    AgentError::InvalidSpec(format!("{field}.id: invalid child ID"))
+                })?;
+                if !ids.insert(entry.id.as_str()) {
+                    return Err(AgentError::InvalidSpec(format!(
+                        "{field}.id: duplicate child ID '{}'",
+                        entry.id
+                    )));
+                }
+                let context = format!("{field}.agent ({}, {})", entry.id, entry.agent);
+                let Some(source) = read_child(&entry.agent).map_err(|error| {
+                    AgentError::InvalidSpec(format!("{context}: {}", error.kind()))
+                })?
+                else {
+                    continue;
+                };
+                // A parser error may quote unrelated file contents. Never echo the raw input.
+                let child =
+                    crate::spec::PreparedAgentSpec::from_yaml_strict(&source).map_err(|_| {
+                        AgentError::InvalidSpec(format!(
+                            "{context}: invalid child YAML or unknown field"
+                        ))
+                    })?;
+                validate_child_spec(&entry.id, child.spec())
+                    .map_err(|error| AgentError::InvalidSpec(format!("{context}: {error}")))?;
+            }
+        }
+        if let Some(states) = &self.states {
+            let mut refs = collect_orchestration_refs(&states.states, "states.states");
+            refs.sort();
+            for (id, state, pattern) in refs {
+                if !ids.contains(id.as_str()) {
+                    return Err(AgentError::InvalidSpec(format!(
+                        "{state}.{pattern}: '{id}' is not declared in spawner.auto_spawn"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// Preserve ancestry so identically named nested states have distinct diagnostics.
 fn collect_orchestration_refs(
     states: &std::collections::HashMap<String, ai_agents_state::StateDefinition>,
+    parent: &str,
 ) -> Vec<(String, String, &'static str)> {
     let mut refs = Vec::new();
 
-    for (state_name, def) in states {
+    for (name, def) in states {
+        let state_name = format!("{parent}.{name}");
         if let Some(ref delegate_id) = def.delegate {
             refs.push((delegate_id.clone(), state_name.clone(), "delegate"));
         }
@@ -2163,7 +2274,10 @@ fn collect_orchestration_refs(
 
         // Recurse into sub-states.
         if let Some(ref sub_states) = def.states {
-            refs.extend(collect_orchestration_refs(sub_states));
+            refs.extend(collect_orchestration_refs(
+                sub_states,
+                &format!("{state_name}.states"),
+            ));
         }
     }
 
@@ -2433,6 +2547,38 @@ llm:
         assert_eq!(builder.system_prompt.as_deref(), Some("Rewritten prompt"));
         assert_eq!(builder.max_iterations, Some(37));
         assert_eq!(builder.yaml_dir.as_deref(), Some(base_dir.as_path()));
+    }
+
+    // A standalone diagnostic must not turn a host-supplied registry into a mandatory YAML declaration.
+    #[tokio::test]
+    async fn host_registry_is_independent_of_standalone_file_validation() {
+        use crate::spawner::{AgentRegistry, AgentSpawner, SpawnedAgent};
+        use ai_agents_llm::mock::MockLLMProvider;
+        let parent = AgentSpec::from_yaml_strict("name: Parent\nsystem_prompt: test\nstates: {initial: help, states: {help: {delegate: worker}}}\n").unwrap();
+        parent.validate().unwrap();
+        assert!(
+            parent
+                .validate_standalone_spawner(|_| panic!("no declared files"))
+                .is_err()
+        );
+        let child = AgentSpec::from_yaml_strict("name: Child\nsystem_prompt: test\n").unwrap();
+        let registry = Arc::new(AgentRegistry::new());
+        let model = Arc::new(MockLLMProvider::new("host"));
+        let worker = AgentBuilder::from_spec(child.clone())
+            .llm(model.clone())
+            .build()
+            .unwrap();
+        registry
+            .register(SpawnedAgent::from_runtime("worker".into(), worker, child))
+            .await
+            .unwrap();
+        let agent = AgentBuilder::from_spec(parent)
+            .llm(model.clone())
+            .build()
+            .unwrap()
+            .with_spawner_handles(Arc::new(AgentSpawner::new()), registry);
+        assert!(agent.spawner_registry().unwrap().contains("worker"));
+        assert_eq!(model.call_count(), 0);
     }
 
     #[tokio::test]

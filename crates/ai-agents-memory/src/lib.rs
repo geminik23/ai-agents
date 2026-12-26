@@ -48,6 +48,14 @@ pub trait Memory: ai_agents_core::Memory {
         Ok(CompressResult::NotNeeded)
     }
 
+    /// Return comparable estimates from the same compression operation when the backend can measure them.
+    /// Custom implementations without these measurements still compress, but do not report invented token counts.
+    async fn compress_observed(
+        &self,
+    ) -> ai_agents_core::Result<(CompressResult, Option<MemoryCompressEvent>)> {
+        Ok((self.compress(None).await?, None))
+    }
+
     fn needs_compression(&self) -> bool {
         false
     }

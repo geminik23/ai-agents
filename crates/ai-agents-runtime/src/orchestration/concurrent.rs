@@ -82,6 +82,7 @@ pub async fn concurrent_with_llms(
 /// Blocking SDK participation also pins every resolved registration before spawning children or awaiting settlement.
 /// Task-scoped repeated actual runtimes wait for predecessor return, including ordinary outcome acknowledgement, not only the shorter root-gate interval.
 /// An already parked incoming operation precedes unstarted slots even when JoinSet polls the successor first.
+/// Ordinary join failures retain their declaration slots; managed joins still require recovery before checkpointing.
 #[allow(clippy::too_many_arguments)]
 async fn concurrent_dispatch(
     registry: &AgentRegistry,
@@ -163,6 +164,7 @@ async fn concurrent_dispatch(
     }
 
     let mut join_set = JoinSet::new();
+    let mut slots = HashMap::new();
     //
     // Tokio task-locals do not cross JoinSet::spawn, so all children inherit one immutable snapshot of the caller's complete root ownership chain.
     //
@@ -223,7 +225,8 @@ async fn concurrent_dispatch(
         let required = crate::autonomy::child_required()
             && matches!(on_partial_failure, PartialFailureAction::Abort);
 
-        join_set.spawn(Box::pin(async move {
+        let submitted = Instant::now();
+        let handle = join_set.spawn(Box::pin(async move {
             crate::autonomy::scope_child_requirement(
                 required,
                 crate::autonomy::scope_inherited_execution(
@@ -312,6 +315,7 @@ async fn concurrent_dispatch(
             )
             .await
         }));
+        slots.insert(handle.id(), (agent_index, submitted));
     }
 
     let mut suspension = None;
@@ -323,7 +327,25 @@ async fn concurrent_dispatch(
             Ok(Err(error)) => return Err(error),
             Err(e) => {
                 join_failed = true;
-                warn!(error = %e, "Concurrent task panicked");
+                let reason = if e.is_cancelled() {
+                    "participant cancelled"
+                } else {
+                    "participant panicked"
+                };
+                let (agent_index, submitted) = slots
+                    .remove(&e.id())
+                    .ok_or_else(|| AgentError::Other("unknown concurrent participant".into()))?;
+                warn!(agent_index, reason, "Concurrent join failed");
+                if frame.is_none() {
+                    results.push(AgentResult {
+                        agent_index,
+                        agent_id: agents[agent_index].id().to_string(),
+                        response: None,
+                        duration_ms: submitted.elapsed().as_millis() as u64,
+                        success: false,
+                        error: Some(reason.into()),
+                    });
+                }
             }
         }
     }

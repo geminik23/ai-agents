@@ -30,6 +30,130 @@ pub struct ChoiceDecision {
     pub usage: Option<TokenUsage>,
 }
 
+/// Borrowed generation inputs for a local compatibility check, not a dispatch or cost reservation.
+/// A buffered tool decision uses `tools`, not a raw text stream. No attachment bytes are disclosed here.
+#[derive(Clone, Copy)]
+#[non_exhaustive]
+pub struct GenerationRequest<'a> {
+    pub messages: &'a [ChatMessage],
+    pub config: Option<&'a LLMConfig>,
+    pub tools: Option<&'a LLMToolRequest>,
+    pub streaming: bool,
+    pub required_images: usize,
+}
+
+impl<'a> GenerationRequest<'a> {
+    /// Start with a blocking text request using the binding's default settings.
+    pub fn new(messages: &'a [ChatMessage]) -> Self {
+        Self {
+            messages,
+            config: None,
+            tools: None,
+            streaming: false,
+            required_images: 0,
+        }
+    }
+
+    /// Check the framework representation before consulting the selected implementation.
+    /// Unverified text preserves legacy dispatch; this is never permission to disclose data.
+    pub fn check(&self, provider: &dyn LLMProvider) -> Result<GenerationSupport, LLMError> {
+        if self.required_images != 0 {
+            return Err(LLMError::Config(
+                "required images cannot be encoded by the text generation interface".into(),
+            ));
+        }
+        if self.streaming && self.tools.is_some() {
+            return Err(LLMError::Config(
+                "native tool requests require buffered generation".into(),
+            ));
+        }
+        // A custom provider can support both choice and generation. Only the binding knows if it is choice-only.
+        provider.validate_generation(self)
+    }
+}
+
+/// Ordered user content for a single dispatch. Originals never implement Debug or Serialize.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum InputPart {
+    Text(String),
+    Image {
+        mime_type: &'static str,
+        bytes: std::sync::Arc<[u8]>,
+    },
+}
+
+/// Replaces exactly one user message in the final, assembled history. Not persistent replay data.
+#[derive(Clone, Copy)]
+pub struct ImageRequest<'a> {
+    generation: GenerationRequest<'a>,
+    position: usize,
+    parts: &'a [InputPart],
+}
+
+impl<'a> ImageRequest<'a> {
+    /// Bind host-validated parts to their unchanged text projection. Preflight gets no bytes.
+    pub fn new(
+        mut generation: GenerationRequest<'a>,
+        position: usize,
+        parts: &'a [InputPart],
+    ) -> Result<Self, LLMError> {
+        let mut text = String::new();
+        let mut count = 0;
+        for part in parts {
+            match part {
+                InputPart::Text(value) => text.push_str(value),
+                InputPart::Image { .. } => count += 1,
+            }
+        }
+        if count == 0
+            || (generation.streaming && generation.tools.is_some())
+            || !generation
+                .messages
+                .get(position)
+                .is_some_and(|message| message.role == crate::Role::User && message.content == text)
+        {
+            return Err(LLMError::Config(
+                "invalid image request placement or mode".into(),
+            ));
+        }
+        generation.required_images = count;
+        Ok(Self {
+            generation,
+            position,
+            parts,
+        })
+    }
+
+    pub fn generation(self) -> GenerationRequest<'a> {
+        self.generation
+    }
+    pub fn position(self) -> usize {
+        self.position
+    }
+    pub fn parts(self) -> &'a [InputPart] {
+        self.parts
+    }
+
+    /// Legacy text support, including an unverified or overridden Vision flag, is insufficient.
+    pub fn check(self, provider: &dyn LLMProvider) -> Result<(), LLMError> {
+        provider.validate_image_generation(&self.generation)
+    }
+}
+
+/// Owned stream returned after image request admission and opening.
+pub type ImageStream = Box<dyn futures::Stream<Item = Result<LLMChunk, LLMError>> + Unpin + Send>;
+
+/// Local encoding evidence only. Neither outcome proves remote availability or execution authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GenerationSupport {
+    /// The implementation has not provided a local proof. Existing text calls remain available.
+    Unverified,
+    /// The adapter can construct this request locally, subject to normal admission and dispatch checks.
+    Representable,
+}
+
 /// Core LLM provider trait.
 ///
 /// Implement this to integrate a custom LLM backend. Most users can use
@@ -37,6 +161,16 @@ pub struct ChoiceDecision {
 /// out of the box.
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Fixed request model of this binding, not a registry alias or a billing receipt.
+    /// Dynamic providers can leave it unknown. Transparent wrappers should delegate.
+    fn configured_model(&self) -> Option<&str> {
+        None
+    }
+
+    /// Distinguishes simulated or replayed usage from a new provider request.
+    fn usage_origin(&self) -> crate::usage::UsageOrigin {
+        crate::usage::UsageOrigin::Provider
+    }
     /// Reports that this handle is explicitly configured for structured routing.
     /// Transparent wrappers must preserve this selection even when they reject the call.
     fn uses_choice_for_routing(&self) -> bool {
@@ -76,6 +210,41 @@ pub trait LLMProvider: Send + Sync {
             max_tokens: Some(max_tokens),
             ..Default::default()
         }
+    }
+
+    /// Adapter portion of `GenerationRequest::check`. A local rejection must not trigger recovery.
+    /// Do not read credentials, send requests, reserve resources or retain the input. Transparent wrappers delegate.
+    fn validate_generation(
+        &self,
+        _request: &GenerationRequest<'_>,
+    ) -> Result<GenerationSupport, LLMError> {
+        Ok(GenerationSupport::Unverified)
+    }
+
+    /// Safe destination label for interactive disclosure. Absence disables interactive consent, not trusted Rust calls.
+    fn image_destination(&self) -> Option<String> {
+        None
+    }
+
+    /// Explicit opt-in for an ordered image request. Check the actual operation without reading originals.
+    fn validate_image_generation(&self, _request: &GenerationRequest<'_>) -> Result<(), LLMError> {
+        Err(LLMError::Config(
+            "provider cannot encode required images".into(),
+        ))
+    }
+
+    /// Send a validated image turn, including any native tool definitions, without a text fallback.
+    async fn complete_images(&self, _request: ImageRequest<'_>) -> Result<LLMResponse, LLMError> {
+        Err(LLMError::Config(
+            "provider cannot encode required images".into(),
+        ))
+    }
+
+    /// Open a raw image-input text stream. Native decisions use buffered completion instead.
+    async fn stream_images(&self, _request: ImageRequest<'_>) -> Result<ImageStream, LLMError> {
+        Err(LLMError::Config(
+            "provider cannot stream required images".into(),
+        ))
     }
 
     /// Send messages and get a complete response.
@@ -341,6 +510,20 @@ mod tests {
         fn is_terminal_error(&self, error: &LLMError) -> bool {
             matches!(error, LLMError::Config(_) | LLMError::Serialization(_))
         }
+    }
+
+    #[test]
+    fn generation_preserves_legacy_text_but_cannot_drop_required_images() {
+        let mut request = GenerationRequest::new(&[]);
+        assert_eq!(
+            request.check(&LegacyProvider).unwrap(),
+            GenerationSupport::Unverified
+        );
+        request.required_images = 1;
+        assert!(matches!(
+            request.check(&LegacyProvider),
+            Err(LLMError::Config(_))
+        ));
     }
 
     #[test]

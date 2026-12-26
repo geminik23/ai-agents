@@ -17,7 +17,7 @@ A beginner and a database operator ask the same question: “What is a database 
 
 An ordinary chat can ask that question. A **task** lets you make the question part of the completion rule. Even a well-written explanation cannot finish this task if the agent skipped the question tool.
 
-You’ll use the [1.2 CLI](@/docs/getting-started.md#option-1-cli-only-fastest), one YAML file and a terminal. Start in an empty directory. You don’t need a database or a source checkout.
+You’ll use the [1.3 CLI](@/docs/getting-started.md#option-1-cli-only-fastest), one YAML file and a terminal. Start in an empty directory. You don’t need a database or a source checkout.
 
 **Two checks, one goal.** The question tool must succeed **and** the explanation must pass a model review. This is a different file from the homepage’s chat-only Tutor.
 

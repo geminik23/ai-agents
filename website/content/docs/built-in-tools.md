@@ -194,6 +194,8 @@ Evaluation uses `StaticWebSearchProvider` for deterministic exact-query response
 
 `web_fetch` retrieves a known URL itself through the built-in GET transport. It owns URL parsing, DNS/IP validation, validated-address binding, redirect-by-redirect policy, per-response byte limits, HTML-to-text conversion, bounded process-local caching, and optional LLM extraction. The default transport disables proxies because proxy-side hostname resolution would bypass the validated address set. A custom low-level `WebFetchTransport` must return one HTTP response per call without automatically following redirects so the tool can validate every hop. A socket-opening implementation must override validated sending, enforce the supplied address set, and honor `max_response_bytes` independently while reading each response in a redirect chain. Host firewall and network egress controls remain the final deployment boundary.
 
+The [attachment editor](@/docs/cli.md#image-drafts) is a separate, user-initiated acquisition path. `WebFetchTool::acquire_image` reuses address validation, not the text cache or extractor. It returns a declared MIME type and bounded bytes; the host must still validate the actual image. Custom transports must opt into `send_image` with identity encoding, address pinning and per-hop byte enforcement. This does not grant a new model tool.
+
 These boundaries are intentional:
 
 - `web_search` has no URL/domain policy binding; `include_domains` is passed to the host provider as a result filter/hint.

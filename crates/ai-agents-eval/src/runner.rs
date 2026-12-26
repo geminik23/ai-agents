@@ -79,6 +79,14 @@ struct RecordingProvider {
 }
 #[async_trait]
 impl ai_agents_core::LLMProvider for RecordingProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> ai_agents_core::LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -124,6 +132,36 @@ impl ai_agents_core::LLMProvider for RecordingProvider {
     fn supports(&self, feature: ai_agents_core::LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<(), ai_agents_core::LLMError> {
+        self.inner.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::LLMResponse, ai_agents_core::LLMError> {
+        self.log.push_messages(request.generation().messages);
+        self.inner.complete_images(request).await
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::ImageStream, ai_agents_core::LLMError> {
+        self.log.push_messages(request.generation().messages);
+        self.inner.stream_images(request).await
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, ai_agents_core::LLMError> {
+        self.inner.validate_generation(request)
+    }
+
     fn validate_blocking_stream_fallback(
         &self,
     ) -> std::result::Result<(), ai_agents_core::LLMError> {
@@ -460,6 +498,13 @@ impl EvalRunner {
         suite.validate(agent_override.as_ref())?;
 
         let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        if let Some(config) = &suite.observability {
+            config
+                .clone()
+                .with_pricing_file_loaded(Some(base_dir))
+                .and_then(|c| c.cost.validate_prices())
+                .map_err(|e| EvalError::Config(e.to_string()))?;
+        }
         let agent_path = if let Some(agent) = agent_override {
             agent
         } else {
@@ -473,19 +518,55 @@ impl EvalRunner {
             }
         };
         let content = std::fs::read_to_string(&agent_path)?;
-        let mut spec = AgentSpec::from_yaml_strict(&content).map_err(|error| {
-            EvalError::Config(format!(
-                "invalid agent configuration '{}': {}",
-                agent_path.display(),
-                error
-            ))
-        })?;
+        let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)
+            .map_err(|error| {
+                EvalError::Config(format!(
+                    "invalid agent configuration '{}': {}",
+                    agent_path.display(),
+                    error
+                ))
+            })?;
+        let mut spec = prepared.spec().clone();
         apply_eval_llm_settings(&mut spec, &suite.settings)?;
         spec.validate().map_err(|error| {
             EvalError::Config(format!(
                 "invalid agent configuration '{}': {}",
                 agent_path.display(),
                 error
+            ))
+        })?;
+        let agent_dir = agent_path.parent().unwrap_or_else(|| Path::new("."));
+        spec.validate_standalone_spawner(|child| {
+            // The attempt workspace and mock server do not exist during a dry check.
+            if child.contains("{{ mock_server.base_url }}") {
+                if !suite
+                    .fixtures
+                    .mock_server
+                    .as_ref()
+                    .is_some_and(|server| server.enabled)
+                {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                return Ok(None);
+            }
+            if let Some(relative) = child.strip_prefix("{{ eval.workspace }}/") {
+                return suite
+                    .fixtures
+                    .files
+                    .get(relative)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into());
+            }
+            if child.contains("{{ eval.workspace }}") {
+                return Ok(None);
+            }
+            ai_agents_runtime::spec::PreparedAgentSpec::read_child_yaml(agent_dir, child).map(Some)
+        })
+        .map_err(|error| {
+            EvalError::Config(format!(
+                "invalid agent configuration '{}': {error}",
+                agent_path.display()
             ))
         })?;
         suite.validate_agent(&spec)
@@ -1119,7 +1200,7 @@ impl EvalRunner {
         } = params;
         let content = std::fs::read_to_string(agent_path)?;
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
-        let (parsed, task_policy) = prepared.into_parts();
+        let (parsed, task_policy, images) = prepared.into_complete_parts();
         let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
         apply_eval_llm_settings(&mut spec, &self.suite.settings)?;
         isolate_spec_storage(&mut spec, attempt_context);
@@ -1166,7 +1247,8 @@ impl EvalRunner {
             host.validate(&spec)?;
         }
         let builder = AgentBuilder::from_prepared_spec_with_base_dir(
-            ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy),
+            ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy)
+                .with_image_policy(images),
             agent_base_dir,
         )
         .llm_registry(llm_registry)
@@ -1275,6 +1357,10 @@ impl EvalRunner {
                 scenario.id
             )));
         }
+        config
+            .cost
+            .validate_prices()
+            .map_err(|error| EvalError::Config(error.to_string()))?;
         Ok(Some(CostEstimator::new(config.cost)))
     }
 
@@ -1440,6 +1526,7 @@ impl EvalRunner {
         }
         evidence.approvals = approval_log.records_since(approval_start);
         evidence.llm_requests = llm_log.records_since(llm_start);
+        let judge_cursor = agent.observability().map(|manager| manager.event_cursor());
         let judge = self.build_judge(agent);
         let mut assertion_error = None;
         let mut assertion_results = if let Some(assertion) = &turn.assertions {
@@ -1471,6 +1558,19 @@ impl EvalRunner {
         } else {
             Vec::new()
         };
+        // Judge traffic belongs to the evaluation, never to the agent assertions above.
+        // Keep the pre-judge snapshot and its trace IDs unchanged for existing consumers.
+        if let Some((manager, cursor)) = agent.observability().zip(judge_cursor)
+            && let Some(observed) = evidence.observability.as_mut()
+        {
+            let (_, events, complete) = manager.checkpoint_since(cursor);
+            observed.events.extend(events.into_iter().filter(|event| {
+                event.purpose == ai_agents_observability::ObservationPurpose::EvaluationJudge
+            }));
+            if !complete && let Some(report) = &mut observed.report {
+                report.dropped_events += 1;
+            }
+        }
         if !operation.response_present
             && turn
                 .assertions
@@ -1928,6 +2028,35 @@ fn failure_category_for_attempt(attempt: &AttemptResult) -> FailureCategory {
 fn final_observability_report(
     results: &[ScenarioResult],
 ) -> Option<ai_agents_observability::ObservabilityReport> {
+    let (events, dropped) = retained_observations(results)?;
+    let agent_events = events
+        .into_iter()
+        .filter(|event| {
+            event.purpose != ai_agents_observability::ObservationPurpose::EvaluationJudge
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    Some(ai_agents_observability::report::generate_report(
+        &agent_events,
+        Vec::new(),
+        dropped,
+    ))
+}
+
+impl EvalResult {
+    /// Observed agent and assertion-judge traffic, excluding duplicate interaction spans.
+    pub fn provider_usage(&self) -> Option<ai_agents_observability::ProviderUsage> {
+        let (events, dropped) = retained_observations(&self.scenarios)?;
+        Some(ai_agents_observability::ProviderUsage::from_events(
+            events,
+            dropped != 0,
+        ))
+    }
+}
+
+fn retained_observations(
+    results: &[ScenarioResult],
+) -> Option<(Vec<&ai_agents_observability::ObservationEvent>, u64)> {
     let observations: Vec<_> = results
         .iter()
         .flat_map(|scenario| &scenario.attempts)
@@ -1951,20 +2080,16 @@ fn final_observability_report(
             .as_ref()
             .map_or(0, |report| report.dropped_events);
         for event in &observation.events {
-            if let Some(old) = events.get(&event.span_id) {
+            if let Some(old) = events.get(event.span_id.as_str()) {
                 if serde_json::to_value(old).ok() != serde_json::to_value(event).ok() {
                     dropped += 1;
                 }
             } else {
-                events.insert(event.span_id.clone(), event.clone());
+                events.insert(event.span_id.as_str(), event);
             }
         }
     }
-    Some(ai_agents_observability::report::generate_report(
-        &events.into_values().collect::<Vec<_>>(),
-        Vec::new(),
-        dropped,
-    ))
+    Some((events.into_values().collect(), dropped))
 }
 
 fn apply_eval_llm_settings(
@@ -2188,9 +2313,13 @@ mod tests {
                 provider: "deepseek".into(),
                 model: "fixture".into(),
                 max_output_tokens: None,
+                attempts: Some(1),
             },
         );
         assert!(wrapped.validate_blocking_stream_fallback().is_err());
+        let mut request = ai_agents_core::GenerationRequest::new(&[]);
+        request.streaming = true;
+        assert!(request.check(wrapped.as_ref()).is_err());
         assert_eq!(log.len(), 0);
         assert!(!tracker.has_failed());
     }
@@ -3616,6 +3745,9 @@ scenarios:
                         r#"
 name: Strict Judge Success
 agent: agent.yaml
+observability:
+  enabled: true
+  export: {{write_report: false}}
 fixtures:
   llm:
     mode: mock
@@ -3634,6 +3766,12 @@ scenarios:
                     let success =
                         run_test_suite(&dir, "strict-success.yaml", &success_yaml).await;
                     assert_eq!(success.passed, 1);
+                    let usage = success.provider_usage().unwrap();
+                    assert_eq!((usage.agent.calls,usage.judge.calls,usage.total.calls),(1,1,2));
+                    assert_eq!(usage.total.simulated,2);
+                    assert_eq!(usage.total.known_http_attempts,0);
+                    assert_eq!(success.observability.as_ref().unwrap().summary.total_llm_calls,1);
+                    assert!(!success.summary_json().unwrap().contains("criteria_scores"));
 
                     let fenced_yaml = format!(
                         r#"

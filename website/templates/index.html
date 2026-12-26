@@ -17,22 +17,28 @@
             <div class="hero-intro">
                 <div class="hero-copy"><h1 class="hero-heading" id="hero-heading">One YAML =<br>Any Agent.</h1></div>
                 <div class="hero-message">
-                    <p class="hero-subtitle">Define behavior in YAML. Control how tools run. Test what your agent does.</p>
-                    <p class="hero-description">Start with a conversation and grow into stateful workflows, reusable skills, and collaborating agents - on the same Rust runtime.</p>
+                    <p class="hero-subtitle">Define behavior in YAML. Run it in the CLI or embed it in Rust.</p>
+                    <p class="hero-description">Start with a conversation. Add tools, memory or specialist agents when you need them.</p>
                     <div class="hero-actions">
-                        <a href="{{ start }}#installation" class="btn btn-primary">Run your first agent →</a>
-                        <a href="#coding-and-order" class="btn btn-outline">Compare policies ↓</a>
+                        <a href="{{ start }}#installation" class="btn btn-primary">Start a chat →</a>
+                        <a href="{{ get_url(path='@/examples/_index.md') }}" class="btn btn-outline">Explore examples →</a>
                     </div>
+                    <nav class="hero-routes" aria-label="Other ways to start">
+                        <a href="{{ start }}#start-with-a-local-model">Local model</a>
+                        <a href="{{ start }}#start-with-a-mocked-evaluation">No-key check</a>
+                        <a href="{{ start }}#your-first-agent-rust">Embed in Rust</a>
+                    </nav>
                 </div>
             </div>
             {% include "partials/agent-demo.html" %}
             <div class="hero-install-bar">
-                <div><span>Install the CLI</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
-                <p>Rust 1.94+ · <a href="{{ start }}#your-first-agent-rust">Embed the same YAML in Rust →</a></p>
+                <p>Rust 1.94+ · <a href="{{ start }}#option-3-from-source">Build the CLI from source</a> · <a href="#coding-and-order">Compare policies ↓</a></p>
+                <div><span>Once {{ config.extra.version }} is on crates.io:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
             </div>
         </div>
     </section>
 
+    {% include "partials/agent-growth.html" %}
     <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
         <div class="container">
             <div class="home-section-intro">
@@ -69,7 +75,6 @@
             <p class="home-case-note">Working with a service instead? <a href="#order-resolution-agent">Check an order after approval ↓</a></p>
         </div>
     </section>
-    {% include "partials/agent-growth.html" %}
     <section class="home-section" aria-labelledby="values-heading">
         <div class="container">
             <div class="home-section-intro"><p class="home-eyebrow">Workflows</p><h2 class="section-heading" id="values-heading">What counts as proof?</h2></div>

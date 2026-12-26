@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.3.0 - 2026-12-26
+
+### Added
+- Image input: interleave text and images in Rust or the interactive CLI, with explicit host permission and CLI confirmation before sharing originals
+- Image reuse: optionally retain bounded in-memory originals for explicit selection without saving them in conversation snapshots
+- Image storage: explicitly save originals in SQLite or a host-installed store, keep unsent drafts separate and reselect verified images after restart
+- Image sessions: isolate versioned child saves by parent, exclude expired originals from active limits and check local text sessions before deletion
+- Provider usage: inspect request and response models, reported and estimated tokens, cache discounts, pricing coverage and known HTTP attempts
+- Evaluation reports: separate agent calls from judge calls and identify simulated usage
+- Model selection: explain declared aliases and their sources without contacting a provider
+- Provider checks: reject incompatible main and fallback requests before dispatch
+
+### Changed
+- Child sessions: verify legacy slash-key ownership in a trusted host before import and use logical names instead of physical child storage keys
+- Session cleanup: require an explicit host grant for ordinary SQLite cleanup and limit it to the bound agent and actor
+- Actor memory: filter facts by their original extraction date and sweep managed rows on access without enrolling legacy records for deletion
+- Custom memory: supply compression measurements to continue receiving compression events instead of inferred counts
+- Parallel tools: reuse free slots for independent calls while preserving result order and serial execution of mixed batches
+- Prompt tool calls: reject duplicate explicit IDs within a batch while continuing to generate omitted IDs
+- Provider guidance: mark Cohere and Phind as legacy without changing existing connections
+
+### Fixed
+- SQLite image sessions: release locks when the last user finishes even if a spawned process still holds a duplicate file descriptor
+- Research evaluation: reject missing requested fields and incomplete source coverage in the full catalog comparison, even with a passing judge score
+- Actor facts: honor standard category names, inject nothing for an empty category selection and stop reusing stale context identities
+- Actor deletion: reject deletion while the runtime has pending writes for that actor
+- Conversation history: preserve the current question through history limits without counting it twice or sending an oversized request
+- Session saves: distinguish partial child saves from a fully acknowledged group in the plain CLI
+- Concurrent agents: count failed joins when applying failure policies and reporting participant results
+- Memory diagnostics: report comparable compression estimates and separate managed conversation usage from actor memory
+- Image cleanup: preserve sessions without valid positive lifetimes and avoid expiring unrelated child saves during deletion
+- Windows CLI: show the plain prompt and handle commands without waiting for piped input to close
+- Nested tasks: prevent stack overflow during agent delegation and reject calls back to active ancestors on default thread stacks
+- Session metadata: apply YAML tags and TTL to new sessions, preserve parent metadata on full saves and reject conflicting SQLite owners
+- Configuration checks: diagnose invalid standalone child declarations, missing orchestration targets and conflicting persistence controls before running an agent
+- SQLite sessions: preserve sessions that expire later on the same day during TTL cleanup
+- Streaming CLI: distinguish repeated tool requests and their results by call ID and omit unknown transition sources
+- Tool execution: prevent an exclusive operation selected by approval changes or fallback from overlapping active calls in the same parallel batch
+- Model attribution: use the registered provider instead of an inactive default when estimating costs
+- Evaluation budgets: reject missing prices even under zero display policy and retain allowances for uncertain retries
+- Streaming: export configured usage reports before terminal delivery and distinguish interrupted streams from final receipts
+
 ## 1.2.1 - 2026-12-19
 
 ### Changed

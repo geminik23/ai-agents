@@ -174,6 +174,18 @@ pub(super) fn request(
     cfg: &LLMConfig,
     tools: Option<&LLMToolRequest>,
 ) -> Result<Dispatch, LLMError> {
+    request_with_images(provider, model, messages, cfg, tools, None)
+}
+
+// Replace the anchored source message before system joining and native history change wire indices.
+pub(super) fn request_with_images(
+    provider: ProviderType,
+    model: &str,
+    messages: &[ChatMessage],
+    cfg: &LLMConfig,
+    tools: Option<&LLMToolRequest>,
+    images: Option<ai_agents_core::ImageRequest<'_>>,
+) -> Result<Dispatch, LLMError> {
     let mut request = sdk::ChatRequest::new(model, vec![]);
     request.temperature = cfg.temperature;
     request.max_completion_tokens = cfg.max_tokens;
@@ -265,7 +277,25 @@ pub(super) fn request(
                 .iter()
                 .any(|e| (e.message_start()..e.message_end()).contains(&index))
         });
-        append_message(&mut request.messages, msg, native)?;
+        if let Some(input) = images.filter(|input| input.position() == index) {
+            let parts = input
+                .parts()
+                .iter()
+                .map(|part| match part {
+                    ai_agents_core::InputPart::Text(text) => Ok(sdk::InputPart::Text(text.clone())),
+                    ai_agents_core::InputPart::Image { mime_type, bytes } => {
+                        Ok(sdk::InputPart::ImageBytes {
+                            mime_type: (*mime_type).into(),
+                            data: bytes.to_vec(),
+                        })
+                    }
+                    _ => Err(LLMError::Config("unsupported user content".into())),
+                })
+                .collect::<Result<_, _>>()?;
+            request.messages.push(sdk::Message::UserParts(parts));
+        } else {
+            append_message(&mut request.messages, msg, native)?;
+        }
     }
     request_tools(&mut request, tools)?;
     Ok(Dispatch { request, retry })
@@ -371,6 +401,14 @@ pub(super) fn finish(reason: &str) -> FinishReason {
     }
 }
 pub(super) fn usage(u: sdk::Usage) -> TokenUsage {
+    ai_agents_core::usage::token_details(
+        u.prompt_tokens_details
+            .as_ref()
+            .and_then(|m| m.get("cached_tokens").copied().flatten()),
+        u.completion_tokens_details
+            .as_ref()
+            .and_then(|m| m.get("reasoning_tokens").copied().flatten()),
+    );
     TokenUsage {
         prompt_tokens: u.prompt_tokens,
         completion_tokens: u.completion_tokens,

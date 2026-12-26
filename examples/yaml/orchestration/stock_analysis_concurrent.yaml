@@ -9,15 +9,17 @@ description: "Analyze stocks from fundamental, technical, and sentiment perspect
 #
 # For the dynamic tool variant, see game_world_dynamic.yaml (concurrent_ask tool).
 #
-# NOTE: Orchestration states (concurrent, group_chat, pipeline, handoff) only run when
-# a user message arrives in that state. Post-transition re-generation does NOT invoke
-# orchestration handlers. Design so the user's message lands directly in the orchestration state.
+# The initial state handles the first request directly. When a transition enables
+# regeneration, the destination orchestration handler can also process that same input.
 #
 # Flow: user input -> concurrent [fundamental, technical, sentiment] (parallel)
 #                  -> LLM synthesis -> response
 #
 # Prerequisites:
-#   - Sub-agent files in agents/ directory
+#   - Sub-agent files in the adjacent agents/ directory and OPENAI_API_KEY.
+# From the repository root: cargo run -p ai-agents-cli -- run examples/yaml/orchestration/stock_analysis_concurrent.yaml
+# Use a synthetic company. Multiple OpenAI requests can incur charges; no live market data is verified.
+# Try strategy: first_wins without the synthesis settings. Check the first successful declared agent, not the fastest.
 system_prompt: |
   You are a stock analysis coordinator.
   When the user mentions a stock ticker or company name, your three specialist analysts
@@ -52,7 +54,7 @@ spawner:
     - id: sentiment
       agent: agents/sentiment_analyst.yaml
 
-# Collect state gathers the ticker, analyze state fans out to all analysts.
+
 # Single concurrent state - the user's message goes directly to all three analysts.
 # No collect state needed. The system_prompt tells the agent what it does.
 states:
@@ -66,9 +68,9 @@ states:
         # Without input:, agents receive the raw message. With it, you control the framing.
         input: "Analyze {{ user_input }}. Focus on your specialty area. Be concise."
         timeout_ms: 30000          # per-agent timeout in ms. default: none (no limit)
-        # min_required: 2          # minimum agents that must succeed. default: none (all)
+        # min_required: 2          # require two successes; omission sets no extra minimum, but at least one must succeed
         # on_partial_failure: proceed_with_available  # proceed_with_available (default) | abort
-        # Each user message starts a fresh concurrent run with no memory of previous analysis.
+        # input_only omits parent history. It does not reset each registered child's own memory.
         # context_mode enriches the input with parent conversation history so agents know
         # what was already analyzed. When an input: template is set, {{ user_input }} contains
         # the history-enriched text instead of the raw message.

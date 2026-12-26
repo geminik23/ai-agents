@@ -1601,6 +1601,13 @@ impl UnavailableChoiceFixture {
 
 #[async_trait]
 impl LLMProvider for UnavailableChoiceFixture {
+    fn validate_generation(
+        &self,
+        _: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, LLMError> {
+        Err(Self::error())
+    }
+
     fn uses_choice_for_routing(&self) -> bool {
         true
     }
@@ -2044,6 +2051,14 @@ impl ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ReplayLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.model)
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Replay
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.tools.auxiliary_config(max_tokens)
     }
@@ -2105,6 +2120,14 @@ impl LLMProvider for ReplayLLMProvider {
 
 #[async_trait]
 impl LLMProvider for SequenceLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.tools.model)
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Mock
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.tools.auxiliary_config(max_tokens)
     }
@@ -2320,6 +2343,14 @@ impl RecordingLLMProvider {
 
 #[async_trait]
 impl LLMProvider for RecordingLLMProvider {
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        ai_agents_core::usage::UsageOrigin::Record
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -2402,6 +2433,18 @@ impl LLMProvider for RecordingLLMProvider {
 
     fn supports(&self, feature: LLMFeature) -> bool {
         feature != LLMFeature::Streaming && self.inner.supports(feature)
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<ai_agents_core::GenerationSupport, LLMError> {
+        if request.streaming {
+            return Err(LLMError::Config(
+                "recording does not support streaming".into(),
+            ));
+        }
+        request.check(self.inner.as_ref())
     }
 
     fn validate_blocking_stream_fallback(&self) -> std::result::Result<(), LLMError> {
@@ -3396,13 +3439,36 @@ web_fetch_transport:
                     ..Default::default()
                 };
                 let (registry, _) = build_llm_registry(&spec, &fixtures, &dir).unwrap();
+                let manager = ai_agents_observability::ObservabilityManager::new(
+                    ai_agents_observability::ObservabilityConfig {
+                        enabled: true,
+                        export: ai_agents_observability::ExportConfig {
+                            write_report: false,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                );
                 let agent = AgentBuilder::from_yaml(&yaml)
                     .unwrap()
                     .tools(create_builtin_registry())
                     .llm_registry(registry)
+                    .observability(manager.clone())
                     .build()
                     .unwrap();
                 let response = agent.chat("question").await.unwrap();
+                let usage = manager.provider_usage();
+                assert_eq!(usage.total.simulated, 1);
+                assert_eq!(usage.calls[0].details.http_attempts, Some(0));
+                assert_eq!(usage.calls[0].requested_model.as_deref(), Some("fixture"));
+                assert_eq!(
+                    usage.calls[0].details.origin,
+                    if mode == LlmFixtureMode::Replay {
+                        ai_agents_core::usage::UsageOrigin::Replay
+                    } else {
+                        ai_agents_core::usage::UsageOrigin::Mock
+                    }
+                );
                 assert_eq!(response.content, text);
                 assert!(agent.tool_call_history().is_empty());
             }
@@ -3505,6 +3571,47 @@ llm:
             "cassette-exchange"
         );
         assert!(encoded.contains("cassette-fixture-signature"));
+    }
+
+    #[tokio::test]
+    async fn image_requests_never_enter_text_cassettes() {
+        let path =
+            std::env::temp_dir().join(format!("image-cassette-{}.jsonl", uuid::Uuid::new_v4()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recording = RecordingLLMProvider::new(
+            Arc::new(CountingProvider {
+                calls: calls.clone(),
+            }),
+            "default".into(),
+            "fixture".into(),
+            CassetteWriter::shared(path.clone()).unwrap(),
+        );
+        let replay = ReplayLLMProvider::new("default".into(), "fixture".into(), vec![], 0);
+        let messages = [ChatMessage::user("compare")];
+        let parts = [
+            ai_agents_core::InputPart::Text("compare".into()),
+            ai_agents_core::InputPart::Image {
+                mime_type: "image/png",
+                bytes: Arc::from(*b"private-original"),
+            },
+        ];
+        for provider in [&recording as &dyn LLMProvider, &replay] {
+            for streaming in [false, true] {
+                let mut req = ai_agents_core::GenerationRequest::new(&messages);
+                req.streaming = streaming;
+                let input = ai_agents_core::ImageRequest::new(req, 0, &parts).unwrap();
+                assert!(input.check(provider).is_err());
+                if streaming {
+                    assert!(provider.stream_images(input).await.is_err());
+                } else {
+                    assert!(provider.complete_images(input).await.is_err());
+                }
+            }
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(recording);
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

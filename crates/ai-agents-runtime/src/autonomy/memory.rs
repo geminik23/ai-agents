@@ -160,10 +160,10 @@ impl TaskMemory {
     pub(crate) async fn add_root_input(
         memory: &dyn Memory,
         gate: crate::runtime::RootTurnGate,
-        input: &str,
+        message: ChatMessage,
     ) -> Result<()> {
         OPERATOR_WRITE
-            .scope(gate, memory.add_message(ChatMessage::user(input)))
+            .scope(gate, memory.add_message(message))
             .await
     }
 
@@ -368,6 +368,15 @@ impl Memory for TaskMemory {
     /// Compression remains owned by the existing implementation, not a second task memory store.
     async fn compress(&self, summarizer: Option<&dyn Summarizer>) -> Result<CompressResult> {
         self.inner.compress(summarizer).await
+    }
+    /// Forward the backend's atomic estimates rather than measuring the filtered task view.
+    async fn compress_observed(
+        &self,
+    ) -> Result<(
+        CompressResult,
+        Option<ai_agents_memory::MemoryCompressEvent>,
+    )> {
+        self.inner.compress_observed().await
     }
     /// The decorator does not redefine compression thresholds.
     fn needs_compression(&self) -> bool {

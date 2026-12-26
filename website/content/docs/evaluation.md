@@ -6,6 +6,9 @@ description = "Run YAML and JSONL scenario suites with fixtures, assertions, jud
 
 [extra]
 group = "reference"
+lookup = [
+  { anchor = "observability-results", terms = "provider_usage", note = "Compare reported and estimated usage, agent and judge calls, and missing cost data." },
+]
 +++
 
 Evaluation lets you test an agent through the normal runtime path. A suite is a separate YAML or JSONL file that describes inputs, fixtures, assertions, retries, and output reports.
@@ -37,7 +40,7 @@ agent.yaml
 
 ## Task evaluation foundation {#development-task-evaluation-foundation}
 
-Version 1.2 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
+Version 1.3 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
 
 Run the current no-key task suites from the repository root:
 
@@ -144,7 +147,7 @@ Sequential steps support returned foreground pauses and task-owned coordinating 
 
 ### Report and Rust migration {#development-report-and-rust-migration}
 
-1.2 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
+1.2 and 1.3 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
 Suite observability now aggregates de-duplicated retained post-cursor events across observed turns/attempts, rather than returning only the last report. It is measured observed data, not proof of complete billing or execution authority; dropped/conflicting observations remain explicit. `observed_task_*` metrics use the latest observed revision per distinct run and do not sum cumulative resume snapshots twice or imply later cleanup state.
 
@@ -205,6 +208,8 @@ Evaluation configuration is strict where a silent mistake could create false evi
 - suite-declared `real` or `record` modes do not authorize provider calls by themselves.
 
 Use `--dry-config-check` to validate the complete non-empty suite, deferred mock routes, and referenced agent without selecting scenarios, constructing providers, or writing reports. Use `--real-llm` or `--record <FILE>` to explicitly authorize provider-backed execution. Record destinations are created and opened before a provider is constructed or called, and aliases targeting the same cassette share one synchronized writer. Record-mode streaming is rejected before the provider call because atomic stream recording is not implemented.
+
+The dry check also reads static `spawner.auto_spawn` child files relative to the parent agent, not the suite. For `{{ eval.workspace }}/child.yaml` it checks the `child.yaml` source in `fixtures.files` without creating the workspace. Other paths that require an attempt-specific substitution may be deferred. This is a declaration check, not proof that a live registry, provider or storage backend can be initialized.
 
 Mock and replay use the configured preset's tool capabilities without opening a provider connection. For native-only presets, a JSON string in a text fixture remains text. Replay uses the recorded native tool request and response.
 
@@ -358,6 +363,15 @@ For large suites, `per_scenario.jsonl` is easier to process incrementally than o
 
 When suite-level `observability:` or CLI `--observability` is enabled, `summary.json` can include an `observability` report.
 
+**Provider usage.** The additional `provider_usage` object in `summary.json` and `--json` separates `agent`, `judge` and combined `total` counts. Turn assertions and the original suite report measure the agent, not the judges evaluating its answer. `calls` contains the observed model rows. `origin` distinguishes provider, record, mock and replay; simulated token and price estimates do not imply a new paid request. The new field is additive to schema 3. Consumers that reject unknown JSON keys should allow it.
+
+- Compare `reported_tokens` and `estimated_tokens` with `missing` (calls with no usage). Model counts exclude non-model events. A recorded invocation or error alone does not prove dispatch.
+- `known_http_attempts` counts instrumented generation sends, including retries. Read `unknown_attempt_calls` alongside it. A missing transport count is not evidence of zero sends.
+- `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
+- Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
+
+For [Rust image turns](@/docs/rust-api.md#image-turns), reported input tokens already include any image tokens counted by the provider. A missing receipt remains missing, not an estimate from the text alone. A tool follow-up or retry can send the images again. Strict evaluation token/cost budgets reject these requests without an audited bound. Text cassettes and YAML scenario inputs do not support image replay or recording.
+
 Use it to answer questions such as:
 
 - how many LLM calls happened?
@@ -503,6 +517,8 @@ The reservation uses the limit sent by the selected transport. For native local 
 A scenario budget is independent of the development task controller's optional cumulative defaults: it still applies when the task itself has no configured count limit. `max_llm_calls` limits calls across every alias, child agent using the shared registry, turn, agent reset, and retry in that scenario. Token and cost limits reserve a conservative maximum before each provider call, then settle against provider usage or a fallback estimate. A call is rejected before it starts when its reservation would exceed a configured limit; if reported usage exceeds the reservation, the response fails and no later provider call may start.
 
 `max_cost_usd` requires suite-level `observability.cost` pricing for every provider/model alias that may execute. Missing pricing fails before the provider call. Budget values must be finite and greater than zero. Scenario retries share one budget. The runner counts an invocation of the registered provider. A transport configured to retry internally can send multiple HTTP requests during one invocation. Use a single transport attempt when the scenario budget must bound individual HTTP requests.
+
+A `zero` display placeholder never admits a request under `max_cost_usd`. For bounded resilient Chat requests, token and cost budgets reserve the configured attempt ceiling up front, even if the first attempt succeeds. Only the last allowance is reconciled against the response or fallback estimate. Earlier allowances remain committed because the final receipt cannot settle previous sends. Budget estimates use full input rates, not observational cache discounts. A retry configuration without a supported bound is rejected under these budgets. A call-only budget continues to count one logical provider invocation. There is no separate scenario-wide HTTP attempt limit.
 
 Post-run assertions such as `observability.total_llm_calls_lte` run after usage has occurred, while a declared scenario budget guards before provider execution. A dry configuration check validates schema and budget wiring without executing a provider.
 
@@ -1221,7 +1237,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-Version 1.2 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
+Version 1.3 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
 
 ---
 

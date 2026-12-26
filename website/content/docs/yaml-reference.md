@@ -33,7 +33,7 @@ Fixed framework-owned objects reject unknown fields. Misspelled top-level and ne
 
 ## Autonomy configuration {#development-only-autonomy-configuration}
 
-Version 1.2 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; development task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
+Version 1.3 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
 
 ### Profile fields, defaults and merging
 
@@ -45,7 +45,7 @@ For an executable walkthrough, start with [task autonomy from configuration to e
 
 For example, a profile may request 8 work turns and a state override 4. An invocation requesting 6 with a host ceiling of 5 can use at most 5. This is a task limit, not the [state’s own `max_turns` transition](#state-definition-states-states-name).
 
-**Override one invocation.** Explicit Rust task/skill calls accept an invocation `AutonomyProfile` through the additive `*_with_overrides` APIs; the development CLI accepts a strict partial profile file with `task run --overrides FILE`. Raw conflicts are rejected before merging. Invocation overrides cannot lower stage/plan `require_approval` from the selected and scoped profile, and do not change tool grants or policies. The original override survives retained continuation and supported prepared reconstruction; subsequent host limit/objective controls remain separate. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only).
+**Override one invocation.** Explicit Rust task/skill calls accept an invocation `AutonomyProfile` through the additive `*_with_overrides` APIs; the CLI accepts a strict partial profile file with `task run --overrides FILE`. Raw conflicts are rejected before merging. Invocation overrides cannot lower stage/plan `require_approval` from the selected and scoped profile, and do not change tool grants or policies. The original override survives retained continuation and supported prepared reconstruction; subsequent host limit/objective controls remain separate. See [invocation settings](@/docs/rust-api.md#invocation-settings-development-only).
 
 | Profile field | Type / resolved default | Contract |
 |---|---|---|
@@ -348,6 +348,63 @@ Maximum estimated tokens in the assembled prompt. When exceeded, `error_recovery
 max_context_tokens: 128000
 ```
 
+### `attachments.images` {#image-policy}
+
+Optional limits for [Rust image turns](@/docs/rust-api.md#image-turns) and [interactive attachments](@/docs/cli.md#image-drafts). Omission leaves text agents unchanged. The CLI requires this section plus an eligible interactive host and explicit disclosure consent. YAML cannot select files or grant a model permission. A Rust host must explicitly authorize a registered main response binding. These settings can only narrow the host and framework ceilings.
+
+```yaml
+attachments:
+  images:
+    retention: turn
+    max_images: 2
+    max_bytes: 4194304
+```
+
+| Field | Type and default | Meaning |
+| --- | --- | --- |
+| `retention` | string, `turn` | `turn` and `session` retain originals only in memory. `persistent` allows explicit session saves on a host that has enabled storage. |
+| `store.kind` | required for `persistent` only | `session` for an atomic binary commit with the session, or `external` for a registered attachment store. |
+| `store.name` | required only for `external` | Logical name (1–48 ASCII letters, digits, underscores or hyphens). Not a path, bucket or credential. |
+| `persistent.max_images` | positive integer, `32` | Distinct retained originals per saved session; repeated positions still count individually for requests. |
+| `persistent.max_total_bytes` | positive integer, `67108864` | Total retained original bytes; the host also controls storage quotas. |
+| `persistent.ttl_seconds` | positive integer, `604800` | Absolute lifetime from initial persistence. Saving under another name, restoring or reusing does not renew it. |
+| `session.max_images` | positive integer, `32` | Maximum retained images. Session settings require `retention: session`. |
+| `session.max_total_bytes` | positive integer, `67108864` | Total retained original bytes. No silent eviction. |
+| `session.ttl_seconds` | positive integer, `1800` | Lifetime from initial retention; selecting a reference does not extend it. |
+| `max_images` | positive integer, `8` | Number of submitted image parts. |
+| `max_bytes` | positive integer, `10485760` | Original bytes per image. |
+| `max_total_bytes` | positive integer, `33554432` | Sum of original image bytes in the turn. |
+| `max_pixels` | positive integer, `16000000` | Width times height per image. |
+| `max_dimension` | positive integer, `8192` | Longest side in pixels. |
+
+For example, to opt into shorter-lived originals:
+
+```yaml
+attachments:
+  images:
+    retention: session
+    session: { max_images: 8, max_total_bytes: 33554432, ttl_seconds: 600 }
+```
+
+For [explicit restart reuse](@/docs/cli.md#saved-images), use a private file-backed database. This is a configuration excerpt:
+
+```yaml
+storage: { type: sqlite, path: ./data/sessions.db }
+attachments:
+  images:
+    retention: persistent
+    store: { kind: session }
+    persistent: { max_images: 32, max_total_bytes: 67108864, ttl_seconds: 604800 }
+```
+
+For a separate object store, replace the `store` line with `store: { kind: external, name: media }` and install `media` on the host. The `session` settings block is not valid with `persistent`. Before saving, unsaved originals are still volatile and bounded to 30 minutes. Persistent sessions allow up to 4,096 placements. These deadlines are independent of general session or fact retention.
+
+The earlier of the saved expiry and the current TTL measured from first persistence wins. Expired originals may still be listed, but do not consume `persistent.max_images` or `persistent.max_total_bytes`. A new attachment is a new original, not a replacement for a historical position. When saving a mix of live and expired originals, review the exclusions. If none remain, choose text-only explicitly or cancel. See [saved images](@/docs/cli.md#saved-images) for draft and deletion behavior.
+
+Numeric defaults are also framework maxima. The supported inputs are static PNG and JPEG. The OpenAI adapters additionally limit the encoded request to 48 MiB. The runtime estimates image context occupancy from source dimensions, not Base64 text length. That estimate is not a pricing guarantee. Unsupported retention and store options fail validation.
+
+Use `AgentBuilder::from_yaml`, `from_yaml_file` or `PreparedAgentSpec::from_yaml_strict` for the full declaration. Preserve it with `from_prepared_spec` or `into_complete_parts`. The legacy `into_parts` projection contains only the text schema and loop policy. `AgentSpec::from_yaml_strict` and loaders returning only the legacy schema reject the new section.
+
 ### `metadata`
 
 Arbitrary JSON metadata. The CLI reads `metadata.cli` for display settings.
@@ -380,7 +437,7 @@ metadata:
 
 ## LLM Configuration
 
-Use the [1.2 provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) to check the request path and available Rust clients for a preset.
+Use the [1.3 provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) to check the request path and available Rust clients for a preset.
 
 ### Single LLM - `llm` (shorthand)
 
@@ -585,6 +642,10 @@ llm:
 
 Hierarchical auxiliary routing is supported in 1.1. Values are literal aliases in the existing `llms` registry, not provider configurations or references to other roles.
 
+<a id="model-selection-diagnostics"></a>
+
+[Explain selections](@/docs/cli.md#explain-llms) to compare a local override with the role, group, router and main defaults. Read the source path as well as the model: different aliases can name the same model. State response and skill prompt models are separate from transition and skill selection roles.
+
 ```yaml
 llm:
   default: main
@@ -653,8 +714,8 @@ The `provider` field selects a preset. The table shows default framework paths, 
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | Compatibility backend; blocking only |
 | xAI | `xai` | `XAI_API_KEY` | Compatibility backend; search parameters omitted in streams |
 | Mistral | `mistral` | `MISTRAL_API_KEY` | Compatibility backend |
-| Cohere | `cohere` | `COHERE_API_KEY` | Compatibility backend |
-| Phind | `phind` | `PHIND_API_KEY` | Compatibility backend; no streaming, hosted availability unverified |
+| Cohere | `cohere` | `COHERE_API_KEY` | [Legacy preset](@/docs/providers.md#cohere); no automatic migration |
+| Phind | `phind` | `PHIND_API_KEY` | [Legacy preset](@/docs/providers.md#phind); no streaming, hosted availability unverified |
 
 ### `openai-compatible` Example
 
@@ -947,7 +1008,7 @@ Agents can also carry weights for weighted voting:
 | `concurrent.timeout_ms` | `u64` | - | Per-agent timeout in milliseconds |
 | `concurrent.min_required` | `u32` | - | Minimum agents that must succeed |
 | `concurrent.on_partial_failure` | `string` | `proceed_with_available` | `proceed_with_available` continues with successful agents only, ignoring failures. `abort` fails the entire concurrent block if any agent fails. |
-| `concurrent.aggregation.strategy` | `string` | - | `voting`, `llm_synthesis`, `first_wins`, or `all` |
+| `concurrent.aggregation.strategy` | `string` | - | `voting`, `llm_synthesis`, `first_wins`, or `all`. After joining, `first_wins` selects the first successful participant in declaration order, not the fastest reply. |
 | `concurrent.aggregation.synthesizer_llm` | `string` | - | LLM alias for synthesis or vote extraction |
 | `concurrent.aggregation.vote.method` | `string` | `majority` | `majority` (most common answer wins), `weighted` (uses agent `weight` values from the `agents` list; `- id: agent_a` defaults to weight 1.0, `- { id: agent_a, weight: 2.0 }` sets explicit weight), or `unanimous` (all agents must agree or tiebreaker applies). |
 | `concurrent.aggregation.vote.tiebreaker` | `string` | `first` | `first` (deterministic, picks first response in agent order), `random` (random selection among tied answers), or `router_decides` (router LLM breaks the tie). |
@@ -1594,21 +1655,21 @@ memory:
 
 When `max_recent_messages < compress_threshold`, the requested recent tail is preserved and only the older eligible prefix is summarized. When the requested tail is at least the threshold, the runtime clamps it to `compress_threshold - min(max(summarize_batch_size, 1), compress_threshold)` so compression still makes batch progress. With the defaults `50 / 30 / 10`, the effective protected tail is 20 and each threshold cycle summarizes 10 messages. Compression, add, restore, clear, snapshot, and eviction operations are serialized so a summarizer cannot remove a stale message prefix. Snapshots preserve the rolling summary, summarized-message count, and structured observations of incomplete signed native exchanges.
 
-In 1.2, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
+Since 1.2, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
 
 ### `token_budget`
 
-Fine-grained control over how much memory contributes to the prompt. Used with `compacting` memory.
+Omit this block to leave the memory budget disabled. The defaults below apply when you declare the block. The managed estimate includes retained messages, summary and incomplete native history. It is not provider usage or a hard limit on the entire request. History allocation and request recovery preserve the current ordinary question and its subsequent exchanges; if required content cannot fit the context limit, the request fails before main-model dispatch.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `total` | `u32` | - | Max tokens memory can contribute |
-| `allocation.summary` | `u32` | - | Tokens reserved for rolling summary |
-| `allocation.recent_messages` | `u32` | - | Tokens reserved for recent messages |
-| `allocation.facts` | `u32` | - | Tokens reserved for extracted key facts |
+| `total` | `u32` | `4096` | Managed conversation threshold in estimated tokens |
+| `allocation.summary` | `u32` | `1024` | Rolling summary allocation |
+| `allocation.recent_messages` | `u32` | `2048` | Soft history allocation; protected inputs may exceed it |
+| `allocation.facts` | `u32` | `512` | Positive values override the fact injection cap; zero falls back to that cap |
 | `allocation.relationships` | `u32` | `0` | Optional global cap for relationship prompt text. When set, `memory.relationships.injection.max_tokens` cannot exceed this value |
-| `overflow_strategy` | `string` | - | `truncate_oldest`, `summarize_more`, or `error` |
-| `warn_at_percent` | `u32` | - | Emit warning when usage exceeds this % |
+| `overflow_strategy` | `string` | `truncate_oldest` | `truncate_oldest`, `summarize_more`, or `error` |
+| `warn_at_percent` | `u32` | `80` | Warning threshold in percent |
 
 ```yaml
 memory:
@@ -1645,7 +1706,7 @@ memory:
       categories:                  # only inject these categories (when mode: category)
         - user_preference
     privacy:
-      retention_days: 365          # auto-delete facts after N days. null = keep forever
+      retention_days: 365          # positive days from first extraction; omit for no age limit
       allow_deletion: true         # actor can request full data wipe. default: true
 ```
 
@@ -1655,9 +1716,14 @@ memory:
 | `identification.method` | string | `explicit` | How to resolve actor ID. `explicit` = set via `set_actor_id()` or `--actor` flag. `from_context` = read from context path |
 | `identification.context_path` | string | - | Dot path into context to read actor ID (when method is `from_context`) |
 | `injection.mode` | string | `all` | `all` = inject all facts. `category` = inject only listed categories. `on_demand` = no auto-injection |
-| `injection.max_tokens` | int | `800` | Maximum tokens for injected facts in the prompt |
-| `privacy.retention_days` | int | - | Auto-delete facts older than N days. Omit for no expiry |
+| `injection.categories` | list | `[]` | In `category` mode an omitted or empty list injects nothing. Use `user_preference`, `user_context`, `decision`, `agreement` or exact custom names. The aliases `preference` and `context` still work. |
+| `injection.max_tokens` | int | `800` | Estimated cap when no positive facts allocation applies |
+| `privacy.retention_days` | positive int | - | Maximum age in 24-hour days from the original `extracted_at`. Omit for no age limit. |
 | `privacy.allow_deletion` | bool | `true` | Whether actors can request deletion of all their data |
+
+With retention enabled, expired facts are excluded from actor retrieval, prompt context and extraction inputs, including cached results. Reading a fact or updating the same ID does not renew its age. SQLite sweeps policy-managed rows on actor-specific store access, writes or explicit fact cleanup. There is no background deletion deadline. Records created outside the policy are filtered by age but are not enrolled for automatic deletion. Invalid extraction dates are withheld, not treated as fresh. Capacity eviction is separate.
+
+`allow_deletion: false` blocks requests for whole-actor deletion, not configured expiry. Expiring a fact does not remove related text from conversations, checkpoints, exports or backups. A custom backend must implement managed retention when this setting is used.
 
 ### `facts` (Key Facts Extraction)
 
@@ -1696,9 +1762,9 @@ memory:
 | `dedup.enabled` | bool | `true` | Deduplicate new facts against existing ones |
 | `dedup.method` | string | `exact` | `exact` = run normalized string similarity locally after extraction. `llm` = include existing facts in the extraction prompt and trust the model to skip duplicates (no local post-filter) |
 
-Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In development these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
+Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In 1.3 these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
 
-When `token_budget.allocation.facts` is set on the surrounding `memory:` block, that value is used as the effective cap for fact injection and overrides `actor_memory.injection.max_tokens`.
+Only a positive `token_budget.allocation.facts` overrides `actor_memory.injection.max_tokens`. Zero is not a privacy control. Use `on_demand` or `facts.inject_in_context: false` to disable automatic injection. This does not erase history, suppress extraction or remove a value supplied directly by the host. `facts.categories` guides extraction, not prompt selection.
 
 ### `relationships` (Relationship Memory)
 
@@ -1819,7 +1885,11 @@ memory:
     ttl_seconds: 86400               # session expiration (24h). null = no expiry
 ```
 
-Tags and TTL are persisted alongside each session snapshot when `save_session()` is called and the backend supports `SessionMetadata`. Filtered listings require `SessionFiltering`, and explicit cleanup requires `ExpiryCleanup`; unwrapped SQLite currently provides all three among built-ins. File and Redis save snapshots without generic session metadata. Redis's top-level `storage.ttl_seconds` independently applies native key TTL and does not enable generic filtered listing or cleanup.
+Use a positive `ttl_seconds` or omit it for no expiry. New runtimes start with the YAML defaults. Restoring a session replaces those defaults, including when an older session has no TTL. Explicit Rust tags and TTL take precedence. Both plain `/save` and `/save self` persist the parent metadata on SQLite; only the full save includes the child manifest. Child saves are acknowledged separately. SQLite refuses metadata writes that would replace a different agent or actor under the same session name.
+
+Ordinary and persistent image sessions on SQLite become eligible for cleanup at the last successful save time plus TTL. Cleanup is explicit; the TTL is not a read barrier or a background timer. A missing, zero or invalid legacy TTL is not a deletion instruction. Use [CLI cleanup](@/docs/cli.md#run-options) only with a trusted configuration. Image originals have separate absolute deadlines.
+
+`save_session()` persists runtime metadata with the snapshot when the backend supports `SessionMetadata`. Filtered listings require `SessionFiltering`, and explicit cleanup requires `ExpiryCleanup`; unwrapped SQLite currently provides all three among built-ins. File and Redis save snapshots without generic session metadata. Redis's top-level `storage.ttl_seconds` independently applies native key TTL and does not enable generic filtered listing or cleanup.
 
 ### Complete Actor Memory Example
 
@@ -2175,7 +2245,7 @@ error_recovery:
 
 #### `on_context_overflow`
 
-What to do when conversation history exceeds `max_context_tokens`. Recovery must still produce an assembled request within that limit; it is not permission to dispatch an oversized prompt. `keep_recent` preserves a recent tail at a valid native-history boundary and can retain more than the requested message count to keep an exchange intact. If that tail, the system prompt or other protected context cannot fit, the runtime returns a context-overflow error before the main response dispatch rather than silently dropping protected data. A summarizer may already have run when an older prefix was available. In particular, an oversized first input has no older history to summarize.
+What to do when conversation history exceeds `max_context_tokens`. Recovery must still produce an assembled request within that limit; it is not permission to dispatch an oversized prompt. For `truncate` and `summarize`, `keep_recent` counts recent messages (default 10), including the current ordinary question and its later exchanges. These are not counted twice. Zero allows all removable history to be dropped or summarized, not the live question. A valid native-history boundary can require retaining more than the requested message count. If that tail, the system prompt or other protected context cannot fit, the runtime returns a context-overflow error before the main response dispatch rather than silently dropping protected data. A summarizer may already have run when an older prefix was available. In particular, an oversized first input has no older history to summarize.
 
 For `summarize`, `max_summary_tokens` is the target length requested in the summarizer prompt, not an independently enforced output cap. The final assembled context check remains the hard local boundary. Overflow recovery changes the request being built, not stored conversation history; use compacting memory when persistent summarization is needed.
 
@@ -2426,7 +2496,7 @@ The runtime starts each deadline when it issues the request, not when a prompt a
 |-------|------|---------|-------------|
 | `require_approval` | `bool` | `false` | Block until human decides |
 | `approval_context` | `list` | all args | Which tool args to show in the prompt |
-| `approval_message` | `string` or `map` | auto-generated | Jinja2 template or multi-language map |
+| `approval_message` | `string` or `map` | auto-generated | Message or language map. Use exact `{{ key }}` placeholders with spaces and flat argument names; Jinja2 filters and conditionals are not evaluated. |
 
 ```yaml
 hitl:
@@ -2628,7 +2698,7 @@ Self-evaluation: the agent checks its own response against criteria and retries 
 | `pass_threshold` | `f64` | `0.7` | Confidence threshold (0.0-1.0). The LLM must say PASS *and* report confidence at or above this value. The comparison uses `f64` without a tolerance: `0.99999999` is below `1.0`, and `0.9` meets `0.9`. |
 | `criteria` | `list` | `[]` | Natural-language quality criteria |
 
-In development, the auto judge returns a bare JSON boolean (`true` to evaluate, `false` to keep the response without an evaluation), not `YES`/`NO`. The evaluator returns exactly one `OVERALL: PASS` or `OVERALL: FAIL` line and one `CONFIDENCE: <number>` line in either order, with a finite score in 0..=1. Optional numbered lines such as `1. FAIL - reason` describe individual criteria; omitted criteria have no result. An individual failure does not override the overall verdict. Invalid reports are errors, not reasons to rewrite. A valid failure or below-threshold pass can trigger a rewrite; exhausting the retry limit returns the last answer without converting its evaluation to a pass.
+In 1.3, the auto judge returns a bare JSON boolean (`true` to evaluate, `false` to keep the response without an evaluation), not `YES`/`NO`. The evaluator returns exactly one `OVERALL: PASS` or `OVERALL: FAIL` line and one `CONFIDENCE: <number>` line in either order, with a finite score in 0..=1. Optional numbered lines such as `1. FAIL - reason` describe individual criteria; omitted criteria have no result. An individual failure does not override the overall verdict. Invalid reports are errors, not reasons to rewrite. A valid failure or below-threshold pass can trigger a rewrite; exhausting the retry limit returns the last answer without converting its evaluation to a pass.
 
 With `enabled: true` or `auto`, streaming turns buffer the main response and emit it as one content chunk after evaluation, so the streamed text always matches the committed `Final`. In `auto` mode the judge decides whether to evaluate only after the response exists.
 
@@ -2940,6 +3010,20 @@ observability:
 
 Positive `privacy.max_text_chars` is a retention limit, not blanket permission for excluded input/output bodies. Source permissions apply before errors, hooks or payloads enter memory/export. Approval completion events retain decision states and trigger structure rather than free-form review/rejection/error text; tool args and modified args use `include_tool_args`. Skipped-tool policy events retain reason presence and structural status, not the free-form reason. Exact local approval and trusted custom hooks are separate surfaces; observability privacy does not configure arbitrary tracing sinks, and the default tracing hooks independently omit approval bodies/rejection reasons.
 
+### Pricing coverage and cached input {#pricing-coverage-and-cached-input-development}
+
+`report.json` includes `provider_usage` when JSON report export is enabled. Check `total.priced` against `total.calls`, not the count of all events: tools and state changes do not need model prices. `estimated_usd: null` means that no estimate is available. A configured zero rate counts as priced, but a `zero` placeholder for an unknown rate does not. The `error` policy tags an unpriced call without failing ordinary chat. A cost-budgeted evaluation still requires an applicable price before dispatch.
+
+Prices must be finite and non-negative. Lookup prefers the registered `provider/model` and then the model alone, ignoring case. Aliases and model names inferred from response text are not pricing keys. To discount confirmed cache reads, add a companion entry for the exact matched key. The `@cached-input/` prefix is reserved. Its input rate cannot exceed the base rate and its output rate must be zero. Without both a rate and a usable read count the estimate uses the flat rate.
+
+```yaml
+# Illustrative pricing file, USD per 1,000 tokens. Replace with your own rates.
+openai-compatible/model-a: {input_per_1k: 1.0, output_per_1k: 2.0}
+"@cached-input/openai-compatible/model-a": {input_per_1k: 0.5, output_per_1k: 0.0}
+```
+
+For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. Cache creation, service tiers, long-context adjustments and non-token fees are not separately priced. Missing input/output splits and disabled token classes cannot establish a two-rate cost.
+
 ### Pricing file example
 
 Prices below are USD per **1,000 tokens**, not per million. With 2,000 uncached input tokens and 500 billed output tokens, a short Standard request costs an estimated $0.0045 on Terra or $0.00045 on Luna. These two flat rates do not account for caching, long contexts, processing tiers or tool fees. Check [current pricing](https://developers.openai.com/api/docs/pricing/) before a run. This is a reporting estimate, not a spending limit.
@@ -3151,6 +3235,12 @@ streaming:
 
 The runtime can run calls from the same model response concurrently only if every call in the batch is safe to run in parallel. Otherwise it runs the entire batch serially. Results stay in request order.
 
+With a limit of two, independent calls A and B can start together. If B finishes first, C can start while A is still running. The model still receives A, B and C in order after the batch joins. This limit does not tell the model how many calls to propose.
+
+When independence is uncertain, the runtime waits for the current group to finish before starting the next one. Examples include managed tasks, conditional tool grants, approval rules, rate limits and configured fallback tools. Calls requiring user interaction make the batch serial. Modified arguments and fallback operations must pass their own safety checks; an unsettled effect can prevent further execution in that parallel batch.
+
+Use unique call IDs within a batch. In the prompt JSON protocol, omitting IDs still generates them automatically, but duplicate explicit IDs are rejected before dispatch.
+
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `bool` | `true` | Set to `false` to run calls serially |
@@ -3172,7 +3262,7 @@ If an older configuration enabled parallel execution with a zero limit, correct 
 
 MCP tools are declared inline in the `tools` list (not as a separate top-level block). See the [Tools section](#mcp-tool) for the full syntax.
 
-In 1.2, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
+Since 1.2, HTTP-based MCP connections limit non-streaming JSON response bodies to 16 MiB and HTTP error bodies to 64 KiB. Responses exceeding these limits fail the transport call; the client does not return a truncated tool result. HTTPS uses native TLS with certificate verification enabled.
 
 ### Quick Reference
 
@@ -3907,7 +3997,7 @@ Judge fields:
 | File | Purpose |
 |------|---------|
 | `summary.md` | Human-readable pass/fail summary |
-| `summary.json` | Machine-readable result: published 1.1.2 uses `schema_version: 1`; the development checkout uses `schema_version: 3` |
+| `summary.json` | Machine-readable result: published 1.1.2 uses `schema_version: 1`; 1.2 and 1.3 use `schema_version: 3` |
 | `per_scenario.jsonl` | One scenario result per line |
 | `failures.md` | Failure-focused report |
 | `junit.xml` | Optional CI report when `--junit` is used |

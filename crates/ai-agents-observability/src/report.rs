@@ -97,7 +97,11 @@ pub fn generate_report(
         } else {
             token_breakdown.missing_events += 1;
         }
-        if let Some(cost) = &event.cost {
+        if let Some(cost) = event
+            .cost
+            .as_ref()
+            .filter(|c| c.source != crate::CostSource::Unknown)
+        {
             cost_breakdown.total_usd += cost.total_usd;
             cost_breakdown.priced_events += 1;
             if event.purpose.as_label() == "router" {

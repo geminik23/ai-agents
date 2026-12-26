@@ -54,6 +54,16 @@ pub(crate) fn verify_checkpoint_receipt(
     };
     let expected =
         previous.transition(checkpoint.as_ref().unwrap_or(mutation), saved.updated_at)?;
+    verify_expected_receipt(previous, &expected, saved)
+}
+
+// Both a freshly reconstructed transition and the scoped store's own proposal must match the entire receipt.
+// The backend chooses the commit time, but it cannot move behind the revision that was actually read.
+fn verify_expected_receipt(
+    previous: &TaskRunSnapshot,
+    expected: &TaskRunSnapshot,
+    saved: &TaskRunSnapshot,
+) -> Result<()> {
     // Exhaustive destructuring makes a newly added envelope field require an explicit receipt-verification decision.
     let TaskRunSnapshot {
         schema_version,
@@ -334,6 +344,11 @@ impl ScopedTaskRunStore {
             return Err(TaskRunStorageError::InvalidCheckpoint.into());
         }
         snapshot.validate()?;
+        self.decode_payload(snapshot)
+    }
+
+    // Only a validated envelope in this scope or its scope-preserving core transition may enter here.
+    fn decode_payload(&self, snapshot: &TaskRunSnapshot) -> Result<TaskCheckpointPayload> {
         let payload = <TaskCheckpointPayload as serde::Deserialize>::deserialize(&snapshot.payload)
             .map_err(|_| TaskRunStorageError::InvalidCheckpoint)?;
         payload.validate_contents(snapshot, &self.config_identity)?;
@@ -366,8 +381,8 @@ impl TaskRunStore for ScopedTaskRunStore {
         Ok(snapshot)
     }
 
-    /// Checks fresh previous/proposed payloads before CAS and reuses each decoded value only within this immutable validation call.
-    /// Backend validation and exact receipt checks remain independent; no acknowledged cache replaces the owned storage read.
+    /// Keep the validated proposal local to this CAS so receipt verification need not clone and transition the payload again.
+    /// The backend still checks live admission and the caller independently checks the store's reply.
     async fn mutate(&self, run_id: &str, mutation: &TaskRunMutation) -> Result<TaskRunSnapshot> {
         if matches!(
             mutation,
@@ -385,8 +400,9 @@ impl TaskRunStore for ScopedTaskRunStore {
             .await?
             .ok_or(TaskRunStorageError::NotFound)?;
         let old = self.validate(&previous)?;
-        let proposed = previous.transition(mutation, chrono::Utc::now())?;
-        let new = self.validate(&proposed)?;
+        // Core validates the new envelope and preserves the previous key and actor.
+        let mut proposed = previous.transition(mutation, chrono::Utc::now())?;
+        let new = self.decode_payload(&proposed)?;
         new.validate_successor(
             &old,
             proposed.revision,
@@ -397,7 +413,13 @@ impl TaskRunStore for ScopedTaskRunStore {
             .mutate_task_run(&self.key(run_id), mutation)
             .await?;
         self.validate(&saved)?;
-        verify_checkpoint_receipt(&previous, mutation, &saved)?;
+        // Only updated_at depends on the backend clock. Recheck the exact byte cap if its encoding may differ.
+        // Do not re-run live admission after the backend may already have committed.
+        if proposed.updated_at != saved.updated_at {
+            proposed.updated_at = saved.updated_at;
+            proposed.validate()?;
+        }
+        verify_expected_receipt(&previous, &proposed, &saved)?;
         Ok(saved)
     }
 

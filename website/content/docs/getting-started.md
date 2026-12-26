@@ -10,50 +10,53 @@ group = "start"
 
 Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#your-first-agent-rust), [local Ollama](#start-with-a-local-model), or [mocked evaluation](#start-with-a-mocked-evaluation).
 
-> **Upgrading from 1.1.x?** Building 1.2 requires Rust 1.94 or newer. Check [model defaults and Rust source-breaking changes](@/docs/migrating-from-1-1-2.md) before updating your dependencies.
+> **Upgrading?** See [what changes for 1.2 users](@/docs/migrating-from-1-2.md). Coming from 1.1.x? Check [model defaults and Rust source-breaking changes](@/docs/migrating-from-1-1-2.md) before updating your dependencies.
 
 ## Prerequisites
 
-- **Rust 1.94+ for 1.2** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.94+ for 1.3** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
 ## Installation
 
-Choose **one** way to start. For a conversation, install the CLI below, then [save your first file](#your-first-agent-cli). You don’t need a Rust application or a repository checkout. Already have the CLI? Check `ai-agents-cli --version` for the 1.2 series.
-
-The CLI install command selects the latest 1.2 patch from crates.io. To build exactly `v1.2.1`, use the [source installation](#option-3-from-source) below.
+For a conversation, you only need the CLI. If you already have it, check `ai-agents-cli --version` for the 1.3 series, then [save your first file](#your-first-agent-cli). **Before publication, [build from source](#option-3-from-source).** The release branch can change; record the commit you build.
 
 ### Option 1: CLI only (fastest)
 
+Once the 1.3 CLI is available on crates.io, install the latest 1.3.x patch without a repository checkout:
+
 ```sh
-cargo install ai-agents-cli --version '~1.2' --locked
+cargo install ai-agents-cli --version '~1.3' --locked
 ```
 
 ### Option 2: As a library
 
-Add this to your `Cargo.toml`:
+Once the library is published, add this to your `Cargo.toml`. Use `"~1.3"` instead of `"1.3"` if you want only 1.3.x patches rather than later compatible 1.x releases:
 
 ```toml
 [dependencies]
-ai-agents = "1.2"
+ai-agents = "1.3"
 ```
 
 ### Option 3: From source
 
 ```sh
-git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.3.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
+git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
+target/release/ai-agents-cli --version
 ```
 
-The binary lands in `target/release/ai-agents-cli`. For the commands below, put that directory on your `PATH` or use the absolute path to this binary. The mocked test runs from the checkout root; the first conversation can run anywhere.
+For this checkout, expect `ai-agents-cli 1.3.0`. For the commands below, put `target/release` on your `PATH` or use the absolute path to this binary. The mocked test runs from the checkout root; the first conversation can run anywhere.
 
 ---
 
 ## Your First Agent (CLI)
 
-Start in an empty directory with the [1.2 CLI](#option-1-cli-only-fastest). **Downloaded a homepage agent?** Use its filename (`assistant.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
+Start in an empty directory with the [1.3 CLI](#option-1-cli-only-fastest). **Downloaded a homepage agent?** Use its filename (`assistant.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
+
 
 ### 1. Create `agent.yaml`
 
@@ -109,13 +112,13 @@ Using the complete file above, replace just `system_prompt` with `"Answer in exa
 
 ## Your First Agent (Rust)
 
-Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
+This example uses the 1.3 library from crates.io after publication. Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
 
 **Cargo.toml · dependencies**
 
 ```toml
 [dependencies]
-ai-agents = "1.2"
+ai-agents = "1.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -333,12 +336,15 @@ metadata:
 
 ## Next Steps
 
-- **[Runtime architecture](@/docs/concepts.md#architecture)** - see where CLI, Rust and evaluation share the same runtime
-- **[Build Agent Behavior](@/docs/build-behavior.md)** - choose states, skills, context, and processing steps
-- **[Control Execution](@/docs/control-execution.md)** - grant tools explicitly and add approval
-- **[Test and Observe](@/docs/test-and-observe.md)** - verify the behavior you build
+A longer conversation can still be a chat. Choose what you want to change next:
 
-- **[YAML Reference](@/docs/yaml-reference.md)** - the complete spec for agent definition files
+| I want to… | Try this |
+| --- | --- |
+| Change instructions as a conversation progresses | [Move one agent between states](@/docs/build-behavior.md#separate-a-conversation-into-states) or [delegate to a specialist](@/docs/multi-agent-patterns.md#start-with-a-support-router). |
+| Repeat a procedure | [Define a reusable skill](@/docs/build-behavior.md#reuse-work-as-a-skill). |
+| Remember information | [Choose between recent messages, saved sessions and actor facts](@/docs/memory-and-identity.md#choose-what-to-remember). |
+| See whether a tool ran | [Change the calculator grant](@/docs/control-execution.md#check-a-calculator-grant) and [inspect the evidence](@/docs/test-and-observe.md). |
+| Use a different model for a supporting step | [Explore model selection](@/explore/roles.md) without making a request. |
+| Continue toward a goal across turns with checks and limits | [Run a task](@/docs/configure-autonomy-task.md). |
 
-- **[Examples](@/examples/_index.md)** - more patterns: tool use, multi-agent, stateful workflows
-- **[CLI Guide](@/docs/cli.md)** - every command and flag explained
+[Examples](@/examples/_index.md) · [CLI Guide](@/docs/cli.md) · [YAML Reference](@/docs/yaml-reference.md) · [Runtime architecture](@/docs/concepts.md#architecture)

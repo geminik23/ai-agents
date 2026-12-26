@@ -27,11 +27,10 @@ llm:
   protocol: responses
   reasoning_effort: low
 
-# file_read provides source context. move_path performs the move, dry_run true requests a preview, and todo tracks multi-step move workflows.
+# file_read provides source context. move_path performs the move. Set dry_run to true for a preview.
 tools:
   - file_read
   - move_path
-  - todo
 
 # Keep move operations inside the committed example fixture sandbox.
 # Tool security narrows runtime behavior. It does not grant tool access.

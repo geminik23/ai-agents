@@ -44,16 +44,17 @@ pub(crate) async fn run_with_startup(
             return Ok(());
         }
     }
-    while let Some(line) = io.next_line().await? {
-        let line = line.trim();
-        if line.is_empty() {
+    while let Some(submission) = io.next_line().await? {
+        let line = submission.text.trim();
+        let literal = submission.literal || submission.input.is_some();
+        if !literal && line.is_empty() {
             continue;
         }
-        if matches!(line, "/quit" | "/exit") {
+        if !literal && matches!(line, "/quit" | "/exit") {
             return Ok(());
         }
         let (tx, rx) = mpsc::channel(32);
-        let result = if let Some(rest) = line.strip_prefix("/task run ") {
+        let result = if !literal && let Some(rest) = line.strip_prefix("/task run ") {
             if let Some(observer) = &io.task_observer
                 && let Err(message) = observer.before_task().await
             {
@@ -93,7 +94,7 @@ pub(crate) async fn run_with_startup(
                     continue;
                 }
             }
-        } else if line.starts_with("/task ") {
+        } else if !literal && line.starts_with("/task ") {
             io.send_ui(Output::Rejected {
                 generation: io.generation(),
                 message: "No foreground task owns this control; use /task run OBJECTIVE.".into(),
@@ -101,6 +102,14 @@ pub(crate) async fn run_with_startup(
             .await?;
             continue;
         } else {
+            if let Err(error) = submission.check(&agent) {
+                io.send_ui(Output::Rejected {
+                    generation: io.generation(),
+                    message: error.to_string(),
+                })
+                .await?;
+                continue;
+            }
             if let Some(observer) = &io.task_observer
                 && let Err(message) = observer.starting_input(line)
             {
@@ -111,8 +120,12 @@ pub(crate) async fn run_with_startup(
                 .await?;
                 continue;
             }
+            // Queue delivery is not admission. Publish ownership before polling any model work.
+            if literal {
+                io.send_ui(Output::Accepted(io.generation())).await?;
+            }
             io.drive(
-                crate::session::chat_work(agent.clone(), line.into(), config.clone(), tx),
+                crate::session::chat_work(agent.clone(), submission, config.clone(), tx),
                 rx,
             )
             .await

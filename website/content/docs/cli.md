@@ -8,6 +8,12 @@ description = "Install ai-agents-cli to run YAML agents, validate configuration,
 seo_title = "AI Agents CLI: Run, Validate, and Evaluate YAML Agents"
 group = "reference"
 lookup = [
+  { anchor = "explain-llms", terms = "--explain-llms", note = "Trace model aliases and their sources without calling a provider.", priority = 2 },
+  { anchor = "run-options", terms = "--plain|--allow-session-cleanup|--attachment-store", note = "Choose the terminal mode, authorize session cleanup or bind an image store at startup.", priority = 2 },
+  { anchor = "development-task-cli", terms = "task resume", note = "Resume a prepared task with its run ID and exact revision.", priority = 2 },
+  { anchor = "repl-commands", terms = "/cleanup", note = "Check which sessions the startup grant lets you clean up.", priority = 2 },
+  { anchor = "image-drafts", terms = "/attach|/reuse|/compose|/images", note = "Select images for this turn and confirm what goes to the model.", priority = 2 },
+  { anchor = "saved-images", terms = "pictures.yaml|/reuse|/cleanup|--attachment-store", note = "Save originals, select one after restart and check what cleanup removes." },
   { anchor = "ask-user-behavior", terms = "ask_user", note = "Question tool: answer a prompt in the CLI.", priority = 3 },
 ]
 +++
@@ -24,19 +30,22 @@ Building the CLI requires Rust 1.94 or newer.
 
 ### From crates.io
 
+Before publication, [build from source](#from-source). Once the 1.3 CLI is available on crates.io, install the latest 1.3.x patch:
+
 ```sh
-cargo install ai-agents-cli --version '~1.2' --locked
+cargo install ai-agents-cli --version '~1.3' --locked
 ```
 
 ### From source
 
-Build the CLI from the `v1.2.1` release tag using its locked dependencies.
+Use the 1.3 release branch while preparing the release. Record the commit and check for `ai-agents-cli 1.3.0` before running examples.
 
 ```sh
-git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.3.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
+git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
-# binary: target/release/ai-agents-cli
+target/release/ai-agents-cli --version
 ```
 
 ### Without installing {#without-installing-development}
@@ -66,7 +75,7 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 #### Work in a repository
 
-On Linux, start the 1.2 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+On Linux, start the 1.3 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
@@ -140,9 +149,21 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
+### Explain model selection {#explain-llms}
+
+```sh
+ai-agents-cli validate examples/yaml/reasoning/hierarchical_routing.yaml --explain-llms
+```
+
+From the 1.3 checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. For standalone agents, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
+
+Look for `process.input[0] [process.detect] -> structured (from process.input[0].config.llm)`. Remove just that local `llm` in a copy: the alias becomes `fast` from `llm.router.process.detect`, even though both names use the same model. This is [selection before the call](@/docs/yaml-reference.md#model-selection-diagnostics), not a retry sequence. Selecting an alias does not activate a feature.
+
+The report describes the file as a standalone configuration. It does not load external skills, simulate state changes, inspect child registries or certify the host's installed providers. It does not check whether the account can access a model or the final request will fit its budget. Compare actual calls with [provider usage](@/docs/evaluation.md#observability-results).
+
 ## Task CLI {#development-task-cli}
 
-These commands describe version 1.2, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
+These commands describe version 1.3, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
 
 ```sh
 cargo run -p ai-agents-cli -- task run agent.yaml "Research the requested topic"
@@ -187,7 +208,7 @@ cargo run -p ai-agents-cli -- run agent.yaml --plain
 cargo run -p ai-agents-cli -- run agent.yaml --plain --stream
 ```
 
-The development TUI also services these workflows through the same foreground driver; use `--plain` for line-oriented interaction. See [development task TUI](@/docs/cli.md#development-task-tui) for the terminal controls. Task lifecycle streaming is distinct from provider token streaming, and a dispatch `Final` with a paused task is not task completion.
+The TUI also services these workflows through the same foreground driver; use `--plain` for line-oriented interaction. See [task TUI](@/docs/cli.md#development-task-tui) for the terminal controls. Task lifecycle streaming is distinct from provider token streaming, and a dispatch `Final` with a paused task is not task completion.
 
 | REPL command | Meaning |
 | --- | --- |
@@ -236,7 +257,7 @@ For configured restart, set `autonomy.restoration_timeout_ms` to a positive whol
 
 Session `/save`/`/load` does not reconstruct tasks. In-memory journals, arbitrary in-flight stack restoration, automatic abandoned-owner takeover and inferred MCP server state remain unsupported restart paths. Existing invocation deadlines and current automatic policy still apply after human review.
 
-The development `eval` command also accepts typed `!task` steps and task assertions through the configured controller. Stock integrations use this CLI directly; domain suites with named Rust adapters use the fixed host route documented by the mocked helper. Development report schema 3, foreground participant controls, migration and timeout/cleanup behavior are described in [task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Custom host executables can install the same domain bindings with `EvalHost`; the helper's fixed marker is not a plugin loader. See the [task walkthrough](@/docs/task-autonomy.md). These development evaluation features do not install default production task reconstruction.
+The `eval` command also accepts typed `!task` steps and task assertions through the configured controller. Stock integrations use this CLI directly; domain suites with named Rust adapters use the fixed host route documented by the mocked helper. Report schema 3, foreground participant controls, migration and timeout/cleanup behavior are described in [task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Custom host executables can install the same domain bindings with `EvalHost`; the helper's fixed marker is not a plugin loader. See the [task walkthrough](@/docs/task-autonomy.md). These evaluation features do not install default production task reconstruction.
 
 ## Eval Options
 
@@ -271,6 +292,8 @@ cargo run -p ai-agents-cli -- eval \
 ```
 
 Exit codes: `0` all non-skipped scenarios passed, `1` one or more scenario assertions failed or errored, `2` suite parsing, fixture setup, or runtime setup failed before a useful result was produced.
+
+**Provider usage:** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
 
 ### Eval suite shape
 
@@ -326,9 +349,13 @@ Implementation notes:
 | `--hint <text>`           | Add a startup hint (can be repeated)                         |
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
-| `--actor <ID>`            | Set actor ID at startup for cross-session memory             |
+| `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--attachment-store NAME=DIR` | CLI binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
+| `--allow-session-cleanup` | CLI binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
 | `--theme <name>`          | Color theme (one-dark, catppuccin-mocha, dracula, tokyo-night, vscode-dark, nord, gruvbox-dark, one-half-light, github-light) |
+
+The local operator must control the configuration, database and startup arguments. An actor ID is not authentication. For a shared service, bind an authenticated host scope rather than allowing users to choose launch arguments. Older binaries may run database-wide cleanup.
 
 ### Examples
 
@@ -409,7 +436,7 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/state`             | Show current state machine state                                     |
 | `/history`           | Show state transition history                                        |
 | `/info`              | Show agent name, version, skills, spawned agents                     |
-| `/memory`, `/mem`    | Show memory status and token budget                                  |
+| `/memory`, `/mem`    | Show retained conversation estimates and the optional memory budget, not provider usage. Actor facts and relationships are separate estimates. |
 | `/context`           | Show all current context values                                      |
 | `/context set <key> <value>` | Set a runtime context value                                  |
 | `/context unset <key>` | Remove a context value                                             |
@@ -422,14 +449,14 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/sessions`          | List saved sessions                                                  |
 | `/sessions --actor <id>` | List sessions for an actor (requires `SessionFiltering`; SQLite among built-ins) |
 | `/sessions --tag <tag>` | List sessions matching a tag (requires `SessionFiltering`; SQLite among built-ins) |
-| `/cleanup`           | Delete expired sessions (requires `ExpiryCleanup`; unwrapped SQLite among built-ins) |
+| `/cleanup`           | Ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
 | `/delete <name>`     | Delete a saved session                                               |
 | `/actor`             | Show current actor ID                                                |
-| `/actor set <id>`    | Set actor ID for cross-session memory                                |
+| `/actor set <id>`    | Select an actor for cross-session memory without clearing shared conversation history |
 | `/actor facts [cat]` | Show facts for the current actor, optionally filtered by category    |
-| `/actor delete`      | Atomically delete current-actor data (requires `ActorDataDeletion`; SQLite among built-ins) |
+| `/actor delete`      | Atomically delete current-actor data (requires `ActorDataDeletion`; SQLite among built-ins). If busy, wait for the active turn and that actor’s background writes to finish, then retry. |
 | `/facts`             | Show all facts for the current actor                                 |
-| `/facts extract [n]` | Manually extract facts from the last N messages (default: 10)        |
+| `/facts extract [n]` | Extract from up to N recent messages in the current actor’s identifiable conversation span (default: 10) |
 | `/relationship`, `/rel` | Show current actor relationship dimensions                       |
 | `/relationship events` | Show notable relationship events for the current actor             |
 | `/relationship actors` | Show actors with loaded relationship state                         |
@@ -441,6 +468,61 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 
 ---
 
+## Attach images during a conversation {#image-drafts}
+
+Use the 1.3 CLI, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+
+For a [save and restart walkthrough](@/examples/_index.md#yaml-session), copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs into a fresh private directory.
+
+**TUI:** type `@` and press Tab at the insertion point, enter a relative filename and press Enter. Tab in the file prompt lists matching files in the working directory or completes a unique match from the bounded candidate list. A supported terminal may paste a dropped path as a candidate; confirm it before reading. Use Alt+A for a separate image command line while editing, or Ctrl+V if your terminal delivers it to the program. Backspace or Delete removes a neighboring chip. A typed `[Image 1]` is just text. Wait for acquisition to finish or press Esc to cancel. To replace a chip in place use Alt+A and `/replace 1 new.png`. Press Enter in the editor to submit, including an image-only turn.
+
+**Plain or SSH:** paths are on the machine running the CLI. Start in the directory containing the images. For example, after a text exchange:
+
+```text
+/attach "before screen.png"
+/attach after.png
+/attachments
+/compose Before: @image:1 After: @image:2 What changed?
+```
+
+Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all attached items or `/detach ID` first. Repeated positions count against request limits. A regular question sends the listed originals first, in order, then your literal text. `/send` sends just the images. `/detach all` clears them. An unresolved failure blocks submission until corrected or explicitly dismissed with `/cancel-image`.
+
+**Confirm disclosure.** Inspect the provider origin, model, retention, count and size. Type `/allow-image once CODE` or `/allow-image session CODE` with the fresh displayed code, or `/cancel-image`. Session permission is for this running session and binding, not permission to reselect earlier images. Original metadata can be shared. Retries and tool follow-ups can resend the images and incur charges. Queue or preparation rejection preserves the draft; after acceptance a failed or interrupted call may already have sent data. The CLI does not automatically submit it again.
+
+**Sources.** Static PNG and JPEG files must match their extensions. Use relative regular files below the working directory, without parent traversal or symlinks. On Windows choose a file directly in the working directory. `/paste-image` requests encoded PNG on Linux with `/usr/bin/wl-paste` (Wayland) or `/usr/bin/xclip` (X11). There is no automatic clipboard polling. Where clipboard or terminal bindings are unavailable, use `/attach`.
+
+`/attach-url https://example.org/photo.png` asks for separate permission to download. Confirm with `/fetch-image CODE`. Ordinary links are not fetched by the attachment editor. Acquisition allows public HTTPS on port 443, up to three same-host redirects, a 15-second overall deadline, uncompressed HTTP responses and a cumulative body limit no larger than the remaining original budget or 10 MiB. No arbitrary authentication headers or cookies are attached. Do not paste secrets or signed URLs into a terminal. The provider receives verified bytes, not an instruction to retrieve the URL. Explicit acquisition again can produce a different original.
+
+`/images` shows retained originals and available URL candidates from successful model tool executions (a direct HTTPS link or a JSON `image_url` field). `/attach-url tool:N` selects a candidate for download review, not automatic execution. A tool result or a model suggestion alone never grants access. Existing model-requested network tools still use their own executor and approval policies.
+
+**Reuse.** The default `turn` requires reattachment. With `retention: session`, use `/reuse ID` to add a previous original to the next draft. The existing model can suggest a number from the available positions; ignore it to decline or inspect `/images` if ambiguous. No extra classifier runs on each message. Use `/forget-images` to forget temporary selections and consent. Changing actors, resetting or restoring a session invalidates prior selections. Neither mode embeds originals in `/save`; text and generated descriptions can remain sensitive.
+
+### Keep images across restarts {#saved-images}
+
+Follow the [two-image walkthrough with `pictures.yaml`](@/examples/_index.md#yaml-session) to save two originals and send only the second after restart. Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
+
+```sh
+ai-agents-cli run agent.yaml --attachment-store media=./data/media
+```
+
+Use the same database and directory on every run. Keep the identity file, database and objects together in backups. Treat all of them as sensitive. The host must prevent concurrent replacement of the directory and enforce disk quotas. Do not mix old writers, copied databases, untrusted YAML or unrelated tenants in this local store. `/actor set` is not login.
+
+1. Submit two images as above. Unsubmitted drafts, URL suggestions and cancelled edits are not saved. A committed user message can remain after generation fails.
+2. Type `/save review`. Check the target, scope, original count, bytes, lifetime and replacement impact. Type `/save-confirm originals CODE`, `/save-confirm text CODE` or `/save-confirm cancel CODE` using the displayed code. Text-only replacement unlinks the old originals from this save. Errors never select text-only for you. This confirmation does not send anything to a model.
+3. Restart, run `/load review` and `/images`. Loading the catalog does not read the originals or call a model. Select `/reuse 2` to load and verify the second original, then submit a new question and confirm the current destination. The CLI never rereads the old source path or URL. If an item is unavailable, attach it again or cancel.
+
+**Saving while editing.** In Plain mode, if you submit A and then attach B, saving includes A but leaves B in `/attachments` for your next question. Finish or cancel any pending download or disclosure decision before saving. In the TUI, finish editing before using `Ctrl+S`; a blocked quick save leaves the draft intact. Loading another session invalidates old selections. Check `/images` for the current numbers after a load.
+
+**Expired images.** `/images` can still show an expired entry. It is not a reuse candidate and does not count against the persistent count or byte limit. Attach and submit a new image to keep working. Review the number excluded before confirming: only live originals and their matching positions are saved. If all originals expired, or an unsaved original was lost, saving originals is blocked. Save text explicitly or cancel; nothing silently changes to text. If the selection changes during confirmation, review again.
+
+**Parents and children.** Plain `/save` includes children; `/save self` and TUI `/save` target the current agent. Versioned child sessions are scoped by parent lineage and child registration ID. Full saves require compatible namespaced storage. Children commit independently before the parent; inspect partial results before retrying. A busy or unconfirmed save is not a reason to repeat the model request. Repository and configured task-restart hosts do not accept this CLI mode.
+
+**Ordinary saves.** Plain `/save` commits the parent manifest before saving children individually. A partial-save warning means some children were not confirmed. Check each child and the parent on a copy before restoring the group; a previous child save may still be present. A slash-key child cannot be identified by a manifest name alone. Use [verified import](@/docs/rust-api.md#verified-legacy-import) before attempting group deletion.
+
+**Older databases.** Back up the database and any external store together before upgrading. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
+
+`/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save without expiring other saves in its child partitions. `/cleanup` expires sessions and retries reclamation of expired or unlinked objects in the authorized scope. SQLite requires a valid last save time and positive session TTL; omitted or legacy zero TTL does not expire a session. Shared originals remain while referenced and unexpired. Saving again does not renew an original's lifetime. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
+
 ## TUI Mode
 
 When running on an interactive terminal, the CLI launches a ratatui-based TUI with an alternate-screen interface.
@@ -448,7 +530,7 @@ Use `--plain` to skip the TUI and use the traditional line REPL instead.
 
 ### Task TUI {#development-task-tui}
 
-This section describes version 1.2, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
+This section describes version 1.3, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
 
 `F10` toggles the task view: run/revision/status, readable objective/profile/stage, optional canonical todos, historical tri-state validation, domain progress/stagnation/replan observations, file or non-file artifact references, cumulative turn/LLM/tool/command usage with finite or unlimited allowances, and stored active-time/wall-expiry facts. An inherited wall expiry remains visible even without a task wall budget. `Ctrl+Up/Down` selects an observed run, and `Ctrl+PageUp/PageDown` scrolls its details. These are observations, not fresh completion proofs or UI-enforced clocks. Missing measurements remain unavailable, not zero or Pass. Authoritative final answers return to chat; hiding the task view does not cancel execution.
 
@@ -639,20 +721,21 @@ metadata:
 
 ## Example Session
 
-**Output excerpt · `run` with `--plain --stream --show-tools`.** This run used the [tools example](@/examples/recipe-use-tools.md) with `gpt-5.4-nano`. Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
+**Illustrative output · `run` with `--plain --stream --show-tools`.** Try the [tools example](@/examples/recipe-use-tools.md). Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
 
 ```text
 You > Use the calculator for 24 * 17.
-[Tool: Calculator... ok]
+[Tool: Calculator (call_1) requested]
+[Tool: Calculator (call_1) ok]
 24 * 17 = **408**.
 Agent (authoritative final): 24 * 17 = **408**.
 ```
 
-Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. A failed result uses `failed:` instead of `ok`.
+Streamed text has no `Agent:` prefix. With prompt-based tool selection you may see the model’s proposed JSON before any tool runs. If the preview diverges from the final response, use `Agent (authoritative final):` rather than the preview. Match requests to `ok` or `failed` results by call ID within a batch. Events may be delivered after the batch completes. A request without a result does not establish execution or rejection.
 
 **`Tools used:` is not proof of success.** Streaming lists calls not already displayed; the non-streaming list can include failed or rejected requests. Check [execution assertions](@/docs/test-and-observe.md#choose-the-evidence-that-proves-the-behavior) and the actual file or service state. A delegated reply can identify the participant with `[Delegated to …]`.
 
-**Illustrative prompts · `--show-state`.** Read the current state in the prompt. A streamed transition can show `none` for an unavailable previous state; that is not proof the conversation had no prior state.
+**Illustrative prompts · `--show-state`.** Read the current state in the prompt. The CLI shows `[State: working]` if the previous state is unknown, and `[State: idle -> working]` when both states are available.
 
 ```text
 [idle] You > start a new task

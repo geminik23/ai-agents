@@ -77,6 +77,7 @@ struct AdmittedChild {
     id: String,
     spec: AgentSpec,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<crate::ImagePolicy>,
     base_dir: Option<PathBuf>,
 }
 
@@ -464,23 +465,26 @@ impl AgentSpawner {
         self.spawn_inner(admitted, reservation).await
     }
 
+    // Preserve the parsed restrictions through admission without granting a child its parent's originals.
     fn admit_spec(
         &self,
         explicit_id: Option<String>,
         prepared: crate::spec::PreparedAgentSpec,
         base_dir: Option<PathBuf>,
     ) -> Result<AdmittedChild> {
-        let (spec, task_iteration_policy) = prepared.into_parts();
+        let (spec, task_iteration_policy, image_policy) = prepared.into_complete_parts();
         let id = explicit_id.unwrap_or_else(|| self.generate_id(&spec.name));
         self.validate_admission(&id, &spec)?;
         Ok(AdmittedChild {
             id,
             spec,
             task_iteration_policy,
+            image_policy,
             base_dir,
         })
     }
 
+    // Live admission must still check host bindings and tool authority after declaration validation.
     // Model-generated child declarations cannot install their own prices or server limits inside a hard-priced run.
     // Only the spawner's host-installed authoritative registry may supply provider capabilities in that scope.
     fn validate_admission(&self, id: &str, spec: &AgentSpec) -> Result<()> {
@@ -493,19 +497,7 @@ impl AgentSpawner {
                     .into(),
             ));
         }
-        spec.validate()?;
-        validate_child_id(id)?;
-
-        if spec
-            .spawner
-            .as_ref()
-            .is_some_and(|config| config.is_configured())
-        {
-            return Err(AgentError::InvalidSpec(format!(
-                "Spawned agent '{}' cannot configure an active nested spawner",
-                id
-            )));
-        }
+        validate_child_spec(id, spec)?;
 
         self.validate_tool_allowlist(spec)?;
         self.validate_shared_llm_aliases(spec)
@@ -521,10 +513,12 @@ impl AgentSpawner {
             id,
             spec,
             task_iteration_policy,
+            image_policy,
             base_dir,
         } = admitted;
 
-        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy);
+        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy)
+            .with_image_policy(image_policy);
         let agent = self.construct_child(&id, prepared, base_dir, None).await?;
         info!(agent_id = %id, name = %spec.name, "Agent spawned");
         Ok(SpawnedAgent::tracked(id, agent, spec, reservation))
@@ -840,7 +834,24 @@ impl AgentSpawner {
     }
 }
 
-fn validate_child_id(id: &str) -> Result<()> {
+// Check declarations without reserving capacity, resolving providers or recursively spawning children.
+pub(crate) fn validate_child_spec(id: &str, spec: &AgentSpec) -> Result<()> {
+    spec.validate()?;
+    validate_child_id(id)?;
+    if spec
+        .spawner
+        .as_ref()
+        .is_some_and(|config| config.is_configured())
+    {
+        return Err(AgentError::InvalidSpec(format!(
+            "Spawned agent '{id}' cannot configure an active nested spawner"
+        )));
+    }
+    Ok(())
+}
+
+// Reject IDs that cannot safely identify a child across supported platforms.
+pub(crate) fn validate_child_id(id: &str) -> Result<()> {
     if id.is_empty() {
         return Err(AgentError::InvalidSpec(
             "Spawned agent ID cannot be empty".to_string(),
@@ -1074,6 +1085,48 @@ tools:
         .unwrap();
 
         spawner.validate_explicit_child("worker", &spec).unwrap();
+    }
+
+    // A child's YAML cannot rename an inherited binding, including a host with no model ID.
+    #[tokio::test]
+    async fn provider_usage_tracks_shared_overrides_and_independent_child_models() {
+        let yaml = "name: Child\nsystem_prompt: Test\nllm: {provider: ollama, model: local-child, base_url: 'http://127.0.0.1:1'}\n";
+        let mut shared = LLMRegistry::new();
+        let mut mock = MockLLMProvider::new("host");
+        mock.add_response(ai_agents_core::LLMResponse::new(
+            "answer",
+            ai_agents_core::FinishReason::Stop,
+        ));
+        shared.register("default", Arc::new(mock));
+        let manager = ObservabilityManager::new(ai_agents_observability::ObservabilityConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let parent = AgentSpawner::new()
+            .with_shared_llms(shared)
+            .with_observability(manager.clone());
+        let child = parent.spawn_from_yaml(yaml).await.unwrap();
+        let binding = child.agent.llm_registry().default().unwrap();
+        assert_eq!(binding.configured_model(), None);
+        binding
+            .complete(&[ai_agents_core::ChatMessage::user("hello")], None)
+            .await
+            .unwrap();
+        let report = manager.provider_usage();
+        assert_eq!(report.total.calls, 1);
+        assert_eq!(report.calls[0].requested_model, None);
+        assert_eq!(report.calls[0].estimated_usd, None);
+        let independent = AgentSpawner::new().with_observability(manager);
+        let child = independent.spawn_from_yaml(yaml).await.unwrap();
+        assert_eq!(
+            child
+                .agent
+                .llm_registry()
+                .default()
+                .unwrap()
+                .configured_model(),
+            Some("local-child")
+        );
     }
 
     #[tokio::test]

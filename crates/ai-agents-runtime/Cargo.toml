@@ -49,12 +49,14 @@ parking_lot = { workspace = true }
 minijinja = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg"] }
 jsonschema = { version = "0.62", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]
+base64 = "0.22"
 tempfile = "3"
 ai-agents-llm = { workspace = true, features = ["test-util"] }
 

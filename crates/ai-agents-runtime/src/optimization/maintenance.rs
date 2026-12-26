@@ -110,6 +110,14 @@ impl BackgroundMaintenanceQueue {
         self.len() == 0
     }
 
+    // The caller excludes new root turns during deletion. Never wait on a callback that could be this task.
+    pub(crate) fn has_pending_scope(&self, scope: &str) -> bool {
+        self.tasks.lock().iter().any(|task| {
+            task.key.as_ref().is_some_and(|key| key.scope_id == scope)
+                && !task.finished.is_finished()
+        })
+    }
+
     /// Returns true when the queue cannot accept another tracked task.
     pub fn is_full(&self) -> bool {
         self.unfinished_count() >= self.max_tasks

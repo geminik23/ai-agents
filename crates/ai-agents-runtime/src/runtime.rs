@@ -5,6 +5,7 @@ use parking_lot::RwLock;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -13,11 +14,41 @@ use tracing::{debug, error, info, instrument, warn};
 
 const DISAMBIGUATION_STATE_GENERATION_KEY: &str = "_runtime.disambiguation_state_generation";
 const MAX_TOOL_FALLBACK_HOPS: usize = 16;
+const UNSETTLED_SIBLING: &str = "Unsettled sibling effect prevents batch admission";
+
+// One fair gate per overlapping batch. Only actual invocations hold permits, never logical slots awaiting approval.
+#[derive(Debug)]
+struct BatchGate {
+    permits: tokio::sync::Semaphore,
+    width: u32,
+}
+
+impl BatchGate {
+    // Bound by the actual number of siblings and the semaphore API, not a raw user allocation.
+    fn new(width: usize) -> Self {
+        let width = width
+            .min(tokio::sync::Semaphore::MAX_PERMITS)
+            .min(u32::MAX as usize);
+        Self {
+            permits: tokio::sync::Semaphore::new(width),
+            width: width as u32,
+        }
+    }
+}
 
 tokio::task_local! {
     static MODEL_CALL_TOOLS: Arc<ToolRegistry>;
     static TOOL_FALLBACK_REQUEST: std::cell::RefCell<Option<(ToolExecutionRequest, ToolFallbackState)>>;
 }
+
+#[path = "image_input.rs"]
+mod image_input;
+use ai_agents_core::attachments::{Generation, Manifest};
+use image_input::ImageTurn;
+pub use image_input::{ImagePolicy, ImageRetention, ImageSessionLimits, TurnInput, ValidatedImage};
+pub use image_input::{
+    ImageReference, ImageSaveChoice, ImageSaveReview, ImageStore, PersistentLimits, StoreName,
+};
 
 #[path = "autonomy/automatic_runtime.rs"]
 mod task_automatic;
@@ -107,11 +138,14 @@ struct RootTurnAdmission {
 
 #[derive(Clone)]
 struct StoredSessionRestore {
+    images: Option<(Generation, Manifest)>,
     snapshot: AgentSnapshot,
     metadata: Option<ai_agents_core::SessionMetadata>,
 }
 
 struct RuntimeSessionRestorePoint {
+    actor_window: ActorWindow,
+    images: Option<image_input::ImageSession>,
     snapshot: AgentSnapshot,
     metadata: ai_agents_core::SessionMetadata,
     actor_id: Option<String>,
@@ -167,6 +201,8 @@ struct ToolDecisionVersions {
 #[derive(Clone, Debug, Default)]
 struct ToolFallbackState {
     visited_canonical_ids: Vec<String>,
+    // Only live siblings share this gate. A fallback inherits the gate, never a permit.
+    batch: Option<Arc<BatchGate>>,
 }
 
 impl ToolFallbackState {
@@ -192,12 +228,9 @@ impl ToolFallbackState {
         None
     }
 
-    //
-    // Extends ancestry only after the current canonical request passes cycle and hop admission.
-    //
-    fn with_current(mut self, canonical_id: String) -> Self {
+    // Extend only this hop after cycle and hop admission; a parked request retains its original cursor.
+    fn push_current(&mut self, canonical_id: String) {
         self.visited_canonical_ids.push(canonical_id);
-        self
     }
 
     //
@@ -224,6 +257,25 @@ impl ToolFallbackState {
             "Tool canonical target changed after initial admission from '{admitted_canonical_id}' to '{final_canonical_id}'"
         ))
     }
+}
+
+// A batch permit borrows the exact gate that must close before release on an unsettled effect.
+// Resource guards stay with the admitted request through attempt settlement, including cancellation by drop.
+struct AdmittedTool<'a> {
+    request: ToolExecutionRequest,
+    tool: Arc<dyn ai_agents_core::Tool>,
+    backend: Option<ai_agents_core::HostToolBinding>,
+    executed_arguments: Value,
+    tool_context: ToolExecutionContext,
+    timeout: ValidatedToolTimeout,
+    approval_deadline: Option<Instant>,
+    tool_config: ai_agents_recovery::ToolRetryConfig,
+    start: Instant,
+    versions: ToolDecisionVersions,
+    metadata: HashMap<String, Value>,
+    choice_digest: Option<Value>,
+    resource_guards: ToolResourceGuards,
+    batch_permit: Option<(&'a BatchGate, tokio::sync::SemaphorePermit<'a>)>,
 }
 
 //
@@ -359,8 +411,8 @@ use ai_agents_hitl::{
 use ai_agents_hooks::{AgentHooks, NoopHooks};
 use ai_agents_llm::LLMRegistry;
 use ai_agents_memory::{
-    CompressResult, EvictionReason, Memory, MemoryBudgetEvent, MemoryCompressEvent,
-    MemoryEvictEvent, MemoryTokenBudget, OverflowStrategy,
+    CompressResult, EvictionReason, Memory, MemoryBudgetEvent, MemoryEvictEvent, MemoryTokenBudget,
+    OverflowStrategy,
 };
 use ai_agents_observability::{
     EventStatus, EventType, ObservabilityManager, ObservationPurpose, SpanContext,
@@ -520,6 +572,16 @@ fn require_complete_stream_text(reason: &FinishReason) -> Result<()> {
     Err(AgentError::LLM(format!(
         "Text stream did not complete normally: {detail}"
     )))
+}
+
+// Only a contiguous span of one actor can be used for automatic personal memory.
+// A new span gets its own counter so a delayed completion cannot advance another actor or a reset session.
+#[derive(Clone, Default)]
+struct ActorWindow {
+    owner: Option<String>,
+    bounded: bool,
+    first: Option<chrono::DateTime<chrono::Utc>>,
+    count: Arc<RwLock<usize>>,
 }
 
 // Tracks the latest committed signed model response only to detect custom-memory loss before continuation; replay data remains owned by memory.
@@ -915,6 +977,10 @@ pub struct RuntimeAgentState {
     base_system_prompt: String,
     max_iterations: u32,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
+    image_policy: Option<ImagePolicy>,
+    image_binding: Option<(Arc<dyn LLMProvider>, ImagePolicy)>,
+    image_session: Option<Arc<RwLock<image_input::ImageSession>>>,
+    image_host: std::sync::OnceLock<image_input::ImageHost>,
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
@@ -968,6 +1034,8 @@ pub struct RuntimeAgentState {
     active_turn_context: RwLock<Option<TurnOptimizationContext>>,
     /// Tracks whether the root turn already wrote the processed user message.
     root_user_message_committed: AtomicBool,
+    // A volatile anchor distinguishes this ordinary input from earlier identical questions and synthetic retry prompts.
+    ordinary_input: RwLock<Option<ChatMessage>>,
     /// Expected signed exchanges for the current root tool loop, accumulated so sequential signatures cannot disappear before continuation.
     active_native_exchanges: RwLock<Vec<ActiveNativeExchange>>,
     /// Current actor ID for cross-session memory.
@@ -979,8 +1047,8 @@ pub struct RuntimeAgentState {
     fact_extractor: RwLock<Option<Arc<dyn ai_agents_facts::FactExtractor>>>,
     /// Cached actor facts keyed by actor ID so concurrent or alternating turns do not overwrite one another.
     actor_facts_cache: Arc<RwLock<HashMap<String, Vec<ai_agents_core::KeyFact>>>>,
-    /// Number of messages since last fact extraction.
-    messages_since_extraction: Arc<RwLock<usize>>,
+    // Actor maintenance never owns the shared chat transcript.
+    actor_window: RwLock<ActorWindow>,
     /// Actor memory configuration.
     actor_memory_config: Option<ai_agents_facts::ActorMemoryConfig>,
     /// Facts configuration.
@@ -989,6 +1057,9 @@ pub struct RuntimeAgentState {
     session_metadata: RwLock<ai_agents_core::SessionMetadata>,
     /// Session id currently bound to this runtime instance.
     current_session_id: RwLock<Option<String>>,
+    // Neither a restored Actor nor a YAML value can manufacture a cleanup grant.
+    cleanup_grant: std::sync::OnceLock<(Arc<dyn AgentStorage>, String)>,
+    metadata_override: RwLock<Option<(Vec<String>, Option<u64>)>>,
     /// Relationship manager for actor-scoped social memory.
     relationship_manager: Option<Arc<RelationshipManager>>,
     /// Observability manager for traces, metrics, reports, and exports.
@@ -1242,6 +1313,10 @@ impl RuntimeAgent {
                 base_system_prompt: system_prompt,
                 max_iterations,
                 task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
+                image_policy: None,
+                image_binding: None,
+                image_session: None,
+                image_host: Default::default(),
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
@@ -1279,16 +1354,19 @@ impl RuntimeAgent {
                 redispatch_depth: RwLock::new(0),
                 active_turn_context: RwLock::new(None),
                 root_user_message_committed: AtomicBool::new(false),
+                ordinary_input: RwLock::new(None),
                 active_native_exchanges: RwLock::new(Vec::new()),
                 actor_id: RwLock::new(None),
                 fact_store: RwLock::new(None),
                 fact_extractor: RwLock::new(None),
                 actor_facts_cache: Arc::new(RwLock::new(HashMap::new())),
-                messages_since_extraction: Arc::new(RwLock::new(0)),
+                actor_window: RwLock::new(ActorWindow::default()),
                 actor_memory_config: None,
                 facts_config: None,
                 session_metadata: RwLock::new(ai_agents_core::SessionMetadata::default()),
                 current_session_id: RwLock::new(None),
+                cleanup_grant: std::sync::OnceLock::new(),
+                metadata_override: RwLock::new(None),
                 relationship_manager: None,
                 observability_manager: None,
                 runtime_config: RuntimeConfig::default(),
@@ -2429,7 +2507,7 @@ impl RuntimeAgent {
         self
     }
 
-    /// Configure fact store and optional extractor for actor memory.
+    /// Bind the runtime retention policy to an injected store without changing the host copy.
     /// Pass `None` for `extractor` to load existing facts without running extraction.
     pub fn with_facts(
         mut self,
@@ -2438,9 +2516,13 @@ impl RuntimeAgent {
         actor_memory_config: Option<ai_agents_facts::ActorMemoryConfig>,
         facts_config: Option<ai_agents_facts::FactsConfig>,
     ) -> Self {
+        self.actor_memory_config = actor_memory_config;
+        let store = match self.fact_retention_days() {
+            Some(days) => Arc::new((*store).clone().with_retention(days)),
+            None => store,
+        };
         *self.fact_store.write() = Some(store);
         *self.fact_extractor.write() = extractor;
-        self.actor_memory_config = actor_memory_config;
         self.facts_config = facts_config;
         self
     }
@@ -2464,6 +2546,7 @@ impl RuntimeAgent {
         self.check_autonomy_operation()?;
         if self.actor_id.read().as_deref() != Some(actor_id) {
             self.completed_exchange.write().take();
+            self.clear_session_images();
         }
         *self.actor_id.write() = Some(actor_id.to_string());
         {
@@ -2484,6 +2567,7 @@ impl RuntimeAgent {
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
         self.completed_exchange.write().take();
+        self.clear_session_images();
         *self.actor_id.write() = None;
         self.session_metadata.write().actor_id = None;
         Ok(())
@@ -2504,6 +2588,7 @@ impl RuntimeAgent {
         crate::autonomy::owned_maintenance("facts_load", self.load_actor_memory_owned()).await
     }
 
+    // A retention-enabled read may commit a sweep before returning. Account for this before awaiting it.
     // Cache publication and the loaded hook remain owned even after the storage read has returned.
     async fn load_actor_memory_owned(&self) -> Result<()> {
         let actor_id = match self.effective_actor_id() {
@@ -2513,9 +2598,14 @@ impl RuntimeAgent {
 
         let store_opt = self.fact_store.read().clone();
         if let Some(store) = store_opt {
+            if self.fact_retention_days().is_some() {
+                crate::autonomy::work::maintenance_effect();
+            }
             let facts = store.get_facts(&actor_id).await?;
             let count = facts.len();
-            crate::autonomy::work::maintenance_effect();
+            if self.fact_retention_days().is_none() {
+                crate::autonomy::work::maintenance_effect();
+            }
             self.actor_facts_cache
                 .write()
                 .insert(actor_id.clone(), facts);
@@ -2526,12 +2616,41 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Load actor memory only when the effective actor has no cached facts yet.
+    // Retention is an actor privacy setting, independent of automatic extraction and user-requested erasure.
+    fn fact_retention_days(&self) -> Option<u32> {
+        self.actor_memory_config
+            .as_ref()
+            .and_then(|config| config.privacy.retention_days)
+    }
+
+    /// Sweep managed facts only for the current actor; do not erase sessions or relationships.
+    pub async fn cleanup_expired_facts(&self) -> Result<usize> {
+        let _lease = self
+            .autonomy_mutations
+            .try_read()
+            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
+        self.check_autonomy_access()?;
+        let actor = self
+            .effective_actor_id()
+            .ok_or_else(|| AgentError::Config("fact cleanup requires an actor".into()))?;
+        let store = self
+            .fact_store()
+            .ok_or_else(|| AgentError::Config("initialize actor facts before cleanup".into()))?;
+        let count = store.cleanup_expired(&actor).await?;
+        if let Some(cache) = self.actor_facts_cache.write().get_mut(&actor) {
+            store.filter_current(cache);
+        }
+        Ok(count)
+    }
+
+    /// Reload retained facts on access so a warm cache cannot suppress durable cleanup.
     async fn maybe_load_actor_memory(&self) -> Result<()> {
         let Some(actor_id) = self.effective_actor_id() else {
             return Ok(());
         };
-        if self.actor_facts_cache.read().contains_key(&actor_id) {
+        if self.fact_retention_days().is_none()
+            && self.actor_facts_cache.read().contains_key(&actor_id)
+        {
             return Ok(());
         }
         match self.load_actor_memory().await {
@@ -2540,12 +2659,27 @@ impl RuntimeAgent {
         }
     }
 
-    /// Pre-turn lifecycle shared by streaming and non-streaming paths, including owned actor loading before the first provider request.
+    /// Rotate personal maintenance at the effective turn boundary, including temporary actor overrides.
+    /// Keep the shared transcript intact and load owned facts before the main request.
     async fn pre_turn_session_lifecycle(&self) -> Result<()> {
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
         self.resolve_actor_id_from_context();
+        if self.facts_config.is_some()
+            || self.fact_extractor.read().is_some()
+            || self.relationship_manager.is_some()
+        {
+            let actor = self.effective_actor_id();
+            let mut window = self.actor_window.write();
+            if !window.bounded || window.owner != actor {
+                *window = ActorWindow {
+                    owner: actor,
+                    bounded: true,
+                    ..Default::default()
+                };
+            }
+        }
         self.await_background_before_next_turn().await;
         self.record_session_actor_if_needed();
         if self.actor_memory_config.is_some()
@@ -2561,7 +2695,7 @@ impl RuntimeAgent {
         if !crate::autonomy::current_turn_input(&self.root_turn_gate)
             .is_some_and(|input| input.controller_only())
         {
-            *self.messages_since_extraction.write() += 1;
+            *self.actor_window.read().count.write() += 1;
         }
         Ok(())
     }
@@ -2577,7 +2711,7 @@ impl RuntimeAgent {
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
-        *self.messages_since_extraction.write() += 1;
+        *self.actor_window.read().count.write() += 1;
         if !self
             .facts_config
             .as_ref()
@@ -2640,6 +2774,7 @@ impl RuntimeAgent {
     }
 
     /// Commits one root objective or provenance-tagged delegated input; controller continuation and redispatch do not duplicate it.
+    /// Keep the exact ordinary turn boundary only while the root owns it; task projections have their own controller.
     async fn commit_root_user_message(&self, processed_input: &str) -> Result<()> {
         if crate::autonomy::current_turn_input(&self.root_turn_gate)
             .is_some_and(|input| !input.initial_work())
@@ -2653,12 +2788,33 @@ impl RuntimeAgent {
             .root_user_message_committed
             .swap(true, Ordering::SeqCst)
         {
+            let message = ChatMessage::user(processed_input);
+            let timestamp = message.timestamp;
+            if let Some(turn) = ImageTurn::current(self) {
+                turn.bind(&message)?;
+                turn.check_session(self)?;
+            }
+            // Image turns validate the exact placement and authorized destination in their own request adapter.
+            if ImageTurn::current(self).is_none()
+                && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+            {
+                *self.ordinary_input.write() = Some(message.clone());
+            }
             crate::autonomy::TaskMemory::add_root_input(
                 self.memory.as_ref(),
                 self.root_turn_gate.clone(),
-                processed_input,
+                message,
             )
             .await?;
+            {
+                let mut window = self.actor_window.write();
+                if window.bounded && window.first.is_none() {
+                    window.first = timestamp;
+                }
+            }
+            if let Some(turn) = ImageTurn::current(self) {
+                turn.retain(self)?;
+            }
             if let Some(context) = self.active_turn_context.write().as_mut() {
                 context.mark_user_message_committed();
             }
@@ -2666,11 +2822,12 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Clears root-turn bookkeeping after final response handling.
+    /// Releases the ordinary input anchor on terminal completion, error or stream drop, never on nested redispatch.
     fn end_root_turn(&self) {
         if *self.redispatch_depth.read() == 0 {
             self.root_user_message_committed
                 .store(false, Ordering::SeqCst);
+            self.ordinary_input.write().take();
             *self.active_turn_context.write() = None;
             self.active_native_exchanges.write().clear();
         }
@@ -2806,7 +2963,8 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Schedules actor facts from a provenance-filtered snapshot, never controller-derived history.
+    // Capture the actor window and its counter before scheduling; only this span can consume its inputs.
+    // A queued extraction must recheck age when it starts, not only when it captures the actor.
     async fn schedule_facts_background(&self) -> Result<()> {
         let policy = self.runtime_config.optimization.post_turn.facts.clone();
         let should_extract = self
@@ -2826,7 +2984,7 @@ impl RuntimeAgent {
             )
             .await?;
         }
-        let msgs_since = *self.messages_since_extraction.read();
+        let msgs_since = *self.actor_window.read().count.read();
         if msgs_since < 2 {
             return Ok(());
         }
@@ -2849,23 +3007,14 @@ impl RuntimeAgent {
                 return self.maintenance_failure(error);
             }
         };
-        let messages = Self::actor_memory_messages(messages)?;
-        let recent: Vec<_> = messages
-            .iter()
-            .rev()
-            .take(msgs_since)
-            .rev()
-            .cloned()
-            .collect();
+        let messages = self.scoped_actor_messages(messages)?;
+        let limit = self.extraction_span(&messages, msgs_since);
+        let recent: Vec<_> = messages.iter().rev().take(limit).rev().cloned().collect();
         if recent.is_empty() {
             return Ok(());
         }
-        let existing = self
-            .actor_facts_cache
-            .read()
-            .get(&actor_id)
-            .cloned()
-            .unwrap_or_default();
+        let mut existing = self.current_actor_facts(&actor_id);
+        let retention = self.fact_retention_days();
         let categories = self
             .facts_config
             .as_ref()
@@ -2873,7 +3022,7 @@ impl RuntimeAgent {
             .unwrap_or_default();
         let store = self.fact_store.read().clone();
         let cache = Arc::clone(&self.actor_facts_cache);
-        let counter = Arc::clone(&self.messages_since_extraction);
+        let counter = Arc::clone(&self.actor_window.read().count);
         let hooks = Arc::clone(&self.hooks);
         let agent_id = self.info.id.clone();
         let observation = current_observation_context();
@@ -2885,9 +3034,16 @@ impl RuntimeAgent {
         let actor_for_task = actor_id.clone();
         let task = async move {
             let run = async move {
-                let facts = extractor
+                Self::filter_facts(&mut existing, retention);
+                let mut facts = extractor
                     .extract(&recent, &existing, Some(&actor_for_task), &categories)
                     .await?;
+                facts.retain(|fact| {
+                    fact.actor_id
+                        .as_deref()
+                        .is_none_or(|id| id == actor_for_task)
+                });
+                Self::filter_facts(&mut facts, retention);
                 if !facts.is_empty() {
                     crate::autonomy::work::maintenance_effect();
                     if let Some(store) = store {
@@ -2926,7 +3082,7 @@ impl RuntimeAgent {
             .await
     }
 
-    // Schedules relationship maintenance from actor-visible history without changing provider replay history.
+    // Bound history to the captured actor before applying the relationship message limit.
     async fn schedule_relationship_background(&self) -> Result<()> {
         let policy = self
             .runtime_config
@@ -2954,14 +3110,18 @@ impl RuntimeAgent {
             .await?;
         }
         let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(Some(recent_messages)).await {
+        let messages = match self.memory.get_messages(None).await {
             Ok(messages) => messages,
             Err(error) => {
                 warn!(actor = %actor_id, error = %error, "failed to snapshot messages for relationship update");
                 return self.maintenance_failure(error);
             }
         };
-        let messages = Self::actor_memory_messages(messages)?;
+        let mut messages = self.scoped_actor_messages(messages)?;
+        messages.drain(..messages.len().saturating_sub(recent_messages));
+        if messages.is_empty() {
+            return Ok(());
+        }
         let storage = self.storage.read().clone();
         let hooks = Arc::clone(&self.hooks);
         let agent_id = self.info.id.clone();
@@ -3185,15 +3345,30 @@ impl RuntimeAgent {
         }
     }
 
-    /// Get cached actor facts for the effective actor.
-    pub fn actor_facts(&self) -> Vec<ai_agents_core::KeyFact> {
-        let Some(actor_id) = self.effective_actor_id() else {
-            return Vec::new();
-        };
-        self.actor_facts_cache
+    // Synchronous consumers cannot sweep storage, but must stop disclosing expired facts immediately.
+    fn filter_facts(facts: &mut Vec<ai_agents_core::KeyFact>, days: Option<u32>) {
+        if let Some(days) = days {
+            let now = chrono::Utc::now();
+            facts.retain(|fact| fact.is_current_at(now, days));
+        }
+    }
+
+    // Snapshot only the requested actor, including when a background task retained its original identity.
+    fn current_actor_facts(&self, actor: &str) -> Vec<ai_agents_core::KeyFact> {
+        let mut facts = self
+            .actor_facts_cache
             .read()
-            .get(&actor_id)
+            .get(actor)
             .cloned()
+            .unwrap_or_default();
+        Self::filter_facts(&mut facts, self.fact_retention_days());
+        facts
+    }
+
+    /// Return only currently visible facts, even before the next asynchronous sweep.
+    pub fn actor_facts(&self) -> Vec<ai_agents_core::KeyFact> {
+        self.effective_actor_id()
+            .map(|actor| self.current_actor_facts(&actor))
             .unwrap_or_default()
     }
 
@@ -3219,7 +3394,30 @@ impl RuntimeAgent {
         .await
     }
 
-    // Extracts only actor-visible messages while retaining exact task/native history in the backing memory.
+    // Custom memory may lose or duplicate an anchor. Never guess between two indistinguishable operator messages.
+    fn unique_input_position(messages: &[ChatMessage], input: &ChatMessage) -> Option<usize> {
+        let mut matches = messages.iter().enumerate().filter(|(_, m)| {
+            m.role == input.role
+                && m.timestamp == input.timestamp
+                && m.content == input.content
+                && m.name == input.name
+                && m.provenance == input.provenance
+        });
+        let (position, _) = matches.next()?;
+        matches.next().is_none().then_some(position)
+    }
+
+    // The turn counter does not count tool exchanges. Include the entire live turn in automatic extraction.
+    fn extraction_span(&self, messages: &[ChatMessage], requested: usize) -> usize {
+        let anchor = self.ordinary_input.read();
+        let Some(input) = anchor.as_ref() else {
+            return requested;
+        };
+        Self::unique_input_position(messages, input)
+            .map_or(requested, |i| requested.max(messages.len() - i))
+    }
+
+    // Filter both deduplication input and extracted results without rewriting task or native history.
     async fn extract_facts_with_source(
         &self,
         last_n: usize,
@@ -3230,17 +3428,27 @@ impl RuntimeAgent {
             None => return Ok(vec![]),
         };
 
-        let messages = Self::actor_memory_messages(self.memory.get_messages(None).await?)?;
+        let actor_id = self.effective_actor_id();
+        let messages = self.scoped_actor_messages(self.memory.get_messages(None).await?)?;
+        if actor_id != self.effective_actor_id() {
+            return Err(AgentError::MemoryError(
+                "actor changed during extraction".into(),
+            ));
+        }
+        let last_n = if source == "auto" {
+            self.extraction_span(&messages, last_n)
+        } else {
+            last_n
+        };
         let recent: Vec<_> = messages.iter().rev().take(last_n).rev().cloned().collect();
 
         if recent.is_empty() {
             return Ok(vec![]);
         }
 
-        let actor_id = self.effective_actor_id();
         let existing = actor_id
-            .as_ref()
-            .and_then(|aid| self.actor_facts_cache.read().get(aid).cloned())
+            .as_deref()
+            .map(|id| self.current_actor_facts(id))
             .unwrap_or_default();
 
         let categories = self
@@ -3249,13 +3457,17 @@ impl RuntimeAgent {
             .map(|c| c.custom_categories.clone())
             .unwrap_or_default();
 
-        let facts = self
+        let mut facts = self
             .observe_purpose(
                 ObservationPurpose::FactsExtraction,
                 extractor.extract(&recent, &existing, actor_id.as_deref(), &categories),
             )
             .await?;
 
+        if let Some(actor) = actor_id.as_deref() {
+            facts.retain(|fact| fact.actor_id.as_deref().is_none_or(|id| id == actor));
+        }
+        Self::filter_facts(&mut facts, self.fact_retention_days());
         // Save to storage and update the actor-scoped cache when an actor is known.
         if !facts.is_empty() {
             crate::autonomy::work::maintenance_effect();
@@ -3297,8 +3509,8 @@ impl RuntimeAgent {
         Ok(facts)
     }
 
-    /// Resolve actor_id from context if method is from_context.
-    /// Supports dotted paths (e.g. "player.id", "user.profile.id").
+    // A missing or unusable context identity must not reuse a previous user's private memory.
+    // Turn-local and admitted task identities remain authoritative independently of session defaults.
     fn resolve_actor_id_from_context(&self) {
         if self
             .current_turn_actor_context()
@@ -3310,30 +3522,38 @@ impl RuntimeAgent {
 
         if let Some(ref am_config) = self.actor_memory_config
             && am_config.identification.method == ai_agents_facts::IdentificationMethod::FromContext
-            && let Some(ref path) = am_config.identification.context_path
+            && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
         {
-            // get_path resolves dotted paths; get only handles top-level keys.
-            let val = self
-                .context_manager
-                .get_path(path)
-                .or_else(|| self.context_manager.get(path));
-            if let Some(val) = val
-                && let Some(id_str) = val.as_str()
-            {
-                let current = self.actor_id.read().clone();
-                if current.as_deref() != Some(id_str) {
-                    *self.actor_id.write() = Some(id_str.to_string());
-                    let mut meta = self.session_metadata.write();
-                    meta.actor_id = Some(id_str.to_string());
-                    if !meta.actors.iter().any(|a| a == id_str) {
-                        meta.actors.push(id_str.to_string());
-                    }
+            let value = am_config
+                .identification
+                .context_path
+                .as_deref()
+                .and_then(|path| {
+                    self.context_manager
+                        .get_path(path)
+                        .or_else(|| self.context_manager.get(path))
+                });
+            let next = value
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
+            if *self.actor_id.read() != next {
+                self.completed_exchange.write().take();
+                self.clear_session_images();
+                *self.actor_id.write() = next.clone();
+                let mut meta = self.session_metadata.write();
+                meta.actor_id = next.clone();
+                if let Some(id) = next
+                    && !meta.actors.contains(&id)
+                {
+                    meta.actors.push(id);
                 }
             }
         }
     }
 
-    /// Format actor facts for template injection.
+    /// Filter retained facts before budgeting. An explicit category selection never falls back to all facts.
     fn format_actor_facts_for_context(&self) -> String {
         // Respect inject_in_context: false.
         let should_inject = self
@@ -3349,12 +3569,7 @@ impl RuntimeAgent {
             return String::new();
         };
 
-        let facts = self
-            .actor_facts_cache
-            .read()
-            .get(&actor_id)
-            .cloned()
-            .unwrap_or_default();
+        let facts = self.current_actor_facts(&actor_id);
         if facts.is_empty() {
             return String::new();
         }
@@ -3375,16 +3590,24 @@ impl RuntimeAgent {
             if cfg.injection.mode == ai_agents_facts::InjectionMode::OnDemand {
                 return String::new();
             }
-            if cfg.injection.mode == ai_agents_facts::InjectionMode::Category
-                && !cfg.injection.categories.is_empty()
-            {
+            if cfg.injection.mode == ai_agents_facts::InjectionMode::Category {
                 facts
                     .iter()
                     .filter(|f| {
-                        cfg.injection
-                            .categories
-                            .iter()
-                            .any(|c| f.category.to_string() == *c)
+                        cfg.injection.categories.iter().any(|c| {
+                            use ai_agents_core::FactCategory;
+                            match &f.category {
+                                FactCategory::UserPreference => {
+                                    matches!(c.as_str(), "user_preference" | "preference")
+                                }
+                                FactCategory::UserContext => {
+                                    matches!(c.as_str(), "user_context" | "context")
+                                }
+                                FactCategory::Decision => c == "decision",
+                                FactCategory::Agreement => c == "agreement",
+                                FactCategory::Custom(name) => c == name,
+                            }
+                        })
                     })
                     .cloned()
                     .collect()
@@ -3601,7 +3824,7 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Task maintenance propagates failure to the owning ledger; ordinary chat retains best-effort relationship updates.
+    // Relationship updates use the same actor span as background maintenance while retaining task failure semantics.
     async fn auto_update_relationship(&self) -> Result<()> {
         let Some(manager) = self.relationship_manager.as_ref() else {
             return Ok(());
@@ -3617,14 +3840,14 @@ impl RuntimeAgent {
         }
 
         let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(Some(recent_messages)).await {
+        let messages = match self.memory.get_messages(None).await {
             Ok(messages) => messages,
             Err(e) => {
                 warn!(actor = %actor_id, error = %e, "failed to read messages for relationship update");
                 return self.maintenance_failure(e);
             }
         };
-        let messages = match Self::actor_memory_messages(messages) {
+        let mut messages = match self.scoped_actor_messages(messages) {
             Ok(messages) => messages,
             Err(error) => {
                 warn!(actor = %actor_id, error = %error, "failed to project native history for relationship update");
@@ -3632,6 +3855,10 @@ impl RuntimeAgent {
             }
         };
 
+        messages.drain(..messages.len().saturating_sub(recent_messages));
+        if messages.is_empty() {
+            return Ok(());
+        }
         match self
             .observe_purpose(
                 ObservationPurpose::RelationshipUpdate,
@@ -3710,7 +3937,7 @@ impl RuntimeAgent {
             return Ok(());
         }
 
-        let msgs_since = *self.messages_since_extraction.read();
+        let msgs_since = *self.actor_window.read().count.read();
         if msgs_since < 2 {
             debug!(
                 messages_since_extraction = msgs_since,
@@ -3722,7 +3949,7 @@ impl RuntimeAgent {
         match self.extract_facts_with_source(msgs_since, "auto").await {
             Ok(facts) => {
                 if !facts.is_empty() {
-                    *self.messages_since_extraction.write() = 0;
+                    *self.actor_window.read().count.write() = 0;
                 } else {
                     debug!("fact extraction ran but found no new facts");
                 }
@@ -3780,7 +4007,14 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Check the live backend before invoking an extractor or relying on policy cleanup.
+    // Persistent images require versioned commits, not merely a snapshot writer.
     fn validate_storage_requirements(&self, storage: Option<&dyn AgentStorage>) -> Result<()> {
+        if self.persistent_images() && storage.and_then(AgentStorage::image_sessions).is_none() {
+            return Err(AgentError::Config(
+                "persistent images require a versioned session store".into(),
+            ));
+        }
         let facts_required = self
             .facts_config
             .as_ref()
@@ -3819,6 +4053,12 @@ impl RuntimeAgent {
                 StorageCapability::ActorFacts,
             ));
         }
+        if facts_required
+            && self.fact_retention_days().is_some()
+            && !storage.supports_fact_retention()
+        {
+            return Err(AgentError::Config("memory.actor_memory.privacy.retention_days requires managed fact retention support".into()));
+        }
         if relationships_required && !storage.supports(StorageCapability::ActorRelationships) {
             return Err(AgentError::UnsupportedStorageCapability(
                 StorageCapability::ActorRelationships,
@@ -3829,7 +4069,7 @@ impl RuntimeAgent {
 
     /// Initialize fact store and extractor from stored config and current storage.
     /// Called from init_storage() so facts are ready before the first turn.
-    // Initializes captured fact extraction only after configuration has been validated.
+    // Bind privacy before any reads, even for a host that only loads facts and never extracts them.
     async fn complete_facts_init(&self) -> Result<()> {
         if self.fact_store.read().is_some() {
             return Ok(());
@@ -3855,11 +4095,11 @@ impl RuntimeAgent {
         }
 
         let fc = self.facts_config.clone().unwrap_or_default();
-        let store = Arc::new(ai_agents_facts::FactStore::new(
-            storage,
-            self.info.id.clone(),
-            fc.clone(),
-        ));
+        let mut store = ai_agents_facts::FactStore::new(storage, self.info.id.clone(), fc.clone());
+        if let Some(days) = self.fact_retention_days() {
+            store = store.with_retention(days);
+        }
+        let store = Arc::new(store);
 
         let extractor: Option<Arc<dyn ai_agents_facts::FactExtractor>> = if facts_enabled {
             let extractor_llm = self.optional_role_llm(
@@ -4278,13 +4518,23 @@ impl RuntimeAgent {
     }
 
     /// Delete all facts and sessions for an actor, gated by privacy.allow_deletion.
-    /// Reserved runtimes reject deletion before storage or cache changes; privacy deletion requires acknowledged task cleanup first.
+    /// Reject active turns, manual maintenance and pending writes for this actor before touching storage.
+    /// Callers may drain the actor outside callbacks and retry; the gate prevents admission between check and deletion.
     pub async fn delete_actor_data(&self, actor_id: &str) -> Result<()> {
+        let _root = self
+            .root_turn_gate
+            .try_lock()
+            .map_err(|_| AgentError::Persistence("session busy".into()))?;
         let _mutations = self
             .autonomy_mutations
-            .try_read()
+            .try_write()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_access()?;
+        if self.background_maintenance.has_pending_scope(actor_id) {
+            return Err(AgentError::Persistence(
+                "actor maintenance pending; wait for completion before retrying deletion".into(),
+            ));
+        }
         let allowed = self
             .actor_memory_config
             .as_ref()
@@ -4300,7 +4550,12 @@ impl RuntimeAgent {
             //
             // Composite support is checked before mutation so privacy deletion cannot become partial.
             //
-            if !storage.supports(StorageCapability::ActorDataDeletion) {
+            if self.persistent_images()
+                && (self.image_host()?.external.is_some()
+                    || self.image_host()?.scope.owner != "local"
+                    || !self.image_host()?.scope.namespace.is_empty())
+                || !storage.supports(StorageCapability::ActorDataDeletion)
+            {
                 return Err(AgentError::UnsupportedStorageCapability(
                     StorageCapability::ActorDataDeletion,
                 ));
@@ -4319,26 +4574,89 @@ impl RuntimeAgent {
             manager.remove(actor_id);
         }
         self.actor_facts_cache.write().remove(actor_id);
+        // A later extraction must not repopulate erased facts from this actor's pre-deletion span.
+        let mut window = self.actor_window.write();
+        if window.owner.as_deref() == Some(actor_id) {
+            *window = ActorWindow {
+                bounded: true,
+                ..Default::default()
+            };
+        }
+        drop(window);
+        if self.actor_id().as_deref() == Some(actor_id) {
+            self.clear_session_images();
+        }
         Ok(())
     }
 
-    /// Overwrites session metadata only outside task ownership, without changing a reserved runtime's actor/session binding.
+    // Install defaults only at construction. Legacy restores must not silently acquire an expiry.
+    pub(crate) fn initialize_session_metadata(&self, config: ai_agents_facts::SessionConfig) {
+        let mut meta = self.session_metadata.write();
+        meta.tags = config.tags;
+        meta.ttl_seconds = config.ttl_seconds;
+    }
+
+    /// Explicit host tags and TTL override restored defaults, never the identity of a reserved task.
     pub fn set_session_metadata(&self, meta: ai_agents_core::SessionMetadata) -> Result<()> {
         let _mutations = self
             .autonomy_mutations
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_access()?;
+        *self.metadata_override.write() = Some((meta.tags.clone(), meta.ttl_seconds));
         *self.session_metadata.write() = meta;
         Ok(())
     }
 
-    /// Delete sessions whose TTL has expired. Returns number of sessions removed.
+    /// A trusted host may grant ordinary cleanup for one authenticated actor on the installed store.
+    /// Changing the active actor, replacing storage, or restoring serialized metadata never transfers this grant.
+    pub fn authorize_session_cleanup(&self, actor: &str) -> Result<()> {
+        let _lease = self
+            .autonomy_mutations
+            .try_write()
+            .map_err(|_| AgentError::Other("runtime is busy with another mutation".into()))?;
+        self.check_autonomy_access()?;
+        if actor.trim().is_empty() || self.persistent_images() {
+            return Err(AgentError::Config(
+                "ordinary cleanup requires a nonempty host actor".into(),
+            ));
+        }
+        let storage = self.storage().ok_or_else(|| {
+            AgentError::Config("initialize storage before granting cleanup".into())
+        })?;
+        self.cleanup_grant
+            .set((storage, actor.into()))
+            .map_err(|_| AgentError::Config("cleanup scope already bound".into()))
+    }
+
+    /// Clean only the authorized partition; global cleanup is reserved for direct storage administration.
     pub async fn cleanup_expired_sessions(&self) -> Result<usize> {
+        let _lease = self
+            .autonomy_mutations
+            .try_read()
+            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
+        self.check_autonomy_access()?;
+        if self.persistent_images() {
+            let h = self.image_host()?;
+            if !h.scope.namespace.is_empty() {
+                return Err(AgentError::UnsupportedStorageCapability(
+                    StorageCapability::ExpiryCleanup,
+                ));
+            }
+            let n = h.sessions.cleanup(&h.scope, h.external.clone()).await?;
+            if n > 0 {
+                self.hooks.on_sessions_expired(n).await;
+            }
+            return Ok(n);
+        }
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => {
-                let count = s.cleanup_expired().await?;
+                let (bound, actor) = self.cleanup_grant.get().ok_or_else(|| AgentError::Config("session cleanup requires a trusted host grant; actor selection alone is not authority".into()))?;
+                if !Arc::ptr_eq(bound, &s) || self.actor_id().as_ref() != Some(actor) {
+                    return Err(AgentError::Config("session cleanup scope mismatch".into()));
+                }
+                let count = s.cleanup_expired_for(&self.info.id, actor).await?;
                 if count > 0 {
                     self.hooks.on_sessions_expired(count).await;
                 }
@@ -4350,6 +4668,16 @@ impl RuntimeAgent {
         }
     }
 
+    /// Reject physical child keys before an ordinary session operation, including a host's manifest lookup.
+    pub fn check_session_name(name: &str) -> Result<()> {
+        if crate::spawner::storage::is_child_key(name) {
+            return Err(AgentError::Persistence(
+                "reserved child storage key; select the logical session through its child".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// List sessions matching a filter. Supports actor, tag, and date filters.
     pub async fn list_sessions_filtered(
         &self,
@@ -4357,7 +4685,44 @@ impl RuntimeAgent {
     ) -> Result<Vec<ai_agents_core::SessionSummary>> {
         let storage = self.storage.read().clone();
         match storage {
-            Some(s) => s.list_sessions_filtered(filter).await,
+            Some(s) if self.persistent_images() => {
+                let h = self.image_host()?;
+                let mut rows = h.sessions.list(&h.scope).await?;
+                rows.retain(|r| {
+                    filter.agent_id.as_ref().is_none_or(|a| a == &r.agent_id)
+                        && filter
+                            .actor_id
+                            .as_ref()
+                            .is_none_or(|a| Some(a) == r.actor_id.as_ref())
+                        && filter
+                            .tags
+                            .as_ref()
+                            .is_none_or(|tags| tags.iter().all(|t| r.tags.contains(t)))
+                        && filter.created_after.is_none_or(|t| r.created_at >= t)
+                        && filter.created_before.is_none_or(|t| r.created_at <= t)
+                });
+                if h.scope.owner == "local" && s.supports(StorageCapability::SessionFiltering) {
+                    let mut ordinary_filter = filter.clone();
+                    ordinary_filter.limit = None;
+                    rows.extend(
+                        s.list_sessions_filtered(&ordinary_filter)
+                            .await?
+                            .into_iter()
+                            .filter(|row| !crate::spawner::storage::is_child_key(&row.session_id)),
+                    );
+                }
+                rows.sort_by_key(|r| std::cmp::Reverse(r.last_active));
+                rows.truncate(filter.limit.unwrap_or(usize::MAX));
+                Ok(rows)
+            }
+            Some(s) => {
+                let mut query = filter.clone();
+                query.limit = None;
+                let mut rows = s.list_sessions_filtered(&query).await?;
+                rows.retain(|row| !crate::spawner::storage::is_child_key(&row.session_id));
+                rows.truncate(filter.limit.unwrap_or(usize::MAX));
+                Ok(rows)
+            }
             None => Err(AgentError::Config(
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )),
@@ -4487,7 +4852,12 @@ impl RuntimeAgent {
             disambiguator.clear_pending().await;
         }
         self.completed_exchange.write().take();
+        self.clear_session_images();
         self.memory.restore(snapshot.memory).await?;
+        *self.actor_window.write() = ActorWindow {
+            bounded: true,
+            ..Default::default()
+        };
         self.active_native_exchanges.write().clear();
 
         if let (Some(sm), Some(sm_snapshot)) = (&self.state_machine, snapshot.state_machine)
@@ -4514,31 +4884,57 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    /// Export without rebinding. Durable originals require the installed host handle.
     pub async fn save_to(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<()> {
+        if self.persistent_images() {
+            self.check_image_storage(storage)?;
+            let review = self.review_image_save(session_id).await?;
+            return self
+                .commit_images(&review, ImageSaveChoice::Originals, None, false)
+                .await
+                .map(|_| ());
+        }
         let snapshot = self.save_state().await?;
         storage.save(session_id, &snapshot).await
     }
 
+    // Do not splice snapshot, metadata and original descriptors from different revisions.
+    /// Validate the logical name before any ordinary backend operation.
     async fn load_session_restore(
+        &self,
         storage: &dyn AgentStorage,
         session_id: &str,
     ) -> Result<Option<StoredSessionRestore>> {
-        let Some(snapshot) = storage.load(session_id).await? else {
+        if self.persistent_images() {
+            self.check_image_storage(storage)?;
+            if let Some(record) = self.image_record(session_id).await? {
+                return Ok(Some(StoredSessionRestore {
+                    snapshot: record.snapshot,
+                    metadata: Some(record.metadata),
+                    images: Some((record.generation, record.manifest)),
+                }));
+            }
+            if self.image_host()?.scope.owner != "local" {
+                return Ok(None);
+            }
+        }
+        Self::check_session_name(session_id)?;
+        let Some((snapshot, metadata)) = storage.load_session_record(session_id).await? else {
             return Ok(None);
         };
-        //
-        // Metadata is restored only when the backend explicitly owns that durable contract.
-        //
-        let metadata = if storage.supports(StorageCapability::SessionMetadata) {
-            storage.load_metadata(session_id).await?
-        } else {
-            None
-        };
-        Ok(Some(StoredSessionRestore { snapshot, metadata }))
+        Ok(Some(StoredSessionRestore {
+            snapshot,
+            metadata,
+            images: None,
+        }))
     }
 
+    // Retain the live span and its actual counter for rollback, not for export to another runtime.
     async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
+        let actor_window = self.actor_window.read().clone();
         Ok(RuntimeSessionRestorePoint {
+            actor_window,
+            images: self.image_session.as_ref().map(|s| s.read().clone()),
             snapshot: self.save_state().await?,
             metadata: self.session_metadata(),
             actor_id: self.actor_id(),
@@ -4546,7 +4942,7 @@ impl RuntimeAgent {
         })
     }
 
-    // Protects this complete restore component, including actor/session identity after memory restoration.
+    // Restore identity from the snapshot but preserve host retention overrides, including an explicit no-expiry.
     async fn apply_session_restore_unchecked(
         &self,
         session_id: &str,
@@ -4561,12 +4957,18 @@ impl RuntimeAgent {
         } else {
             self.clear_actor_id()?;
         }
-        self.set_session_metadata(metadata)?;
+        let mut metadata = metadata;
+        if let Some((tags, ttl)) = self.metadata_override.read().as_ref() {
+            metadata.tags.clone_from(tags);
+            metadata.ttl_seconds = *ttl;
+        }
+        *self.session_metadata.write() = metadata;
         *self.current_session_id.write() = Some(session_id.to_string());
+        self.apply_image_record(session_id, stored.images);
         Ok(())
     }
 
-    // Rollback uses the same reservation exclusion as forward restoration across all identity updates.
+    // Reattach the original counter, including any settled maintenance, only after restoring its owner.
     async fn restore_session_restore_point(
         &self,
         restore_point: &RuntimeSessionRestorePoint,
@@ -4579,8 +4981,10 @@ impl RuntimeAgent {
         } else {
             self.clear_actor_id()?;
         }
-        self.set_session_metadata(restore_point.metadata.clone())?;
+        *self.actor_window.write() = restore_point.actor_window.clone();
+        *self.session_metadata.write() = restore_point.metadata.clone();
         *self.current_session_id.write() = restore_point.session_id.clone();
+        self.rollback_images(restore_point.images.clone());
         Ok(())
     }
 
@@ -4599,14 +5003,18 @@ impl RuntimeAgent {
         {
             return match self.restore_session_restore_point(&before).await {
                 Ok(()) => Err(error),
-                Err(rollback_error) => Err(AgentError::Other(format!(
-                    "Session restore failed: {error}; rollback failed: {rollback_error}"
-                ))),
+                Err(rollback_error) => {
+                    self.clear_session_images();
+                    Err(AgentError::Other(format!(
+                        "Session restore failed: {error}; rollback failed: {rollback_error}"
+                    )))
+                }
             };
         }
         Ok(())
     }
 
+    // Revoke selections on every component whose rollback cannot be confirmed.
     async fn rollback_session_restore_set(
         parent: Option<(&RuntimeAgent, &RuntimeSessionRestorePoint)>,
         children: &[(String, Arc<RuntimeAgent>, RuntimeSessionRestorePoint)],
@@ -4615,10 +5023,12 @@ impl RuntimeAgent {
         if let Some((agent, restore_point)) = parent
             && let Err(error) = agent.restore_session_restore_point(restore_point).await
         {
+            agent.clear_session_images();
             errors.push(format!("parent: {error}"));
         }
         for (id, agent, restore_point) in children {
             if let Err(error) = agent.restore_session_restore_point(restore_point).await {
+                agent.clear_session_images();
                 errors.push(format!("child '{id}': {error}"));
             }
         }
@@ -4638,68 +5048,110 @@ impl RuntimeAgent {
         }
     }
 
+    /// Restore into a fresh epoch, never retaining a borrowed storage reference.
     pub async fn load_from(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<bool> {
-        let Some(stored) = Self::load_session_restore(storage, session_id).await? else {
+        let _root = if self.persistent_images() {
+            Some(
+                self.root_turn_gate
+                    .try_lock()
+                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
+            )
+        } else {
+            None
+        };
+        let Some(stored) = self.load_session_restore(storage, session_id).await? else {
             return Ok(false);
         };
         self.apply_session_restore(session_id, stored).await?;
         Ok(true)
     }
 
-    /// Saves and binds an ordinary session under the mutation lease; task-owned runtimes cannot switch identity or run unrelated session hooks.
-    /// Snapshot export through save_to remains a separate host operation and is not executable task persistence.
+    /// Persist just this agent; versioned images still require their own review and commit.
     pub async fn save_session(&self, session_id: &str) -> Result<()> {
-        let _mutations = self
-            .autonomy_mutations
-            .try_read()
-            .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
-        self.check_autonomy_access()?;
-        let storage = self.storage.read().clone();
-        match storage {
-            Some(s) => {
-                // Fire on_session_created when this session id is first seen on this runtime.
-                let is_new = {
-                    let cur = self.current_session_id.read().clone();
-                    cur.as_deref() != Some(session_id)
-                };
-                if is_new {
-                    *self.current_session_id.write() = Some(session_id.to_string());
-                    self.hooks.on_session_created(session_id).await;
-                }
-
-                // Update metadata before persisting.
-                {
-                    let now = chrono::Utc::now();
-                    let msg_count = self
-                        .memory
-                        .get_messages(None)
-                        .await
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    let mut meta = self.session_metadata.write();
-                    meta.last_active = now;
-                    meta.message_count = msg_count;
-                    if meta.actor_id.is_none() {
-                        meta.actor_id = self.actor_id.read().clone();
-                    }
-                }
-
-                let snapshot = self.save_state().await?;
-                //
-                // Metadata-capable backends own atomic snapshot and metadata persistence.
-                //
-                if s.supports(StorageCapability::SessionMetadata) {
-                    let metadata = self.session_metadata.read().clone();
-                    s.save_snapshot_with_metadata(session_id, &snapshot, &metadata)
-                        .await
-                } else {
-                    s.save(session_id, &snapshot).await
-                }
-            }
-            None => Err(AgentError::Config(
-                "No storage configured. Use with_storage_config() or with_storage() first".into(),
-            )),
+        if self.persistent_images() {
+            let review = self.review_image_save(session_id).await?;
+            return self
+                .save_reviewed_images(&review, ImageSaveChoice::Originals)
+                .await
+                .map(|_| ());
         }
+        self.save_ordinary_session(session_id, false).await
+    }
+
+    /// Commit an ordinary parent and its manifest together. Children still acknowledge their own saves.
+    pub async fn save_parent_with_manifest(&self, session_id: &str) -> Result<()> {
+        if self.persistent_images()
+            || self.spawner_registry.as_ref().is_some_and(|registry| {
+                registry.list().iter().any(|entry| {
+                    registry
+                        .get(&entry.id)
+                        .is_some_and(|child| child.persistent_images())
+                })
+            })
+        {
+            return Err(AgentError::Config(
+                "persistent images require a reviewed versioned save".into(),
+            ));
+        }
+        self.save_ordinary_session(session_id, true).await
+    }
+
+    // Exclude a live root turn and overlapping actor or restore mutations until storage acknowledges the snapshot.
+    // A failed save must not publish a new binding, activity timestamp or creation hook.
+    /// Validate the logical name before any ordinary backend operation.
+    async fn save_ordinary_session(&self, session_id: &str, full: bool) -> Result<()> {
+        Self::check_session_name(session_id)?;
+        let root = self
+            .root_turn_gate
+            .try_lock()
+            .map_err(|_| AgentError::Persistence("session busy".into()))?;
+        let lease = self
+            .autonomy_mutations
+            .try_write()
+            .map_err(|_| AgentError::Other("runtime is busy with another mutation".into()))?;
+        self.check_autonomy_access()?;
+        let storage = self.storage().ok_or_else(|| {
+            AgentError::Config(
+                "No storage configured. Use with_storage_config() or with_storage() first".into(),
+            )
+        })?;
+        let mut metadata = self.session_metadata();
+        let actor = self.actor_id();
+        if actor.is_some() && metadata.actor_id.is_some() && metadata.actor_id != actor {
+            return Err(AgentError::Config(
+                "session actor does not match the runtime".into(),
+            ));
+        }
+        metadata.actor_id = metadata.actor_id.or(actor);
+        let snapshot = if full {
+            self.save_state_full().await?
+        } else {
+            self.save_state().await?
+        };
+        metadata.last_active = snapshot.timestamp;
+        metadata.message_count = snapshot.memory.messages.len();
+        if storage.supports(StorageCapability::SessionMetadata) {
+            storage
+                .save_snapshot_with_metadata(session_id, &snapshot, &metadata)
+                .await?;
+        } else {
+            storage.save(session_id, &snapshot).await?;
+        }
+        let previous = self
+            .current_session_id
+            .write()
+            .replace(session_id.to_owned());
+        {
+            let mut live = self.session_metadata.write();
+            live.last_active = metadata.last_active;
+            live.message_count = metadata.message_count;
+        }
+        drop(lease);
+        drop(root);
+        if previous.as_deref() != Some(session_id) {
+            self.hooks.on_session_created(session_id).await;
+        }
+        Ok(())
     }
 
     pub async fn load_session(&self, session_id: &str) -> Result<bool> {
@@ -4720,7 +5172,17 @@ impl RuntimeAgent {
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )
         })?;
-        let target_parent = Self::load_session_restore(storage.as_ref(), session_id)
+        let _root = if self.persistent_images() {
+            Some(
+                self.root_turn_gate
+                    .try_lock()
+                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
+            )
+        } else {
+            None
+        };
+        let target_parent = self
+            .load_session_restore(storage.as_ref(), session_id)
             .await?
             .ok_or_else(|| AgentError::Persistence(format!("Session not found: {session_id}")))?;
         let manifest = target_parent
@@ -4780,6 +5242,11 @@ impl RuntimeAgent {
                 .as_ref()
                 .and_then(|registry| registry.get_spawned(&entry.id))
             {
+                if prepared_spec.image_policy() != live.agent.image_policy() {
+                    return Err(AgentError::Config(
+                        "saved child image policy differs from the live child".into(),
+                    ));
+                }
                 if prepared_spec.task_iteration_policy() != live.agent.task_iteration_policy() {
                     return Err(AgentError::Config(format!(
                         "Cannot restore child '{}': task loop policy differs from the live child",
@@ -4827,13 +5294,18 @@ impl RuntimeAgent {
                 let child_storage = agent.storage().ok_or_else(|| {
                     AgentError::Config(format!("Child '{id}' has no storage for session restore"))
                 })?;
-                let stored = Self::load_session_restore(child_storage.as_ref(), session_id)
+                if target_parent.images.is_some() {
+                    self.check_image_child(id, &agent)?;
+                }
+                let stored = agent
+                    .load_session_restore(child_storage.as_ref(), session_id)
                     .await?
                     .ok_or_else(|| {
                         AgentError::Persistence(format!(
                             "Child '{id}' has no saved session '{session_id}'"
                         ))
                     })?;
+                Self::check_child_generation(&target_parent, id, &stored)?;
                 existing.push((id.clone(), agent, stored));
             }
         }
@@ -4851,19 +5323,38 @@ impl RuntimeAgent {
                 let child_storage = spawned.agent.storage().ok_or_else(|| {
                     AgentError::Config(format!("Child '{id}' has no storage for session restore"))
                 })?;
-                let stored = Self::load_session_restore(child_storage.as_ref(), session_id)
+                if target_parent.images.is_some() {
+                    self.check_image_child(&id, &spawned.agent)?;
+                }
+                let stored = spawned
+                    .agent
+                    .load_session_restore(child_storage.as_ref(), session_id)
                     .await?
                     .ok_or_else(|| {
                         AgentError::Persistence(format!(
                             "Child '{id}' has no saved session '{session_id}'"
                         ))
                     })?;
+                Self::check_child_generation(&target_parent, &id, &stored)?;
                 staged.push((spawned, stored));
             }
         } else if let Some(spawner) = spawner.as_ref() {
             spawner.reserve_restore_capacity(0, removal_count)?;
         }
 
+        // Retained children must not cross a root write while the restore set is applied.
+        let mut _child_gates = Vec::new();
+        if target_parent.images.is_some() {
+            for (_, child, _) in &existing {
+                _child_gates.push(
+                    child
+                        .root_turn_gate
+                        .clone()
+                        .try_lock_owned()
+                        .map_err(|_| AgentError::Persistence("child session busy".into()))?,
+                );
+            }
+        }
         let parent_before = self.capture_session_restore_point().await?;
         let mut existing_before = Vec::with_capacity(existing.len());
         for (id, agent, _) in &existing {
@@ -4928,7 +5419,35 @@ impl RuntimeAgent {
         Ok(target_ids.len())
     }
 
+    // Never splice a newer independent child save into an older parent.
+    fn check_child_generation(
+        parent: &StoredSessionRestore,
+        id: &str,
+        child: &StoredSessionRestore,
+    ) -> Result<()> {
+        if let Some((_, m)) = &parent.images
+            && (!m.children.contains_key(id)
+                || m.children.get(id) != child.images.as_ref().map(|(g, _)| g))
+        {
+            return Err(AgentError::Persistence(
+                "child session generation mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Unlink only the selected kind and generation. A local legacy delete requires atomic target verification.
+    /// Physical child keys are never deletion handles for ordinary sessions.
     pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+        if !self.persistent_images() {
+            Self::check_session_name(session_id)?;
+        }
+        if self.persistent_images() {
+            if !self.delete_images(session_id).await? && self.image_host()?.scope.owner == "local" {
+                self.delete_local_text(session_id, false).await?;
+            }
+            return Ok(());
+        }
         let storage = self.storage.read().clone();
         match storage {
             Some(s) => s.delete(session_id).await,
@@ -4938,10 +5457,36 @@ impl RuntimeAgent {
         }
     }
 
+    // Only a dedicated local host may merge the legacy text namespace; physical child keys stay hidden.
     pub async fn list_sessions(&self) -> Result<Vec<String>> {
+        if self.persistent_images() {
+            let h = self.image_host()?;
+            let mut names = h
+                .sessions
+                .list(&h.scope)
+                .await?
+                .into_iter()
+                .map(|r| r.session_id)
+                .collect::<Vec<_>>();
+            if h.scope.owner == "local" {
+                names.extend(
+                    h.storage
+                        .list_sessions()
+                        .await?
+                        .into_iter()
+                        .filter(|name| !crate::spawner::storage::is_child_key(name)),
+                );
+            }
+            return Ok(names);
+        }
         let storage = self.storage.read().clone();
         match storage {
-            Some(s) => s.list_sessions().await,
+            Some(s) => Ok(s
+                .list_sessions()
+                .await?
+                .into_iter()
+                .filter(|name| !crate::spawner::storage::is_child_key(name))
+                .collect()),
             None => Err(AgentError::Config(
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )),
@@ -5133,9 +5678,9 @@ impl RuntimeAgent {
         Ok(messages[start..].to_vec())
     }
 
-    // Truncates only at a validated native-history boundary so the next provider never sees an orphan call or result.
+    // Keep the system message and truncate only at a native-safe boundary, even for an unbounded tail.
     fn truncate_context(&self, messages: &mut Vec<ChatMessage>, keep_recent: usize) -> Result<()> {
-        if messages.len() <= keep_recent + 1 {
+        if messages.len().saturating_sub(1) <= keep_recent {
             return Ok(());
         }
         let system_msg = messages.remove(0);
@@ -5430,12 +5975,14 @@ impl RuntimeAgent {
         });
     }
 
+    // Only expose numbered candidates for the live main conversation, never image bytes or source paths.
     async fn get_effective_system_prompt_with_persona_hooks(
         &self,
         fire_persona_hooks: bool,
         include_tool_prompt: bool,
     ) -> Result<String> {
         let rendered_base = self.render_system_prompt()?;
+        let image_hint = self.image_reference_hint();
 
         let persona_prefix = if let Some(ref persona) = self.persona_manager {
             let context = self.build_context_with_overlays();
@@ -5505,6 +6052,7 @@ impl RuntimeAgent {
                 format!("{}\n\n{}", persona_prefix, combined)
             };
 
+            let with_persona = with_persona + &image_hint;
             if include_tool_prompt {
                 let available_tool_ids = self.get_available_tool_ids().await?;
                 if !available_tool_ids.is_empty() {
@@ -5529,6 +6077,7 @@ impl RuntimeAgent {
             format!("{}\n\n{}", persona_prefix, rendered_base)
         };
 
+        let with_persona = with_persona + &image_hint;
         if include_tool_prompt {
             let available_tool_ids = self.get_available_tool_ids().await?;
             let tools_prompt = self.tools.generate_scoped_prompt_with_mode(
@@ -5770,7 +6319,8 @@ impl RuntimeAgent {
     // A retained capacity position reuses its prepared instruction snapshot rather than adopting a new request under completed hooks.
     // Ephemeral controller instructions and the selected projection never enter ordinary user or actor history.
     // Live controller and retained incomplete-history observations stay out of history recovery and are restored before the final hard limit check.
-    // Protected native batches remain structurally complete and within the final hard limit after overflow handling.
+    // Preserve the current ordinary input and all later exchanges through both soft allocation and hard recovery.
+    // Drafts carry an ephemeral input instead; neither path may send the live question to a history summarizer.
     async fn build_messages_with_instructions(
         &self,
         fire_persona_hooks: bool,
@@ -5795,8 +6345,32 @@ impl RuntimeAgent {
         let mut context = self.memory.get_context().await?;
         let incomplete_native = context.incomplete_native_message();
         context.incomplete_native_exchanges.clear();
+        let live_count = if ephemeral_user_message.is_none()
+            && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+        {
+            let anchor = self.ordinary_input.read();
+            if let Some(input) = anchor.as_ref() {
+                let position =
+                    Self::unique_input_position(&context.messages, input).ok_or_else(|| {
+                        AgentError::MemoryError(
+                            "current input missing or ambiguous in conversation memory".into(),
+                        )
+                    })?;
+                context.messages.len() - position
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let history = if let Some(ref budget) = self.memory_token_budget {
-            context.to_llm_messages_with_allocation(&budget.allocation)
+            let mut allocation = budget.allocation.clone();
+            let required = context.messages[context.messages.len() - live_count..]
+                .iter()
+                .map(ai_agents_memory::estimate_message_tokens)
+                .fold(0u32, u32::saturating_add);
+            allocation.recent_messages = allocation.recent_messages.max(required);
+            context.to_llm_messages_with_allocation(&allocation)
         } else {
             context.to_llm_messages()
         };
@@ -5864,8 +6438,10 @@ impl RuntimeAgent {
                 "Context overflow"
             );
 
-            // The current controller must not be dropped or delegated to a summarizer.
-            let protected_count = usize::from(has_controller);
+            // Remove the live tail from the recovery input, not from the final request.
+            // The requested tail already counts ordinary inputs and their tool exchanges, but not the controller.
+            let live_tail = live_count + usize::from(ephemeral_user_message.is_some());
+            let protected_count = usize::from(has_controller) + live_tail;
             let protected = messages.split_off(messages.len() - protected_count);
             match &self.recovery_manager.config().llm.on_context_overflow {
                 ContextOverflowAction::Error => {
@@ -5875,7 +6451,7 @@ impl RuntimeAgent {
                     )));
                 }
                 ContextOverflowAction::Truncate { keep_recent } => {
-                    self.truncate_context(&mut messages, *keep_recent)?;
+                    self.truncate_context(&mut messages, keep_recent.saturating_sub(live_tail))?;
                 }
                 ContextOverflowAction::Summarize {
                     summarizer_llm,
@@ -5889,7 +6465,7 @@ impl RuntimeAgent {
                         summarizer_llm.as_deref(),
                         *max_summary_tokens,
                         custom_prompt.as_deref(),
-                        *keep_recent,
+                        keep_recent.saturating_sub(live_tail),
                         filter.as_ref(),
                     )
                     .await?;
@@ -6131,13 +6707,14 @@ impl RuntimeAgent {
         )
     }
 
-    // Preflights the actual native or prompt-protocol representation before retries and fallback can hide an oversized request.
-    fn validate_main_work_budget(
+    // Freeze the effective representation for this decision. A corrective request must prepare its own payload.
+    fn prepare_main_generation<'a>(
         &self,
-        messages: &[ChatMessage],
+        llm: &dyn LLMProvider,
+        messages: &'a [ChatMessage],
         protocol: &MainToolProtocol,
         corrective: bool,
-    ) -> Result<()> {
+    ) -> Result<(std::borrow::Cow<'a, [ChatMessage]>, Option<LLMToolRequest>)> {
         if protocol.use_native {
             self.validate_work_request_budget(messages)?;
             if self.needs_work_request_budget_check() {
@@ -6151,45 +6728,50 @@ impl RuntimeAgent {
                     ));
                 }
             }
-            Ok(())
-        } else {
-            self.validate_work_request_budget(
-                &self.prompt_messages_for_tool_protocol(messages, protocol, corrective),
-            )
-        }
-    }
-
-    // Native-only providers cannot fall back to executable prompt JSON if definitions are unsupported.
-    async fn invoke_main_provider(
-        &self,
-        llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
-        protocol: &MainToolProtocol,
-        corrective: bool,
-    ) -> std::result::Result<LLMResponse, LLMError> {
-        let use_native = protocol.use_native;
-        if !use_native && !llm.allows_prompt_tools() && !protocol.definitions.is_empty() {
-            return Err(LLMError::Config(
-                "provider cannot accept the effective native tool definitions".into(),
-            ));
-        }
-        let response = if use_native {
-            let request = LLMToolRequest {
+            let tools = LLMToolRequest {
                 tools: protocol.definitions.clone(),
                 choice: protocol
                     .choice
                     .clone()
                     .expect("native tool requests require an explicit choice"),
             };
-            self.main_response(llm.complete_with_tools(messages, None, &request))
-                .await?
+            Ok((std::borrow::Cow::Borrowed(messages), Some(tools)))
         } else {
-            let prompt_messages =
-                self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
-            self.main_response(llm.complete(&prompt_messages, None))
-                .await?
-        };
-        Ok(response)
+            if !llm.allows_prompt_tools() && !protocol.definitions.is_empty() {
+                return Err(AgentError::Config(
+                    "provider cannot accept the effective native tool definitions".into(),
+                ));
+            }
+            let prompt = self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
+            self.validate_work_request_budget(&prompt)?;
+            Ok((std::borrow::Cow::Owned(prompt), None))
+        }
+    }
+
+    // Preflight is local and terminal. Dispatch still runs normal per-attempt admission on the same handle.
+    fn check_generation(
+        llm: &dyn LLMProvider,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<()> {
+        request
+            .check(llm)
+            .map_err(|error| AgentError::LLM(error.to_string()))?;
+        Ok(())
+    }
+
+    // Use the exact prompt or native definitions checked before entering recovery.
+    async fn invoke_main_provider(
+        &self,
+        llm: &dyn LLMProvider,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> std::result::Result<LLMResponse, LLMError> {
+        if let Some(tools) = request.tools {
+            self.main_response(llm.complete_with_tools(request.messages, request.config, tools))
+                .await
+        } else {
+            self.main_response(llm.complete(request.messages, request.config))
+                .await
+        }
     }
 
     // Retry eligible failures without changing the active tool contract on fallback.
@@ -6201,20 +6783,28 @@ impl RuntimeAgent {
         corrective: bool,
     ) -> Result<LLMResponse> {
         // Provider-owned protocol/history failures must remain terminal before generic retry classification or configured fallback can hide corruption.
-        self.validate_main_work_budget(messages, protocol, corrective)?;
-        let primary_protocol = &*protocol;
+        let (messages, tools) =
+            self.prepare_main_generation(llm.as_ref(), messages, protocol, corrective)?;
+        let mut request = ai_agents_core::GenerationRequest::new(&messages);
+        request.tools = tools.as_ref();
+        let turn = ImageTurn::current(self);
+        let images = turn
+            .as_ref()
+            .map(|t| t.request(self, &llm, request))
+            .transpose()?;
+        if images.is_none() {
+            Self::check_generation(llm.as_ref(), &request)?;
+        }
         let primary_result = self
             .recovery_manager
             .with_llm_retry(
                 "llm_call",
                 None,
-                || {
-                    self.invoke_main_provider(
-                        Arc::clone(&llm),
-                        messages,
-                        primary_protocol,
-                        corrective,
-                    )
+                || async {
+                    match images {
+                        Some(input) => self.main_response(llm.complete_images(input)).await,
+                        None => self.invoke_main_provider(llm.as_ref(), &request).await,
+                    }
                 },
                 |error| llm.is_terminal_error(error),
             )
@@ -6227,6 +6817,10 @@ impl RuntimeAgent {
             }
             Err(failure) => {
                 let primary_error = AgentError::LLM(failure.into_error().to_string());
+                // A main-turn grant never transfers to fallback or a static answer.
+                if images.is_some() {
+                    return Err(primary_error);
+                }
                 match &self.recovery_manager.config().llm.on_failure {
                     LLMFailureAction::FallbackLlm { fallback_llm } => {
                         let fallback = self.llm_registry.get(fallback_llm).map_err(|error| {
@@ -6235,7 +6829,8 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
-                        self.invoke_main_provider(fallback, messages, protocol, corrective)
+                        Self::check_generation(fallback.as_ref(), &request)?;
+                        self.invoke_main_provider(fallback.as_ref(), &request)
                             .await
                             .map_err(|error| AgentError::LLM(error.to_string()))
                     }
@@ -6328,9 +6923,13 @@ impl RuntimeAgent {
         messages: &[ChatMessage],
         protocol: &MainToolProtocol,
     ) -> Result<LLMResponse> {
-        self.validate_main_work_budget(messages, protocol, false)?;
+        let (messages, tools) =
+            self.prepare_main_generation(llm.as_ref(), messages, protocol, false)?;
+        let mut request = ai_agents_core::GenerationRequest::new(&messages);
+        request.tools = tools.as_ref();
+        Self::check_generation(llm.as_ref(), &request)?;
         let response = self
-            .invoke_main_provider(llm, messages, protocol, false)
+            .invoke_main_provider(llm.as_ref(), &request)
             .await
             .map_err(|error| AgentError::LLM(error.to_string()))?;
         let (response, compliant) = self.normalize_main_provider_response(response, protocol)?;
@@ -6394,6 +6993,16 @@ impl RuntimeAgent {
             "streaming raw path must not run with explicit tool choice"
         );
         self.validate_work_request_budget(messages)?;
+        let mut request = ai_agents_core::GenerationRequest::new(messages);
+        request.streaming = true;
+        let turn = ImageTurn::current(self);
+        let images = turn
+            .as_ref()
+            .map(|t| t.request(self, &llm, request))
+            .transpose()?;
+        if images.is_none() {
+            Self::check_generation(llm.as_ref(), &request)?;
+        }
         let primary = self
             .recovery_manager
             .with_llm_retry(
@@ -6402,8 +7011,13 @@ impl RuntimeAgent {
                 || {
                     let llm = Arc::clone(&llm);
                     async move {
-                        self.main_response(llm.complete_stream(messages, None))
-                            .await
+                        match images {
+                            Some(input) => self.main_response(llm.stream_images(input)).await,
+                            None => {
+                                self.main_response(llm.complete_stream(messages, None))
+                                    .await
+                            }
+                        }
                     }
                 },
                 |error| llm.is_terminal_error(error),
@@ -6417,6 +7031,9 @@ impl RuntimeAgent {
             }
             Err(failure) => {
                 let primary_error = AgentError::LLM(failure.into_error().to_string());
+                if images.is_some() {
+                    return Err(primary_error);
+                }
                 match &self.recovery_manager.config().llm.on_failure {
                     LLMFailureAction::FallbackLlm { fallback_llm } => {
                         let fallback = self.llm_registry.get(fallback_llm).map_err(|error| {
@@ -6426,6 +7043,7 @@ impl RuntimeAgent {
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
                         if fallback.supports(LLMFeature::Streaming) {
+                            Self::check_generation(fallback.as_ref(), &request)?;
                             let stream = self
                                 .main_response(fallback.complete_stream(messages, None))
                                 .await
@@ -6439,6 +7057,8 @@ impl RuntimeAgent {
                                         "Fallback LLM '{fallback_llm}': {error}"
                                     ))
                                 })?;
+                            request.streaming = false;
+                            Self::check_generation(fallback.as_ref(), &request)?;
                             let response = self
                                 .main_response(fallback.complete(messages, None))
                                 .await
@@ -6577,6 +7197,39 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Cut personal maintenance at the first committed input of the current actor span, not at a role guessed from text.
+    // If compaction removed that boundary, start conservatively at the live input rather than importing another user.
+    fn scoped_actor_messages(&self, mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>> {
+        let actor = self.effective_actor_id();
+        let mut window = self.actor_window.write();
+        if window.bounded {
+            if window.owner != actor {
+                return Ok(Vec::new());
+            }
+            let find = |stamp: Option<chrono::DateTime<chrono::Utc>>| {
+                stamp.and_then(|ts| {
+                    let mut positions = messages.iter().enumerate().filter(|(_, m)| {
+                        m.role == ai_agents_core::Role::User && m.timestamp == Some(ts)
+                    });
+                    let (first, _) = positions.next()?;
+                    positions.next().is_none().then_some(first)
+                })
+            };
+            let Some(start) = find(window.first).or_else(|| {
+                self.ordinary_input
+                    .read()
+                    .as_ref()
+                    .and_then(|input| Self::unique_input_position(&messages, input))
+            }) else {
+                return Ok(Vec::new());
+            };
+            window.first = messages[start].timestamp;
+            messages.drain(..start);
+        }
+        drop(window);
+        Self::actor_memory_messages(messages)
+    }
+
     // Actor extraction preserves genuine operator input independently of task membership, including after restore.
     fn actor_memory_messages(mut messages: Vec<ChatMessage>) -> Result<Vec<ChatMessage>> {
         messages.retain(|message| {
@@ -6622,6 +7275,19 @@ impl RuntimeAgent {
         }
     }
 
+    // Keep omitted prompt IDs auto-generated, but never dispatch two calls sharing an approval identity.
+    fn parse_prompt_batch(&self, values: &[Value]) -> Result<Vec<ToolCall>> {
+        let calls: Vec<_> = values
+            .iter()
+            .filter_map(|v| self.extract_tool_call_from_value(v))
+            .collect();
+        let mut seen = HashSet::new();
+        if calls.iter().any(|call| !seen.insert(&call.id)) {
+            return Err(AgentError::LLM("Duplicate prompt tool call ID".into()));
+        }
+        Ok(calls)
+    }
+
     /// Parses framework native markers before the compatibility prompt-JSON protocol.
     fn parse_tool_calls(&self, content: &str) -> Result<Option<Vec<ToolCall>>> {
         if let Some(batch) = decode_native_tool_call_markers(content)
@@ -6633,10 +7299,7 @@ impl RuntimeAgent {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
             // Handle JSON array of tool calls (parallel tool calling)
             if let Some(arr) = parsed.as_array() {
-                let calls: Vec<ToolCall> = arr
-                    .iter()
-                    .filter_map(|v| self.extract_tool_call_from_value(v))
-                    .collect();
+                let calls = self.parse_prompt_batch(arr)?;
                 if !calls.is_empty() {
                     return Ok(Some(calls));
                 }
@@ -6653,10 +7316,7 @@ impl RuntimeAgent {
         {
             // Handle JSON array of tool calls (parallel tool calling)
             if let Some(arr) = parsed.as_array() {
-                let calls: Vec<ToolCall> = arr
-                    .iter()
-                    .filter_map(|v| self.extract_tool_call_from_value(v))
-                    .collect();
+                let calls = self.parse_prompt_batch(arr)?;
                 if !calls.is_empty() {
                     return Ok(Some(calls));
                 }
@@ -6901,6 +7561,7 @@ impl RuntimeAgent {
         self.hooks
             .on_tool_complete(&record.canonical_id, &result, record.duration_ms)
             .await;
+        self.remember_image_candidate(record);
         self.hooks.on_tool_execution_record(record).await;
         self.record_tool_call(&record.canonical_id, record.model_output_value());
         if !record.success {
@@ -7436,6 +8097,15 @@ impl RuntimeAgent {
         &self,
         request: ToolExecutionRequest,
     ) -> Pin<Box<dyn Future<Output = Result<ToolExecutionRecord>> + Send + '_>> {
+        self.execute_tool_record_in_batch(request, None)
+    }
+
+    // Pass the live gate explicitly so nested host invocations and resumed requests cannot inherit a sibling's permit.
+    fn execute_tool_record_in_batch(
+        &self,
+        request: ToolExecutionRequest,
+        batch: Option<Arc<BatchGate>>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolExecutionRecord>> + Send + '_>> {
         Box::pin(async move {
             if let Some(cursor) =
                 crate::autonomy::suspension::take_resumed_executor(&request.call_id)
@@ -7444,13 +8114,21 @@ impl RuntimeAgent {
                     cursor.request.clone(),
                     ToolFallbackState {
                         visited_canonical_ids: cursor.ancestry.clone(),
+                        batch,
                     },
                     Some(cursor),
                 )
                 .await
             } else {
-                self.execute_tool_record_inner(request, ToolFallbackState::default(), None)
-                    .await
+                self.execute_tool_record_inner(
+                    request,
+                    ToolFallbackState {
+                        batch,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
             }
         })
     }
@@ -7578,19 +8256,13 @@ impl RuntimeAgent {
             && (rule.check)(&prompt, &choice, args)
     }
 
-    // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
-    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
-    // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
-    // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
-    // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
-    // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
-    async fn execute_tool_record_scoped(
+    // Finish policy, review and lock admission before polling a potentially nested tool.
+    // Denials publish their record here; only the live, locked binding can continue to attempt admission.
+    async fn prepare_tool_execution<'a>(
         &self,
         request: ToolExecutionRequest,
-        fallback_state: ToolFallbackState,
-    ) -> Result<ToolExecutionRecord> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_operation()?;
+        fallback_state: &'a mut ToolFallbackState,
+    ) -> Result<ControlFlow<ToolExecutionRecord, Box<AdmittedTool<'a>>>> {
         // Retained responses restrict preparation even when the current approval gate disappeared while paused.
         // A known pre-body denial still follows ordinary record/cleanup handling rather than abandoning a safely retained caller.
         if let Err(error) = crate::autonomy::response::check_response_admission()
@@ -7614,7 +8286,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                Ok(record)
+                Ok(ControlFlow::Break(record))
             })
             .await;
         }
@@ -7624,7 +8296,12 @@ impl RuntimeAgent {
         let start = Instant::now();
         info!(tool = %request.requested_name, "Executing tool");
 
-        if self.runtime_control.emergency_deny.load(Ordering::SeqCst) {
+        // Stop new approvals as well as bodies after an unacknowledged sibling effect.
+        let unsettled = fallback_state
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.permits.is_closed());
+        if unsettled || self.runtime_control.emergency_deny.load(Ordering::SeqCst) {
             let record = self.record_from_parts(
                 &request,
                 request.requested_name.clone(),
@@ -7633,15 +8310,24 @@ impl RuntimeAgent {
                 start,
                 false,
                 false,
-                "Tool execution is disabled by runtime control".to_string(),
+                if unsettled {
+                    UNSETTLED_SIBLING
+                } else {
+                    "Tool execution is disabled by runtime control"
+                }
+                .to_string(),
                 HashMap::new(),
-                ToolPolicyDecisionRecord::deny("runtime emergency deny is enabled"),
+                ToolPolicyDecisionRecord::deny(if unsettled {
+                    UNSETTLED_SIBLING
+                } else {
+                    "runtime emergency deny is enabled"
+                }),
                 None,
                 false,
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         let Some(resolved) = self.tools.resolve(&request.requested_name) else {
@@ -7664,7 +8350,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         };
 
         let canonical_id = resolved.identity.canonical_id.clone();
@@ -7709,7 +8395,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         let approval_control_snapshot = self.runtime_safety_snapshot();
@@ -7736,7 +8422,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let reviewed_backend = resolved.tool.bind_host_operation();
         // Capture before hooks or approval localization can yield. Runtime control version also covers live policy replacement.
@@ -7758,7 +8444,7 @@ impl RuntimeAgent {
                 !matches!(request.source, ToolCallSource::Fallback { .. }) || *op == canonical_id
             });
         let admitted_canonical_id = canonical_id.clone();
-        let fallback_state = fallback_state.with_current(canonical_id.clone());
+        fallback_state.push_current(canonical_id.clone());
         let bindings = resolved.tool.policy_bindings();
         let mut executed_arguments = security_engine.prepare_tool_arguments_with_bindings(
             &canonical_id,
@@ -7849,7 +8535,7 @@ impl RuntimeAgent {
                 false,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         security_result =
             Self::check_tool_input(security_result, resolved.tool.as_ref(), &executed_arguments);
@@ -7910,7 +8596,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Unavailable { reason } => {
                 let record = self.record_from_parts(
@@ -7929,7 +8615,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::RequireConfirmation { message } => {
                 if self.hitl_engine.is_none() {
@@ -7954,7 +8640,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
 
                 let check_result = HITLCheckResult::required(
@@ -8018,7 +8704,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8049,7 +8735,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         approval_record = Some(ToolApprovalRecord {
@@ -8073,7 +8759,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -8107,7 +8793,7 @@ impl RuntimeAgent {
                     false,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             let check_result = HITLCheckResult::required(
                 ApprovalTrigger::tool(&canonical_id, executed_arguments.clone()),
@@ -8168,7 +8854,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     approval_record = Some(ToolApprovalRecord {
                         status: ToolApprovalStatus::Modified,
@@ -8198,7 +8884,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
                 ApprovalResult::Timeout => {
                     let record = self.record_from_parts(
@@ -8221,7 +8907,7 @@ impl RuntimeAgent {
                         false,
                     );
                     self.finish_tool_record(&record).await;
-                    return Ok(record);
+                    return Ok(ControlFlow::Break(record));
                 }
             }
         }
@@ -8294,7 +8980,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8324,7 +9010,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         let record = self.record_from_parts(
@@ -8347,7 +9033,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -8413,7 +9099,7 @@ impl RuntimeAgent {
                                 false,
                             );
                             self.finish_tool_record(&record).await;
-                            return Ok(record);
+                            return Ok(ControlFlow::Break(record));
                         }
                         approval_record = Some(ToolApprovalRecord {
                             status: ToolApprovalStatus::Modified,
@@ -8443,7 +9129,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                     ApprovalResult::Timeout => {
                         let record = self.record_from_parts(
@@ -8466,7 +9152,7 @@ impl RuntimeAgent {
                             false,
                         );
                         self.finish_tool_record(&record).await;
-                        return Ok(record);
+                        return Ok(ControlFlow::Break(record));
                     }
                 }
             }
@@ -8558,7 +9244,7 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
         };
 
@@ -8594,7 +9280,7 @@ impl RuntimeAgent {
                 versions,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let bindings = resolved.tool.policy_bindings();
         let final_arguments = control_snapshot
@@ -8648,7 +9334,7 @@ impl RuntimeAgent {
                     versions,
                 );
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
         };
         let policy_snapshot = security_engine.policy_snapshot(&canonical_id);
@@ -8709,10 +9395,65 @@ impl RuntimeAgent {
                 versions,
             );
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
-        //
+        let backend = if approval_binding.is_some() {
+            reviewed_backend
+        } else {
+            resolved.tool.bind_host_operation()
+        };
+        // Final arguments and the bound implementation may no longer match the proposal.
+        // Queue before scope evaluation and resource locks so a waiting writer neither holds a sibling's lock nor spends admission twice.
+        let batch_permit = if let Some(batch) = &fallback_state.batch {
+            let shared = classification.concurrency_safe
+                && !safety.requires_user_interaction
+                && backend.as_ref().is_none_or(|binding| {
+                    binding
+                        .tool
+                        .classify_call(&final_arguments)
+                        .concurrency_safe
+                        && !binding.tool.safety_metadata().requires_user_interaction
+                });
+            let count = if shared { 1 } else { batch.width };
+            let Ok(permit) = batch.permits.acquire_many(count).await else {
+                let reason = UNSETTLED_SIBLING.to_string();
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                self.finish_tool_record(&record).await;
+                return Ok(ControlFlow::Break(record));
+            };
+            // Waiting cannot transfer the reviewed operation to a refreshed alias or implementation.
+            if self
+                .tools
+                .resolve(&request.requested_name)
+                .is_none_or(|live| {
+                    live.identity.canonical_id != canonical_id
+                        || !Arc::ptr_eq(&live.tool, &resolved.tool)
+                })
+            {
+                let reason = "Tool changed during batch admission".to_string();
+                drop(permit);
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                self.finish_tool_record(&record).await;
+                return Ok(ControlFlow::Break(record));
+            }
+            Some((batch.as_ref(), permit))
+        } else {
+            None
+        };
+
         // Final scope evaluation uses the same post-HITL runtime snapshot and captures state authority before locks.
         // Admission must reject any later state transition, reset, or restore before consuming rate capacity or invoking the tool.
         //
@@ -8758,8 +9499,9 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         //
@@ -8783,8 +9525,9 @@ impl RuntimeAgent {
                     metadata,
                     versions,
                 );
+                drop(batch_permit);
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Unavailable { reason } => {
                 let record = final_denial(
@@ -8794,8 +9537,9 @@ impl RuntimeAgent {
                     metadata,
                     versions,
                 );
+                drop(batch_permit);
                 self.finish_tool_record(&record).await;
-                return Ok(record);
+                return Ok(ControlFlow::Break(record));
             }
             SecurityCheckResult::Warn { message } => {
                 warn!(tool = %canonical_id, message = %message, "Tool security warning after approval");
@@ -8814,8 +9558,9 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let final_confirmation_required = reviewed_choice
             || crate::autonomy::validation_requires_approval(&request)
@@ -8844,8 +9589,9 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         if final_confirmation_required && approval_binding.is_none() {
             let reason = "Final policy requires fresh approval".to_string();
@@ -8856,15 +9602,11 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
-        let backend = if approval_binding.is_some() {
-            reviewed_backend
-        } else {
-            resolved.tool.bind_host_operation()
-        };
         if let Some(reason) = Self::host_tool_unavailability(backend.as_ref(), observing) {
             let record = final_denial(
                 canonical_id,
@@ -8873,8 +9615,9 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
 
         // Rejecting a question supplies no fabricated answer and consumes no invocation slot; independent escalation can still satisfy task gates.
@@ -8890,8 +9633,9 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         // Park validated questions before locks and atomic rate admission, which belong only to an actual invocation.
         // The answer is bound to final approved arguments and is consumed only after resumed authorization succeeds.
@@ -8929,7 +9673,7 @@ impl RuntimeAgent {
         // Hold conflict locks across final generation admission and invocation.
         // Completion hooks and fallback execution run only after these guards are released.
         //
-        let Some(mut resource_guards) = self.acquire_tool_resource_locks(&resource_lock_keys).await
+        let Some(resource_guards) = self.acquire_tool_resource_locks(&resource_lock_keys).await
         else {
             //
             // Cancellation while lock admission waits is terminal runtime-control evidence, even though the non-executed result retains its denial policy outcome.
@@ -8944,8 +9688,9 @@ impl RuntimeAgent {
             );
             record.cancelled = true;
             record.cancellation_reason = Some("runtime control cancellation".to_string());
+            drop(batch_permit);
             self.finish_tool_record(&record).await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         };
 
         //
@@ -8953,8 +9698,17 @@ impl RuntimeAgent {
         // Updates after admission apply to later calls, while emergency cancellation remains live for this call.
         //
         // Time spent in later reviews and conflict queues cannot renew direct consent or consume a rate slot after expiry.
-        if approval_deadline.is_some_and(|at| approval_clock::now() >= at) {
-            let reason = "Approval expired before final admission".to_owned();
+        let sibling_unsettled = fallback_state
+            .batch
+            .as_ref()
+            .is_some_and(|batch| batch.permits.is_closed());
+        if sibling_unsettled || approval_deadline.is_some_and(|at| approval_clock::now() >= at) {
+            let reason = if sibling_unsettled {
+                UNSETTLED_SIBLING
+            } else {
+                "Approval expired before final admission"
+            }
+            .to_owned();
             let record = final_denial(
                 canonical_id,
                 reason.clone(),
@@ -8962,9 +9716,10 @@ impl RuntimeAgent {
                 metadata,
                 versions,
             );
+            drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let admission = self.admit_tool_execution(
             versions.runtime_control,
@@ -9007,9 +9762,10 @@ impl RuntimeAgent {
                         .map(|state_machine| state_machine.generation()),
                 },
             );
+            drop(batch_permit);
             self.finish_tool_record_after_resource_guards(resource_guards, &record)
                 .await;
-            return Ok(record);
+            return Ok(ControlFlow::Break(record));
         }
         let executed_arguments = final_arguments;
 
@@ -9044,7 +9800,7 @@ impl RuntimeAgent {
             started_at,
             deadline: None,
             permission: ToolPolicyDecisionRecord::allow(),
-            approval: approval_record.clone(),
+            approval: approval_record,
             classification: classification.clone(),
             safety,
             limits: limits.clone(),
@@ -9052,16 +9808,71 @@ impl RuntimeAgent {
             custom_config: security_engine.custom_config(&canonical_id),
             admitted_write_footprint: None,
         };
+        Ok(ControlFlow::Continue(Box::new(AdmittedTool {
+            request,
+            tool: resolved.tool,
+            backend,
+            executed_arguments,
+            tool_context,
+            timeout,
+            approval_deadline,
+            tool_config,
+            start,
+            versions,
+            metadata,
+            choice_digest,
+            resource_guards,
+            batch_permit,
+        })))
+    }
+
+    // Runs shared policy, approval, admission and record publication under each request's own source and fallback ancestry.
+    // Choice and rework restrictions precede any review and cannot replace independent mandatory consent.
+    // The retained hop keeps its original start hook and timing while fresh attempts still reauthorize and consume admission.
+    // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
+    // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
+    // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
+    async fn execute_tool_record_scoped(
+        &self,
+        request: ToolExecutionRequest,
+        mut fallback_state: ToolFallbackState,
+    ) -> Result<ToolExecutionRecord> {
+        let _mutations = self.autonomy_mutations.read().await;
+        self.check_autonomy_operation()?;
+        // Keep the mutation barrier across both phases, but not the preparation poll frame during child dispatch.
+        let AdmittedTool {
+            request,
+            tool,
+            backend,
+            executed_arguments,
+            tool_context,
+            timeout,
+            approval_deadline,
+            tool_config,
+            start,
+            versions,
+            mut metadata,
+            choice_digest,
+            mut resource_guards,
+            batch_permit,
+        } = match Box::pin(self.prepare_tool_execution(request, &mut fallback_state)).await? {
+            ControlFlow::Break(record) => return Ok(record),
+            ControlFlow::Continue(admitted) => *admitted,
+        };
+        let started_at = tool_context.started_at;
+        let canonical_id = tool_context.canonical_id.clone();
+        let approval_record = tool_context.approval.clone();
+        let output_cap = tool_context.limits.max_output_chars;
         // Arm custody only on the first implementation poll; progress or capability denial is proven non-invocation.
         let actual_operation = backend.as_ref().map(|b| b.operation);
-        let (mut result, timed_out, cancelled, invoked, eligible) = TOOL_EFFECT_CUSTODY
+        let outcome = TOOL_EFFECT_CUSTODY
             .scope(
                 resource_guards.effect_custody.clone(),
                 Box::pin(ai_agents_llm::scope_invocation_evidence(
                     backend.iter().map(|b| b.guard.clone()).collect(),
                     Box::pin(self.run_tool_with_retries(
                         approval_deadline,
-                        backend.map_or_else(|| resolved.tool.clone(), |b| b.tool),
+                        backend.map_or_else(|| tool.clone(), |b| b.tool),
                         executed_arguments.clone(),
                         tool_context,
                         timeout,
@@ -9069,9 +9880,16 @@ impl RuntimeAgent {
                     )),
                 )),
             )
-            .await?;
+            .await;
+        // Close before releasing the permit, including failed settlement. Dropping a future is not an acknowledgement.
+        if resource_guards.effect_custody.load(Ordering::SeqCst)
+            && let Some((batch, _)) = &batch_permit
+        {
+            batch.permits.close();
+        }
+        drop(batch_permit);
+        let (mut result, timed_out, cancelled, invoked, eligible) = outcome?;
 
-        //
         // A known returned result is quiescent; timeout/cancellation after invocation is not proof that effects stopped.
         resource_guards.retain_on_drop = invoked && (timed_out || cancelled);
         //
@@ -9097,7 +9915,6 @@ impl RuntimeAgent {
             None
         };
 
-        let output_cap = limits.max_output_chars;
         let (output, output_truncated) =
             Self::truncate_tool_output(result.output.clone(), output_cap);
         if let Some(result_metadata) = result.metadata {
@@ -9182,15 +9999,28 @@ impl RuntimeAgent {
         Ok(record)
     }
 
-    #[instrument(skip(self, tool_call), fields(tool = %tool_call.name))]
+    // Serial and resumed calls have no overlapping model siblings.
     async fn execute_tool_smart(&self, tool_call: &ToolCall) -> Result<String> {
+        self.execute_model_tool(tool_call, None).await
+    }
+
+    // Keep the same model-facing error mapping regardless of scheduling.
+    #[instrument(skip(self, tool_call, batch), fields(tool = %tool_call.name))]
+    async fn execute_model_tool(
+        &self,
+        tool_call: &ToolCall,
+        batch: Option<Arc<BatchGate>>,
+    ) -> Result<String> {
         let record = self
-            .execute_tool_record(ToolExecutionRequest::new(
-                tool_call.id.clone(),
-                tool_call.name.clone(),
-                tool_call.arguments.clone(),
-                ToolCallSource::Model,
-            ))
+            .execute_tool_record_in_batch(
+                ToolExecutionRequest::new(
+                    tool_call.id.clone(),
+                    tool_call.name.clone(),
+                    tool_call.arguments.clone(),
+                    ToolCallSource::Model,
+                ),
+                batch,
+            )
             .await?;
         if record.success {
             Ok(record.model_output_string())
@@ -9437,6 +10267,11 @@ impl RuntimeAgent {
             return Ok(SkillRouteResult::NoMatch);
         }
         if let Some(candidate) = self.select_skill_candidate(input).await? {
+            if self.has_image_turn() {
+                return Err(AgentError::Config(
+                    "image input cannot enter a text-only skill".into(),
+                ));
+            }
             self.commit_skill_candidate_route_result(candidate, input)
                 .await
         } else {
@@ -10359,7 +11194,7 @@ OVERALL: PASS/FAIL"#,
         processed_input: &'a str,
         input_context: &'a HashMap<String, Value>,
     ) -> Pin<Box<dyn Future<Output = Result<Option<AgentResponse>>> + Send + 'a>> {
-        if !self.runtime_config.optimization.enabled {
+        if self.has_image_turn() || !self.runtime_config.optimization.enabled {
             return Box::pin(async { Ok(None) });
         }
         Box::pin(self.try_speculative_branches_inner(processed_input, input_context))
@@ -11873,27 +12708,19 @@ OVERALL: PASS/FAIL"#,
         Ok(())
     }
 
+    // Publish only measured results after the backend releases its operation lock.
+    async fn compress_memory_once(&self) -> Result<CompressResult> {
+        let (result, event) = self.memory.compress_observed().await?;
+        if let Some(event) = event {
+            self.hooks.on_memory_compress(&event).await;
+        }
+        Ok(result)
+    }
+
+    // Threshold and overflow compression share event accounting and propagate mandatory failures.
     async fn check_memory_compression(&self) -> Result<()> {
         if self.memory.needs_compression() {
-            let result = self.memory.compress(None).await?;
-            if let CompressResult::Compressed {
-                messages_summarized,
-                new_summary_length,
-                tokens_saved,
-            } = result
-            {
-                let event = MemoryCompressEvent::new(
-                    messages_summarized,
-                    tokens_saved,
-                    new_summary_length as u32,
-                );
-                self.hooks.on_memory_compress(&event).await;
-                debug!(
-                    messages = messages_summarized,
-                    tokens_saved = tokens_saved,
-                    "Memory compressed"
-                );
-            }
+            self.compress_memory_once().await?;
         }
 
         // Handle overflow AFTER compression, then check warning threshold
@@ -11975,6 +12802,7 @@ OVERALL: PASS/FAIL"#,
         }
     }
 
+    // Additional compactions must each report their own measurements and make progress.
     async fn handle_memory_overflow(&self) -> Result<()> {
         let Some(ref budget) = self.memory_token_budget else {
             return Ok(());
@@ -11999,7 +12827,7 @@ OVERALL: PASS/FAIL"#,
             OverflowStrategy::SummarizeMore => {
                 let max_attempts = context.total_messages.max(1);
                 for _ in 0..max_attempts {
-                    match self.memory.compress(None).await? {
+                    match self.compress_memory_once().await? {
                         CompressResult::Compressed {
                             messages_summarized,
                             ..
@@ -12646,12 +13474,20 @@ Respond in JSON format:
     /// `Proceed` carries the input the internal loop must run on. Some branches (`Abandoned` with a replacement input)
     /// have already committed the original user message before returning it; the internal loop's own commit is then a no-op
     /// because `root_user_message_committed` is set. Callers must not reset root-turn state between this call and the loop.
+    // A text-only clarification cannot carry an image across the next root turn.
     fn resolve_disambiguation<'a>(
         &'a self,
         input: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<DisambiguationDispatch>> + Send + 'a>> {
         if self.disambiguation_manager.is_none() {
             return Box::pin(async move { Ok(DisambiguationDispatch::Proceed(input.to_owned())) });
+        }
+        if self.has_image_turn() {
+            return Box::pin(async {
+                Err(AgentError::Config(
+                    "image turns cannot enter text-only clarification".into(),
+                ))
+            });
         }
         Box::pin(self.resolve_disambiguation_inner(input))
     }
@@ -13439,6 +14275,11 @@ Respond in JSON format:
         input_context: &HashMap<String, Value>,
         auto_detected: bool,
     ) -> Result<AgentResponse> {
+        if self.has_image_turn() {
+            return Err(AgentError::Config(
+                "image input cannot enter a text-only plan".into(),
+            ));
+        }
         let plan = self.generate_plan(processed_input).await?;
         Box::pin(self.continue_plan_and_execute(
             processed_input,
@@ -14246,6 +15087,7 @@ Respond in JSON format:
 
     /// Post-transition regeneration starts after the selected transition and actions, never by repeating extractors or incrementing the root twice.
     /// A batch configuration error must also stop the regenerated loop without feeding the error to the model.
+    /// Ordinary regeneration still needs the live input; defer destructive compression until its replacement is recorded.
     async fn post_transition_processing(
         &self,
         processed_input: &str,
@@ -14299,7 +15141,11 @@ Respond in JSON format:
         self.memory
             .add_message(ChatMessage::assistant(&content))
             .await?;
-        self.check_memory_compression().await?;
+        let defer_compression =
+            self.ordinary_input.read().is_some() && crate::autonomy::current_execution().is_none();
+        if !defer_compression {
+            self.check_memory_compression().await?;
+        }
 
         // If a transition fired, on_enter actions already executed (e.g., HTTP calls).
         // The current content was generated in the OLD state context and is stale.
@@ -14416,6 +15262,9 @@ Respond in JSON format:
             self.memory
                 .add_message(ChatMessage::assistant(&final_content))
                 .await?;
+            if defer_compression {
+                self.check_memory_compression().await?;
+            }
             return Ok(PostLoopResult::Transitioned {
                 content: final_content,
                 regenerated: true,
@@ -14427,6 +15276,9 @@ Respond in JSON format:
         self.memory
             .add_message(ChatMessage::assistant(&final_content))
             .await?;
+        if defer_compression {
+            self.check_memory_compression().await?;
+        }
 
         Ok(PostLoopResult::Transitioned {
             content: final_content,
@@ -15532,13 +16384,47 @@ Respond in JSON format:
         self.run_accepted_input(input_data).await
     }
 
+    // Select from one state snapshot. Construct optional orchestration futures outside the ordinary model poll frame.
+    // Only the selected handler owns its configuration and it still runs in the caller's task and gate scope.
+    fn declared_state_dispatch<'a>(
+        &'a self,
+        input: &'a str,
+    ) -> Option<futures::future::BoxFuture<'a, Result<AgentResponse>>> {
+        let def = self.state_machine.as_ref()?.current_definition()?;
+        if let Some(id) = def.delegate.clone() {
+            return Some(Box::pin(async move {
+                self.handle_delegated_state(input, &id, &def).await
+            }));
+        }
+        if let Some(config) = def.concurrent {
+            return Some(Box::pin(async move {
+                self.handle_concurrent_state(input, &config).await
+            }));
+        }
+        if let Some(config) = def.group_chat {
+            return Some(Box::pin(async move {
+                self.handle_group_chat_state(input, &config).await
+            }));
+        }
+        if let Some(config) = def.pipeline {
+            return Some(Box::pin(async move {
+                self.handle_pipeline_state(input, &config).await
+            }));
+        }
+        let config = def.handoff?;
+        Some(Box::pin(async move {
+            self.handle_handoff_state(input, &config).await
+        }))
+    }
+
     /// Continues an accepted input after a saved transition without repeating processing or semantic transition selection.
-    /// Erasure isolates optional orchestration construction from the enclosing input pipeline's nested polling frame.
+    /// The ordinary path does not retain state configuration or handler construction frames while polling child tools.
     fn run_accepted_input(
         &self,
         input_data: ProcessData,
     ) -> Pin<Box<dyn Future<Output = Result<AgentResponse>> + Send + '_>> {
         Box::pin(async move {
+            self.verify_image_route(&input_data.content)?;
             self.promote_automatic_state(&input_data).await?;
             let processed_input = &input_data.content;
             if self.automatic_scope_ended() {
@@ -15550,37 +16436,9 @@ Respond in JSON format:
             // Controller continuation works from committed aggregate history, not by rerunning completed initial child flows.
             if !crate::autonomy::current_turn_input(&self.root_turn_gate)
                 .is_some_and(|turn| !turn.initial_work())
-                && let Some(ref sm) = self.state_machine
-                && let Some(def) = sm.current_definition()
+                && let Some(dispatch) = self.declared_state_dispatch(processed_input)
             {
-                if let Some(ref delegate_id) = def.delegate {
-                    return Box::pin(self.handle_delegated_state(
-                        processed_input,
-                        delegate_id,
-                        &def,
-                    ))
-                    .await;
-                }
-                if let Some(ref concurrent_config) = def.concurrent {
-                    return Box::pin(
-                        self.handle_concurrent_state(processed_input, concurrent_config),
-                    )
-                    .await;
-                }
-                if let Some(ref group_chat_config) = def.group_chat {
-                    return Box::pin(
-                        self.handle_group_chat_state(processed_input, group_chat_config),
-                    )
-                    .await;
-                }
-                if let Some(ref pipeline_config) = def.pipeline {
-                    return Box::pin(self.handle_pipeline_state(processed_input, pipeline_config))
-                        .await;
-                }
-                if let Some(ref handoff_config) = def.handoff {
-                    return Box::pin(self.handle_handoff_state(processed_input, handoff_config))
-                        .await;
-                }
+                return dispatch.await;
             }
 
             crate::autonomy::interaction::scope_prepared_input(
@@ -15746,13 +16604,14 @@ Respond in JSON format:
         Ok(StreamingDraftResult::new(draft, chunks))
     }
 
+    // Losing drafts must not disclose originals, even when their generated text would be discarded.
     async fn try_buffered_streaming_branches(
         &self,
         processed_input: &str,
         input_context: &HashMap<String, Value>,
     ) -> Result<Option<(AgentResponse, Vec<StreamChunk>)>> {
         let optimization = &self.runtime_config.optimization;
-        if !optimization.enabled {
+        if self.has_image_turn() || !optimization.enabled {
             return Ok(None);
         }
         //
@@ -16058,6 +16917,7 @@ Respond in JSON format:
 
     /// Streams provisional deltas while sharing tool execution and root-turn finalization with the blocking loop.
     /// Reports terminal provider receipts after settlement and rejects incomplete text before interpretation or commit.
+    // Check the processed projection and current image destination before any task promotion or delegation.
     fn run_loop_internal_stream<'a>(
         &'a self,
         input: &'a str,
@@ -16167,6 +17027,10 @@ Respond in JSON format:
                 }
             }
 
+            if let Err(e) = self.verify_image_route(processed_input) {
+                yield StreamChunk::error(e.to_string());
+                return;
+            }
             if let Err(error) = self.promote_automatic_state(&input_data).await {
                 yield StreamChunk::error(error.to_string());
                 return;
@@ -16674,6 +17538,7 @@ Respond in JSON format:
     }
 
     /// Clear conversation, pending ownership and the live completion reference only when no foreground task reserves the runtime.
+    // Reset detaches outstanding extraction counts from the replacement conversation.
     async fn reset_runtime_state(&self) -> Result<()> {
         self.check_autonomy_access()?;
         let _mutations = self.autonomy_mutations.read().await;
@@ -16691,7 +17556,9 @@ Respond in JSON format:
             disambiguator.clear_pending().await;
         }
         self.completed_exchange.write().take();
+        self.clear_session_images();
         self.memory.clear().await?;
+        *self.actor_window.write() = ActorWindow::default();
         self.active_native_exchanges.write().clear();
         *self.iteration_count.write() = 0;
         self.tool_call_history.write().clear();
@@ -16724,6 +17591,17 @@ Respond in JSON format:
 
     pub fn tool_call_history(&self) -> Vec<ToolCallRecord> {
         self.tool_call_history.read().clone()
+    }
+
+    /// Read the managed conversation outside active turns, without constructing an agent snapshot.
+    /// This is sensitive retained history, not a provider request or a disclosure grant.
+    pub async fn memory_context(&self) -> Result<ai_agents_memory::ConversationContext> {
+        let _turn = self
+            .root_turn_gate
+            .try_lock()
+            .map_err(|_| AgentError::Persistence("session busy".into()))?;
+        self.check_autonomy_access()?;
+        self.memory.get_context().await
     }
 
     pub fn memory_token_budget(&self) -> Option<&MemoryTokenBudget> {
@@ -17016,17 +17894,88 @@ Respond in JSON format:
         Ok(true)
     }
 
-    // Reject invalid batches before classification, even when an internal caller bypasses turn admission.
-    // Only admitted batches produce ordered per-call outcomes for history and approval checkpoints.
+    // Pause-capable tasks need complete checkpoint waves. Conditional grants can consume sibling history.
+    // Inspect declarations only; pre-evaluating conditions could call a provider or consume authority twice.
+    fn independent_batch(&self, calls: &[ToolCall]) -> bool {
+        if crate::autonomy::current_execution().is_some()
+            || self.state_machine.as_ref().is_some_and(|machine| {
+                machine
+                    .current_tool_scope_snapshot()
+                    .1
+                    .iter()
+                    .flatten()
+                    .any(|entry| entry.condition().is_some())
+            })
+            || self
+                .hitl_engine
+                .as_ref()
+                .is_some_and(|engine| !engine.config().conditions.is_empty())
+        {
+            return false;
+        }
+        let control = self.runtime_safety_snapshot();
+        let policy = control.tool_security.config();
+        calls.iter().all(|call| {
+            let Some(id) = self.tools.canonical_id(&call.name) else {
+                return false;
+            };
+            let hitl = self.hitl_engine.as_ref().is_some_and(|engine| {
+                engine
+                    .config()
+                    .tools
+                    .get(&id)
+                    .is_some_and(|rule| rule.require_approval)
+            });
+            // Argument-specific review can be triggered by prepared values, not just the model's proposal.
+            // Preserve the wave without matching paths or running the security engine a second time.
+            let limited = policy.enabled
+                && policy.tools.get(&id).is_some_and(|rule| {
+                    rule.require_confirmation
+                        || rule.rate_limit.is_some()
+                        || !rule.operations.requires_approval.is_empty()
+                        || !rule.paths.requires_approval.is_empty()
+                        || !rule.domains.requires_approval.is_empty()
+                        || !rule.commands.requires_approval.is_empty()
+                        || rule.allow_command_escalation
+                        || rule.commands.allow_escalation
+                });
+            !hitl
+                && !limited
+                && !matches!(
+                    self.recovery_manager.get_tool_config(&id).on_failure,
+                    ToolFailureAction::Fallback { .. }
+                )
+        })
+    }
+
+    // Poll bounded siblings in the parent task. Completion order frees capacity, never determines result ownership.
+    // Drain even on per-call error before either consumer commits the ordered results.
     async fn execute_tools_parallel(
         &self,
         tool_calls: &[ToolCall],
     ) -> Result<Vec<(String, Result<String>)>> {
         self.parallel_tools.validate()?;
+        // A live replacement invalidates the independence check, not the ability to reauthorize subsequent waves.
+        let generations = || {
+            (
+                self.tools.version(),
+                self.runtime_control.version.load(Ordering::SeqCst),
+                self.state_machine
+                    .as_ref()
+                    .map(|machine| machine.generation()),
+            )
+        };
+        let initial = generations();
+        let mut needs_review = false;
         let can_run_parallel = tool_calls.iter().all(|tc| {
             self.tools
                 .resolve(&tc.name)
-                .map(|resolved| resolved.tool.classify_call(&tc.arguments).concurrency_safe)
+                .map(|resolved| {
+                    let class = resolved.tool.classify_call(&tc.arguments);
+                    needs_review |= class.requires_approval;
+                    class.concurrency_safe
+                        && !resolved.tool.safety_metadata().requires_user_interaction
+                })
                 .unwrap_or(false)
         });
 
@@ -17046,29 +17995,47 @@ Respond in JSON format:
             return Ok(results);
         }
 
-        let chunks: Vec<_> = tool_calls
-            .chunks(self.parallel_tools.max_parallel)
-            .collect();
-
-        let mut all_results = Vec::new();
-
-        for chunk in chunks {
-            let futures: Vec<_> = chunk
-                .iter()
-                .map(|tc| {
-                    let tc = tc.clone();
-                    async move {
-                        let result = self.execute_tool_smart(&tc).await;
-                        (tc.id.clone(), result)
-                    }
-                })
-                .collect();
-
-            let results = futures::future::join_all(futures).await;
-            all_results.extend(results);
+        let width = tool_calls.len().min(self.parallel_tools.max_parallel);
+        let batch = Arc::new(BatchGate::new(width));
+        let mut refill =
+            width < tool_calls.len() && !needs_review && self.independent_batch(tool_calls);
+        let mut ordered = Vec::with_capacity(tool_calls.len());
+        ordered.resize_with(tool_calls.len(), || None);
+        let mut pending = futures::stream::FuturesUnordered::new();
+        let mut next = 0;
+        loop {
+            if pending.is_empty() || refill {
+                while next < tool_calls.len() && pending.len() < width {
+                    let index = next;
+                    let call = &tool_calls[index];
+                    let gate = batch.clone();
+                    pending.push(async move {
+                        let result = self.execute_model_tool(call, Some(gate)).await;
+                        (index, call.id.clone(), result)
+                    });
+                    next += 1;
+                }
+            }
+            let Some((index, id, result)) = pending.next().await else {
+                break;
+            };
+            // After a stop, drain admitted siblings before processing remaining denials through the executor.
+            if (refill && generations() != initial)
+                || batch.permits.is_closed()
+                || self.runtime_control.emergency_deny.load(Ordering::SeqCst)
+                || matches!(
+                    result,
+                    Err(AgentError::TaskSuspended(_) | AgentError::HITLRejected(_))
+                )
+            {
+                refill = false;
+            }
+            ordered[index] = Some((id, result));
         }
-
-        Ok(all_results)
+        ordered
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| AgentError::Other("Incomplete tool batch".into()))
     }
 
     /// Streams one serialized ordinary turn or automatic task operation through its actual ownership boundary.
@@ -19773,6 +20740,95 @@ states:
             .unwrap();
     }
 
+    // A pre-window task counter is not evidence that old messages belong to the reconstructed actor.
+    #[tokio::test]
+    async fn memory_contract_legacy_counter_cannot_authorize_old_messages() {
+        let agent = runtime_storage_agent();
+        agent.set_actor_id("one").unwrap();
+        let mut session = agent.task_restore_session().await.unwrap();
+        session["extraction_count"] = serde_json::json!(2);
+        let mut snapshot = agent.save_state().await.unwrap();
+        snapshot
+            .memory
+            .messages
+            .push(ChatMessage::user("unknown author"));
+        let runtime = crate::autonomy::TaskRuntimeCheckpoint::between_turns(snapshot).unwrap();
+        let owner = agent
+            .reserve_reconstructed_owner("restore-test".into(), Some("one".into()))
+            .await
+            .unwrap();
+        agent
+            .apply_task_reconstruction(&owner, &runtime, &session)
+            .await
+            .unwrap();
+        assert!(
+            agent
+                .scoped_actor_messages(runtime.snapshot.memory.messages.clone())
+                .unwrap()
+                .is_empty()
+        );
+        session["extraction_window"] =
+            serde_json::json!(["one", runtime.snapshot.memory.messages[0].timestamp]);
+        agent
+            .apply_task_reconstruction(&owner, &runtime, &session)
+            .await
+            .unwrap();
+        assert_eq!(
+            agent
+                .scoped_actor_messages(runtime.snapshot.memory.messages.clone())
+                .unwrap()
+                .len(),
+            1
+        );
+        agent.release_autonomy_run(&owner).await.unwrap();
+    }
+
+    // A discarded draft remains ephemeral even when the recovery tail is empty.
+    #[tokio::test]
+    async fn memory_contract_draft_protects_ephemeral_question() {
+        let model = mock_with_response("draft");
+        let agent = AgentBuilder::from_yaml("name: Draft\nsystem_prompt: base\nerror_recovery:\n  llm:\n    on_context_overflow: {action: truncate, keep_recent: 0}\n").unwrap().llm(Arc::new(model.clone())).max_context_tokens(512).auto_configure_features().unwrap().build().unwrap();
+        agent
+            .memory
+            .add_message(ChatMessage::user("old ".repeat(900)))
+            .await
+            .unwrap();
+        let _draft = agent
+            .generate_main_response_draft("CURRENT", &ReasoningMode::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            model.last_call().unwrap().messages.last().unwrap().content,
+            "CURRENT"
+        );
+        assert_eq!(agent.memory.len(), 1);
+        assert!(agent.ordinary_input.read().is_none());
+    }
+
+    // Rollback must reattach the live counter rather than replacing it with an old numeric copy.
+    #[tokio::test]
+    async fn memory_contract_restore_rollback_keeps_actor_counter() {
+        let agent = runtime_storage_agent();
+        agent.set_actor_id("one").unwrap();
+        let counter = Arc::new(RwLock::new(4));
+        let first = Some(chrono::Utc::now());
+        *agent.actor_window.write() = ActorWindow {
+            owner: Some("one".into()),
+            first,
+            bounded: true,
+            count: counter.clone(),
+        };
+        let before = agent.capture_session_restore_point().await.unwrap();
+        agent.restore_state(before.snapshot.clone()).await.unwrap();
+        *counter.write() = 2;
+        agent.restore_session_restore_point(&before).await.unwrap();
+        let window = agent.actor_window.read();
+        assert_eq!(window.first, first);
+        assert_eq!(window.owner.as_deref(), Some("one"));
+        assert!(Arc::ptr_eq(&window.count, &counter));
+        assert_eq!(*window.count.read(), 2);
+    }
+
     #[tokio::test]
     async fn storage_init_requires_storage_for_actor_facts() {
         let facts = ai_agents_facts::FactsConfig {
@@ -19960,6 +21016,220 @@ states:
         assert_eq!(spawner.spawned_count(), 1);
     }
 
+    // Deleting one group is not authority to expire another save of the same child.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn external_group_deletion_preserves_other_child_until_explicit_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("groups.db");
+        let media = tmp.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let make = |storage: Arc<ai_agents_storage::SqliteStorage>| {
+            let mut llms = LLMRegistry::new();
+            llms.register("default", Arc::new(mock_with_response("done")));
+            let spawner = Arc::new(
+                crate::spawner::AgentSpawner::new()
+                    .with_shared_llms(llms)
+                    .with_shared_storage(storage.clone()),
+            );
+            let parent = AgentBuilder::from_yaml("name: parent\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: external, name: media}}}")
+                .unwrap().llm(Arc::new(mock_with_response("done"))).storage(storage).build().unwrap()
+                .with_spawner_handles(spawner, Arc::new(crate::spawner::AgentRegistry::new()));
+            let files = Arc::new(ai_agents_storage::FileAttachmentStore::open(&media).unwrap());
+            parent
+                .enable_image_storage("local", Some(("media", files)))
+                .unwrap();
+            parent.allow_local_child_sessions().unwrap();
+            parent
+        };
+        let parent = make(Arc::new(
+            ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        ));
+        let spawned = parent
+            .spawner()
+            .unwrap()
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        parent.check_image_child("a", &spawned.agent).unwrap();
+        parent
+            .spawner_registry()
+            .unwrap()
+            .register(spawned)
+            .await
+            .unwrap();
+        let child = parent.spawner_registry().unwrap().get("a").unwrap();
+        for name in ["keep", "remove"] {
+            child
+                .set_session_metadata(ai_agents_core::SessionMetadata {
+                    ttl_seconds: Some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            let review = child.review_image_save(name).await.unwrap();
+            let g = child
+                .save_reviewed_images(&review, ImageSaveChoice::TextOnly)
+                .await
+                .unwrap();
+            let review = parent.review_image_save(name).await.unwrap();
+            parent
+                .save_image_parent(
+                    &review,
+                    ImageSaveChoice::Originals,
+                    [("a".into(), g)].into(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(child.cleanup_expired_sessions().await.is_err());
+        let scope = parent.image_host().unwrap().scope.child("a", "a");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(parent.delete_session_full("remove").await.unwrap(), 1);
+        assert!(child.load_session("keep").await.unwrap());
+        drop(child);
+        drop(parent);
+        let db = Arc::new(
+            ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let parent = make(db);
+        let h = parent.image_host().unwrap();
+        assert_eq!(
+            h.sessions
+                .cleanup(&scope, h.external.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(parent.restore_session_full("keep").await.is_err());
+        assert_eq!(parent.delete_session_full("keep").await.unwrap(), 0);
+        assert!(parent.image_record("keep").await.unwrap().is_none());
+    }
+
+    // A full image session records exact child revisions, not the latest child bearing the same name.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn complete_restore_versioned_child_requires_namespace_and_exact_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = Arc::new(
+            ai_agents_storage::SqliteStorage::new(tmp.path().join("children.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let make = || {
+            let mut llms = LLMRegistry::new();
+            llms.register("default", Arc::new(mock_with_response("done")));
+            let spawner = Arc::new(
+                crate::spawner::AgentSpawner::new()
+                    .with_shared_llms(llms)
+                    .with_shared_storage(storage.clone()),
+            );
+            let source = "name: parent\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}";
+            let parent = AgentBuilder::from_yaml(source)
+                .unwrap()
+                .llm(Arc::new(mock_with_response("done")))
+                .storage(storage.clone())
+                .build()
+                .unwrap()
+                .with_spawner_handles(spawner, Arc::new(crate::spawner::AgentRegistry::new()));
+            parent.enable_image_storage("local", None).unwrap();
+            parent.allow_local_child_sessions().unwrap();
+            parent
+        };
+        let parent = make();
+        let child = parent
+            .spawner()
+            .unwrap()
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        assert!(parent.check_image_child("other", &child.agent).is_err());
+        parent.check_image_child("a", &child.agent).unwrap();
+        let review = child.agent.review_image_save("group").await.unwrap();
+        let g = child
+            .agent
+            .save_reviewed_images(&review, ImageSaveChoice::TextOnly)
+            .await
+            .unwrap();
+        parent
+            .spawner_registry()
+            .unwrap()
+            .register(child)
+            .await
+            .unwrap();
+        // A pinned extra child forces the actual final registry reconciliation to reject removal.
+        parent.save_session("without-children").await.unwrap();
+        let pin = parent
+            .spawner_registry()
+            .unwrap()
+            .pin_task_target("a", "a")
+            .unwrap();
+        let now = chrono::Utc::now();
+        let original = ai_agents_core::attachments::Original {
+            id: uuid::Uuid::new_v4(),
+            version: uuid::Uuid::new_v4(),
+            digest: [0; 32],
+            mime: "image/png".into(),
+            dimensions: (1, 1),
+            len: 1,
+            first_saved: now,
+            expires: now + chrono::Duration::hours(1),
+            turn: 1,
+            position: 1,
+        };
+        parent.apply_image_record(
+            "before",
+            Some((
+                g,
+                Manifest {
+                    originals: vec![original],
+                    ..Default::default()
+                },
+            )),
+        );
+        let previous = parent.session_images()[0];
+        let failure = parent
+            .restore_session_full("without-children")
+            .await
+            .unwrap_err();
+        assert!(
+            failure.to_string().contains("task-reserved topology"),
+            "{failure}"
+        );
+        assert_eq!(parent.session_images().len(), 1);
+        assert_ne!(previous, parent.session_images()[0]);
+        assert!(parent.select_image_async(previous).await.is_err());
+        drop(pin);
+        // If even rollback cannot acquire state ownership, no catalog entry remains usable.
+        let before = parent.capture_session_restore_point().await.unwrap();
+        let reserved = parent.reserve_state_transition().unwrap();
+        let errors =
+            RuntimeAgent::rollback_session_restore_set(Some((&parent, &before)), &[]).await;
+        assert_eq!(errors.len(), 1);
+        assert!(parent.session_images().is_empty());
+        drop(reserved);
+        let review = parent.review_image_save("group").await.unwrap();
+        parent
+            .save_image_parent(
+                &review,
+                ImageSaveChoice::Originals,
+                [("a".into(), g)].into(),
+            )
+            .await
+            .unwrap();
+        let next = make();
+        assert_eq!(next.restore_session_full("group").await.unwrap(), 1);
+        let child = next.spawner_registry().unwrap().get("a").unwrap();
+        child.save_session("group").await.unwrap();
+        assert!(parent.restore_session_full("group").await.is_err());
+        assert!(parent.delete_session_full("group").await.is_err());
+        assert!(child.load_session("group").await.unwrap());
+        assert!(parent.load_session("group").await.unwrap());
+    }
+
     #[tokio::test]
     async fn complete_restore_reconciles_growth_shrink_and_empty_topologies() {
         let storage = Arc::new(RuntimeStorage::new([
@@ -20130,6 +21400,298 @@ states:
             .unwrap();
     }
 
+    // Hosts that only implement raw facts must not silently accept an unenforceable policy.
+    #[tokio::test]
+    async fn retention_needs_backend_support_before_first_turn() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::ActorFacts,
+        ]));
+        let agent=AgentBuilder::from_yaml("name: Host\nsystem_prompt: test\nmemory: {actor_memory: {enabled: true, privacy: {retention_days: 1}}}\n").unwrap().llm(Arc::new(mock_with_response("unused"))).storage(storage).build().unwrap();
+        assert!(
+            agent
+                .init_storage()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("retention_days")
+        );
+    }
+
+    // Test the same full save as the plain CLI, explicit overrides, and host-only cleanup authority.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_session_defaults_restore_and_cleanup_authority() {
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let make = || {
+            AgentBuilder::from_yaml("name: Demo\nsystem_prompt: test\nmemory: {session: {tags: [alpha, beta], ttl_seconds: 90}}\n").unwrap().llm(Arc::new(mock_with_response("done"))).storage(db.clone()).build().unwrap()
+        };
+        let agent = make();
+        agent.set_actor_id("one").unwrap();
+        agent.save_parent_with_manifest("full").await.unwrap();
+        agent.save_session("self").await.unwrap();
+        for id in ["full", "self"] {
+            let restored = make();
+            assert!(restored.load_session(id).await.unwrap());
+            assert_eq!(restored.actor_id().as_deref(), Some("one"));
+            assert_eq!(restored.session_metadata().tags, ["alpha", "beta"]);
+            assert_eq!(restored.session_metadata().ttl_seconds, Some(90));
+        }
+        let custom = make();
+        custom
+            .set_session_metadata(ai_agents_core::SessionMetadata {
+                tags: vec!["manual".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        custom.load_session("full").await.unwrap();
+        assert_eq!(custom.session_metadata().tags, ["manual"]);
+        assert_eq!(custom.session_metadata().ttl_seconds, None);
+        assert!(custom.cleanup_expired_sessions().await.is_err());
+        custom.authorize_session_cleanup("one").unwrap();
+        assert_eq!(custom.cleanup_expired_sessions().await.unwrap(), 0);
+        custom.set_actor_id("other").unwrap();
+        assert!(custom.cleanup_expired_sessions().await.is_err());
+        assert!(custom.save_session("full").await.is_err());
+        assert_eq!(
+            db.load_metadata("full")
+                .await
+                .unwrap()
+                .unwrap()
+                .actor_id
+                .as_deref(),
+            Some("one")
+        );
+    }
+
+    // A fresh host inherits the saved policy, including a legacy row with no TTL, not its new YAML defaults.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_reopens_original_policy_without_extending_or_enrolling_legacy_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sessions.db");
+        let path = path.to_str().unwrap();
+        let make = |db: Arc<ai_agents_storage::SqliteStorage>, ttl: u64| {
+            AgentBuilder::from_yaml(&format!("name: Owner\nsystem_prompt: test\nmemory: {{session: {{ttl_seconds: {ttl}, tags: [one]}}}}\n")).unwrap().llm(Arc::new(mock_with_response("done"))).storage(db).build().unwrap()
+        };
+        let db = Arc::new(ai_agents_storage::SqliteStorage::new(path).await.unwrap());
+        let first = make(db.clone(), 120);
+        first.set_actor_id("owner").unwrap();
+        first.save_parent_with_manifest("saved").await.unwrap();
+        db.save("legacy", &first.save_state().await.unwrap())
+            .await
+            .unwrap();
+        drop(first);
+        db.close().await;
+        let reopened = Arc::new(ai_agents_storage::SqliteStorage::new(path).await.unwrap());
+        let next = make(reopened.clone(), 10);
+        assert!(next.load_session("saved").await.unwrap());
+        assert_eq!(next.session_metadata().ttl_seconds, Some(120));
+        assert_eq!(next.actor_id().as_deref(), Some("owner"));
+        assert!(next.load_session("legacy").await.unwrap());
+        assert_eq!(next.session_metadata().ttl_seconds, None);
+        next.save_session("legacy").await.unwrap();
+        assert_eq!(
+            reopened
+                .load_metadata("legacy")
+                .await
+                .unwrap()
+                .unwrap()
+                .ttl_seconds,
+            None
+        );
+        let root = next.root_turn_gate.lock().await;
+        assert!(next.save_session("busy").await.is_err());
+        assert!(reopened.load("busy").await.unwrap().is_none());
+        drop(root);
+        drop(next);
+        reopened.close().await;
+    }
+
+    // A cached fact can expire without another load; policy expiry must not become a whole-actor wipe.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_withholds_expired_cache_and_sweeps_only_managed_facts() {
+        use ai_agents_core::{FactCategory, FactFilter, KeyFact};
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let agent = AgentBuilder::from_yaml("name: Demo\nsystem_prompt: test\nmemory:\n  actor_memory: {enabled: true, privacy: {retention_days: 1, allow_deletion: false}}\n").unwrap().llm(Arc::new(mock_with_response("done"))).storage(db.clone()).build().unwrap();
+        agent.init_storage().await.unwrap();
+        agent.set_actor_id("one").unwrap();
+        let store = agent.fact_store().unwrap();
+        let now = chrono::Utc::now();
+        let old = KeyFact {
+            id: "old".into(),
+            actor_id: Some("one".into()),
+            category: FactCategory::Decision,
+            content: "expired secret".into(),
+            confidence: 1.0,
+            salience: 1.0,
+            extracted_at: now - chrono::Duration::days(1),
+            last_accessed: Some(now),
+            source_message_id: None,
+            source_language: None,
+        };
+        assert!(!old.is_current_at(now, 1));
+        let mut fresh = old.clone();
+        fresh.id = "fresh".into();
+        fresh.content = "current".into();
+        fresh.extracted_at = now;
+        fresh.confidence = 0.3;
+        db.save_facts("Demo", "one", std::slice::from_ref(&old))
+            .await
+            .unwrap();
+        store.add_facts("one", vec![fresh.clone()]).await.unwrap();
+        agent
+            .actor_facts_cache
+            .write()
+            .insert("one".into(), vec![old.clone(), fresh]);
+        assert_eq!(agent.actor_facts().len(), 1);
+        assert!(
+            !agent
+                .format_actor_facts_for_context()
+                .contains("expired secret")
+        );
+        assert!(agent.format_actor_facts_for_context().contains("current"));
+        let filter = FactFilter {
+            actor_id: Some("one".into()),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(store.query(&filter).await.unwrap()[0].id, "fresh");
+        let mut enrolled = old;
+        enrolled.id = "managed".into();
+        db.retain_actor_facts("Demo", "one", &[enrolled], 3, 10)
+            .await
+            .unwrap();
+        assert!(agent.delete_actor_data("one").await.is_err());
+        assert_eq!(agent.cleanup_expired_facts().await.unwrap(), 1);
+        assert_eq!(db.load_facts("Demo", "one").await.unwrap().len(), 2);
+        agent.load_actor_memory().await.unwrap();
+        assert_eq!(agent.actor_facts()[0].id, "fresh");
+        assert_eq!(
+            store
+                .get_facts_by_category("one", &FactCategory::Decision)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // Delayed extraction must never publish a stale proposal or rebind a result to a different actor.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn retention_rechecks_background_and_manual_extraction() {
+        use ai_agents_core::{FactCategory, KeyFact};
+        use ai_agents_facts::{
+            ActorMemoryConfig, CategoryDefinition, FactExtractor, FactStore, FactsConfig,
+        };
+        struct Delayed {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+            old: KeyFact,
+        }
+        #[async_trait::async_trait]
+        impl FactExtractor for Delayed {
+            // Wait until cleanup has completed, then return both a stale and a fresh proposal.
+            async fn extract(
+                &self,
+                _: &[ai_agents_core::ChatMessage],
+                existing: &[KeyFact],
+                actor: Option<&str>,
+                _: &[CategoryDefinition],
+            ) -> ai_agents_core::Result<Vec<KeyFact>> {
+                assert_eq!(actor, Some("one"));
+                assert!(existing.iter().all(|fact| fact.id != "expired"));
+                self.entered.notify_one();
+                self.release.notified().await;
+                let fresh = KeyFact {
+                    id: "fresh".into(),
+                    extracted_at: chrono::Utc::now(),
+                    content: "current".into(),
+                    ..self.old.clone()
+                };
+                Ok(vec![self.old.clone(), fresh])
+            }
+        }
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let old = KeyFact {
+            id: "expired".into(),
+            actor_id: Some("one".into()),
+            category: FactCategory::Decision,
+            content: "old".into(),
+            confidence: 1.0,
+            salience: 1.0,
+            extracted_at: chrono::Utc::now() - chrono::Duration::days(2),
+            last_accessed: None,
+            source_message_id: None,
+            source_language: None,
+        };
+        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
+            .await
+            .unwrap();
+        let delayed = Arc::new(Delayed {
+            entered: Default::default(),
+            release: Default::default(),
+            old: old.clone(),
+        });
+        let config = FactsConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut actor = ActorMemoryConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        actor.privacy.retention_days = Some(1);
+        let agent = runtime_storage_agent().with_storage(db.clone()).with_facts(
+            Arc::new(FactStore::new(db.clone(), "agent".into(), config.clone())),
+            Some(delayed.clone()),
+            Some(actor),
+            Some(config),
+        );
+        agent.set_actor_id("one").unwrap();
+        agent
+            .actor_facts_cache
+            .write()
+            .insert("one".into(), vec![old]);
+        agent
+            .memory
+            .add_message(ai_agents_core::ChatMessage::user("question"))
+            .await
+            .unwrap();
+        agent
+            .memory
+            .add_message(ai_agents_core::ChatMessage::assistant("reply"))
+            .await
+            .unwrap();
+        *agent.actor_window.read().count.write() = 2;
+        let exercise = async {
+            tokio::try_join!(agent.schedule_facts_background(), async {
+                delayed.entered.notified().await;
+                assert_eq!(agent.cleanup_expired_facts().await?, 1);
+                agent.set_actor_id("two")?;
+                delayed.release.notify_one();
+                Ok(())
+            })
+            .unwrap();
+            agent.flush_background_tasks().await.unwrap();
+            assert!(agent.actor_facts().is_empty());
+            agent.set_actor_id("one").unwrap();
+            assert_eq!(agent.actor_facts()[0].id, "fresh");
+            delayed.release.notify_one();
+            let result = agent.extract_facts(2).await.unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].id, "fresh");
+            assert_eq!(db.load_facts("agent", "one").await.unwrap().len(), 1);
+            assert!(db.load_facts("agent", "two").await.unwrap().is_empty());
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), exercise)
+            .await
+            .unwrap();
+    }
+
+    // Failed metadata writes must not publish a new session binding or advance its activity timestamp.
     #[tokio::test]
     async fn storage_session_metadata_backend_failures_propagate() {
         let storage = Arc::new(RuntimeStorage::new([
@@ -20150,11 +21712,15 @@ states:
         ));
         assert_eq!(agent.current_session_id.read().as_deref(), Some("session"));
 
+        let before = agent.session_metadata();
         storage.fail_metadata_save.store(true, Ordering::SeqCst);
         assert!(matches!(
-            agent.save_session("session").await,
+            agent.save_session("replacement").await,
             Err(AgentError::Persistence(message)) if message == "metadata save failed"
         ));
+        assert_eq!(agent.current_session_id.read().as_deref(), Some("session"));
+        assert_eq!(agent.session_metadata().last_active, before.last_active);
+        assert!(agent.save_session("session").await.is_err());
     }
 
     struct ProviderFutureDropSignal {
@@ -27983,11 +29549,15 @@ states:
     }
 
     // A text revision must not advertise the tools available to the original main turn.
+    // A synthetic reflection instruction cannot replace the original input under a zero allocation.
     #[tokio::test]
     async fn tool_contract_reflection_revises_without_tool_instructions() {
         let yaml = r#"
 name: ReflectionTools
 system_prompt: Answer.
+memory:
+  token_budget:
+    allocation: {recent_messages: 0}
 tools: [schema_probe]
 reflection:
   enabled: true
@@ -28012,6 +29582,15 @@ reflection:
         assert_eq!(calls.len(), 2);
         assert!(calls[0].messages[0].content.contains("schema_probe"));
         assert!(!calls[1].messages[0].content.contains("schema_probe"));
+        assert_eq!(
+            calls[1]
+                .messages
+                .iter()
+                .filter(|m| m.content == "hello")
+                .count(),
+            1
+        );
+        assert_ne!(calls[1].messages.last().unwrap().content, "hello");
     }
 
     #[tokio::test]
@@ -28612,6 +30191,50 @@ states:
             "{content:?}"
         );
         assert_eq!(final_response.expect("Final").content, content);
+    }
+
+    // An ordinary transition must not summarize the original request before the replacement response.
+    #[tokio::test]
+    async fn memory_contract_transition_protects_live_input_until_regeneration() {
+        use ai_agents_memory::{CompactingMemory, CompactingMemoryConfig, NoopSummarizer};
+        for stream in [false, true] {
+            let memory = Arc::new(CompactingMemory::new(
+                Arc::new(NoopSummarizer),
+                CompactingMemoryConfig {
+                    compress_threshold: 2,
+                    max_recent_messages: 1,
+                    summarize_batch_size: 1,
+                    ..Default::default()
+                },
+            ));
+            let model = mock_with_responses(vec!["stale", "replacement"]);
+            let agent = AgentBuilder::from_yaml(&post_response_transition_yaml("", ""))
+                .unwrap()
+                .memory(memory.clone())
+                .llm(Arc::new(model.clone()))
+                .build()
+                .unwrap();
+            agent
+                .set_context("route", serde_json::json!("billing"))
+                .unwrap();
+            if stream {
+                let (_, _, final_response) = collect_stream_events(&agent, "CURRENT").await;
+                assert_eq!(final_response.unwrap().content, "replacement");
+            } else {
+                assert_eq!(agent.chat("CURRENT").await.unwrap().content, "replacement");
+            }
+            assert_eq!(model.call_count(), 2);
+            for call in model.call_history() {
+                assert_eq!(
+                    call.messages
+                        .iter()
+                        .filter(|m| m.content == "CURRENT")
+                        .count(),
+                    1
+                );
+            }
+            assert!(memory.summary().is_some());
+        }
     }
 
     #[tokio::test]

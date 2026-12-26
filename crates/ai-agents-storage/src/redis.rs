@@ -73,6 +73,15 @@ if operation == 'delete_if_unchanged' then
     end
 end
 
+-- Child replacements compare the observed pair, including a missing key, before updating indexes.
+if ARGV[9] then
+    local body = redis.call('GET', KEYS[1])
+    local meta = redis.call('GET', KEYS[2])
+    if (ARGV[9] == '' and (body or meta)) or (ARGV[9] ~= '' and (body ~= ARGV[9] or meta ~= ARGV[10])) then
+        return redis.error_reply('child snapshot changed')
+    end
+end
+
 local previous_meta_json = redis.call('GET', KEYS[2])
 local previous_meta = nil
 if previous_meta_json then
@@ -206,6 +215,66 @@ return redis.error_reply('unreachable session mutation')
 
 #[cfg(feature = "redis-storage")]
 impl RedisStorage {
+    async fn write_snapshot(
+        &self,
+        session_id: &str,
+        snapshot: &AgentSnapshot,
+        expected: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let mut conn = self.get_connection().await?;
+
+        let data =
+            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        let now = Utc::now().to_rfc3339();
+        let current_state = snapshot
+            .state_machine
+            .as_ref()
+            .map(|sm| sm.current_state.clone());
+
+        let session_key = self.session_key(session_id);
+        let meta_key = self.meta_key(session_id);
+        let meta = RedisSessionMeta {
+            agent_id: snapshot.agent_id.clone(),
+            message_count: snapshot.memory.messages.len(),
+            current_state,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let meta_json =
+            serde_json::to_string(&meta).map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let ttl = self
+            .default_ttl
+            .map(|ttl| ttl.to_string())
+            .unwrap_or_default();
+
+        //
+        // Snapshot, metadata, ownership, TTL, and indexes change under one Redis execution boundary.
+        //
+        let script = redis::Script::new(MUTATE_SESSION_SCRIPT);
+        let mut request = script.prepare_invoke();
+        request
+            .key(&session_key)
+            .key(&meta_key)
+            .key(self.sessions_index_key())
+            .arg("save")
+            .arg(session_id)
+            .arg(format!("{}agent_sessions:", self.prefix))
+            .arg(PERMANENT_EXPIRY_SCORE)
+            .arg(ttl)
+            .arg(meta_json)
+            .arg(&snapshot.agent_id)
+            .arg(data);
+        if let Some((body, meta)) = expected {
+            request.arg(body).arg(meta);
+        }
+        request
+            .invoke_async::<i32>(&mut conn)
+            .await
+            .map(|_| ())
+            .map_err(map_redis_err)
+    }
+
     /// Parses the URL without contacting Redis; connectivity is checked by each operation.
     pub fn new(url: &str) -> Result<Self> {
         let client = redis::Client::open(url).map_err(map_redis_err)?;
@@ -293,52 +362,62 @@ impl AgentStorage for RedisStorage {
     }
 
     async fn save(&self, session_id: &str, snapshot: &AgentSnapshot) -> Result<()> {
-        let mut conn = self.get_connection().await?;
+        self.write_snapshot(session_id, snapshot, None).await
+    }
 
-        let data =
-            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        let now = Utc::now().to_rfc3339();
-        let current_state = snapshot
-            .state_machine
-            .as_ref()
-            .map(|sm| sm.current_state.clone());
-
-        let session_key = self.session_key(session_id);
-        let meta_key = self.meta_key(session_id);
-        let meta = RedisSessionMeta {
-            agent_id: snapshot.agent_id.clone(),
-            message_count: snapshot.memory.messages.len(),
-            current_state,
-            created_at: now.clone(),
-            updated_at: now,
+    async fn mutate_child_session(
+        &self,
+        session_id: &str,
+        expected: Option<&(AgentSnapshot, Option<ai_agents_core::SessionMetadata>)>,
+        change: ai_agents_core::traits::storage::ChildSessionMutation<'_>,
+    ) -> Result<()> {
+        use ai_agents_core::traits::storage::{ChildSessionMutation, StorageCapability};
+        let replacement = match change {
+            ChildSessionMutation::Save(snapshot) => Some(snapshot),
+            ChildSessionMutation::Delete => None,
+            _ => {
+                return Err(AgentError::UnsupportedStorageCapability(
+                    StorageCapability::SessionMetadata,
+                ));
+            }
         };
-        let meta_json =
-            serde_json::to_string(&meta).map_err(|e| AgentError::Persistence(e.to_string()))?;
-        let ttl = self
-            .default_ttl
-            .map(|ttl| ttl.to_string())
-            .unwrap_or_default();
+        let (data, meta) = self.load_raw_session(session_id).await?;
+        let pair = match (expected, data.as_deref(), meta.as_deref()) {
+            (None, None, None) => ("", ""),
+            (Some((old, None)), Some(data), Some(meta))
+                if serde_json::from_str::<RedisSessionMeta>(meta)?.agent_id == old.agent_id
+                    && crate::legacy_matches(data, old)? =>
+            {
+                (data, meta)
+            }
+            _ => return Err(AgentError::Persistence("child snapshot changed".into())),
+        };
+        if let Some(snapshot) = replacement {
+            self.write_snapshot(session_id, snapshot, Some(pair)).await
+        } else if expected.is_none() || self.delete_if_unchanged(session_id, pair.0, pair.1).await?
+        {
+            Ok(())
+        } else {
+            Err(AgentError::Persistence("child snapshot changed".into()))
+        }
+    }
 
-        //
-        // Snapshot, metadata, ownership, TTL, and indexes change under one Redis execution boundary.
-        //
-        redis::Script::new(MUTATE_SESSION_SCRIPT)
-            .key(&session_key)
-            .key(&meta_key)
-            .key(self.sessions_index_key())
-            .arg("save")
-            .arg(session_id)
-            .arg(format!("{}agent_sessions:", self.prefix))
-            .arg(PERMANENT_EXPIRY_SCORE)
-            .arg(ttl)
-            .arg(meta_json)
-            .arg(&snapshot.agent_id)
-            .arg(data)
-            .invoke_async::<i32>(&mut conn)
-            .await
-            .map(|_| ())
-            .map_err(map_redis_err)
+    async fn load_legacy_child(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
+        match self.load_raw_session(session_id).await? {
+            (None, None) => Ok(None),
+            (Some(data), Some(meta)) => {
+                let snapshot: AgentSnapshot = serde_json::from_str(&data)?;
+                if serde_json::from_str::<RedisSessionMeta>(&meta)?.agent_id != snapshot.agent_id
+                    || !crate::legacy_matches(&data, &snapshot)?
+                {
+                    return Err(AgentError::Persistence(
+                        "legacy child ownership changed".into(),
+                    ));
+                }
+                Ok(Some(snapshot))
+            }
+            _ => Err(AgentError::Persistence("incomplete legacy child".into())),
+        }
     }
 
     async fn load(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
@@ -359,6 +438,25 @@ impl AgentStorage for RedisStorage {
             }
             None => Ok(None),
         }
+    }
+
+    async fn remove_legacy_child(&self, session_id: &str, expected: &AgentSnapshot) -> Result<()> {
+        let (Some(snapshot), Some(metadata)) = self.load_raw_session(session_id).await? else {
+            return Err(AgentError::Persistence(
+                "legacy child unavailable; no deletion".into(),
+            ));
+        };
+        if serde_json::from_str::<RedisSessionMeta>(&metadata)?.agent_id != expected.agent_id
+            || !crate::legacy_matches(&snapshot, expected)?
+            || !self
+                .delete_if_unchanged(session_id, &snapshot, &metadata)
+                .await?
+        {
+            return Err(AgentError::Persistence(
+                "legacy child changed; no deletion".into(),
+            ));
+        }
+        Ok(())
     }
 
     async fn delete(&self, session_id: &str) -> Result<()> {

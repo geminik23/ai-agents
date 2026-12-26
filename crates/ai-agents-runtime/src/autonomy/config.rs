@@ -452,12 +452,30 @@ fn validate_validation(config: &ValidationConfig, in_stage: bool) -> Result<()> 
     Ok(())
 }
 
-// Check references and effective rework choices after merging, including inherited feedback and continuation limits.
+// Only the merged policy can distinguish a conflicting inherited flag from an explicitly cleared one.
+pub(super) fn persistence_conflict(profile: &AutonomyProfile) -> Option<&'static str> {
+    let policy = profile.persistence.as_ref()?;
+    if policy.enabled != Some(false) {
+        return None;
+    }
+    if policy.resume_on_start == Some(true) {
+        Some("autonomy.persistence.enabled=false conflicts with resume_on_start=true")
+    } else if policy.save_after_each_step == Some(true) {
+        Some("autonomy.persistence.enabled=false conflicts with save_after_each_step=true")
+    } else {
+        None
+    }
+}
+
+// Check effective persistence and rework choices after merging, leaving dormant scopes inactive.
 fn validate_resolved(profile: &AutonomyProfile, scope: AutonomyScope) -> Result<()> {
     validate_raw(profile)?;
     let enabled = profile.enabled.unwrap_or(false);
     if !enabled {
         return Ok(());
+    }
+    if let Some(reason) = persistence_conflict(profile) {
+        return Err(AgentError::InvalidSpec(reason.into()));
     }
     if let Some(stagnation) = profile
         .progress
@@ -779,7 +797,12 @@ fn validate_config_scopes(
             }
             _ => AutonomyScope::Task,
         };
-        validate_resolved(&merged, scope)?;
+        validate_resolved(&merged, scope).map_err(|error| match error {
+            AgentError::InvalidSpec(reason) => {
+                AgentError::InvalidSpec(format!("autonomy.profiles.{name}: {reason}"))
+            }
+            other => other,
+        })?;
     }
     let default = resolve_raw(config, None, None, None)?;
     let default_scope = if runner

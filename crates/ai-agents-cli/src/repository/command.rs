@@ -139,6 +139,28 @@ pub(super) fn finished(receipt: &Value) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn named_test_requires_complete_successful_execution() {
+        let receipt = json!({
+            "execution_state": "finished", "termination": "exited", "exit_code": 0,
+            "success": true, "truncated": false, "stdout": "test boundary ... ok\n"
+        });
+        assert!(passed(&receipt, "boundary"));
+        for (key, value) in [
+            ("truncated", json!(true)),
+            ("execution_state", json!("not_started")),
+            ("termination", json!("unavailable")),
+            ("exit_code", json!(101)),
+            ("success", json!(false)),
+            ("stdout", json!("running 0 tests")),
+            ("stdout", json!("test other::boundary ... ok")),
+        ] {
+            let mut incomplete = receipt.clone();
+            incomplete[key] = value;
+            assert!(!passed(&incomplete, "boundary"), "{key}");
+        }
+    }
+
+    #[test]
     fn cargo_selectors_cannot_supply_cargo_options() {
         for (suffix, ok) in [
             ("--test settings precedence", true),

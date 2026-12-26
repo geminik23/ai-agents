@@ -209,9 +209,16 @@ fn completed(mut value: Value, expected: &ExpectedCalls) -> Result<ResponseOutpu
         }
     }
     expected.check(&tool_calls)?;
+    if let Some(model) = value["model"].as_str() {
+        ai_agents_core::usage::reported_model(model);
+    }
+    let supplied = !value["usage"].is_null();
     let usage = serde_json::from_value::<ResponseUsage>(value["usage"].take())
         .ok()
         .filter(|u| u.input_tokens.checked_add(u.output_tokens) == Some(u.total_tokens));
+    if supplied && usage.is_none() {
+        ai_agents_core::usage::invalid_usage();
+    }
     Ok(ResponseOutput {
         id,
         text,

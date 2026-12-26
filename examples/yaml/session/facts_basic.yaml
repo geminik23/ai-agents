@@ -3,6 +3,10 @@ version: "1.0.0"
 description: "Minimal agent with LLM-based key facts extraction and cross-session memory"
 
 # Key Facts Extraction
+# Run the commands below from the repository root using a disposable database.
+# OpenAI receives the conversation and extraction inputs; both requests can cost money.
+# Try a synthetic preference, check /facts, then restart with a different --actor ID.
+# Its list should not include that preference. Exit before removing only the demo database you created.
 #
 # The framework extracts structured facts from conversations using a secondary LLM.
 # Facts are stored in SQLite and loaded back automatically when the same actor returns,
@@ -68,13 +72,13 @@ llm:
 
 memory:
   type: compacting
-  max_recent_messages: 20           # keep last 20 messages in full
-  compress_threshold: 15            # summarize when message count exceeds this
+  max_recent_messages: 20           # requested tail; clamped to 5 here with the default batch of 10
+  compress_threshold: 15            # at exactly 15 ordinary messages, summarize 10, not 15 turns
   summarizer_llm: router
 
   # Key facts extraction.
   # The extractor LLM scans recent messages after each turn and outputs structured facts.
-  # Only messages since the last successful extraction are scanned, not the full history.
+  # The recent window can overlap after an empty result. A tool exchange adds messages, not extra user turns.
   # Extraction fires after the assistant message, so each turn contributes at most one batch.
   facts:
     enabled: true
@@ -95,7 +99,7 @@ memory:
                                     # llm: include existing facts in the extraction prompt
 
 # SQLite storage is required for facts to persist across sessions.
-# File and Redis backends accept the configuration but do not store facts.
+# File and Redis lack ActorFacts; enabling durable facts with either fails initialization.
 storage:
   type: sqlite
   path: ./data/facts_basic.db

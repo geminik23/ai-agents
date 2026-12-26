@@ -3,6 +3,7 @@ use crate::event::{
 };
 use crate::manager::ObservabilityManager;
 use crate::span::SpanGuard;
+use ai_agents_core::usage::{UsageDetails, UsageOrigin};
 use ai_agents_core::{
     ChatMessage, ChoiceDecision, ChoiceRequest, LLMChunk, LLMConfig, LLMError, LLMFeature,
     LLMProvider, LLMResponse, LLMToolRequest, Tool, ToolCallClassification, ToolChoice,
@@ -41,6 +42,21 @@ impl ObservedLLMProvider {
             provider: provider.into(),
             model: model.into(),
         }
+    }
+
+    fn start_call(&self, streaming: bool) -> SpanGuard {
+        let mut span = self
+            .manager
+            .start_span(self.event_type(streaming), current_purpose());
+        let mut details = UsageDetails::default();
+        details.origin = self.inner.usage_origin();
+        if matches!(details.origin, UsageOrigin::Mock | UsageOrigin::Replay) {
+            details.http_attempts = Some(0);
+        }
+        span.usage = Some(Box::new(details));
+        // Cancellation before a provider future returns must not produce a successful span.
+        span.set_status(crate::EventStatus::Cancelled);
+        span
     }
 
     fn event_type(&self, streaming: bool) -> EventType {
@@ -95,6 +111,17 @@ impl ObservedLLMProvider {
 
 #[async_trait]
 impl LLMProvider for ObservedLLMProvider {
+    fn image_destination(&self) -> Option<String> {
+        self.inner.image_destination()
+    }
+    fn configured_model(&self) -> Option<&str> {
+        self.inner.configured_model()
+    }
+
+    fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
+        self.inner.usage_origin()
+    }
+
     fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
         self.inner.auxiliary_config(max_tokens)
     }
@@ -116,18 +143,13 @@ impl LLMProvider for ObservedLLMProvider {
             return self.inner.choose(request).await;
         }
         // Choice payloads may contain application-specific labels and user input.
-        let mut span = self
-            .manager
-            .start_span(self.event_type(false), current_purpose());
-        let result = self.inner.choose(request).await;
+        let mut span = self.start_call(false);
+        let result = span.capture(self.inner.choose(request)).await;
         match &result {
             Ok(decision) => {
+                span.set_status(crate::EventStatus::Success);
                 if let Some(tokens) = decision.usage {
-                    span.set_tokens(ObservationTokenUsage::new(
-                        tokens.prompt_tokens.into(),
-                        tokens.completion_tokens.into(),
-                        TokenUsageSource::Provider,
-                    ));
+                    span.set_reported_tokens(tokens, TokenUsageSource::Provider);
                 }
             }
             Err(error) => span.set_error(ObservationError::new(
@@ -146,19 +168,14 @@ impl LLMProvider for ObservedLLMProvider {
         if !self.manager.config().latency.track_llm {
             return self.inner.complete(messages, config).await;
         }
-        let mut span = self
-            .manager
-            .start_span(self.event_type(false), current_purpose());
+        let mut span = self.start_call(false);
         self.record_prompt_payload(&mut span, messages)?;
 
-        match self.inner.complete(messages, config).await {
+        match span.capture(self.inner.complete(messages, config)).await {
             Ok(response) => {
+                span.set_status(crate::EventStatus::Success);
                 if let Some(tokens) = response.usage {
-                    span.set_tokens(ObservationTokenUsage::new(
-                        tokens.prompt_tokens as u64,
-                        tokens.completion_tokens as u64,
-                        TokenUsageSource::Provider,
-                    ));
+                    span.set_reported_tokens(tokens, TokenUsageSource::Provider);
                 } else if self.manager.config().tokens.estimate_when_missing {
                     span.set_tokens(estimate_usage(messages, &response.content));
                 }
@@ -189,23 +206,17 @@ impl LLMProvider for ObservedLLMProvider {
                 .complete_with_tools(messages, config, request)
                 .await;
         }
-        let mut span = self
-            .manager
-            .start_span(self.event_type(false), current_purpose());
+        let mut span = self.start_call(false);
         self.record_prompt_payload(&mut span, messages)?;
 
-        match self
-            .inner
-            .complete_with_tools(messages, config, request)
+        match span
+            .capture(self.inner.complete_with_tools(messages, config, request))
             .await
         {
             Ok(response) => {
+                span.set_status(crate::EventStatus::Success);
                 if let Some(tokens) = response.usage {
-                    span.set_tokens(ObservationTokenUsage::new(
-                        tokens.prompt_tokens as u64,
-                        tokens.completion_tokens as u64,
-                        TokenUsageSource::Provider,
-                    ));
+                    span.set_reported_tokens(tokens, TokenUsageSource::Provider);
                 } else if self.manager.config().tokens.estimate_when_missing {
                     span.set_tokens(estimate_usage(messages, &response.content));
                 }
@@ -278,12 +289,13 @@ impl LLMProvider for ObservedLLMProvider {
         if !self.manager.config().latency.track_llm {
             return self.inner.complete_stream(messages, config).await;
         }
-        let mut span = self
-            .manager
-            .start_span(self.event_type(true), current_purpose());
+        let mut span = self.start_call(true);
         self.record_prompt_payload(&mut span, messages)?;
         let estimated_input_tokens = estimate_messages(messages);
-        let inner = match self.inner.complete_stream(messages, config).await {
+        let inner = match span
+            .capture(self.inner.complete_stream(messages, config))
+            .await
+        {
             Ok(stream) => stream,
             Err(error) => {
                 span.set_error(ObservationError::new(
@@ -307,6 +319,65 @@ impl LLMProvider for ObservedLLMProvider {
 
     fn supports(&self, feature: LLMFeature) -> bool {
         self.inner.supports(feature)
+    }
+
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        self.inner.validate_image_generation(request)
+    }
+
+    // Image bytes and provider diagnostics are not observation payloads. Text alone cannot estimate this request.
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        if !self.manager.config().latency.track_llm {
+            return self.inner.complete_images(request).await;
+        }
+        let mut span = self.start_call(false);
+        let result = span.capture(self.inner.complete_images(request)).await;
+        match &result {
+            Ok(response) => {
+                span.set_status(crate::EventStatus::Success);
+                if let Some(usage) = response.usage {
+                    span.set_reported_tokens(usage, TokenUsageSource::Provider);
+                }
+            }
+            Err(error) => span.set_error(ObservationError::new(
+                llm_error_kind(error),
+                "image generation failed".to_string(),
+            )),
+        }
+        result
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        if !self.manager.config().latency.track_llm {
+            return self.inner.stream_images(request).await;
+        }
+        let mut span = self.start_call(true);
+        let inner = span
+            .capture(self.inner.stream_images(request))
+            .await
+            .inspect_err(|error| {
+                span.set_error(ObservationError::new(
+                    llm_error_kind(error),
+                    "image stream failed".to_string(),
+                ));
+            })?;
+        Ok(Box::new(ObservedLLMStream::new(inner, span, 0, false)))
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        self.inner.validate_generation(request)
     }
 
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
@@ -510,7 +581,8 @@ struct ObservedLLMStream {
     span: Option<SpanGuard>,
     estimated_input_tokens: u64,
     output_chars: usize,
-    final_usage: Option<ObservationTokenUsage>,
+    final_usage: Option<ai_agents_core::TokenUsage>,
+    saw_final: bool,
     estimate_when_missing: bool,
 }
 
@@ -527,23 +599,36 @@ impl ObservedLLMStream {
             estimated_input_tokens,
             output_chars: 0,
             final_usage: None,
+            saw_final: false,
             estimate_when_missing,
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, completed: bool) {
         let Some(mut span) = self.span.take() else {
             return;
         };
-        if let Some(usage) = self.final_usage.clone() {
-            span.set_tokens(usage);
-        } else if self.estimate_when_missing {
-            let output_tokens = estimate_chars(self.output_chars);
-            span.set_tokens(ObservationTokenUsage::new(
-                self.estimated_input_tokens,
-                output_tokens,
-                TokenUsageSource::Estimated,
-            ));
+        if completed {
+            span.set_status(crate::EventStatus::Success);
+            if !self.saw_final
+                && let Some(details) = &mut span.usage
+            {
+                // Some legacy streams end on EOF. Never upgrade a cumulative frame to a receipt.
+                details.partial_usage = true;
+            }
+            if let Some(usage) = self.final_usage {
+                span.set_reported_tokens(usage, TokenUsageSource::StreamFinalChunk);
+            } else if self.estimate_when_missing {
+                span.set_tokens(ObservationTokenUsage::new(
+                    self.estimated_input_tokens,
+                    estimate_chars(self.output_chars),
+                    TokenUsageSource::Estimated,
+                ));
+            }
+        } else if let Some(details) = &mut span.usage {
+            details.partial_usage = true;
+            details.cached_input = None;
+            details.reasoning_output = None;
         }
         span.record_now();
     }
@@ -552,38 +637,40 @@ impl ObservedLLMStream {
 impl Stream for ObservedLLMStream {
     type Item = std::result::Result<LLMChunk, LLMError>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let poll = || Pin::new(&mut this.inner).poll_next(cx);
+        let next = match this.span.as_mut().and_then(|s| s.usage.as_mut()) {
+            Some(details) => details.during(poll),
+            None => return Pin::new(&mut this.inner).poll_next(cx),
+        };
+        match &next {
             Poll::Ready(Some(Ok(chunk))) => {
-                self.output_chars += chunk.delta.chars().count();
-                if let Some(usage) = chunk.usage {
-                    self.final_usage = Some(ObservationTokenUsage::new(
-                        usage.prompt_tokens as u64,
-                        usage.completion_tokens as u64,
-                        TokenUsageSource::StreamFinalChunk,
-                    ));
+                this.output_chars += chunk.delta.chars().count();
+                // The managed layer can still return an error after a final frame.
+                if this.saw_final {
+                    this.final_usage = None;
+                    if let Some(details) = this.span.as_mut().and_then(|s| s.usage.as_mut()) {
+                        details.invalid_usage = true;
+                    }
+                } else if chunk.is_final {
+                    this.saw_final = true;
+                    this.final_usage = chunk.usage;
                 }
-                if chunk.is_final {
-                    self.finish();
-                }
-                Poll::Ready(Some(Ok(chunk)))
             }
             Poll::Ready(Some(Err(error))) => {
-                if let Some(span) = self.span.as_mut() {
+                if let Some(span) = &mut this.span {
                     span.set_error(ObservationError::new(
-                        llm_error_kind(&error),
+                        llm_error_kind(error),
                         error.to_string(),
                     ));
                 }
-                self.finish();
-                Poll::Ready(Some(Err(error)))
+                this.finish(false);
             }
-            Poll::Ready(None) => {
-                self.finish();
-                Poll::Ready(None)
-            }
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => this.finish(true),
+            Poll::Pending => {}
         }
+        next
     }
 }
 
@@ -591,7 +678,7 @@ impl Unpin for ObservedLLMStream {}
 
 impl Drop for ObservedLLMStream {
     fn drop(&mut self) {
-        self.finish();
+        self.finish(false);
     }
 }
 
@@ -691,6 +778,62 @@ mod tests {
 
         fn is_terminal_error(&self, error: &LLMError) -> bool {
             matches!(error, LLMError::Serialization(_))
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_usage_stream_requires_a_terminal_receipt_and_clean_eof() {
+        use futures::StreamExt;
+        for mode in ["ok", "early", "drop", "error", "missing"] {
+            let manager = ObservabilityManager::new(ObservabilityConfig {
+                enabled: true,
+                ..Default::default()
+            });
+            let provider = ObservedLLMProvider::new(
+                Arc::new(NativeProvider {
+                    called: AtomicBool::new(false),
+                }),
+                manager.clone(),
+                None,
+                "test",
+                "m",
+            );
+            let mut early = LLMChunk::new("data", false);
+            early.usage = Some(ai_agents_core::TokenUsage::new(2, 1));
+            let mut chunks = vec![Ok(early)];
+            if mode != "early" {
+                chunks.push(Ok(LLMChunk::final_chunk(
+                    "",
+                    FinishReason::Stop,
+                    (mode != "missing").then_some(ai_agents_core::TokenUsage::new(3, 4)),
+                )));
+            }
+            if mode == "error" {
+                chunks.push(Err(LLMError::Network("lost".into())));
+            }
+            let mut stream = ObservedLLMStream::new(
+                Box::new(futures::stream::iter(chunks)),
+                provider.start_call(true),
+                1,
+                true,
+            );
+            while let Some(item) = stream.next().await {
+                if mode == "drop" && item.unwrap().is_final {
+                    break;
+                }
+            }
+            drop(stream);
+            let usage = manager.provider_usage();
+            assert_eq!(usage.total.calls, 1);
+            let call = &usage.calls[0];
+            match mode {
+                "ok" => assert_eq!(call.tokens.as_ref().unwrap().total_tokens, 7),
+                "missing" | "early" => assert_eq!(
+                    call.tokens.as_ref().unwrap().source,
+                    TokenUsageSource::Estimated
+                ),
+                _ => assert!(call.details.partial_usage && call.tokens.is_none()),
+            }
         }
     }
 

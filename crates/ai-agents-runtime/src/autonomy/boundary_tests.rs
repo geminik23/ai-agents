@@ -44,6 +44,7 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
         .apply_session_restore(
             "restored-session",
             StoredSessionRestore {
+                images: None,
                 snapshot,
                 metadata: Some(metadata),
             },

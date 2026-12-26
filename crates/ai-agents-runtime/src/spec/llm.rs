@@ -237,6 +237,18 @@ impl LLMConfig {
 }
 
 impl super::AgentSpec {
+    // Include only declared restrictions in the identity, keeping prior hashes unchanged for plain agents.
+    pub(crate) fn identity_with_images(
+        &self,
+        images: Option<crate::ImagePolicy>,
+    ) -> ai_agents_core::Result<serde_json::Value> {
+        let mut value = self.identity_value()?;
+        if let Some(images) = images {
+            value["attachments"] = serde_json::json!({"images": images});
+        }
+        Ok(value)
+    }
+
     // Compare effective declarations while preserving the historical serialized identity of equivalent preset defaults.
     // Persistence itself keeps the original presence so an OpenAI omission is distinct from an explicit temperature.
     pub(crate) fn identity_value(&self) -> ai_agents_core::Result<serde_json::Value> {

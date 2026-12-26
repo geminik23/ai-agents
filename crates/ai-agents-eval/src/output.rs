@@ -5,12 +5,26 @@ use std::path::Path;
 use crate::Result;
 use crate::suite::{EvalResult, ScenarioStatus};
 
+impl EvalResult {
+    /// The CLI and on-disk summary share an additive view without changing public result literals.
+    pub fn summary_json(&self) -> serde_json::Result<String> {
+        #[derive(serde::Serialize)]
+        struct Summary<'a> {
+            #[serde(flatten)]
+            result: &'a EvalResult,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider_usage: Option<ai_agents_observability::ProviderUsage>,
+        }
+        serde_json::to_string_pretty(&Summary {
+            result: self,
+            provider_usage: self.provider_usage(),
+        })
+    }
+}
+
 pub fn write_outputs(result: &EvalResult, output_dir: &Path, write_junit: bool) -> Result<()> {
     fs::create_dir_all(output_dir)?;
-    fs::write(
-        output_dir.join("summary.json"),
-        serde_json::to_string_pretty(result)?,
-    )?;
+    fs::write(output_dir.join("summary.json"), result.summary_json()?)?;
     fs::write(output_dir.join("summary.md"), render_summary(result))?;
     fs::write(output_dir.join("failures.md"), render_failures(result))?;
     write_jsonl(result, &output_dir.join("per_scenario.jsonl"))?;
@@ -48,6 +62,36 @@ fn render_summary(result: &EvalResult) -> String {
         "Duration: {}ms | Avg latency: {:.1}ms/turn\n\n",
         result.duration_ms, result.metrics.avg_latency_ms
     ));
+    if let Some(usage) = result.provider_usage() {
+        out.push_str("## Observed provider usage\n\nEstimates only, not invoices. Simulated calls include mock and replay.\n\n| Scope | Calls | Reported / estimated / missing | Simulated | Priced | Known HTTP attempts | Calls with unknown attempts | Estimated USD |\n|---|---|---|---|---|---|---|---|\n");
+        for (name, row) in [
+            ("Agent", usage.agent),
+            ("Judge", usage.judge),
+            ("Total", usage.total),
+        ] {
+            let cost = row
+                .estimated_usd
+                .map_or_else(|| "unknown".to_string(), |value| format!("{value:.8}"));
+            let partial = if row.partial || usage.observations_incomplete {
+                " (partial)"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "| {name} | {} | {} / {} / {} | {} | {}/{} | {} | {} | {cost}{partial} |\n",
+                row.calls,
+                row.reported,
+                row.estimated,
+                row.missing,
+                row.simulated,
+                row.priced,
+                row.calls,
+                row.known_http_attempts,
+                row.unknown_attempt_calls
+            ));
+        }
+        out.push('\n');
+    }
     out.push_str("## Scenarios\n\n| Scenario | Status | Attempts | Duration |\n|----------|--------|----------|----------|\n");
     for scenario in &result.scenarios {
         out.push_str(&format!(

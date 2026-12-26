@@ -1,5 +1,6 @@
 //! Core types and traits for AI Agents framework
 
+pub mod attachments;
 pub mod autonomy;
 pub mod dot_path;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod native_history;
 pub mod strict_yaml;
 pub mod traits;
 pub mod types;
+pub mod usage;
 
 pub use dot_path::{get_dot_path, get_dot_path_from_map, set_dot_path};
 pub use error::{AgentError, Result};
@@ -23,8 +25,9 @@ pub use native_history::{
     set_response_provider_state, take_response_provider_state,
 };
 pub use traits::llm::{
-    ChoiceCandidate, ChoiceDecision, ChoiceRequest, LLMCapability, LLMError, LLMProvider,
-    TaskContext, ToolSelection,
+    ChoiceCandidate, ChoiceDecision, ChoiceRequest, GenerationRequest, GenerationSupport,
+    ImageRequest, ImageStream, InputPart, LLMCapability, LLMError, LLMProvider, TaskContext,
+    ToolSelection,
 };
 pub use traits::memory::{IncompleteNativeExchange, Memory, MemorySnapshot};
 pub use traits::storage::{

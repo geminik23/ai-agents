@@ -10,7 +10,9 @@ use ai_agents_core::{AgentStorage, Result};
 use crate::config::FactsConfig;
 
 /// Manages facts for one agent across all actors.
+#[derive(Clone)]
 pub struct FactStore {
+    retention_days: Option<u32>,
     storage: Arc<dyn AgentStorage>,
     agent_id: String,
     config: FactsConfig,
@@ -24,9 +26,36 @@ impl FactStore {
 
     pub fn new(storage: Arc<dyn AgentStorage>, agent_id: String, config: FactsConfig) -> Self {
         Self {
+            retention_days: None,
             storage,
             agent_id,
             config,
+        }
+    }
+
+    /// Bind a retention policy without changing an independently held host store.
+    pub fn with_retention(mut self, days: u32) -> Self {
+        self.retention_days = Some(days);
+        self
+    }
+
+    /// Recheck at consumption time, even for facts read before a long-running model call.
+    pub fn filter_current(&self, facts: &mut Vec<KeyFact>) {
+        if let Some(days) = self.retention_days {
+            let now = chrono::Utc::now();
+            facts.retain(|fact| fact.is_current_at(now, days));
+        }
+    }
+
+    /// Remove only managed rows. A read filter alone never acknowledges durable deletion.
+    pub async fn cleanup_expired(&self, actor: &str) -> Result<usize> {
+        match self.retention_days {
+            Some(days) => {
+                self.storage
+                    .retain_actor_facts(&self.agent_id, actor, &[], days, self.config.max_facts)
+                    .await
+            }
+            None => Ok(0),
         }
     }
 
@@ -34,6 +63,19 @@ impl FactStore {
     /// Returns the authoritative post-write set only after every eviction and upsert succeeds.
     /// A failed deletion may have partially committed; callers must not publish a trimmed cache or replay it as a successful write.
     pub async fn add_facts(&self, actor_id: &str, mut facts: Vec<KeyFact>) -> Result<Vec<KeyFact>> {
+        if let Some(days) = self.retention_days {
+            // Never write a stale read set back over concurrent changes or a completed sweep.
+            self.storage
+                .retain_actor_facts(
+                    &self.agent_id,
+                    actor_id,
+                    &facts,
+                    days,
+                    self.config.max_facts,
+                )
+                .await?;
+            return self.current_facts(actor_id).await;
+        }
         if facts.is_empty() {
             return self.storage.load_facts(&self.agent_id, actor_id).await;
         }
@@ -85,9 +127,16 @@ impl FactStore {
         }
     }
 
-    /// Load all facts for an actor.
+    /// Sweep on actor access; keep legacy rows out of the result without enrolling them for deletion.
     pub async fn get_facts(&self, actor_id: &str) -> Result<Vec<KeyFact>> {
-        self.storage.load_facts(&self.agent_id, actor_id).await
+        self.cleanup_expired(actor_id).await?;
+        self.current_facts(actor_id).await
+    }
+
+    async fn current_facts(&self, actor: &str) -> Result<Vec<KeyFact>> {
+        let mut facts = self.storage.load_facts(&self.agent_id, actor).await?;
+        self.filter_current(&mut facts);
+        Ok(facts)
     }
 
     /// Load facts filtered by category.
@@ -101,12 +150,26 @@ impl FactStore {
             category: Some(category.clone()),
             ..Default::default()
         };
-        self.storage.query_facts(&self.agent_id, &filter).await
+        self.query(&filter).await
     }
 
     /// Query facts across actors.
     pub async fn query(&self, filter: &FactFilter) -> Result<Vec<KeyFact>> {
-        self.storage.query_facts(&self.agent_id, filter).await
+        if self.retention_days.is_none() {
+            return self.storage.query_facts(&self.agent_id, filter).await;
+        }
+        if let Some(actor) = &filter.actor_id {
+            self.cleanup_expired(actor).await?;
+        }
+        // Cross-actor searches must not turn into global cleanup. Apply limits after expiry.
+        let mut query = filter.clone();
+        let limit = query.limit.take();
+        let mut rows = self.storage.query_facts(&self.agent_id, &query).await?;
+        self.filter_current(&mut rows);
+        if let Some(n) = limit {
+            rows.truncate(n);
+        }
+        Ok(rows)
     }
 
     /// Delete a specific fact.
@@ -139,7 +202,14 @@ impl FactStore {
         }
 
         // Sort by priority (highest first).
-        let mut sorted: Vec<&KeyFact> = facts.iter().collect();
+        let now = chrono::Utc::now();
+        let mut sorted: Vec<&KeyFact> = facts
+            .iter()
+            .filter(|f| {
+                self.retention_days
+                    .is_none_or(|days| f.is_current_at(now, days))
+            })
+            .collect();
         sorted.sort_by(|a, b| {
             b.priority()
                 .partial_cmp(&a.priority())

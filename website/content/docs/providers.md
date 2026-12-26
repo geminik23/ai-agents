@@ -16,7 +16,7 @@ lookup = [
 ]
 +++
 
-The 1.2 framework recognizes **14 YAML presets**. Eight use [first-party integrations](#first-party-integrations) for ordinary chat by default. Six use [compatibility backends](#compatibility-backends) from the external `llm` crate. A preset identifies a request path, not a guarantee that a service, model or feature is available.
+The 1.3 framework recognizes **14 YAML presets**. Eight use [first-party integrations](#first-party-integrations) for ordinary chat by default. Six use [compatibility backends](#compatibility-backends) from the external `llm` crate. A preset identifies a request path, not a guarantee that a service, model or feature is available.
 
 [Run Ollama locally](#ollama) · [Check tool selection](#tool-choice-support) · [Choose a streaming fallback](#streaming-and-fallback) · [Compare Rust clients](#provider-support-in-1-2-development)
 
@@ -50,15 +50,15 @@ These existing presets use `llm` 1.3.7, not a dedicated client in `ai_agents_llm
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-chat`, `deepseek-reasoner` · [blocking only](#deepseek) |
 | Groq | `groq` | `GROQ_API_KEY` | `llama-3.3-70b-versatile` |
 | Mistral | `mistral` | `MISTRAL_API_KEY` | `mistral-large-2512`, `mistral-small-2503` |
-| Cohere | `cohere` | `COHERE_API_KEY` | `command-r-plus-08-2024`, `command-r-08-2024` |
+| Cohere | `cohere` | `COHERE_API_KEY` | [Legacy preset; compare wire options before migrating](#cohere) |
 | xAI (Grok) | `xai` | `XAI_API_KEY` | `grok-4.20`, `grok-3-mini` |
-| Phind | `phind` | `PHIND_API_KEY` | [No streaming; hosted availability unverified](#phind) |
+| Phind | `phind` | `PHIND_API_KEY` | [Legacy preset; no streaming, hosted availability unverified](#phind) |
 
 A model served through a gateway uses that gateway’s adapter. For example, a DeepSeek model on Ollama Cloud is not a test of `provider: deepseek`.
 
-## Provider support in 1.2 {#provider-support-in-1-2-development}
+## Provider support in 1.3 {#provider-support-in-1-2-development}
 
-These are different entry points in the 1.2 checkout. For changes since published 1.1.2, see [migration](@/docs/migrating-from-1-1-2.md#model-settings).
+These are different entry points in the 1.3 checkout. For changes since published 1.1.2, see [migration](@/docs/migrating-from-1-1-2.md#model-settings).
 
 - **Framework (YAML, CLI or Rust):** the runtime manages tool approval, execution and task state. The table shows the default request path and exceptions.
 - **Direct Rust SDK:** the caller manages requests, history and any tool execution. Compatible presets can share a client. Google has a framework adapter but no dedicated direct SDK client.
@@ -89,7 +89,7 @@ For tasks, check the protocol-specific limits for [native tool choice](#tool-cho
 
 ## First-party Chat Completions {#first-party-chat-completions-development}
 
-Version 1.2 sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
+Version 1.3 sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
 
 ```yaml
 llm:
@@ -112,7 +112,7 @@ Ordinary OpenAI and OpenAI-compatible Chat uses the SDK endpoint with legacy ret
 
 The SDK reads text as it arrives. A successful stream requires a finish reason and a complete `[DONE]` event. A disconnect after visible text reports an error. The framework also reports explicit non-success text finishes such as `length` and `content_filter` as terminal errors. Previously published deltas remain provisional and cannot trigger tools or a successful final response. Native tool calls require distinct, nonempty IDs. Arguments are assembled by call index, parsed as JSON objects and checked against the requested function selection before delivery. Direct SDK consumers validate their application schema before acting on a call. Framework tool approval and execution use the existing executor. Incomplete calls never become executable. The direct client exposes the provider finish reason and complete token receipt. The framework continues to publish its own processed agent response.
 
-Rust applications can also send ordered text, image URL or image bytes, and WAV/MP3 audio bytes through the [direct Chat SDK](@/docs/rust-api.md#direct-chat-completions-sdk-development). Media support depends on the chosen server/model. The framework's YAML/CLI message input remains text-based.
+Rust applications can also send ordered text, image URL or image bytes, and WAV/MP3 audio bytes through the [direct Chat SDK](@/docs/rust-api.md#direct-chat-completions-sdk-development). Media support depends on the chosen server/model. The [interactive CLI](@/docs/cli.md#image-drafts) supports explicit image drafts for an authorized main binding. A Rust host can also submit [ordered image turns](@/docs/rust-api.md#image-turns) through the agent runtime, rather than managing history and tools itself.
 
 ## OpenAI Responses {#openai-responses-development}
 
@@ -139,6 +139,14 @@ The adapter sends ordered input items with `store: false`. An explicit YAML `max
 The direct SDK returns ordered output items, including private encrypted reasoning when supplied. A trusted caller can append these items and its `function_call_output` with the original `call_id` to the next input. Managed tool turns retain the original items and call bindings across supported task continuation. Replay requires the same provider, API, endpoint and model. Ordinary tool-free framework turns continue from readable messages. Applications requiring encrypted reasoning continuity across tool-free turns must manage those items through the direct SDK.
 
 Text deltas are provisional. Function calls become available only on verified completion. Incomplete, failed or disconnected streams surface errors. Shared task accounting settles only complete matching final usage after consumption. Reasoning tokens are included in total output tokens. A declared pricing contract for Responses must name the actual endpoint ending in `/responses`. Reasoning-mode overrides are outside the audited hard-priced class. [Direct Rust API](@/docs/rust-api.md#direct-responses-sdk-development)
+
+## Reading provider usage {#reading-provider-usage-development}
+
+The [usage report](@/docs/evaluation.md#observability-results) records the selected alias and provider separately from the request model. `llms.default` does not require a redundant top-level selector for reporting. A shared child uses the inherited binding; a fallback produces its own row. Custom providers without fixed model metadata remain unpriced rather than inheriting an unrelated YAML model.
+
+For Chat and Responses, compare `requested_model`, `reported_model`, `model_mismatch` and `pricing_key`. A server can report a versioned name or omit the ID. The framework does not strip suffixes or substitute a server-reported name for the configured price. Missing or conflicting evidence cannot prove what a gateway billed. Cache reads and reasoning counts, when present, are already included in the totals. A stream needs a terminal usage frame and normal EOF for a final reported count. Earlier cumulative frames, errors and dropped streams cannot prove a complete receipt.
+
+`http_attempts` counts observed generation sends in instrumented transports, not server acceptance or billing. A configured retry ceiling is not evidence that retries ran. Uninstrumented backends may report no count. Model listing and tool traffic are not generation attempts. Observational estimates do not authorize a request or change the [audited task contract](@/docs/providers.md#declared-priced-task-capabilities-development-only).
 
 ## SDK model catalogs {#sdk-model-catalogs-development}
 
@@ -353,7 +361,7 @@ llm:
   base_url: "http://192.168.1.100:11434"
 ```
 
-In 1.2, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
+In 1.3, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
 
 ### Migrating local Ollama options
 
@@ -399,6 +407,8 @@ llm:
 
 ## DeepSeek
 
+The [direct service documentation](https://api-docs.deepseek.com/) currently names `deepseek-flash` and `deepseek-v4-pro`. Check service availability separately; the older IDs on this page describe existing configurations. The preset does not automatically upgrade model IDs or enable the service's native tools. [Thinking with tools](https://api-docs.deepseek.com/guides/thinking_mode/) requires replay of private reasoning even from earlier turns without tool calls; the existing prompt-only path is not that contract.
+
 This [compatibility backend](#compatibility-backends) supports blocking chat at its fixed service endpoint. It sends the model, messages and temperature. A YAML output limit does not reach the request. [Do not use it for token streaming or as a streaming fallback](#streaming-and-fallback).
 
 ```sh
@@ -443,6 +453,12 @@ llm:
 
 ## Cohere
 
+**Legacy preset.** Keep existing configurations when needed; do not start a new integration on this preset. The example below shows the existing configuration shape, not a recommendation or confirmation of model availability.
+
+For a new integration, evaluate [Cohere's Compatibility API](https://docs.cohere.com/docs/compatibility-api) with an explicitly selected `openai-compatible` Chat endpoint, `base_url: https://api.cohere.ai/compatibility/v1`, `api_key_env: COHERE_API_KEY` and a model available to your account. Check that the key is present: the compatible preset also supports unauthenticated servers. No automatic conversion is performed.
+
+The two configurations are **not interchangeable**. The legacy client sends `max_tokens`; the framework compatible client sends `max_completion_tokens` for the same YAML limit and requests `stream_options.include_usage` for streaming. Cohere documents `max_tokens` and does not support `parallel_tool_calls`. Confirm the actual limit, stream termination, token receipts and tool behavior on your endpoint before relying on them. Neither configuration enables native functions by default. Recheck retry settings and use the new provider/model pricing key; a shared URL is not a price or authorization guarantee.
+
 ```sh
 export COHERE_API_KEY=...
 ```
@@ -480,6 +496,8 @@ llm:
 
 ## Phind
 
+Do not select this preset for new agents. No equivalent hosted Chat or Messages endpoint has been verified. A host-provided integration is a separate binding, not an automatic replacement. Existing YAML IDs and Rust variants remain available.
+
 > **Legacy preset.** Only client construction has been verified, not hosted availability. The following example shows the configuration shape, not a verified model ID. The backend reads the response into one text result. [Streaming and streaming fallback are not supported](#streaming-and-fallback).
 
 ```sh
@@ -496,7 +514,7 @@ llm:
 
 ## OpenRouter
 
-Version 1.2 uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
+Version 1.3 uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
 
 OpenRouter acts as a gateway to many providers through a single API key. Use the full `provider/model` string as the model name:
 
@@ -742,6 +760,14 @@ This setup uses Claude for main responses and ordinary model tool selection, whi
 ## Fallback Configuration
 
 Use `error_recovery` for main-response failures. The retry policy can retry transient failures such as rate limits. `llm.on_failure` chooses the outcome after an eligible failure; terminal errors do not trigger provider fallback. `llm.on_context_overflow` can truncate or summarize prompt history.
+
+### Request checks {#request-checks}
+
+The main response path checks the selected binding with the actual prompt or native definitions, including buffered decisions. A local rejection stops before retry or a static fallback can hide it. After a recoverable failure the backup must accept the active tool protocol and the same required input. Normal admission and cost checks still apply to every dispatch. Opening a stream ends recovery, even if its first event fails.
+
+The Chat and Responses adapters use their existing request encoders for the local check. A successful check is not proof of account access. An unverified implementation can still handle existing text calls. `vision: true` does not install a codec or grant access to an image. The [text preflight](@/docs/rust-api.md#generation-preflight) still rejects required images.
+
+For [Rust image turns](@/docs/rust-api.md#image-turns), the built-in `openai` preset encodes original bytes as data URLs in Chat `image_url` or Responses `input_image` parts. `vision: false` disables the operation. The model must accept the input and the selected tool mode. The `openai-compatible` preset does not opt in. Only the host-authorized main binding receives images. Retries on that binding can resend them, but neither a different provider nor a static answer can replace an image request on failure.
 
 ### Streaming and fallback
 

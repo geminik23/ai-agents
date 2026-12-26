@@ -252,6 +252,7 @@ fn finish(finish: Finish) -> FinishReason {
 }
 
 fn usage(usage: Usage) -> TokenUsage {
+    ai_agents_core::usage::token_details(usage.cached_prompt_tokens, None);
     TokenUsage {
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,

@@ -2,6 +2,7 @@
 
 pub mod app;
 mod commands;
+mod composer;
 pub mod event;
 mod host;
 pub mod log_layer;
@@ -33,10 +34,15 @@ use tokio::sync::mpsc;
 use tracing_subscriber::layer::SubscriberExt;
 
 /// Restores terminal state even when partial setup or drawing fails; this is not task cleanup acknowledgement.
-struct TerminalGuard;
+struct TerminalGuard {
+    bracketed: bool,
+}
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
+        if self.bracketed {
+            let _ = execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+        }
         let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
     }
 }
@@ -92,8 +98,13 @@ pub(crate) async fn run_prepared_shared(
     let subscriber = tracing_subscriber::registry().with(TuiLogLayer::new(tx.clone(), log_level));
     let _ = tracing::subscriber::set_global_default(subscriber);
     enable_raw_mode().context("failed to enable raw mode")?;
-    let _terminal_guard = TerminalGuard;
+    let terminal_guard = TerminalGuard {
+        bracketed: agent.image_epoch().is_some(),
+    };
     execute!(io::stdout(), EnterAlternateScreen).context("failed to enter alternate screen")?;
+    if terminal_guard.bracketed {
+        execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
     let name = theme_name.unwrap_or_else(|| "dark".into());
@@ -115,6 +126,9 @@ pub(crate) async fn run_prepared_shared(
     let mut input_open = true;
     let mut draw_error = None;
     loop {
+        if !stopping {
+            app.refresh_memory().await;
+        }
         if draw_error.is_none()
             && let Err(error) = terminal.draw(|frame| app.render(frame))
         {
@@ -144,6 +158,7 @@ pub(crate) async fn run_prepared_shared(
                             let _=endpoint.send(Endpoint::Shutdown);
                         }
                     }
+                    Some(Ok(Event::Paste(text))) => app.paste(text),
                     Some(Ok(Event::Resize(w,h))) => {app.update(AppMessage::Resize(w,h)).await;}
                     Some(Err(_)) | None => { input_open=false;let _=endpoint.send(Endpoint::Closed); }
                     _=>{}

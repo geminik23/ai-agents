@@ -181,6 +181,7 @@ impl GoogleProvider {
         if let Some(timeout) = effective_timeout(config)? {
             request = request.timeout(timeout);
         }
+        ai_agents_core::usage::http_attempt();
         let response = request.send().await.map_err(map_transport_error)?;
         let status = response.status();
         if !status.is_success() {
@@ -201,6 +202,7 @@ impl GoogleProvider {
         if let Some(timeout) = effective_timeout(config)? {
             request = request.timeout(timeout);
         }
+        ai_agents_core::usage::http_attempt();
         let response = request.send().await.map_err(map_transport_error)?;
         let status = response.status();
         if !status.is_success() {
@@ -275,6 +277,10 @@ impl LLMProvider for GoogleProvider {
         let response = self.send_stream(body, config).await?;
         let stream = google_sse_stream(response);
         Ok(Box::new(Box::pin(stream)))
+    }
+
+    fn configured_model(&self) -> Option<&str> {
+        Some(&self.model)
     }
 
     fn provider_name(&self) -> &str {
@@ -1082,6 +1088,9 @@ fn parse_response(
     }
 
     let model_version = response.get("modelVersion").and_then(Value::as_str);
+    if let Some(model) = model_version {
+        ai_agents_core::usage::reported_model(model);
+    }
     let mut normalized = LLMResponse {
         content: visible,
         finish_reason,
@@ -1285,12 +1294,12 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<TokenUsage>, LLMError> {
     };
     let prompt = optional_u32(value, "promptTokenCount")?;
     let candidates = optional_u32(value, "candidatesTokenCount")?;
-    let thoughts = optional_u32(value, "thoughtsTokenCount")?.unwrap_or(0);
+    let thoughts = optional_u32(value, "thoughtsTokenCount")?;
     let (Some(prompt), Some(candidates)) = (prompt, candidates) else {
         return Ok(None);
     };
     let completion = candidates
-        .checked_add(thoughts)
+        .checked_add(thoughts.unwrap_or(0))
         .ok_or_else(|| protocol_error("Google completion token count overflow"))?;
     let total = match optional_u32(value, "totalTokenCount")? {
         Some(value) => value,
@@ -1298,6 +1307,7 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<TokenUsage>, LLMError> {
             .checked_add(completion)
             .ok_or_else(|| protocol_error("Google total token count overflow"))?,
     };
+    ai_agents_core::usage::token_details(None, thoughts);
     Ok(Some(TokenUsage {
         prompt_tokens: prompt,
         completion_tokens: completion,

@@ -1,7 +1,7 @@
 use crate::aggregator::{
     AggregatedMetrics, MetricsAggregator, aggregate_events, enrich_dimensions,
 };
-use crate::config::{AggregationDimension, ExportFormat, ObservabilityConfig, UnknownPricePolicy};
+use crate::config::{AggregationDimension, ExportFormat, ObservabilityConfig};
 use crate::context::{SpanContext, current_observation_context};
 use crate::cost::CostEstimator;
 use crate::event::{
@@ -239,11 +239,17 @@ impl ObservabilityManager {
     }
 
     /// Drains once and snapshots retained events after the cursor with a report from that exact event set.
-    /// Rolling-window eviction is preserved, while dropped events are reported as the counter delta since the cursor.
+    /// Loss includes both window evictions since the cursor and the bounded-buffer drop delta.
     pub fn snapshot_since(&self, cursor: ObservabilityCursor) -> ScopedObservationSnapshot {
         self.drain_pending();
-        let events = self.aggregator.events_since(cursor.ingested_events);
-        let dropped_events = self.dropped_events().saturating_sub(cursor.dropped_events);
+        let (end, events, _) = self.aggregator.checkpoint_since(cursor.ingested_events);
+        let evicted = end
+            .saturating_sub(cursor.ingested_events)
+            .saturating_sub(events.len() as u64);
+        let dropped_events = self
+            .dropped_events()
+            .saturating_sub(cursor.dropped_events)
+            .saturating_add(evicted);
         let report = generate_report(
             &events,
             aggregate_events(&events, &self.config.aggregation.dimensions),
@@ -277,15 +283,46 @@ impl ObservabilityManager {
         )
     }
 
+    /// Returns observed model calls in the retained window, including any loss indicator.
+    pub fn provider_usage(&self) -> crate::ProviderUsage {
+        self.drain_pending();
+        let (_, events, retained) = self.aggregator.checkpoint_since(0);
+        crate::ProviderUsage::from_events(
+            &events,
+            !retained
+                || self.dropped_events() != 0
+                || !self.config.enabled
+                || !self.config.latency.track_llm,
+        )
+    }
+
     /// Builds the user-facing report from the current rolling event window.
     pub fn generate_report(&self) -> ObservabilityReport {
         self.drain_pending();
         let events = self.aggregator.events();
+        self.report_for(&events)
+    }
+
+    fn report_for(&self, events: &[ObservationEvent]) -> ObservabilityReport {
         generate_report(
-            &events,
-            aggregate_events(&events, &self.config.aggregation.dimensions),
+            events,
+            aggregate_events(events, &self.config.aggregation.dimensions),
             self.dropped_events(),
         )
+    }
+
+    pub(crate) fn export_snapshot(&self) -> (ObservabilityReport, crate::ProviderUsage) {
+        self.drain_pending();
+        let (_, events, retained) = self.aggregator.checkpoint_since(0);
+        let report = self.report_for(&events);
+        let usage = crate::ProviderUsage::from_events(
+            &events,
+            !retained
+                || report.dropped_events != 0
+                || !self.config.enabled
+                || !self.config.latency.track_llm,
+        );
+        (report, usage)
     }
 
     /// Writes configured report, aggregate, raw event, and Prometheus files.
@@ -357,29 +394,11 @@ impl ObservabilityManager {
             .tokens
             .take()
             .map(|tokens| self.apply_token_config(tokens));
-        if event.cost.is_none() {
-            let (provider, model) = match &event.event_type {
-                EventType::LlmCall {
-                    provider, model, ..
-                } => (Some(provider.as_str()), Some(model.as_str())),
-                _ => (None, None),
-            };
-            event.cost = self
-                .cost_estimator
-                .estimate(provider, model, event.tokens.as_ref());
-            if matches!(
-                self.config.cost.unknown_price_policy,
-                UnknownPricePolicy::Error
-            ) && event.tokens.is_some()
-                && event.cost.is_none()
-                && matches!(&event.event_type, EventType::LlmCall { .. })
-            {
-                event
-                    .tags
-                    .insert("cost_error".to_string(), "unknown_price".to_string());
-            }
+        let usage = crate::usage::prepare(&mut event, &self.config, &self.cost_estimator);
+        let mut event = self.redactor.redact_event(event);
+        if let Some(facts) = usage {
+            crate::usage::finish(&mut event, facts);
         }
-        let event = self.redactor.redact_event(event);
         self.aggregator.record(event.clone());
         self.store_raw_event(event);
     }
@@ -392,7 +411,9 @@ impl ObservabilityManager {
         if !self.config.tokens.count_output {
             tokens.output_tokens = 0;
         }
-        tokens.total_tokens = tokens.input_tokens + tokens.output_tokens;
+        if !self.config.tokens.count_input || !self.config.tokens.count_output {
+            tokens.total_tokens = tokens.input_tokens + tokens.output_tokens;
+        }
         tokens
     }
 

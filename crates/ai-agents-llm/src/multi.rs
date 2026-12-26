@@ -170,6 +170,34 @@ impl LLMProvider for MultiLLMRouter {
         self.primary.supports(feature)
     }
 
+    fn validate_image_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<(), LLMError> {
+        self.primary.validate_image_generation(request)
+    }
+
+    async fn complete_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<LLMResponse, LLMError> {
+        self.primary.complete_images(request).await
+    }
+
+    async fn stream_images(
+        &self,
+        request: ai_agents_core::ImageRequest<'_>,
+    ) -> Result<ai_agents_core::ImageStream, LLMError> {
+        self.primary.stream_images(request).await
+    }
+
+    fn validate_generation(
+        &self,
+        request: &ai_agents_core::GenerationRequest<'_>,
+    ) -> Result<ai_agents_core::GenerationSupport, LLMError> {
+        request.check(self.primary.as_ref())
+    }
+
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.primary.validate_blocking_stream_fallback()
     }

@@ -55,7 +55,7 @@ disambiguation:
   clarification:
     style: auto                          # auto (default) | options | open | yes_no | hybrid
     max_options: 4                       # max choices in options/hybrid style. default: 4
-    include_other_option: true           # add "Other" freeform choice. default: false
+    include_other_option: true           # add "Other" freeform choice. default: true
     max_attempts: 2                      # max clarification rounds before giving up. default: 2
     # what to do after max_attempts clarification rounds still fail:
     #   proceed_with_best_guess - continue with the best interpretation (default)

@@ -594,6 +594,7 @@ impl RuntimeAgent {
 
     /// Publishes a live owner while the original root gate still excludes competitors, then unwinds to its designated caller.
     /// Ordinary preparation is retained but never relabelled as task invocation evidence or replayed for admission.
+    /// A turn-only image cannot be transferred to a resumable task.
     async fn promote_automatic(&self, binding: Box<AutomaticBinding>) -> Result<()> {
         let Some(slot) = automatic::promotion(&self.root_turn_gate) else {
             return Ok(());
@@ -612,6 +613,11 @@ impl RuntimeAgent {
         )?;
         if !profile.enabled {
             return Ok(());
+        }
+        if self.has_image_turn() {
+            return Err(AgentError::Config(
+                "image turns cannot be promoted to tasks".into(),
+            ));
         }
         self.preflight_priced_autonomy(profile.max_cost_usd.is_some())?;
         self.autonomy_extensions.bind_for_agent(self, &profile)?;
@@ -887,6 +893,7 @@ impl RuntimeAgent {
 
     /// Ordinary streams retain token streaming until an actual promotion; task execution then follows the same foreground controller.
     /// The stream owns both phases, and its authoritative Final reports the task status without exposing raw pending data.
+    /// Export only after draining the owning phase and before yielding a terminal event, since consumers may not poll again.
     pub(super) async fn automatic_event_stream<'a>(
         &'a self,
         input: &'a str,
@@ -933,6 +940,7 @@ impl RuntimeAgent {
                         if let Some(event) = event { yield AgentStreamEvent::Task(event); } else { break; }
                     }
                     let result = task_events.take_result().expect("drained automatic task result");
+                    self.export_observability_if_configured().await;
                     match result {
                         Ok(result) => match self.deliver_automatic_result(result, false, outcome).await {
                             Ok(response) => { if !response.content.is_empty() { yield AgentStreamEvent::Chunk(StreamChunk::content(&response.content)); } yield AgentStreamEvent::Final(response); },
@@ -947,6 +955,7 @@ impl RuntimeAgent {
                         let response = terminal.write().take();
                         while poll_scoped_chunk(&mut inner, &identity_stack, observation.as_ref(), actor.as_ref()).await.is_some() {}
                         drop(inner);
+                        self.export_observability_if_configured().await;
                         drop(guard.take());
                         if let Some(response) = response { yield AgentStreamEvent::Final(response); }
                         return;
@@ -958,12 +967,18 @@ impl RuntimeAgent {
                         }
                         while poll_scoped_chunk(&mut inner, &identity_stack, observation.as_ref(), actor.as_ref()).await.is_some() {}
                         drop(inner);
+                        self.export_observability_if_configured().await;
                         drop(guard.take());
                         yield AgentStreamEvent::Chunk(chunk);
                         return;
                     },
                     Some(chunk) => yield AgentStreamEvent::Chunk(chunk),
-                    None => { drop(inner); drop(guard.take()); return; },
+                    None => {
+                        drop(inner);
+                        self.export_observability_if_configured().await;
+                        drop(guard.take());
+                        return;
+                    },
                 }
             }
         }))

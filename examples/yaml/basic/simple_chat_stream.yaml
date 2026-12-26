@@ -2,9 +2,9 @@ name: SimpleChatStreamAgent
 version: "1.0.0"
 description: "Minimal YAML-first streaming chat agent for ai-agents-cli"
 
-# Streaming mode - tokens are printed in real time as the LLM generates them.
+# Streaming mode can display provisional chunks before the final reply.
 #
-# - streaming.enabled: true -> enables token-by-token output
+# - streaming.enabled: true -> satisfies the streaming prerequisite for buffered routing; does not select the CLI mode
 # - metadata.cli.streaming: true -> tells the CLI to use streaming mode
 #
 # Flow: user input -> LLM -> streamed tokens -> response

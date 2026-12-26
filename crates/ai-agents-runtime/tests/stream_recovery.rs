@@ -4,7 +4,7 @@ use ai_agents_llm::{
     mock::MockLLMProvider,
     providers::{ProviderType, UnifiedLLMProvider},
 };
-use ai_agents_runtime::{AgentBuilder, AgentStreamEvent, StreamChunk};
+use ai_agents_runtime::{Agent, AgentBuilder, AgentStreamEvent, StreamChunk};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 use std::sync::{
@@ -36,6 +36,7 @@ struct Calls {
     inner: Arc<dyn LLMProvider>,
     stream: AtomicUsize,
     blocking: AtomicUsize,
+    denied: std::sync::atomic::AtomicBool,
 }
 
 impl Calls {
@@ -45,6 +46,7 @@ impl Calls {
             inner: Arc::new(provider),
             stream: AtomicUsize::new(0),
             blocking: AtomicUsize::new(0),
+            denied: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -67,6 +69,22 @@ impl LLMProvider for Calls {
     fn supports(&self, feature: LLMFeature) -> bool {
         self.inner.supports(feature)
     }
+    // Simulate a host that rejects this payload independently of its advertised transport features.
+    fn validate_generation(
+        &self,
+        request: &ai_agents_llm::GenerationRequest<'_>,
+    ) -> Result<ai_agents_llm::GenerationSupport, LLMError> {
+        if self.denied.load(Ordering::SeqCst) {
+            assert!(
+                request
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("hello"))
+            );
+            return Err(LLMError::Config("fixture denied disclosure".into()));
+        }
+        request.check(self.inner.as_ref())
+    }
     // A transparent wrapper cannot grant a transport that the underlying adapter rejected.
     fn validate_blocking_stream_fallback(&self) -> Result<(), LLMError> {
         self.inner.validate_blocking_stream_fallback()
@@ -85,6 +103,10 @@ impl LLMProvider for Calls {
     // Preserve prompt tool compatibility checks before selecting a fallback.
     fn allows_prompt_tools(&self) -> bool {
         self.inner.allows_prompt_tools()
+    }
+    // Keep the same buffered decision as the inner implementation.
+    fn configured_tool_choice(&self) -> Option<ai_agents_llm::ToolChoice> {
+        self.inner.configured_tool_choice()
     }
     // Count even failed attempts to enter blocking generation.
     async fn complete(
@@ -428,6 +450,130 @@ fn stream_support_is_bounded_by_the_backend() {
     }
 }
 
+// A local rejection never starts the primary method, retries it or passes the payload to a backup.
+#[tokio::test]
+async fn generation_denial_precedes_recovery_and_fallback_dispatch() {
+    for optimized in [false, true] {
+        let primary = outage();
+        let backup = Calls::new(MockLLMProvider::new("backup"));
+        primary.denied.store(true, Ordering::SeqCst);
+        assert_failure(&run(primary.clone(), backup.clone(), optimized).await);
+        assert_eq!(primary.counts(), (0, 0));
+        assert_eq!(backup.counts(), (0, 0));
+        primary.denied.store(false, Ordering::SeqCst);
+        backup.denied.store(true, Ordering::SeqCst);
+        assert_failure(&run(primary.clone(), backup.clone(), optimized).await);
+        assert_eq!(primary.counts(), (1, 0));
+        assert_eq!(backup.counts(), (0, 0));
+    }
+    for buffered in [false, true] {
+        let mut mock = MockLLMProvider::new("primary");
+        mock.set_error("outage");
+        if buffered {
+            mock.set_tool_choice(Some(ai_agents_llm::ToolChoice::None));
+        }
+        let primary = Calls::new(mock);
+        let backup = Calls::new(MockLLMProvider::new("backup"));
+        backup.denied.store(true, Ordering::SeqCst);
+        let agent = AgentBuilder::from_yaml("name: test\nsystem_prompt: test\nllm: {default: default}\nerror_recovery:\n  default: {max_retries: 0}\n  llm:\n    on_failure: {action: fallback_llm, fallback_llm: backup}\n").unwrap()
+            .llm_alias("default", primary.clone()).llm_alias("backup", backup.clone()).auto_configure_features().unwrap().build().unwrap();
+        if buffered {
+            assert_failure(
+                &agent
+                    .chat_stream_events("hello")
+                    .await
+                    .unwrap()
+                    .collect::<Vec<_>>()
+                    .await,
+            );
+        } else {
+            assert!(agent.chat("hello").await.is_err());
+        }
+        assert_eq!(primary.counts(), (0, 1));
+        assert_eq!(backup.counts(), (0, 0));
+    }
+}
+
+// The same service URL does not imply equal wire limits or stream accounting.
+#[tokio::test]
+async fn cohere_and_explicit_compatible_chat_are_not_interchangeable() {
+    use tokio::io::AsyncWriteExt;
+    for preset in [ProviderType::Cohere, ProviderType::OpenAICompatible] {
+        let legacy = preset == ProviderType::Cohere;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://{}/compatibility/v1/",
+            listener.local_addr().unwrap()
+        );
+        let cfg = LLMConfig {
+            max_tokens: Some(37),
+            ..Default::default()
+        };
+        let provider = UnifiedLLMProvider::from_spec_config(
+            preset,
+            "command-fixture",
+            Some("cohere-fixture".into()),
+            Some(base),
+            cfg.clone(),
+        )
+        .unwrap();
+        assert_eq!(preset.request_attempt_limit(&cfg), Some(1));
+        assert_eq!(preset.request_output_limit(&cfg).unwrap().get(), 37);
+        assert!(!provider.supports_tool_choice(&ai_agents_llm::ToolChoice::Auto));
+        let server = async {
+            for streaming in [false, true] {
+                let (mut socket, body, head) =
+                    chat_http::receive_path(&listener, "/compatibility/v1/chat/completions").await;
+                assert!(head.contains("authorization: bearer cohere-fixture"));
+                assert_eq!(body["model"], "command-fixture");
+                assert_eq!(body["stream"] == true, streaming);
+                assert_eq!(
+                    body[if legacy {
+                        "max_tokens"
+                    } else {
+                        "max_completion_tokens"
+                    }],
+                    37
+                );
+                assert!(body.get("parallel_tool_calls").is_none());
+                assert_eq!(
+                    body["stream_options"]["include_usage"] == true,
+                    !legacy && streaming
+                );
+                let (mime, data) = if streaming {
+                    (
+                        "text/event-stream",
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                } else {
+                    (
+                        "application/json",
+                        r#"{"choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}"#,
+                    )
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).as_bytes()).await.unwrap();
+            }
+        };
+        let client = async {
+            let messages = [ChatMessage::user("synthetic")];
+            let response = provider.complete(&messages, None).await.unwrap();
+            assert_eq!(response.content, "done");
+            assert_eq!(response.usage.unwrap().total_tokens, 5);
+            let mut stream = provider.complete_stream(&messages, None).await.unwrap();
+            let mut text = String::new();
+            while let Some(part) = stream.next().await {
+                text.push_str(&part.unwrap().delta);
+            }
+            assert_eq!(text, "done");
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+    }
+}
+
 // Fixed upstream URLs cannot be redirected by the configured API base. Require external network isolation.
 #[cfg(target_os = "linux")]
 #[tokio::test]
@@ -489,14 +635,14 @@ async fn isolated_legacy_stream_backends() {
             let unused = Calls::new(MockLLMProvider::new("backup"));
             let events = run(invalid.clone(), unused.clone(), optimized).await;
             assert_failure(&events);
-            assert_eq!(invalid.counts(), (1, 0));
+            assert_eq!(invalid.counts(), (0, 0));
             assert_eq!(unused.counts(), (0, 0));
             let backup = Calls::new(ai_agents_llm::multi::MultiLLMRouter::new(invalid.clone()));
             let events = run(outage(), backup.clone(), optimized).await;
             assert_failure(&events);
             assert!(events.iter().any(|e| matches!(e, AgentStreamEvent::Chunk(StreamChunk::Error{message}) if message.contains("blocking stream fallback"))));
             assert_eq!(backup.counts(), (0, 0));
-            assert_eq!(invalid.counts(), (1, 0));
+            assert_eq!(invalid.counts(), (0, 0));
         }
     }
 }

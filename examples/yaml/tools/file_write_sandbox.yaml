@@ -24,7 +24,6 @@ llm:
 tools:
   - file_write
   - file_read
-  - todo
 
 # Non-dry-run mutation can use HITL; dry runs return a summary without writing.
 hitl:
