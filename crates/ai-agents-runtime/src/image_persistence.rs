@@ -265,8 +265,8 @@ impl RuntimeAgent {
             .delete_local_text(&h.scope, name, &snapshot, &keys)
             .await
     }
-    /// Verify the whole group before unlinking. Only an exact durable receipt distinguishes a prior
-    /// partial deletion from missing data or an older layout with no proven parent lineage.
+    /// Verify the whole group before unlinking. Only an exact durable receipt proves a prior partial deletion.
+    /// Retrying external collection must not expire other groups in the same child partition.
     pub async fn delete_session_full(&self, name: &str) -> Result<usize> {
         let h = self.image_host()?;
         let Some(r) = self.image_record(name).await? else {
@@ -312,24 +312,26 @@ impl RuntimeAgent {
                 {
                     return Err(invalid("child changed; parent retained"));
                 }
-                targets.push((scope, Some(expected)));
-            } else if h.sessions.was_unlinked(&scope, name, expected).await? {
-                targets.push((scope, None));
-            } else {
+                targets.push((scope, expected));
+            } else if !h.sessions.was_unlinked(&scope, name, expected).await? {
                 return Err(invalid(
                     "child missing without an unlink receipt; parent retained",
                 ));
+            } else if h.external.is_some() {
+                targets.push((scope, expected));
             }
         }
         let mut deleted = 0;
-        for (scope, generation) in targets {
-            if let Some(expected) = generation {
+        for (scope, expected) in targets {
+            if let Some(store) = &h.external {
+                deleted += usize::from(
+                    h.sessions
+                        .delete_external_child(&scope, name, expected, store.clone())
+                        .await?,
+                );
+            } else {
                 h.sessions.delete(&scope, name, expected).await?;
                 deleted += 1;
-            }
-            // Retry collection even if a previous attempt already unlinked this child.
-            if h.external.is_some() {
-                h.sessions.cleanup(&scope, h.external.clone()).await?;
             }
         }
         h.sessions.delete(&h.scope, name, r.generation).await?;

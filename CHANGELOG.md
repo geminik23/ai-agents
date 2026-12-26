@@ -20,6 +20,7 @@
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Image cleanup: preserve sessions without valid positive lifetimes and avoid expiring unrelated child saves during deletion
 - Windows CLI: show the plain prompt and handle commands without waiting for piped input to close
 - Nested tasks: prevent stack overflow during agent delegation and reject calls back to active ancestors on default thread stacks
 - Session metadata: apply YAML tags and TTL to new sessions, preserve parent metadata on full saves and reject conflicting SQLite owners

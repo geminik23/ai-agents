@@ -20685,6 +20685,99 @@ states:
         assert_eq!(spawner.spawned_count(), 1);
     }
 
+    // Deleting one group is not authority to expire another save of the same child.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn external_group_deletion_preserves_other_child_until_explicit_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("groups.db");
+        let media = tmp.path().join("media");
+        std::fs::create_dir(&media).unwrap();
+        let make = |storage: Arc<ai_agents_storage::SqliteStorage>| {
+            let mut llms = LLMRegistry::new();
+            llms.register("default", Arc::new(mock_with_response("done")));
+            let spawner = Arc::new(
+                crate::spawner::AgentSpawner::new()
+                    .with_shared_llms(llms)
+                    .with_shared_storage(storage.clone()),
+            );
+            let parent = AgentBuilder::from_yaml("name: parent\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: external, name: media}}}")
+                .unwrap().llm(Arc::new(mock_with_response("done"))).storage(storage).build().unwrap()
+                .with_spawner_handles(spawner, Arc::new(crate::spawner::AgentRegistry::new()));
+            let files = Arc::new(ai_agents_storage::FileAttachmentStore::open(&media).unwrap());
+            parent
+                .enable_image_storage("local", Some(("media", files)))
+                .unwrap();
+            parent.allow_local_child_sessions().unwrap();
+            parent
+        };
+        let parent = make(Arc::new(
+            ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        ));
+        let spawned = parent
+            .spawner()
+            .unwrap()
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        parent.check_image_child("a", &spawned.agent).unwrap();
+        parent
+            .spawner_registry()
+            .unwrap()
+            .register(spawned)
+            .await
+            .unwrap();
+        let child = parent.spawner_registry().unwrap().get("a").unwrap();
+        for name in ["keep", "remove"] {
+            child
+                .set_session_metadata(ai_agents_core::SessionMetadata {
+                    ttl_seconds: Some(1),
+                    ..Default::default()
+                })
+                .unwrap();
+            let review = child.review_image_save(name).await.unwrap();
+            let g = child
+                .save_reviewed_images(&review, ImageSaveChoice::TextOnly)
+                .await
+                .unwrap();
+            let review = parent.review_image_save(name).await.unwrap();
+            parent
+                .save_image_parent(
+                    &review,
+                    ImageSaveChoice::Originals,
+                    [("a".into(), g)].into(),
+                )
+                .await
+                .unwrap();
+        }
+        assert!(child.cleanup_expired_sessions().await.is_err());
+        let scope = parent.image_host().unwrap().scope.child("a", "a");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(parent.delete_session_full("remove").await.unwrap(), 1);
+        assert!(child.load_session("keep").await.unwrap());
+        drop(child);
+        drop(parent);
+        let db = Arc::new(
+            ai_agents_storage::SqliteStorage::new(path.to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        let parent = make(db);
+        let h = parent.image_host().unwrap();
+        assert_eq!(
+            h.sessions
+                .cleanup(&scope, h.external.clone())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(parent.restore_session_full("keep").await.is_err());
+        assert_eq!(parent.delete_session_full("keep").await.unwrap(), 0);
+        assert!(parent.image_record("keep").await.unwrap().is_none());
+    }
+
     // A full image session records exact child revisions, not the latest child bearing the same name.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
