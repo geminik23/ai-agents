@@ -3,6 +3,7 @@ import codecs
 from contextlib import contextmanager
 import errno
 import fcntl
+import multiprocessing
 import os
 import pty
 import re
@@ -62,6 +63,18 @@ class Screen:
 
     def text(self):
         return "\n".join("".join(row) for row in self.rows)
+
+
+def run_in_supervisor(target, *args):
+    """Give each independent PTY a fresh session leader, never a fork of a threaded fixture."""
+    # On Darwin closing the slave does not guarantee that this session can acquire another tty.
+    process = multiprocessing.get_context("spawn").Process(target=target, args=args)
+    process.start()
+    process.join()
+    status = process.exitcode
+    process.close()
+    if status != 0:
+        raise AssertionError(f"{target.__name__} PTY supervisor exited with {status}")
 
 
 @contextmanager

@@ -89,6 +89,18 @@ fn config_checks_do_not_start_services_or_create_storage() {
     );
 }
 
+// Mutate the parsed example: a multiline text replacement can silently do nothing on a CRLF checkout.
+fn disabled_persistence(source: &str) -> serde_yaml::Value {
+    let mut spec: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
+    let autonomy = &mut spec["autonomy"];
+    assert_eq!(autonomy["enabled"].as_bool(), Some(true));
+    let persistence = &mut autonomy["persistence"];
+    assert_eq!(persistence["enabled"].as_bool(), Some(true));
+    assert_eq!(persistence["resume_on_start"].as_bool(), Some(true));
+    persistence["enabled"] = false.into();
+    spec
+}
+
 // Explicit output options and a real-provider suite must not turn a dry check into an attempt.
 #[test]
 fn dry_check_skips_real_attempt_and_report_even_with_output_options() {
@@ -110,10 +122,7 @@ fn dry_check_skips_real_attempt_and_report_even_with_output_options() {
     for (yaml, expected) in [
         (RESTART.to_owned(), &[][..]),
         (
-            RESTART.replace(
-                "persistence:\n    enabled: true",
-                "persistence:\n    enabled: false",
-            ),
+            serde_yaml::to_string(&disabled_persistence(RESTART)).unwrap(),
             &["persistence.enabled", "resume_on_start"][..],
         ),
     ] {
@@ -250,26 +259,43 @@ fn effective_profiles_and_buffer_policy() {
         &["streaming.buffer_size"],
     );
     c.check(RESTART, &[]);
-    let disabled = RESTART.replace(
-        "persistence:\n    enabled: true",
-        "persistence:\n    enabled: false",
-    );
-    c.check(&disabled, &["persistence.enabled", "resume_on_start"]);
-    c.check(
-        &disabled.replace("resume_on_start: true", "save_after_each_step: true"),
-        &["persistence.enabled", "save_after_each_step"],
-    );
-    let inherited =
-        format!("{RESTART}\n  profiles:\n    volatile:\n      persistence: {{enabled: false}}\n");
-    c.check(&inherited, &["profiles.volatile", "resume_on_start"]);
-    c.check(
-        &inherited.replace("enabled: false}", "enabled: false, resume_on_start: false}"),
-        &[],
-    );
-    c.check(
-        &disabled.replace("autonomy:\n  enabled: true", "autonomy:\n  enabled: false"),
-        &[],
-    );
+    let check = |spec: &serde_yaml::Value, expected: &[&str]| {
+        c.check(&serde_yaml::to_string(spec).unwrap(), expected);
+    };
+    let mut disabled = disabled_persistence(RESTART);
+    check(&disabled, &["persistence.enabled", "resume_on_start"]);
+
+    let mut saving = disabled.clone();
+    let policy = saving["autonomy"]["persistence"].as_mapping_mut().unwrap();
+    policy.remove("resume_on_start");
+    policy.insert("save_after_each_step".into(), true.into());
+    check(&saving, &["persistence.enabled", "save_after_each_step"]);
+
+    let mut inherited: serde_yaml::Value = serde_yaml::from_str(RESTART).unwrap();
+    inherited["autonomy"]["profiles"]["volatile"]["persistence"]["enabled"] = false.into();
+    check(&inherited, &["profiles.volatile", "resume_on_start"]);
+    inherited["autonomy"]["profiles"]["volatile"]["persistence"]["resume_on_start"] = false.into();
+    check(&inherited, &[]);
+
+    disabled["autonomy"]["enabled"] = false.into();
+    check(&disabled, &[]);
+}
+
+#[test]
+fn restart_conflict_survives_both_checkout_line_endings() {
+    let c = Case::new();
+    let lf = RESTART.replace("\r\n", "\n");
+    for source in [&lf, &lf.replace('\n', "\r\n")] {
+        let disabled = disabled_persistence(source);
+        assert_eq!(
+            disabled["autonomy"]["persistence"]["enabled"].as_bool(),
+            Some(false)
+        );
+        c.check(
+            &serde_yaml::to_string(&disabled).unwrap(),
+            &["persistence.enabled", "resume_on_start"],
+        );
+    }
 }
 
 #[test]

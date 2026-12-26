@@ -3,6 +3,7 @@ import base64
 import hashlib
 import http.server
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import threading
 import time
 import zlib
 
-from tui_pty import Screen, assert_terminal_restored, terminal_session
+from tui_pty import Screen, assert_terminal_restored, run_in_supervisor, terminal_session
 
 
 def png(color):
@@ -88,9 +89,14 @@ def saved_versions(root, external, originals):
 
 
 def drive(root, server, plain, retention='session', store=None, jpeg=False):
-    server.requests = []
-    storage = '' if not store else f'    store: {store}'
+    server.requests[:] = []
     server.tools = plain
+    run_in_supervisor(drive_terminal, root, server.server_port, server.requests, plain, retention, store, jpeg)
+
+
+def drive_terminal(root, port, requests, plain, retention, store, jpeg):
+    # The restart within this case must still use the original terminal, storage and request history.
+    storage = '' if not store else f'    store: {store}'
     extra = '  tool_choice: auto\ntools: [calculator]' if plain else ''
     (root / 'a.png').write_bytes(png(1))
     second_file, second_bytes, mime = ('b.jpg', JPEG, 'jpeg') if jpeg else ('b.png', png(2), 'png')
@@ -101,7 +107,7 @@ system_prompt: compare
 llm:
   provider: openai
   model: fixture
-  base_url: http://127.0.0.1:{server.server_port}/v1
+  base_url: http://127.0.0.1:{port}/v1
   api_key_env: IMAGE_FIXTURE_TOKEN
   protocol: {protocol}
 {extra}
@@ -122,7 +128,7 @@ attachments:
                 result = subprocess.run(invalid, cwd=root, stdin=slave, stdout=slave, stderr=subprocess.PIPE,
                                         env={'PATH': os.defpath, 'IMAGE_FIXTURE_TOKEN': 'fixture'}, timeout=10)
                 assert result.returncode != 0 and error in result.stderr, result.stderr
-                assert not server.requests and not list((root / 'media').iterdir())
+                assert not requests and not list((root / 'media').iterdir())
             args.extend(['--attachment-store', 'media=media'])
         proc = subprocess.Popen(args, cwd=root, stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
                                 env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'off'})
@@ -166,10 +172,10 @@ attachments:
                 if store:
                     os.write(master, b'\x13')
                     wait('Finish editing')
-                    assert not server.requests
+                    assert not requests
                 os.write(master, b'\r')
             code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
-            assert not server.requests
+            assert not requests
             (root / 'a.png').write_bytes(png(3))
             os.write(master, f'/allow-image once {code}\r'.encode())
             wait('accepted-image')
@@ -185,7 +191,7 @@ attachments:
                 os.write(master, b'/save images\r')
                 if store:
                     permit = wait(r'/save-confirm originals ([a-f0-9]{8})')[1]
-                    assert len(server.requests) == 3
+                    assert len(requests) == 3
                     os.write(master, f'/save-confirm originals {permit}\r'.encode())
                 wait("Saved session 'images'")
             elif store:
@@ -206,7 +212,7 @@ attachments:
                 originals = (png(1), second_bytes)
                 versions = saved_versions(root, 'external' in store, originals)
             if plain:
-                first, follow, second = server.requests
+                first, follow, second = requests
                 items = follow[1]['input']
                 outputs = [v for v in items if v.get('type') == 'function_call_output']
                 assert len(outputs) == 1 and outputs[0]['call_id'] == 'calc1' and '42' in outputs[0]['output']
@@ -222,16 +228,16 @@ attachments:
                 os.write(master, b'/images\r')
                 if store:
                     wait('#2 image turn')
-                    assert len(server.requests) == 3
+                    assert len(requests) == 3
                     assert saved_versions(root, 'external' in store, originals) == versions
                     os.write(master, b'/reuse 2\r')
                     wait('retained #2')
                     os.write(master, b'only second\r')
                     code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
-                    assert len(server.requests) == 3
+                    assert len(requests) == 3
                     os.write(master, f'/allow-image once {code}\r'.encode())
                     wait('accepted-image')
-                    request = server.requests[-1][1]
+                    request = requests[-1][1]
                     urls = [part['image_url'] for msg in request['input'] if isinstance(msg.get('content'), list)
                             for part in msg['content'] if part.get('type') == 'input_image']
                     assert len(urls) == 1
@@ -243,13 +249,13 @@ attachments:
                             obj.write_bytes(png(4))
                         os.write(master, b'/reuse 2\r')
                         wait('integrity mismatch')
-                        assert len(server.requests) == 4
+                        assert len(requests) == 4
                 else:
                     wait('No retained images')
                 os.write(master, b'/quit\r')
-                assert proc.wait(timeout=6) == 0 and len(server.requests) == (4 if store else 3)
+                assert proc.wait(timeout=6) == 0 and len(requests) == (4 if store else 3)
             else:
-                first, second = server.requests
+                first, second = requests
                 if store:
                     (root / 'a.png').unlink()
                     (root / second_file).unlink()
@@ -265,10 +271,10 @@ attachments:
                     wait(r'\[Image 1\]')
                     os.write(master, b'only second\r')
                     code = wait(r'/allow-image\s+once\s+([a-f0-9]{8})')[1]
-                    assert len(server.requests) == 2
+                    assert len(requests) == 2
                     os.write(master, f'/allow-image once {code}\r'.encode())
                     wait('accepted-image')
-                    request = json.dumps(server.requests[-1][1])
+                    request = json.dumps(requests[-1][1])
                     assert request.count('data:image') == 1 and base64.b64encode(png(2)).decode() in request
                     os.write(master, b'\x03')
                     assert proc.wait(timeout=6) == 0
@@ -289,8 +295,59 @@ attachments:
                 proc.wait()
 
 
+def persistence_terminal(root, requests, commands, persistent, eof):
+    with terminal_session() as (master, slave, child):
+        proc = subprocess.Popen([sys.argv[1], 'run', 'test.yaml', '--plain'], cwd=root,
+                                stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
+                                env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'ai_agents=debug'})
+
+        def prompt(line=None):
+            if line:
+                os.write(master, (line + '\r').encode())
+            output = b''
+            end = time.monotonic() + 12
+            while b'You >' not in output:
+                assert proc.poll() is None and time.monotonic() < end, output[-800:]
+                if select.select([master], [], [], 0.1)[0]:
+                    output += os.read(master, 65536)
+            for value in (png(1), png(2), png(3)):
+                assert base64.b64encode(value) not in output
+            assert b'data:image/' not in output
+            return output.decode(errors='replace')
+
+        try:
+            prompt()
+            for line, expected in commands:
+                result = prompt(line)
+                if persistent and line.startswith('/save '):
+                    code = re.search(r'/save-confirm originals (\w+)', result)
+                    assert code, result
+                    result = prompt('/save-confirm originals ' + code[1])
+                elif not line.startswith('/'):
+                    code = re.search(r'/allow-image once (\w+)', result)
+                    assert code, result
+                    if line == 'describe a':
+                        assert 'pending image request' in prompt('/save blocked')
+                        assert not requests
+                    if line == 'describe b':
+                        assert len(requests) == 1
+                        (root / 'b.png').write_bytes(png(3))
+                    result = prompt('/allow-image once ' + code[1])
+                assert expected in result, (line, result)
+            if eof:
+                assert '/save-confirm originals' in prompt('/save unconfirmed')
+                os.write(master, b'\x04')
+            else:
+                os.write(master, b'/quit\r')
+            assert proc.wait(timeout=6) == 0
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def persistence_regressions(root, server):
-    server.requests = []
+    server.requests[:] = []
     server.tools = False
     (root / 'child.yaml').write_text('name: helper\nsystem_prompt: work\n')
     (root / 'a.png').write_bytes(png(1))
@@ -316,54 +373,7 @@ spawner:
         if persistent:
             config += 'attachments: {images: {retention: persistent, store: {kind: session}}}\n'
         (root / 'test.yaml').write_text(config)
-        with terminal_session() as (master, slave, child):
-            proc = subprocess.Popen([sys.argv[1], 'run', 'test.yaml', '--plain'], cwd=root,
-                                    stdin=slave, stdout=slave, stderr=slave, preexec_fn=child,
-                                    env={'PATH': os.defpath, 'TERM': 'xterm', 'IMAGE_FIXTURE_TOKEN': 'fixture', 'RUST_LOG': 'ai_agents=debug'})
-
-            def prompt(line=None):
-                if line:
-                    os.write(master, (line + '\r').encode())
-                output = b''
-                end = time.monotonic() + 12
-                while b'You >' not in output:
-                    assert proc.poll() is None and time.monotonic() < end, output[-800:]
-                    if select.select([master], [], [], 0.1)[0]:
-                        output += os.read(master, 65536)
-                for value in (png(1), png(2), png(3)):
-                    assert base64.b64encode(value) not in output
-                assert b'data:image/' not in output
-                return output.decode(errors='replace')
-
-            try:
-                prompt()
-                for line, expected in commands:
-                    result = prompt(line)
-                    if persistent and line.startswith('/save '):
-                        code = re.search(r'/save-confirm originals (\w+)', result)
-                        assert code, result
-                        result = prompt('/save-confirm originals ' + code[1])
-                    elif not line.startswith('/'):
-                        code = re.search(r'/allow-image once (\w+)', result)
-                        assert code, result
-                        if line == 'describe a':
-                            assert 'pending image request' in prompt('/save blocked')
-                            assert not server.requests
-                        if line == 'describe b':
-                            assert len(server.requests) == 1
-                            (root / 'b.png').write_bytes(png(3))
-                        result = prompt('/allow-image once ' + code[1])
-                    assert expected in result, (line, result)
-                if eof:
-                    assert '/save-confirm originals' in prompt('/save unconfirmed')
-                    os.write(master, b'\x04')
-                else:
-                    os.write(master, b'/quit\r')
-                assert proc.wait(timeout=6) == 0
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
+        run_in_supervisor(persistence_terminal, root, server.requests, commands, persistent, eof)
 
     session('parentA', [('/help', 'unlink receipt')], eof=True)
     with sqlite3.connect(root / 'test.db') as db:
@@ -442,7 +452,10 @@ spawner:
 
 
 if __name__ == '__main__':
-    with tempfile.TemporaryDirectory() as tmp, http.server.HTTPServer(('127.0.0.1', 0), Peer) as server:
+    with tempfile.TemporaryDirectory() as tmp, multiprocessing.get_context('spawn').Manager() as manager, \
+            http.server.HTTPServer(('127.0.0.1', 0), Peer) as server:
+        # Keep one ordered log of actual loopback requests across CLI exits and supervisor boundaries.
+        server.requests = manager.list()
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             persistence_regressions(Path(tmp), server)
