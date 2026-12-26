@@ -218,12 +218,13 @@ impl RuntimeAgent {
         }
         Ok(())
     }
-    // Resolve only an unambiguous local root. The backend rechecks the snapshot and all keys under its write lock.
+    // The local text fallback cannot treat a child key as a root, even when the configured agent name matches.
     pub(in crate::runtime) async fn delete_local_text(
         &self,
         name: &str,
         full: bool,
     ) -> Result<usize> {
+        Self::check_session_name(name)?;
         let h = self.image_host()?;
         if h.scope.owner != "local"
             || !h.scope.namespace.is_empty()

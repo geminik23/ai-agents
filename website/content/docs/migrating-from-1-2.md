@@ -43,6 +43,12 @@ Look for `1.3.x` and compare each declared role with the intended alias and mode
 
 ## Stored data
 
+**Review fact disclosure before sending a real request.** `category` mode now recognizes `user_preference` and `user_context` as well as their short aliases. Previously omitted facts may reach your model. An empty or omitted selection in this mode now injects none. Omitting the mode still selects `all`. A zero facts allocation falls back to the injection cap; use `on_demand` or disable `inject_in_context` to stop automatic injection. Check the actual prompt with synthetic facts in a fresh conversation.
+
+**Check child sessions on a backup.** Ordinary child sessions saved by 1.2 already use encoded keys. Earlier builds such as 1.0.0-rc.16 wrote slash names like `worker/review`, which can also be ordinary session names. Unlike 1.2, the default child adapter no longer discovers or imports these rows. The original remains in place. Do not create a replacement under the same logical name until you know which record should be used. Use [verified legacy import](@/docs/rust-api.md#verified-legacy-import) in a trusted host, not a CLI delete or a metadata edit.
+
+Ordinary session names matching complete `a7ns1_session_…` physical keys are reserved. If an earlier ordinary save used such a name, identify it from independent records on a backup and export it under a fresh ordinary name using trusted storage access. Verify the owner, contents, tags and expiry after reopening before switching over. Never rename a child key based on its spelling alone.
+
 Before enabling deletion, back up the database and test on a disposable copy. Check a known session's owner, tags and expiry after saving and reopening it. New [session settings](@/docs/yaml-reference.md#session-session-metadata) use a positive TTL or omit it. Restored values take precedence over new YAML defaults; existing zero or invalid lifetimes are not immediate deletion instructions. SQLite measures session expiry from the last successful save. Fact retention uses the original extraction time, not the last read.
 
 Ordinary SQLite `/cleanup` now requires the operator to launch the local agent with `--allow-session-cleanup --actor ID`. This is not an authentication mechanism. Changing the actor in the conversation does not transfer that permission. Persistent images use their own authorized partition, not this flag.

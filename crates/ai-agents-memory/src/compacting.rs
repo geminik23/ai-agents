@@ -296,11 +296,32 @@ impl Memory for CompactingMemory {
     }
 
     async fn compress(&self, summarizer: Option<&dyn Summarizer>) -> Result<CompressResult> {
+        Ok(self.compress_measured(summarizer).await?.0)
+    }
+
+    async fn compress_observed(
+        &self,
+    ) -> Result<(CompressResult, Option<super::MemoryCompressEvent>)> {
+        self.compress_measured(None).await
+    }
+
+    fn needs_compression(&self) -> bool {
+        let message_count = self.messages.read().len();
+        message_count > 0 && message_count >= self.config.compress_threshold
+    }
+}
+
+impl CompactingMemory {
+    // Measure the replaced prefix and rendered summaries under the same lock as the mutation.
+    async fn compress_measured(
+        &self,
+        summarizer: Option<&dyn Summarizer>,
+    ) -> Result<(CompressResult, Option<super::MemoryCompressEvent>)> {
         let _operation = self.operation_lock.lock().await;
         let message_count = self.messages.read().len();
 
         if message_count == 0 || message_count < self.config.compress_threshold {
-            return Ok(CompressResult::NotNeeded);
+            return Ok((CompressResult::NotNeeded, None));
         }
 
         let summarizer = summarizer.unwrap_or(self.summarizer.as_ref());
@@ -318,7 +339,7 @@ impl Memory for CompactingMemory {
                 configured_compressible_count.min(start)
             });
         if compressible_count == 0 {
-            return Ok(CompressResult::NotNeeded);
+            return Ok((CompressResult::NotNeeded, None));
         }
         let requested_batch = self
             .config
@@ -335,7 +356,7 @@ impl Memory for CompactingMemory {
             })
             .unwrap_or(0);
         if batch_size == 0 {
-            return Ok(CompressResult::NotNeeded);
+            return Ok((CompressResult::NotNeeded, None));
         }
 
         let original_messages_to_summarize: Vec<ChatMessage> = {
@@ -383,11 +404,9 @@ impl Memory for CompactingMemory {
 
         let new_summary = summarizer.summarize(&messages_to_summarize).await?;
 
-        let summary_before_len = rendered_summary(&existing)
-            .as_ref()
-            .map(|s| s.len())
-            .unwrap_or(0);
-        let existing_summary_tokens = existing.text.as_deref().map(estimate_tokens).unwrap_or(0);
+        let previous = rendered_summary(&existing);
+        let summary_before_len = previous.as_ref().map_or(0, String::len);
+        let existing_summary_tokens = previous.as_deref().map_or(0, estimate_tokens);
         let combined_summary = match existing.text {
             Some(existing) => summarizer.merge_summaries(&[existing, new_summary]).await?,
             None => new_summary,
@@ -427,16 +446,18 @@ impl Memory for CompactingMemory {
         let tokens_after = estimate_tokens(&final_summary);
         let tokens_saved = tokens_before.saturating_sub(tokens_after);
 
-        Ok(CompressResult::Compressed {
-            messages_summarized: batch_size,
-            new_summary_length: summary_after_len,
-            tokens_saved,
-        })
-    }
-
-    fn needs_compression(&self) -> bool {
-        let message_count = self.messages.read().len();
-        message_count > 0 && message_count >= self.config.compress_threshold
+        Ok((
+            CompressResult::Compressed {
+                messages_summarized: batch_size,
+                new_summary_length: summary_after_len,
+                tokens_saved,
+            },
+            Some(super::MemoryCompressEvent::new(
+                batch_size,
+                tokens_before,
+                tokens_after,
+            )),
+        ))
     }
 }
 

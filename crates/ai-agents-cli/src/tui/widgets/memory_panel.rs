@@ -29,16 +29,29 @@ impl MemoryPanelState {
             if total == 0 {
                 return 0.0;
             }
-            let used = self.summary_tokens
-                + self.recent_tokens
-                + self.facts_tokens
-                + self.relationship_tokens;
+            let used = self.summary_tokens.saturating_add(self.recent_tokens);
             used as f64 / total as f64 * 100.0
         })
     }
 }
 
 pub fn render_memory_panel(area: Rect, buf: &mut Buffer, state: &MemoryPanelState, theme: &Theme) {
+    render_measured_panel(
+        area,
+        buf,
+        state,
+        theme,
+        Some(state.summary_tokens.saturating_add(state.recent_tokens)),
+    );
+}
+
+pub(crate) fn render_measured_panel(
+    area: Rect,
+    buf: &mut Buffer,
+    state: &MemoryPanelState,
+    theme: &Theme,
+    managed: Option<u32>,
+) {
     let block = Block::default()
         .title(" Memory ")
         .borders(Borders::ALL)
@@ -47,6 +60,10 @@ pub fn render_memory_panel(area: Rect, buf: &mut Buffer, state: &MemoryPanelStat
     let inner = block.inner(area);
     block.render(area, buf);
 
+    let Some(used) = managed else {
+        Paragraph::new("Usage unavailable").render(inner, buf);
+        return;
+    };
     let mut lines: Vec<Line> = Vec::new();
 
     // Message count
@@ -72,10 +89,6 @@ pub fn render_memory_panel(area: Rect, buf: &mut Buffer, state: &MemoryPanelStat
 
     // Budget section
     if let Some(total) = state.budget_total {
-        let used = state.summary_tokens
-            + state.recent_tokens
-            + state.facts_tokens
-            + state.relationship_tokens;
         let pct = if total > 0 {
             used as f64 / total as f64 * 100.0
         } else {
@@ -87,7 +100,7 @@ pub fn render_memory_panel(area: Rect, buf: &mut Buffer, state: &MemoryPanelStat
 
         // Budget bar as text
         let bar_width = 10usize;
-        let filled = ((pct / 100.0) * bar_width as f64) as usize;
+        let filled = ((pct.min(100.0) / 100.0) * bar_width as f64) as usize;
         let empty = bar_width.saturating_sub(filled);
         let bar = format!("[{}{}] {:.0}%", "=".repeat(filled), " ".repeat(empty), pct);
         lines.push(Line::from(Span::styled(bar, budget_style)));
@@ -110,6 +123,7 @@ pub fn render_memory_panel(area: Rect, buf: &mut Buffer, state: &MemoryPanelStat
                 Span::styled(format!("{}/{}", state.recent_tokens, br), theme.value_style),
             ]));
         }
+        lines.push(Line::from("Separate estimates:"));
         if let Some(bf) = state.budget_facts {
             lines.push(Line::from(vec![
                 Span::styled(" fact ", theme.label_style),

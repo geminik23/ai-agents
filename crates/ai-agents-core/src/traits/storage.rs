@@ -107,6 +107,16 @@ impl std::fmt::Display for StorageCapability {
     }
 }
 
+/// One current child session change, conditional on the complete record the adapter inspected.
+/// A metadata-only change must not rewrite the snapshot or renew its save time.
+#[derive(Clone, Copy)]
+pub enum ChildSessionMutation<'a> {
+    Save(&'a AgentSnapshot),
+    SaveWithMetadata(&'a AgentSnapshot, &'a SessionMetadata),
+    Metadata(&'a SessionMetadata),
+    Delete,
+}
+
 /// Core storage trait for persisting agent state.
 ///
 /// Built-in backends: `FileStorage`, `SqliteStorage`, and `RedisStorage`.
@@ -154,6 +164,70 @@ pub trait AgentStorage: Send + Sync {
     async fn load(&self, session_id: &str) -> Result<Option<AgentSnapshot>>;
     /// Remove a session's persisted data.
     async fn delete(&self, session_id: &str) -> Result<()>;
+    /// Read the snapshot and its binding together. Metadata backends with concurrent writers must override this single-writer fallback.
+    async fn load_session_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(AgentSnapshot, Option<SessionMetadata>)>> {
+        let Some(snapshot) = self.load(session_id).await? else {
+            return Ok(None);
+        };
+        let metadata = if self.supports(StorageCapability::SessionMetadata) {
+            self.load_metadata(session_id).await?
+        } else {
+            None
+        };
+        Ok(Some((snapshot, metadata)))
+    }
+
+    /// The default requires exclusive host access to the physical namespace.
+    /// Concurrent backends must compare the snapshot, binding and absence under the same write boundary as the change.
+    async fn mutate_child_session(
+        &self,
+        session_id: &str,
+        expected: Option<&(AgentSnapshot, Option<SessionMetadata>)>,
+        change: ChildSessionMutation<'_>,
+    ) -> Result<()> {
+        if serde_json::to_value(self.load_session_record(session_id).await?)?
+            != serde_json::to_value(expected)?
+        {
+            return Err(AgentError::Persistence("child session changed".into()));
+        }
+        match change {
+            ChildSessionMutation::Save(snapshot) => self.save(session_id, snapshot).await,
+            ChildSessionMutation::SaveWithMetadata(snapshot, metadata) => {
+                self.save_snapshot_with_metadata(session_id, snapshot, metadata)
+                    .await
+            }
+            ChildSessionMutation::Metadata(metadata) => {
+                self.save_metadata(session_id, metadata).await
+            }
+            ChildSessionMutation::Delete if expected.is_some() => self.delete(session_id).await,
+            ChildSessionMutation::Delete => Ok(()),
+        }
+    }
+
+    /// Read a legacy child candidate without borrowing another session's metadata.
+    /// Metadata-capable stores must check provenance and absence of ordinary metadata in the same read.
+    async fn load_legacy_child(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
+        if self.supports(StorageCapability::SessionMetadata) {
+            return Err(AgentError::Persistence(
+                "legacy child metadata cannot be verified".into(),
+            ));
+        }
+        self.load(session_id).await
+    }
+    /// Remove a host-verified legacy child only if the same snapshot without ordinary session metadata still occupies this key.
+    /// A backend without an atomic comparison must preserve the row and report the unsupported migration.
+    async fn remove_legacy_child(
+        &self,
+        _session_id: &str,
+        _expected: &AgentSnapshot,
+    ) -> Result<()> {
+        Err(crate::AgentError::Persistence(
+            "atomic legacy migration unavailable; original retained".into(),
+        ))
+    }
     /// List all stored session IDs.
     async fn list_sessions(&self) -> Result<Vec<String>>;
 

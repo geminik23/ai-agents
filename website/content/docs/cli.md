@@ -429,7 +429,7 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/state`             | Show current state machine state                                     |
 | `/history`           | Show state transition history                                        |
 | `/info`              | Show agent name, version, skills, spawned agents                     |
-| `/memory`, `/mem`    | Show memory status and token budget                                  |
+| `/memory`, `/mem`    | Show retained conversation estimates and the optional memory budget, not provider usage. Actor facts and relationships are separate estimates. |
 | `/context`           | Show all current context values                                      |
 | `/context set <key> <value>` | Set a runtime context value                                  |
 | `/context unset <key>` | Remove a context value                                             |
@@ -445,11 +445,11 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/cleanup`           | Ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
 | `/delete <name>`     | Delete a saved session                                               |
 | `/actor`             | Show current actor ID                                                |
-| `/actor set <id>`    | Set actor ID for cross-session memory                                |
+| `/actor set <id>`    | Select an actor for cross-session memory without clearing shared conversation history |
 | `/actor facts [cat]` | Show facts for the current actor, optionally filtered by category    |
-| `/actor delete`      | Atomically delete current-actor data (requires `ActorDataDeletion`; SQLite among built-ins) |
+| `/actor delete`      | Atomically delete current-actor data (requires `ActorDataDeletion`; SQLite among built-ins). If busy, wait for the active turn and that actor’s background writes to finish, then retry. |
 | `/facts`             | Show all facts for the current actor                                 |
-| `/facts extract [n]` | Manually extract facts from the last N messages (default: 10)        |
+| `/facts extract [n]` | Extract from up to N recent messages in the current actor’s identifiable conversation span (default: 10) |
 | `/relationship`, `/rel` | Show current actor relationship dimensions                       |
 | `/relationship events` | Show notable relationship events for the current actor             |
 | `/relationship actors` | Show actors with loaded relationship state                         |
@@ -509,6 +509,8 @@ Use the same database and directory on every run. Keep the identity file, databa
 **Expired images.** `/images` can still show an expired entry. It is not a reuse candidate and does not count against the persistent count or byte limit. Attach and submit a new image to keep working. Review the number excluded before confirming: only live originals and their matching positions are saved. If all originals expired, or an unsaved original was lost, saving originals is blocked. Save text explicitly or cancel; nothing silently changes to text. If the selection changes during confirmation, review again.
 
 **Parents and children.** Plain `/save` includes children; `/save self` and TUI `/save` target the current agent. Versioned child sessions are scoped by parent lineage and child registration ID. Full saves require compatible namespaced storage. Children commit independently before the parent; inspect partial results before retrying. A busy or unconfirmed save is not a reason to repeat the model request. Repository and configured task-restart hosts do not accept this CLI mode.
+
+**Ordinary saves.** Plain `/save` commits the parent manifest before saving children individually. A partial-save warning means some children were not confirmed. Check each child and the parent on a copy before restoring the group; a previous child save may still be present. A slash-key child cannot be identified by a manifest name alone. Use [verified import](@/docs/rust-api.md#verified-legacy-import) before attempting group deletion.
 
 **Older databases.** Back up the database and any external store together before upgrading. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
 

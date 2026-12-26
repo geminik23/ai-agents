@@ -7,7 +7,11 @@ metadata: {domain_eval_contract: corpus_comparison}
 # Flow: list sources -> read documents -> compare exact facts -> resolve references -> managed judge -> complete or revise.
 # Usage: task-domain-live --agent examples/yaml/autonomy/research_corpus_task.yaml --real-llm
 # Then use /task run --profile research followed by the comparison objective.
-# Change the objective at each task invocation; the data are invented and prove no real service performance.
+# The live host sends your question and synthetic results to the configured models and can incur charges.
+# Use research for changing questions. To require a complete report, try:
+# /task run --profile catalog_report List and read all services, return id, monthly_usd, events_per_minute and p95_ms for each, compare them and state uncertainty.
+# Only catalog_report requires discovery before reading and every listed field before comparison scoring.
+# The data are invented and prove no real service performance.
 system_prompt: |
   Compare the synthetic alert services using research_catalog. List the catalog, then read every source you cite.
   For catalog-wide claims (including all qualifying services or none), read every listed source in this task. For a named subset, read the requested sources.
@@ -44,7 +48,7 @@ autonomy:
             config:
               llm: judge
               pass_threshold: 0.8  # Minimum semantic score after factual checks; this host requires an explicit value.
-      premature_finish:
+      premature_finish: &revision
         action: summarize_and_stop
         # Continue only for a known missing read or an answer revision. Neither action grants tools.
         rework: {evidence: continue, response: continue}
@@ -54,10 +58,24 @@ autonomy:
           If you already read them, return the corrected JSON including every current source ID, comparison and uncertainty without repeating those reads.
           Do not assume missing user constraints or make up fees.
       completion: {validator_passed: corpus}
-      progress:
+      progress: &comparison_progress
         adapter: builtin.evidence
         config:
           signals:
             - {id: sources, validator: corpus, path: metrics.unique, comparison: increase}
             - {id: quality, validator: corpus, path: metrics.score, comparison: increase}
         stagnation: {max_cycles_without_progress: 3, action: stop}
+    catalog_report:
+      validation:
+        checks:
+          - id: corpus
+            adapter: host.corpus
+            config:
+              llm: judge
+              pass_threshold: 0.8
+              # Host setting, not a tool grant. Include id and only distinct keys available on every source.
+              # Omitting this setting restores ordinary comparison. Missing values require response-only repair.
+              catalog_report_fields: [id, monthly_usd, events_per_minute, p95_ms]
+      premature_finish: *revision
+      completion: {validator_passed: corpus}
+      progress: *comparison_progress

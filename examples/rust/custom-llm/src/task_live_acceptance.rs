@@ -1,8 +1,9 @@
 // Pure consumer checks supplement suite assertions without changing runtime completion or exporting exact evidence.
-use ai_agents::autonomy::{GateOutcome, TaskRunStatus};
+use ai_agents::autonomy::{GateOutcome, TaskRunStatus, latest_validation, tool_record_eligible};
 use ai_agents_eval::{EvalResult, TaskEvidence};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Recipe-owned contract selected during provider-free preflight, never from a scenario label or observed output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -13,6 +14,17 @@ pub enum Contract {
     RetainedTicket,
     IncidentReview,
     ToolFree,
+}
+
+// Never serialize the operator objective. Scenario IDs only join a result to its preflight declaration.
+pub struct SuiteContract {
+    pub kind: Contract,
+    pub(crate) reports: BTreeMap<String, CatalogReport>,
+}
+pub(crate) struct CatalogReport {
+    pub profile: String,
+    pub objective: String,
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -31,7 +43,8 @@ fn add(checks: &mut Vec<Check>, id: &'static str, passed: bool) {
 }
 
 /// A missing task is not a successful empty observation; these checks consume the actual live result.
-pub fn evaluate(contract: Contract, result: &EvalResult) -> Acceptance {
+pub fn evaluate(suite: &SuiteContract, result: &EvalResult) -> Acceptance {
+    let contract = suite.kind;
     let suite_passed = result.total > 0
         && result.passed == result.total
         && result.scenarios.len() == result.total
@@ -46,6 +59,7 @@ pub fn evaluate(contract: Contract, result: &EvalResult) -> Acceptance {
             passed: suite_passed,
         };
     }
+    let mut pending: BTreeSet<_> = suite.reports.keys().collect();
     for scenario in &result.scenarios {
         // Only the final attempt contributes; do not join a failed attempt's question to a later resolution.
         let turns = scenario
@@ -74,9 +88,23 @@ pub fn evaluate(contract: Contract, result: &EvalResult) -> Acceptance {
                 runs.push(vec![task]);
             }
         }
-        for tasks in runs {
-            evaluate_run(contract, &tasks, &mut checks);
+        let report = suite.reports.get(&scenario.id);
+        if report.is_some() {
+            add(
+                &mut checks,
+                "research_requested_run",
+                pending.remove(&scenario.id)
+                    && runs.len() == 1
+                    && turns.len() == 1
+                    && turns[0].response_present,
+            );
         }
+        for tasks in runs {
+            evaluate_run(contract, &tasks, report, &mut checks);
+        }
+    }
+    if !pending.is_empty() {
+        add(&mut checks, "research_requested_run", false);
     }
     let passed = suite_passed && !checks.is_empty() && checks.iter().all(|c| c.passed);
     Acceptance {
@@ -86,7 +114,12 @@ pub fn evaluate(contract: Contract, result: &EvalResult) -> Acceptance {
     }
 }
 
-fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Check>) {
+fn evaluate_run(
+    contract: Contract,
+    tasks: &[&TaskEvidence],
+    report: Option<&CatalogReport>,
+    checks: &mut Vec<Check>,
+) {
     let last = tasks.last().expect("nonempty run group");
     add(
         checks,
@@ -104,17 +137,41 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
             add(checks, "research_scope_present", false);
             return;
         };
-        let reads: Vec<_> = inspection
-            .evidence
-            .tools
+        let documents = crate::task_domain::corpus::documents();
+        let docs = documents.as_array().unwrap();
+        let expected: BTreeMap<_, _> = docs
             .iter()
-            .filter(|e| {
-                e.identity.eligible(scope, false, false)
-                    && e.value.canonical_id == "research_catalog"
-                    && e.value.executed_arguments["op"] == "read"
-            })
+            .map(|d| (d["id"].as_str().unwrap(), d))
             .collect();
-        let mut ids = std::collections::BTreeSet::new();
+        let calls = inspection.evidence.tools.iter().filter(|entry| {
+            entry.identity.eligible(scope, false, false)
+                && entry.value.canonical_id == "research_catalog"
+        });
+        let listed = calls
+            .clone()
+            .filter_map(|entry| {
+                let record = &entry.value;
+                let output: Value = serde_json::from_str(&record.output).ok()?;
+                let rows = output["sources"].as_array()?;
+                (entry.complete
+                    && tool_record_eligible(record)
+                    && record.success
+                    && !record.output_truncated
+                    && record.executed_arguments == json!({"op":"list"})
+                    && output["version"] == crate::task_domain::corpus::VERSION
+                    && rows.len() == docs.len()
+                    && docs.iter().all(|doc| {
+                        rows.iter()
+                            .any(|row| row["id"] == doc["id"] && row["title"] == doc["title"])
+                    }))
+                .then_some(entry.identity.sequence)
+            })
+            .min();
+        // Denied proposals are audit records, not failed reads. Any executed but invalid read still fails acceptance.
+        let reads: Vec<_> = calls
+            .filter(|e| e.value.executed && e.value.executed_arguments["op"] == "read")
+            .collect();
+        let mut ids = BTreeSet::new();
         let successful = reads.iter().all(|entry| {
             let record = &entry.value;
             let Ok(output) = serde_json::from_str::<Value>(&record.output) else {
@@ -124,11 +181,12 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
                 return false;
             };
             if !(entry.complete
-                && ai_agents::autonomy::tool_record_eligible(record)
+                && tool_record_eligible(record)
+                && expected.get(id).copied() == Some(&output["source"])
                 && record.success
                 && !record.output_truncated
                 && output["version"] == crate::task_domain::corpus::VERSION
-                && record.executed_arguments["id"] == id)
+                && record.executed_arguments == json!({"op":"read", "id":id}))
             {
                 return false;
             }
@@ -140,6 +198,27 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
             "research_reads_successful",
             successful && ids.len() >= 2,
         );
+        if let Some(report) = report {
+            add(
+                checks,
+                "research_report_identity",
+                inspection.run.profile.as_ref() == Some(&report.profile)
+                    && inspection.run.objective == report.objective
+                    && inspection.run.objective_revision == 0
+                    && scope.key == inspection.run.key
+                    && scope.objective_revision == inspection.run.objective_revision,
+            );
+            add(
+                checks,
+                "research_list_before_reads",
+                listed.is_some_and(|seq| reads.iter().all(|r| seq < r.identity.sequence)),
+            );
+            add(
+                checks,
+                "research_full_coverage",
+                successful && expected.keys().all(|id| ids.contains(*id)),
+            );
+        }
         let answer = inspection
             .evidence
             .current
@@ -155,29 +234,62 @@ fn evaluate_run(contract: Contract, tasks: &[&TaskEvidence], checks: &mut Vec<Ch
         add(
             checks,
             "research_comparison_present",
-            answer.as_ref().is_some_and(|v| v["comparison"].is_string()),
+            answer.as_ref().is_some_and(|v| {
+                v["comparison"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            }),
         );
         add(
             checks,
             "research_uncertainty_present",
-            answer
-                .as_ref()
-                .is_some_and(|v| v["uncertainty"].is_string()),
+            answer.as_ref().is_some_and(|v| {
+                v["uncertainty"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+            }),
         );
+        // Check the submitted rows against source data, not the validator's decision or interpreter selection.
+        let rows = answer.as_ref().and_then(|a| a["sources"].as_array());
         add(
             checks,
             "research_citation_set",
-            answer
-                .as_ref()
-                .is_some_and(|a| crate::task_domain::corpus::factual_answer(a, &ids)),
+            rows.is_some_and(|rows| {
+                rows.len() == ids.len()
+                    && ids.iter().all(|id| {
+                        rows.iter()
+                            .find(|row| row["id"] == *id)
+                            .and_then(Value::as_object)
+                            .is_some_and(|row| {
+                                expected.get(id.as_str()).is_some_and(|doc| {
+                                    row.iter().all(|(k, v)| doc.get(k) == Some(v))
+                                })
+                            })
+                    })
+            }),
         );
+        if let Some(report) = report {
+            add(
+                checks,
+                "research_required_fields",
+                rows.is_some_and(|rows| {
+                    rows.len() == docs.len()
+                        && docs.iter().all(|doc| {
+                            rows.iter().any(|row| {
+                                row["id"] == doc["id"]
+                                    && report.fields.iter().all(|key| {
+                                        doc.get(key).is_some_and(|v| row.get(key) == Some(v))
+                                    })
+                            })
+                        })
+                }),
+            );
+        }
         add(
             checks,
             "research_gate_passed",
-            last.inspection.evidence.validations.iter().any(|v| {
-                v.check_id == "corpus"
-                    && v.identity.eligible(scope, true, true)
-                    && v.outcome == GateOutcome::Pass
+            latest_validation(&inspection.evidence.validations, "corpus", scope).is_some_and(|v| {
+                v.identity.eligible(scope, true, true) && v.outcome == GateOutcome::Pass
             }),
         );
     }

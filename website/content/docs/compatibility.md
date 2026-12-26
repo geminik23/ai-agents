@@ -60,6 +60,10 @@ See [extension implementations](@/docs/migrating-from-1-1-2.md#extension-impleme
 
 ## YAML, stored data and reports
 
+For 1.3, [review stored data before upgrading](@/docs/migrating-from-1-2.md#stored-data). A legacy child name alone no longer authorizes import. The new `AgentStorage` methods have defaults for existing implementations. The default `load_session_record` and `mutate_child_session` require exclusive host access. Concurrent backends must read the snapshot and its metadata together and compare both inside the mutation, including for tag updates and deletion. Serialize access to a file store across writers. Metadata-aware stores must verify legacy reads, and retiring a legacy record requires an atomic comparison. Without support, preserve the old record and inspect any new save before retrying.
+
+Custom `Memory` implementations still compress through `compress(None)`. To continue emitting `on_memory_compress`, implement `compress_observed` and return measurements from that operation. The runtime no longer treats bytes or estimated savings as before-and-after token counts.
+
 See the upgrade guide for [ordinary YAML and CLI use](@/docs/migrating-from-1-1-2.md#yaml-and-the-cli), [saved conversations and SQLite](@/docs/migrating-from-1-1-2.md#saved-conversations-and-sqlite) and [evaluation reports](@/docs/migrating-from-1-1-2.md#evaluations-and-reports). Do not expect 1.1.2 to load new task configuration.
 
 **For hosts using 1.2 development checkpoints:** if you cannot reproduce the original configuration and bindings, finish paused tasks with the original binary and declaration before upgrading. Changing an explicit output limit to omission can change the task identity. An older Anthropic exchange that needs missing signatures cannot continue automatically.

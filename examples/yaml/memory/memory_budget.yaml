@@ -2,6 +2,13 @@ name: BudgetMemoryAgent
 version: "1.0.0"
 description: "Compacting memory with token budgeting for prompt size control"
 
+# From the repository root with OPENAI_API_KEY, run:
+# cargo run -p ai-agents-cli -- run examples/yaml/memory/memory_budget.yaml
+# Flow: send four short synthetic questions -> compression -> compare /memory before and after.
+# OpenAI receives chat and summary requests and may charge for both. Exit to discard history.
+# At eight ordinary messages the requested tail is clamped to four to allow a batch of four.
+# Try max_recent_messages: 6, restart and compare: only two messages are summarized.
+# Omit token_budget to disable memory budgeting, not compression or the model context limit.
 system_prompt: "You are a helpful assistant."
 
 llms:
@@ -26,13 +33,13 @@ memory:
   summarize_batch_size: 4
   summarizer_llm: router
   token_budget:
-    total: 4096                        # max tokens memory can contribute to the prompt
+    total: 4096                        # default managed conversation threshold, not a provider limit
     allocation:
       summary: 1024                    # tokens reserved for the rolling summary
-      recent_messages: 2048            # tokens reserved for recent unsummarized messages
-      facts: 512                       # tokens reserved for extracted key facts
+      recent_messages: 2048            # soft history allocation; live input and protected exchanges can exceed it
+      facts: 512                       # default injection cap; this example does not enable facts
     overflow_strategy: truncate_oldest # truncate_oldest | summarize_more | error
-    warn_at_percent: 70                # emit warning when usage exceeds this %
+    warn_at_percent: 70                # warn earlier than the default 80%; /memory shows estimates, not billing
 
 max_iterations: 10
 

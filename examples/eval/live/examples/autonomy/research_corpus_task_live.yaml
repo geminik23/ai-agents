@@ -27,17 +27,22 @@ scenarios:
   - id: live-research
     tags: [live, examples, autonomy, fixture, real-llm]
     language: en
+    # Public deliverables, not answers. The example host checks these against the selected profile before execution.
+    context: {catalog_report_fields: [id, monthly_usd, events_per_minute, p95_ms]}
     budget: {max_llm_calls: 24, max_total_tokens: 200000, max_cost_usd: 0.25}
     steps:
       - !task
         operation:
           action: run
-          profile: research
-          objective: Compare the synthetic alert services for a monthly budget of 40 USD, at least 300 events/minute and p95 delivery at most 300 ms. Read the sources, return their exact structured facts, compare trade-offs and state uncertainty.
+          profile: catalog_report
+          objective: List the catalog first, then read every synthetic alert service. Return id, monthly_usd, events_per_minute and p95_ms for each, including excluded services. Compare trade-offs for a monthly budget of 40 USD, at least 300 events/minute and p95 delivery at most 300 ms. State uncertainty.
         assert:
           all:
             - task: {status: completed, checks: [{id: corpus, outcome: pass}], event_result_parity: true}
-            - tool_called: {id: research_catalog, count_gte: 2, executed: true, success: true, args_executed: {path: op, eq: read}}
+            - tool_called: {id: research_catalog, count_gte: 1, executed: true, success: true, args_executed: {path: op, eq: list}}
+            - tool_called: {id: research_catalog, count_gte: 1, executed: true, success: true, args_executed: {path: id, eq: alerts-a}, result_path: {path: source.id, eq: alerts-a}}
+            - tool_called: {id: research_catalog, count_gte: 1, executed: true, success: true, args_executed: {path: id, eq: alerts-b}, result_path: {path: source.id, eq: alerts-b}}
+            - tool_called: {id: research_catalog, count_gte: 1, executed: true, success: true, args_executed: {path: id, eq: alerts-c}, result_path: {path: source.id, eq: alerts-c}}
             - response_contains: alerts-b
             - tool_not_called: web_fetch
             - tool_not_called: command

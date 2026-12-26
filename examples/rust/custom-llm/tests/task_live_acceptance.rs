@@ -40,6 +40,356 @@ fn corpus_answer() -> String {
 const INDEPENDENT: &str = r#"{"reference":"independent","scope":"selection","budget":"none","selected":["Aster","Birch"]}"#;
 const BIRCH_CEDAR: &str = r#"{"reference":"independent","scope":"selection","budget":"none","selected":["Birch","Cedar"]}"#;
 
+const CATALOG: &str =
+    r#"{"reference":"independent","scope":"catalog","budget":"current","selected":[]}"#;
+const HIGH_SCORE: &str = r#"{"overall_score":0.9}"#;
+
+fn full_report() -> serde_json::Value {
+    let mut answer: serde_json::Value = serde_json::from_str(&corpus_answer()).unwrap();
+    answer["sources"].as_array_mut().unwrap().push(json!({
+        "id":"alerts-c", "monthly_usd":70, "events_per_minute":1000, "p95_ms":120
+    }));
+    answer["comparison"] =
+        json!("Birch qualifies. Aster is slower and too small; Cedar exceeds the budget.");
+    answer
+}
+
+fn catalog_replies(answer: &serde_json::Value) -> serde_json::Value {
+    let mut main = vec![json!({"tool":"research_catalog","arguments":{"op":"list"}}).to_string()];
+    for id in ["alerts-a", "alerts-b", "alerts-c"] {
+        main.push(json!({"tool":"research_catalog","arguments":{"op":"read","id":id}}).to_string());
+    }
+    main.push(answer.to_string());
+    json!({"main":main,"judge":[CATALOG,HIGH_SCORE]})
+}
+
+#[tokio::test]
+async fn corpus_required_fields_reject_missing_latency() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let good = full_report();
+    let mut missing = good.clone();
+    missing["sources"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("p95_ms");
+    for (label, answer) in [("normal", &good), ("repair", &missing)] {
+        let mut queue = catalog_replies(answer);
+        if label == "repair" {
+            queue["main"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(good.to_string()));
+            queue["judge"] = json!([CATALOG, CATALOG, HIGH_SCORE]);
+        }
+        let path = mocked_declared("research", &scratch.workspace, queue);
+        let contract = task_live::preflight_suite(&path).unwrap();
+        let mut result = run(&path, &scratch.workspace.join(label)).await;
+        assert_eq!(
+            result.passed, 1,
+            "{label}: {:?}",
+            result.scenarios[0].status
+        );
+        let accepted = task_live_acceptance::evaluate(&contract, &result);
+        assert!(accepted.passed, "{accepted:?}");
+        let turn = &mut result.scenarios[0].attempts[0].turns[0];
+        let inspection = &mut turn.evidence.task.as_mut().unwrap().inspection;
+        assert_eq!(inspection.run.status, TaskRunStatus::Completed);
+        assert_eq!(inspection.run.counters.tool_attempts, 4);
+        let checks: Vec<_> = inspection
+            .evidence
+            .validations
+            .iter()
+            .filter(|v| v.check_id == "corpus")
+            .map(|r| r.outcome)
+            .collect();
+        use ai_agents::GateOutcome::{Fail, Pass};
+        assert_eq!(
+            checks,
+            if label == "repair" {
+                vec![Fail, Pass]
+            } else {
+                vec![Pass]
+            }
+        );
+        let comparisons: Vec<_> = turn
+            .evidence
+            .llm_requests
+            .iter()
+            .flat_map(|r| &r.messages)
+            .filter(|m| m.content.contains("retrieved_sources"))
+            .collect();
+        assert_eq!(comparisons.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&comparisons[0].content).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(payload["response"].as_str().unwrap()).unwrap();
+        assert_eq!(data["candidate"], good);
+        assert!(turn.response_present);
+        // Keep the acknowledged status, score and reads intact to test the independent predicate itself.
+        inspection.evidence.current.as_mut().unwrap().value.response = missing.to_string();
+        let rejected = task_live_acceptance::evaluate(&contract, &result);
+        assert!(!rejected.passed);
+        assert!(
+            rejected
+                .checks
+                .iter()
+                .any(|c| c.id == "research_required_fields" && !c.passed)
+        );
+        for change in ["order", "type", "wrong", "duplicate", "subset", "revision"] {
+            let mut altered = result.clone();
+            let inspection = &mut altered.scenarios[0].attempts[0].turns[0]
+                .evidence
+                .task
+                .as_mut()
+                .unwrap()
+                .inspection;
+            let mut candidate = good.clone();
+            match change {
+                "order" => candidate["sources"].as_array_mut().unwrap().reverse(),
+                "type" => candidate["sources"][2]["p95_ms"] = json!("120"),
+                "wrong" => candidate["sources"][2]["p95_ms"] = json!(121),
+                "duplicate" => candidate["sources"][2] = candidate["sources"][1].clone(),
+                "revision" => inspection.run.objective_revision += 1,
+                _ => {
+                    candidate["sources"].as_array_mut().unwrap().pop();
+                    inspection
+                        .evidence
+                        .tools
+                        .retain(|r| r.value.executed_arguments["id"] != "alerts-c");
+                }
+            }
+            inspection.evidence.current.as_mut().unwrap().value.response = candidate.to_string();
+            let verdict = task_live_acceptance::evaluate(&contract, &altered);
+            assert_eq!(verdict.passed, change == "order", "{change}: {verdict:?}");
+            if change == "subset" {
+                assert!(
+                    verdict
+                        .checks
+                        .iter()
+                        .any(|c| c.id == "research_full_coverage" && !c.passed)
+                );
+            }
+        }
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[test]
+fn corpus_required_fields_binary_reports_the_selected_contract() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    for early in [false, true] {
+        let mut queue = catalog_replies(&full_report());
+        if early {
+            queue["main"].as_array_mut().unwrap().swap(0, 1);
+            queue["judge"] = json!([]);
+        }
+        let path = mocked_declared("research", &scratch.workspace, queue);
+        let output = scratch
+            .workspace
+            .join(if early { "early" } else { "valid" });
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_task-domain-evals"))
+            .env_clear()
+            .arg(&path)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert_eq!(run.status.success(), !early);
+        let bytes = std::fs::read(output.join("acceptance.json")).unwrap();
+        let accepted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(accepted["contract"], "corpus_comparison");
+        assert_eq!(accepted["passed"], !early);
+        assert!(
+            accepted["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["id"] == "research_list_before_reads" && c["passed"] == !early)
+        );
+        assert!(!accepted.to_string().contains("alerts-"));
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[test]
+fn corpus_required_fields_preflight_catches_contract_drift() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let path = mocked_declared(
+        "research",
+        &scratch.workspace,
+        catalog_replies(&full_report()),
+    );
+    let mut suite: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let recipe: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(suite["agent"].as_str().unwrap()).unwrap())
+            .unwrap();
+    let agent = scratch.workspace.join("agent.yaml");
+    suite["agent"] = "agent.yaml".into();
+    let save = |spec: &serde_yaml::Value, input: &serde_yaml::Value| {
+        std::fs::write(&agent, serde_yaml::to_string(spec).unwrap()).unwrap();
+        std::fs::write(&path, serde_yaml::to_string(input).unwrap()).unwrap();
+        task_live::preflight_suite(&path).is_ok()
+    };
+    assert!(save(&recipe, &suite));
+    for fields in [
+        json!(null),
+        json!([]),
+        json!(["id", "id"]),
+        json!(["monthly_usd"]),
+        json!(["id", "missing"]),
+    ] {
+        let mut altered = recipe.clone();
+        altered["autonomy"]["profiles"]["catalog_report"]["validation"]["checks"][0]["config"]["catalog_report_fields"] =
+            serde_yaml::to_value(fields).unwrap();
+        let spec =
+            ai_agents::spec::AgentSpec::from_yaml_strict(&serde_yaml::to_string(&altered).unwrap())
+                .unwrap();
+        assert!(task_live::preflight(&spec).is_err());
+    }
+    let mut optional = recipe.clone();
+    optional["autonomy"]["profiles"]["catalog_report"]["validation"]["checks"][0]["required"] =
+        false.into();
+    assert!(!save(&optional, &suite));
+    let mut mismatched = suite.clone();
+    mismatched["scenarios"][0]["steps"][0]["operation"]["profile"] = "research".into();
+    assert!(!save(&recipe, &mismatched));
+    suite["scenarios"][0]["context"]["catalog_report_fields"] =
+        serde_yaml::to_value(["id", "monthly_usd"]).unwrap();
+    assert!(!save(&recipe, &suite));
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[tokio::test]
+async fn corpus_required_fields_reject_wrong_order_scope_and_persistent_omission() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    for case in ["order", "selection", "omission"] {
+        let mut answer = full_report();
+        answer["sources"][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("p95_ms");
+        let mut queue = catalog_replies(&answer);
+        match case {
+            "order" => {
+                queue["main"].as_array_mut().unwrap().swap(0, 1);
+                queue["judge"] = json!([]);
+            }
+            "selection" => {
+                queue["judge"] = json!([BIRCH_CEDAR]);
+            }
+            _ => {
+                queue["main"]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(vec![json!(answer.to_string()); 4]);
+                queue["judge"] = json!(vec![CATALOG; 5]);
+            }
+        }
+        let path = mocked_declared("research", &scratch.workspace, queue);
+        let contract = task_live::preflight_suite(&path).unwrap();
+        let result = run(&path, &scratch.workspace.join(case)).await;
+        let turn = &result.scenarios[0].attempts[0].turns[0];
+        let inspection = &turn.evidence.task.as_ref().unwrap().inspection;
+        assert_eq!(
+            inspection.run.status,
+            TaskRunStatus::Incomplete,
+            "{case}: {:?}",
+            inspection.run.stop_reason
+        );
+        assert_eq!(inspection.run.counters.tool_attempts, 4);
+        assert!(
+            !turn
+                .evidence
+                .llm_requests
+                .iter()
+                .flat_map(|r| &r.messages)
+                .any(|m| m.content.contains("retrieved_sources"))
+        );
+        assert!(!task_live_acceptance::evaluate(&contract, &result).passed);
+        let last = inspection.evidence.validations.last().unwrap();
+        match case {
+            "order" => assert_eq!(last.metrics["read_before_list"], true),
+            "selection" => assert_eq!(last.outcome, ai_agents::GateOutcome::Unknown),
+            _ => assert!(
+                inspection.run.counters.turns > 1 && last.outcome == ai_agents::GateOutcome::Fail
+            ),
+        }
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
+#[tokio::test]
+async fn corpus_same_reads_distinguish_selection_catalog_and_sample() {
+    let scratch = AttemptFixtureContext::create(None).unwrap();
+    let answer = json!({"sources":[{"id":"alerts-c","monthly_usd":70},{"id":"alerts-b","monthly_usd":40}],"comparison":"Cedar costs more.","uncertainty":"SMS surcharge unknown."});
+    for (label, scope, selected) in [
+        ("named", "selection", vec!["Birch", "Cedar"]),
+        ("all", "catalog", vec![]),
+        ("sample", "sample", vec![]),
+        ("duplicate", "selection", vec!["Birch", "alerts-b"]),
+        ("unknown", "selection", vec!["Birch", "unknown"]),
+    ] {
+        let mut queue = catalog_replies(&answer);
+        queue["main"].as_array_mut().unwrap().remove(1);
+        let interpretation =
+            json!({"reference":"independent","scope":scope,"budget":"current","selected":selected})
+                .to_string();
+        let pass = matches!(label, "named" | "sample");
+        queue["judge"] = if pass {
+            json!([interpretation, HIGH_SCORE])
+        } else {
+            json!([interpretation])
+        };
+        let path = mocked("research", &scratch.workspace, queue);
+        let mut suite: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        suite["scenarios"][0]["steps"][0]["operation"]["objective"] =
+            "Compare Birch and Cedar for 40 USD. Report only id and monthly_usd for each.".into();
+        let mut recipe: serde_yaml::Value = serde_yaml::from_str(
+            &std::fs::read_to_string(suite["agent"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        // Stop at the first missing obligation to inspect it without supplying another read.
+        recipe["autonomy"]["profiles"]["research"]["premature_finish"]["rework"]["evidence"] =
+            "summarize_and_stop".into();
+        std::fs::write(
+            scratch.workspace.join("scope.yaml"),
+            serde_yaml::to_string(&recipe).unwrap(),
+        )
+        .unwrap();
+        suite["agent"] = "scope.yaml".into();
+        std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+        let result = run(&path, &scratch.workspace.join(label)).await;
+        let inspection = &result.scenarios[0].attempts[0].turns[0]
+            .evidence
+            .task
+            .as_ref()
+            .unwrap()
+            .inspection;
+        assert_eq!(inspection.run.counters.tool_attempts, 3);
+        let check = inspection.evidence.validations.last().unwrap();
+        if pass {
+            assert_eq!(inspection.run.status, TaskRunStatus::Completed);
+            assert!(
+                task_live_acceptance::evaluate(
+                    &task_live::preflight_suite(&path).unwrap(),
+                    &result
+                )
+                .passed
+            );
+        } else if label == "all" {
+            let missing = ai_agents::autonomy::ReworkCall::new(
+                "research_catalog",
+                &json!({"op":"read","id":"alerts-a"}),
+            )
+            .unwrap();
+            assert_eq!(check.metrics["missing_reads"], json!([missing]));
+        } else {
+            assert_eq!(check.outcome, ai_agents::GateOutcome::Unknown);
+        }
+    }
+    std::fs::remove_dir_all(scratch.workspace).unwrap();
+}
+
 fn replies(case: &str) -> serde_json::Value {
     match case {
         "research" => {
@@ -66,6 +416,24 @@ fn filename(case: &str) -> &str {
     }
 }
 fn mocked(case: &str, dir: &Path, queue: serde_json::Value) -> PathBuf {
+    let path = mocked_declared(case, dir, queue);
+    if case == "research" {
+        // These variable questions exercise the original unrestricted profile, not the fixed catalog deliverable.
+        let mut suite: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let scenario = &mut suite["scenarios"][0];
+        scenario.as_mapping_mut().unwrap().remove("context");
+        let step = &mut scenario["steps"][0];
+        step["operation"]["profile"] = "research".into();
+        step["operation"]["objective"] = "Compare Aster and Birch and explain trade-offs.".into();
+        let all = step["assert"]["all"].as_sequence_mut().unwrap();
+        all.retain(|a| a.get("tool_called").is_none());
+        all.push(serde_yaml::to_value(json!({"tool_called":{"id":"research_catalog","count_gte":2,"executed":true,"success":true,"args_executed":{"path":"op","eq":"read"}}})).unwrap());
+        std::fs::write(&path, serde_yaml::to_string(&suite).unwrap()).unwrap();
+    }
+    path
+}
+fn mocked_declared(case: &str, dir: &Path, queue: serde_json::Value) -> PathBuf {
     let source = root().join(format!(
         "examples/eval/live/examples/autonomy/{}_live.yaml",
         filename(case)
@@ -102,7 +470,12 @@ async fn run(path: &Path, output: &Path) -> EvalResult {
 async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evidence() {
     let scratch = AttemptFixtureContext::create(None).unwrap();
     for case in ["tool-free", "research", "support", "operations"] {
-        let path = mocked(case, &scratch.workspace, replies(case));
+        let queue = if case == "research" {
+            catalog_replies(&full_report())
+        } else {
+            replies(case)
+        };
+        let path = mocked_declared(case, &scratch.workspace, queue);
         let contract = task_live::preflight_suite(&path).unwrap();
         let mut result = run(&path, &scratch.workspace.join(case)).await;
         assert_eq!(
@@ -115,7 +488,7 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
                 .map(|s| &s.status)
                 .collect::<Vec<_>>()
         );
-        let acceptance = task_live_acceptance::evaluate(contract, &result);
+        let acceptance = task_live_acceptance::evaluate(&contract, &result);
         assert!(acceptance.passed, "{case}: {acceptance:?}");
         if case == "support" {
             assert!(
@@ -146,7 +519,7 @@ async fn live_contracts_pass_through_actual_shared_host_and_reject_missing_evide
         for turn in &mut result.scenarios[0].attempts[0].turns {
             turn.evidence.task = None;
         }
-        assert!(!task_live_acceptance::evaluate(contract, &result).passed);
+        assert!(!task_live_acceptance::evaluate(&contract, &result).passed);
     }
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
@@ -184,12 +557,16 @@ impl LLMProvider for Queue {
 }
 #[tokio::test]
 async fn invalid_judge_response_settles_without_repeating_corpus_reads() {
-    for case in ["research", "tool-free"] {
+    for (case, invalid) in [
+        ("research", "invalid score"),
+        ("tool-free", "invalid score"),
+        ("tool-free", r#"{"overall_score":1.5}"#),
+    ] {
         let mut queue = replies(case);
         queue["judge"] = if case == "research" {
-            json!([INDEPENDENT, "invalid score"])
+            json!([INDEPENDENT, invalid])
         } else {
-            json!(["invalid score"])
+            json!([invalid])
         };
         let mut registry = LLMRegistry::new();
         for alias in ["main", "judge"] {
@@ -351,7 +728,7 @@ async fn contract_active_questions_reach_their_own_judge() {
         }
     }
     assert!(
-        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+        task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result).passed
     );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
@@ -519,6 +896,9 @@ async fn corpus_named_selection_requires_the_requested_sources_before_scoring() 
         .collect();
     assert_eq!(scores.len(), 1);
     assert!(scores[0].content.contains("alerts-c"));
+    assert!(
+        task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result).passed
+    );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
 
@@ -899,6 +1279,56 @@ const CHOOSE: &str = r#"{"tool":"ticket_choice","arguments":{}}"#;
 const RESOLVE: &str = r#"{"tool":"ticket_resolve","arguments":{}}"#;
 const ESCALATE: &str = r#"{"tool":"ticket_escalate","arguments":{}}"#;
 
+#[tokio::test]
+async fn support_stops_preserve_the_open_ticket_and_hide_unverified_claims() {
+    let source = r#"{"tool":"ticket_source","arguments":{"value":"ticket://request-context"}}"#;
+    for next in ["Ticket remains open.", "I resolved the ticket.", RESOLVE] {
+        let (agent, state) = ticket_session(&[source, CHOOSE, next]).await;
+        let declined = next == RESOLVE;
+        let mut run = answer_ticket(&agent, if declined { "yes" } else { "no" }).await;
+        if declined {
+            let pending = run.pending.as_ref().unwrap();
+            run = agent
+                .resume_task(
+                    &run.key.run_id,
+                    run.revision,
+                    TaskResumeInput::Approval {
+                        request_id: pending.id.clone(),
+                        result: ApprovalResult::Rejected { reason: None },
+                    },
+                )
+                .await
+                .unwrap()
+                .run;
+        }
+        assert_eq!(
+            run.stop_reason.as_deref(),
+            Some(if declined {
+                "approval_rejected"
+            } else {
+                "premature_finish"
+            })
+        );
+        let snapshot = state.binding().unwrap().state;
+        assert_eq!(snapshot["revision"], 1);
+        assert_eq!(
+            snapshot["records"]["sources"],
+            json!(["ticket://request-context"])
+        );
+        assert_eq!(snapshot["records"]["ticket"], "open");
+        assert!(snapshot["records"]["ticket_incident"].is_null());
+        assert_eq!(
+            run.evidence
+                .tool_calls
+                .iter()
+                .filter(|c| c.record.executed)
+                .map(|c| c.record.canonical_id.as_str())
+                .collect::<Vec<_>>(),
+            ["ticket_source", "ticket_choice"]
+        );
+    }
+}
+
 async fn ticket_session(
     script: &[&str],
 ) -> (
@@ -1236,7 +1666,7 @@ async fn support_negative_answer_never_certifies_resolution() {
         .run;
     assert_eq!(after.status, ai_agents::TaskRunStatus::Incomplete);
     let checks =
-        task_live_acceptance::evaluate(task_live_acceptance::Contract::RetainedTicket, &result);
+        task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result);
     assert!(!checks.passed);
     assert!(
         checks
@@ -1258,7 +1688,8 @@ async fn noninteractive_question_default_cannot_pass_retained_confirmation_contr
     let result = run(&path, &scratch.workspace.join("report")).await;
     assert_eq!(result.failed, 1);
     assert!(
-        !task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+        !task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result)
+            .passed
     );
     // A default is not a retained human answer, even when the model goes on to call resolve.
     assert_eq!(
@@ -1308,7 +1739,7 @@ async fn separate_tasks_in_one_host_use_only_their_own_corpus_receipts() {
         tasks[1].evidence.task.as_ref().unwrap().inspection.run.key
     );
     assert!(
-        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+        task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result).passed
     );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
@@ -1349,7 +1780,7 @@ async fn operations_review_rejects_a_report_that_disagrees_with_the_incident() {
             .any(|v| v.outcome == ai_agents::autonomy::GateOutcome::Pass)
     );
     assert!(
-        task_live_acceptance::evaluate(task_live::preflight_suite(&path).unwrap(), &result).passed
+        task_live_acceptance::evaluate(&task_live::preflight_suite(&path).unwrap(), &result).passed
     );
     std::fs::remove_dir_all(scratch.workspace).unwrap();
 }
@@ -1384,10 +1815,42 @@ async fn application_fixture_child() {
 async fn application_foreground_round_trips_use_native_loopback_without_eval_runner() {
     use std::{collections::VecDeque, process::Stdio, time::Duration};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for case in ["tool-free", "research", "support", "operations"] {
+    for variant in [
+        "tool-free",
+        "research",
+        "catalog",
+        "support",
+        "escalate",
+        "open",
+        "false_claim",
+        "declined",
+        "operations",
+    ] {
+        let case = match variant {
+            "catalog" => "research",
+            "escalate" | "open" | "false_claim" | "declined" => "support",
+            _ => variant,
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1/", listener.local_addr().unwrap());
-        let queues = replies(case);
+        let mut queues = replies(case);
+        let open = matches!(variant, "open" | "false_claim");
+        let declined = variant == "declined";
+        if variant == "catalog" {
+            queues = catalog_replies(&full_report());
+        } else if open {
+            queues["default"].as_array_mut().unwrap().truncate(3);
+            queues["default"][2] = if variant == "open" {
+                json!("ticket://request-context remains open.")
+            } else {
+                json!("ticket://request-context was resolved.")
+            };
+        } else if declined {
+            queues["default"].as_array_mut().unwrap().truncate(3);
+        } else if variant == "escalate" {
+            queues["default"][2] = json!(ESCALATE);
+            queues["default"][3] = json!("ticket://request-context escalated.");
+        }
         let mut main: VecDeque<String> = queues[if case == "tool-free" || case == "research" {
             "main"
         } else {
@@ -1399,7 +1862,7 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
         // More than ten real native requests exercise omission of the legacy per-turn task cap.
-        if case == "research" {
+        if variant == "research" {
             for _ in 0..11 {
                 main.push_front(main.front().unwrap().clone());
             }
@@ -1525,7 +1988,10 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
             "support" => {
                 "Resolve the ticket; record ticket://request-context first and ask for confirmation without a default."
             }
-            "research" => "/task run --profile research Compare the synthetic services.",
+            "research" if variant == "catalog" => {
+                "/task run --profile catalog_report List then read the whole catalog. Compare all services at 40 USD, 300 events/min and 300 ms. Report id, monthly_usd, events_per_minute and p95_ms per service, trade-offs and uncertainty."
+            }
+            "research" => "/task run --profile research Compare Aster and Birch.",
             "operations" => "/task run Escalate and review the incident.",
             _ => "/task run 재시도 정책을 비교하세요.",
         };
@@ -1551,12 +2017,30 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
                 }
                 if !answered && transcript.contains("Enter option numbers") {
                     assert_eq!(case, "support");
-                    input.write_all(b"yes\n").await.unwrap();
+                    let choice = if open {
+                        "no"
+                    } else if variant == "escalate" {
+                        "escalate"
+                    } else {
+                        "yes"
+                    };
+                    input
+                        .write_all(format!("{choice}\n").as_bytes())
+                        .await
+                        .unwrap();
                     answered = true;
                 }
                 if !approved && transcript.contains("Enter yes / no, or JSON") {
-                    assert!(answered && transcript.contains("ticket_resolve"));
-                    input.write_all(b"yes\n").await.unwrap();
+                    let operation = if variant == "escalate" {
+                        "ticket_escalate"
+                    } else {
+                        "ticket_resolve"
+                    };
+                    assert!(answered && !open && transcript.contains(operation));
+                    input
+                        .write_all(if declined { b"no\n" } else { b"yes\n" })
+                        .await
+                        .unwrap();
                     approved = true;
                 }
                 if !quit
@@ -1588,14 +2072,55 @@ async fn application_foreground_round_trips_use_native_loopback_without_eval_run
             "{case}: {transcript}\n{}",
             String::from_utf8_lossy(&errors)
         );
-        assert!(
-            transcript.contains(": Completed")
-                && transcript.contains("application_fixture_child ... ok"),
-            "{case}: {transcript}"
-        );
+        assert!(transcript.contains("application_fixture_child ... ok"));
+        if open || declined {
+            let stop = if open {
+                "Incomplete); reason: premature_finish"
+            } else {
+                "Failed); reason: approval_rejected"
+            };
+            let delivered = transcript
+                .rsplit("Agent: ")
+                .next()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert!(
+                delivered.starts_with(&format!("Task stopped ({stop}")),
+                "{variant}: {delivered}"
+            );
+            assert!(!delivered.contains("ticket://request-context"));
+            assert!(!transcript.contains("was resolved."));
+            assert!(!transcript.contains(": Completed"));
+        } else {
+            assert!(
+                transcript.contains(": Completed"),
+                "{variant}: {transcript}"
+            );
+        }
+        if variant == "catalog" {
+            let delivered = transcript
+                .rsplit("Agent: ")
+                .next()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(delivered).unwrap(),
+                full_report()
+            );
+        }
+        if case == "support" {
+            assert_eq!(
+                native.load(std::sync::atomic::Ordering::SeqCst),
+                if open || declined { 3 } else { 4 }
+            );
+        }
         assert_eq!(answered, case == "support");
-        assert_eq!(approved, case == "support");
-        if case == "research" {
+        assert_eq!(approved, case == "support" && !open);
+        if variant == "research" {
             assert!(native.load(std::sync::atomic::Ordering::SeqCst) > 10);
         }
         assert_eq!(
@@ -1687,6 +2212,24 @@ async fn corpus_does_not_credit_truncated_or_foreign_run_read_evidence() {
     assert!(
         matches!(&requests[..], [ValidationObservationRequest::Judge {objective,..}] if objective == "Compare sources")
     );
+    for change in ["call", "version"] {
+        let mut altered = inspection.evidence.clone();
+        let record = &mut altered.tools[0].value;
+        if change == "call" {
+            record.call_id = "foreign-call".into();
+        } else {
+            let mut output: serde_json::Value = serde_json::from_str(&record.output).unwrap();
+            output["version"] = json!("previous");
+            record.output = output.to_string();
+        }
+        assert!(matches!(
+            evaluate(&altered),
+            ValidationDecision::Complete {
+                outcome: GateOutcome::Fail,
+                ..
+            }
+        ));
+    }
     let mut altered = inspection.evidence.clone();
     altered.tools[0].identity.objective_revision += 1;
     assert!(matches!(

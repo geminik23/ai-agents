@@ -247,6 +247,115 @@ async fn parallel_tools_body_order() {
     }
 }
 
+// A failed summary after a tool returns must not repeat the effect or publish a final success.
+#[tokio::test]
+async fn parallel_tools_compaction_error_after_effect_is_terminal() {
+    use ai_agents_memory::{CompactingMemory, CompactingMemoryConfig, Summarizer};
+    struct Fail;
+    #[async_trait]
+    impl Summarizer for Fail {
+        async fn summarize(
+            &self,
+            _: &[ai_agents_core::ChatMessage],
+        ) -> ai_agents_core::Result<String> {
+            Err(ai_agents_core::AgentError::MemoryError(
+                "forced summary error".into(),
+            ))
+        }
+        async fn merge_summaries(&self, _: &[String]) -> ai_agents_core::Result<String> {
+            unreachable!()
+        }
+    }
+    for stream in [false, true] {
+        let trace = Arc::new(Trace::default());
+        let model = model(&[("B", "probe", json!({"write":true}))], false);
+        let memory = Arc::new(CompactingMemory::new(
+            Arc::new(Fail),
+            CompactingMemoryConfig {
+                compress_threshold: 2,
+                max_recent_messages: 1,
+                summarize_batch_size: 1,
+                ..Default::default()
+            },
+        ));
+        let agent = builder(&trace, &model, "probe", "")
+            .memory(memory)
+            .build()
+            .unwrap();
+        if stream {
+            let mut events = agent.chat_stream_events("batch").await.unwrap();
+            let mut error = false;
+            while let Some(event) = events.next().await {
+                match event {
+                    AgentStreamEvent::Final(_) => panic!("premature final"),
+                    AgentStreamEvent::Chunk(ai_agents_runtime::StreamChunk::Error { message }) => {
+                        error = message.contains("forced summary error")
+                    }
+                    _ => (),
+                }
+            }
+            assert!(error);
+        } else {
+            assert!(
+                agent
+                    .chat("batch")
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("forced summary error")
+            );
+        }
+        assert_eq!(*trace.events.lock(), ["B:write", "B:end"]);
+        assert_eq!(model.call_count(), 2);
+        let messages = agent.memory_context().await.unwrap().messages;
+        assert_eq!(messages.first().unwrap().content, "batch");
+        assert_eq!(messages.last().unwrap().content, "done");
+        assert_eq!(
+            messages.iter().filter(|m| m.content == "result-B").count(),
+            1
+        );
+    }
+}
+
+// Tiny history allocations must retain the original user and the complete response to an admitted call.
+#[tokio::test]
+async fn parallel_tools_continuation_preserves_live_input() {
+    for native in [false, true] {
+        for stream in [false, true] {
+            let trace = Arc::new(Trace::default());
+            let model = model(&[("B", "probe", json!({}))], native);
+            let agent = builder(
+                &trace,
+                &model,
+                "probe",
+                "memory:\n  token_budget:\n    allocation: {recent_messages: 0}\n",
+            )
+            .build()
+            .unwrap();
+            run(&agent, stream).await;
+            let requests = model.call_history();
+            assert_eq!(requests.len(), 2);
+            for request in &requests {
+                assert_eq!(
+                    request
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == ai_agents_core::Role::User && m.content == "batch")
+                        .count(),
+                    1
+                );
+            }
+            assert!(
+                requests[1]
+                    .messages
+                    .iter()
+                    .any(|m| m.name.as_deref() == Some("probe"))
+            );
+            assert_eq!(*trace.events.lock(), ["B:probe", "B:end"]);
+        }
+    }
+}
+
 // Explicit collisions must fail before approval or effect; omitted IDs remain distinct.
 #[tokio::test]
 async fn parallel_tools_prompt_identity() {

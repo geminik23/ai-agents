@@ -1008,7 +1008,7 @@ Agents can also carry weights for weighted voting:
 | `concurrent.timeout_ms` | `u64` | - | Per-agent timeout in milliseconds |
 | `concurrent.min_required` | `u32` | - | Minimum agents that must succeed |
 | `concurrent.on_partial_failure` | `string` | `proceed_with_available` | `proceed_with_available` continues with successful agents only, ignoring failures. `abort` fails the entire concurrent block if any agent fails. |
-| `concurrent.aggregation.strategy` | `string` | - | `voting`, `llm_synthesis`, `first_wins`, or `all` |
+| `concurrent.aggregation.strategy` | `string` | - | `voting`, `llm_synthesis`, `first_wins`, or `all`. After joining, `first_wins` selects the first successful participant in declaration order, not the fastest reply. |
 | `concurrent.aggregation.synthesizer_llm` | `string` | - | LLM alias for synthesis or vote extraction |
 | `concurrent.aggregation.vote.method` | `string` | `majority` | `majority` (most common answer wins), `weighted` (uses agent `weight` values from the `agents` list; `- id: agent_a` defaults to weight 1.0, `- { id: agent_a, weight: 2.0 }` sets explicit weight), or `unanimous` (all agents must agree or tiebreaker applies). |
 | `concurrent.aggregation.vote.tiebreaker` | `string` | `first` | `first` (deterministic, picks first response in agent order), `random` (random selection among tied answers), or `router_decides` (router LLM breaks the tie). |
@@ -1659,17 +1659,17 @@ Since 1.2, incomplete signed exchanges remain intact until they can be compacted
 
 ### `token_budget`
 
-Fine-grained control over how much memory contributes to the prompt. Used with `compacting` memory.
+Omit this block to leave the memory budget disabled. The defaults below apply when you declare the block. The managed estimate includes retained messages, summary and incomplete native history. It is not provider usage or a hard limit on the entire request. History allocation and request recovery preserve the current ordinary question and its subsequent exchanges; if required content cannot fit the context limit, the request fails before main-model dispatch.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `total` | `u32` | - | Max tokens memory can contribute |
-| `allocation.summary` | `u32` | - | Tokens reserved for rolling summary |
-| `allocation.recent_messages` | `u32` | - | Tokens reserved for recent messages |
-| `allocation.facts` | `u32` | - | Tokens reserved for extracted key facts |
+| `total` | `u32` | `4096` | Managed conversation threshold in estimated tokens |
+| `allocation.summary` | `u32` | `1024` | Rolling summary allocation |
+| `allocation.recent_messages` | `u32` | `2048` | Soft history allocation; protected inputs may exceed it |
+| `allocation.facts` | `u32` | `512` | Positive values override the fact injection cap; zero falls back to that cap |
 | `allocation.relationships` | `u32` | `0` | Optional global cap for relationship prompt text. When set, `memory.relationships.injection.max_tokens` cannot exceed this value |
-| `overflow_strategy` | `string` | - | `truncate_oldest`, `summarize_more`, or `error` |
-| `warn_at_percent` | `u32` | - | Emit warning when usage exceeds this % |
+| `overflow_strategy` | `string` | `truncate_oldest` | `truncate_oldest`, `summarize_more`, or `error` |
+| `warn_at_percent` | `u32` | `80` | Warning threshold in percent |
 
 ```yaml
 memory:
@@ -1716,7 +1716,8 @@ memory:
 | `identification.method` | string | `explicit` | How to resolve actor ID. `explicit` = set via `set_actor_id()` or `--actor` flag. `from_context` = read from context path |
 | `identification.context_path` | string | - | Dot path into context to read actor ID (when method is `from_context`) |
 | `injection.mode` | string | `all` | `all` = inject all facts. `category` = inject only listed categories. `on_demand` = no auto-injection |
-| `injection.max_tokens` | int | `800` | Maximum tokens for injected facts in the prompt |
+| `injection.categories` | list | `[]` | In `category` mode an omitted or empty list injects nothing. Use `user_preference`, `user_context`, `decision`, `agreement` or exact custom names. The aliases `preference` and `context` still work. |
+| `injection.max_tokens` | int | `800` | Estimated cap when no positive facts allocation applies |
 | `privacy.retention_days` | positive int | - | Maximum age in 24-hour days from the original `extracted_at`. Omit for no age limit. |
 | `privacy.allow_deletion` | bool | `true` | Whether actors can request deletion of all their data |
 
@@ -1763,7 +1764,7 @@ memory:
 
 Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In 1.3 these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
 
-When `token_budget.allocation.facts` is set on the surrounding `memory:` block, that value is used as the effective cap for fact injection and overrides `actor_memory.injection.max_tokens`.
+Only a positive `token_budget.allocation.facts` overrides `actor_memory.injection.max_tokens`. Zero is not a privacy control. Use `on_demand` or `facts.inject_in_context: false` to disable automatic injection. This does not erase history, suppress extraction or remove a value supplied directly by the host. `facts.categories` guides extraction, not prompt selection.
 
 ### `relationships` (Relationship Memory)
 
@@ -2244,7 +2245,7 @@ error_recovery:
 
 #### `on_context_overflow`
 
-What to do when conversation history exceeds `max_context_tokens`. Recovery must still produce an assembled request within that limit; it is not permission to dispatch an oversized prompt. `keep_recent` preserves a recent tail at a valid native-history boundary and can retain more than the requested message count to keep an exchange intact. If that tail, the system prompt or other protected context cannot fit, the runtime returns a context-overflow error before the main response dispatch rather than silently dropping protected data. A summarizer may already have run when an older prefix was available. In particular, an oversized first input has no older history to summarize.
+What to do when conversation history exceeds `max_context_tokens`. Recovery must still produce an assembled request within that limit; it is not permission to dispatch an oversized prompt. For `truncate` and `summarize`, `keep_recent` counts recent messages (default 10), including the current ordinary question and its later exchanges. These are not counted twice. Zero allows all removable history to be dropped or summarized, not the live question. A valid native-history boundary can require retaining more than the requested message count. If that tail, the system prompt or other protected context cannot fit, the runtime returns a context-overflow error before the main response dispatch rather than silently dropping protected data. A summarizer may already have run when an older prefix was available. In particular, an oversized first input has no older history to summarize.
 
 For `summarize`, `max_summary_tokens` is the target length requested in the summarizer prompt, not an independently enforced output cap. The final assembled context check remains the hard local boundary. Overflow recovery changes the request being built, not stored conversation history; use compacting memory when persistent summarization is needed.
 

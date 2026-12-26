@@ -9,7 +9,7 @@ use ai_agents_core::attachments::{
     AttachmentStore, Generation, ImageCommit, ImageRead, ImageRecord, ImageSessions,
     LocalTextChild, Original, Outcome, Partition,
 };
-use ai_agents_core::traits::storage::StorageCapability;
+use ai_agents_core::traits::storage::{ChildSessionMutation, StorageCapability};
 use ai_agents_core::{
     AgentError, AgentSnapshot, AgentStorage, FactFilter, KeyFact, Result, SessionFilter,
     SessionMetadata, SessionSummary,
@@ -122,6 +122,7 @@ pub struct NamespacedStorage {
     inner: Arc<dyn AgentStorage>,
     namespace: String,
     encoded_namespace: String,
+    verified_legacy: Option<(String, AgentSnapshot)>,
     image_scope: std::sync::OnceLock<Partition>,
 }
 
@@ -131,10 +132,100 @@ impl NamespacedStorage {
         let namespace = namespace.into();
         Self {
             inner,
+            verified_legacy: None,
             image_scope: Default::default(),
             encoded_namespace: encode_component(&namespace),
             namespace,
         }
+    }
+
+    /// Bind an independently verified legacy snapshot without ordinary session metadata on an isolated store.
+    /// A matching name or agent ID alone is not evidence that this row belongs to the child.
+    /// Do not derive this grant from a user-supplied session name or an unauthenticated database lookup.
+    pub fn with_verified_legacy(
+        mut self,
+        name: impl Into<String>,
+        expected: AgentSnapshot,
+    ) -> Self {
+        self.verified_legacy = Some((name.into(), expected));
+        self
+    }
+
+    // An untrusted slash key may be an ordinary parent session. Never expose its contents as a child.
+    async fn verified_snapshot(&self, name: &str) -> Result<Option<AgentSnapshot>> {
+        let Some((_, expected)) = self.verified_legacy.as_ref().filter(|(id, _)| id == name) else {
+            return Ok(None);
+        };
+        let Some(stored) = self
+            .inner
+            .load_legacy_child(&self.legacy_session_key(name))
+            .await?
+        else {
+            return Ok(None);
+        };
+        if serde_json::to_value(&stored)? != serde_json::to_value(expected)? {
+            return Err(AgentError::Persistence(
+                "legacy session changed; retained for review".into(),
+            ));
+        }
+        Ok(Some(stored))
+    }
+
+    // Never convert a prior read into an unconditional delete, even after the new save was acknowledged.
+    async fn retire_verified(&self, name: &str) -> Result<()> {
+        if let Some(snapshot) = self.verified_snapshot(name).await? {
+            self.inner
+                .remove_legacy_child(&self.legacy_session_key(name), &snapshot)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // Distinguish the acknowledged new write from uncertain retirement; never instruct a caller to replay the save.
+    async fn finish_save(&self, name: &str) -> Result<()> {
+        self.retire_verified(name).await.map_err(|error| {
+            AgentError::Persistence(format!(
+                "current child saved; legacy cleanup unconfirmed, inspect both records: {error}"
+            ))
+        })
+    }
+
+    // Validate physical identities while retaining the encoded snapshot and metadata for the conditional write.
+    async fn check_current(
+        &self,
+        name: &str,
+    ) -> Result<Option<(AgentSnapshot, Option<SessionMetadata>)>> {
+        let current = self
+            .inner
+            .load_session_record(&self.session_key(name))
+            .await?;
+        if let Some((snapshot, metadata)) = &current {
+            self.decode_agent(&snapshot.agent_id)?;
+            if let Some(meta) = metadata {
+                for actor in meta.actor_id.iter().chain(&meta.actors) {
+                    self.decode_actor(actor)?;
+                }
+            }
+        }
+        Ok(current)
+    }
+
+    // Resolve only the independently authenticated slash record, never its unrelated session metadata.
+    async fn legacy_fallback(&self, name: &str) -> Result<Option<AgentSnapshot>> {
+        let verified = self.verified_snapshot(name).await?;
+        if verified.is_none()
+            && self
+                .inner
+                .load(&self.legacy_session_key(name))
+                .await?
+                .is_some()
+        {
+            return Err(AgentError::Persistence(
+                "ambiguous legacy session retained; independent ownership verification required"
+                    .into(),
+            ));
+        }
+        Ok(verified)
     }
 
     fn require(&self, capability: StorageCapability) -> Result<()> {
@@ -164,7 +255,7 @@ impl NamespacedStorage {
         self.encode_key("session", session_id)
     }
 
-    // Capture exactly one physical snapshot, not a display name that could be rebound before deletion.
+    // A local manifest cannot certify a slash key, even if the agent names match. Require migration first.
     pub(crate) async fn text_deletion_target(
         &self,
         name: &str,
@@ -183,17 +274,7 @@ impl NamespacedStorage {
                     expected,
                 })
             }
-            (None, Some(expected))
-                if expected.agent_id == agent
-                    && !self.namespace.contains('/')
-                    && !name.contains('/') =>
-            {
-                Ok(LocalTextChild {
-                    key: legacy,
-                    alternate: current,
-                    expected,
-                })
-            }
+
             _ => Err(AgentError::Persistence(
                 "missing, ambiguous or foreign text child; parent retained".into(),
             )),
@@ -204,12 +285,7 @@ impl NamespacedStorage {
         format!("{}/{}", self.namespace, session_id)
     }
 
-    fn decode_legacy_session_key(&self, value: &str) -> Option<String> {
-        value
-            .strip_prefix(&format!("{}/", self.namespace))
-            .map(str::to_owned)
-    }
-
+    // Unauthenticated slash keys do not participate in discovery.
     fn decode_session_key(&self, value: &str) -> Result<Option<String>> {
         let marker = format!("a7ns1_session_{}_", self.encoded_namespace);
         if let Some(encoded) = value.strip_prefix(&marker) {
@@ -219,7 +295,7 @@ impl NamespacedStorage {
                 )
             });
         }
-        Ok(self.decode_legacy_session_key(value))
+        Ok(None)
     }
 
     fn agent_key(&self, agent_id: &str) -> String {
@@ -298,6 +374,7 @@ impl NamespacedStorage {
         filter
     }
 
+    // A physical key alone must not make a foreign row visible to a filtered child listing.
     fn decode_session_summary(
         &self,
         mut summary: SessionSummary,
@@ -308,12 +385,12 @@ impl NamespacedStorage {
         };
         summary.session_id = session_id;
 
-        let current_marker = format!("a7ns1_session_{}_", self.encoded_namespace);
-        if raw_session.starts_with(&current_marker) {
-            summary.agent_id = self.decode_agent(&summary.agent_id)?;
-            if let Some(actor_id) = summary.actor_id.take() {
-                summary.actor_id = Some(self.decode_actor(&actor_id)?);
-            }
+        let Ok(agent) = self.decode_agent(&summary.agent_id) else {
+            return Ok(None);
+        };
+        summary.agent_id = agent;
+        if let Some(actor_id) = summary.actor_id.take() {
+            summary.actor_id = Some(self.decode_actor(&actor_id)?);
         }
         Ok(Some(summary))
     }
@@ -328,6 +405,13 @@ impl NamespacedStorage {
                 .as_ref()
                 .is_none_or(|actor| summary.actor_id.as_ref() == Some(actor))
     }
+}
+
+// Reserve only complete physical keys, not arbitrary session names containing a slash or a prefix.
+pub(crate) fn is_child_key(name: &str) -> bool {
+    name.strip_prefix("a7ns1_session_")
+        .and_then(|key| key.split_once('_'))
+        .is_some_and(|(ns, id)| decode_component(ns).is_some() && decode_component(id).is_some())
 }
 
 fn encode_component(value: &str) -> String {
@@ -405,50 +489,92 @@ impl AgentStorage for NamespacedStorage {
         FORWARDED_CAPABILITIES.contains(&capability) && self.inner.supports(capability)
     }
 
+    // New writes never grant permission to retire an unrelated slash key.
     async fn save(&self, session_id: &str, snapshot: &AgentSnapshot) -> Result<()> {
         self.require(StorageCapability::Snapshot)?;
+        let current = self.check_current(session_id).await?;
         self.inner
-            .save(
+            .mutate_child_session(
                 &self.session_key(session_id),
-                &self.encode_snapshot(snapshot),
+                current.as_ref(),
+                ChildSessionMutation::Save(&self.encode_snapshot(snapshot)),
             )
             .await?;
-        self.inner
-            .delete(&self.legacy_session_key(session_id))
-            .await
+        self.finish_save(session_id).await
     }
 
+    // Prefer the current record; a legacy lookup needs a separate host binding.
     async fn load(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
         self.require(StorageCapability::Snapshot)?;
         if let Some(snapshot) = self.inner.load(&self.session_key(session_id)).await? {
             return self.decode_snapshot(snapshot).map(Some);
         }
 
-        //
-        // Legacy reads remain side-effect free. A later save writes the new key and removes the legacy key.
-        //
-        self.inner.load(&self.legacy_session_key(session_id)).await
+        self.legacy_fallback(session_id).await
     }
 
+    // Decode the owner and actor from the same current record. No current metadata belongs to a legacy fallback.
+    async fn load_session_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(AgentSnapshot, Option<SessionMetadata>)>> {
+        self.require(StorageCapability::Snapshot)?;
+        if let Some((snapshot, metadata)) = self
+            .inner
+            .load_session_record(&self.session_key(session_id))
+            .await?
+        {
+            return Ok(Some((
+                self.decode_snapshot(snapshot)?,
+                metadata.map(|m| self.decode_metadata(m)).transpose()?,
+            )));
+        }
+        Ok(self
+            .legacy_fallback(session_id)
+            .await?
+            .map(|snapshot| (snapshot, None)))
+    }
+
+    // Keep the preferred snapshot reachable if retirement of its verified predecessor fails.
     async fn delete(&self, session_id: &str) -> Result<()> {
         self.require(StorageCapability::Snapshot)?;
-        self.inner.delete(&self.session_key(session_id)).await?;
+        let current = self.check_current(session_id).await?;
+        if current.is_none() {
+            // A group caller must not discard the parent manifest on an ambiguous legacy-only child.
+            self.legacy_fallback(session_id).await?;
+        }
+        self.retire_verified(session_id).await?;
         self.inner
-            .delete(&self.legacy_session_key(session_id))
+            .mutate_child_session(
+                &self.session_key(session_id),
+                current.as_ref(),
+                ChildSessionMutation::Delete,
+            )
             .await
     }
 
+    // Apply the same visibility rule during discovery as during restoration.
     async fn list_sessions(&self) -> Result<Vec<String>> {
         self.require(StorageCapability::Snapshot)?;
         let mut sessions = BTreeSet::new();
         for session in self.inner.list_sessions().await? {
-            if let Some(session) = self.decode_session_key(&session)? {
-                sessions.insert(session);
+            if let Some(name) = self.decode_session_key(&session)?
+                && let Some(snapshot) = self.inner.load(&session).await?
+                && self.decode_agent(&snapshot.agent_id).is_ok()
+            {
+                sessions.insert(name);
             }
+        }
+        if let Some((name, _)) = &self.verified_legacy
+            && !sessions.contains(name)
+            && self.verified_snapshot(name).await?.is_some()
+        {
+            sessions.insert(name.clone());
         }
         Ok(sessions.into_iter().collect())
     }
 
+    // Metadata and the current snapshot commit before any independently authorized migration cleanup.
     async fn save_snapshot_with_metadata(
         &self,
         session_id: &str,
@@ -456,35 +582,43 @@ impl AgentStorage for NamespacedStorage {
         metadata: &SessionMetadata,
     ) -> Result<()> {
         self.require(StorageCapability::SessionMetadata)?;
+        let current = self.check_current(session_id).await?;
         self.inner
-            .save_snapshot_with_metadata(
+            .mutate_child_session(
                 &self.session_key(session_id),
-                &self.encode_snapshot(snapshot),
-                &self.encode_metadata(metadata),
+                current.as_ref(),
+                ChildSessionMutation::SaveWithMetadata(
+                    &self.encode_snapshot(snapshot),
+                    &self.encode_metadata(metadata),
+                ),
             )
             .await?;
-        self.inner
-            .delete(&self.legacy_session_key(session_id))
-            .await
+        self.finish_save(session_id).await
     }
 
+    // Do not attach child metadata to a conflicting ordinary record.
     async fn save_metadata(&self, session_id: &str, metadata: &SessionMetadata) -> Result<()> {
         self.require(StorageCapability::SessionMetadata)?;
+        let current = self
+            .check_current(session_id)
+            .await?
+            .ok_or_else(|| AgentError::Persistence("child session not found".into()))?;
         self.inner
-            .save_metadata(
+            .mutate_child_session(
                 &self.session_key(session_id),
-                &self.encode_metadata(metadata),
+                Some(&current),
+                ChildSessionMutation::Metadata(&self.encode_metadata(metadata)),
             )
             .await
     }
 
+    // Legacy snapshots had no child metadata; never synthesize it from a slash key.
     async fn load_metadata(&self, session_id: &str) -> Result<Option<SessionMetadata>> {
         self.require(StorageCapability::SessionMetadata)?;
-        self.inner
-            .load_metadata(&self.session_key(session_id))
+        Ok(self
+            .load_session_record(session_id)
             .await?
-            .map(|metadata| self.decode_metadata(metadata))
-            .transpose()
+            .and_then(|(_, metadata)| metadata))
     }
 
     async fn list_sessions_filtered(&self, filter: &SessionFilter) -> Result<Vec<SessionSummary>> {
@@ -699,6 +833,25 @@ mod tests {
 
         async fn load(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
             Ok(self.data.read().get(session_id).cloned())
+        }
+
+        // The in-memory fixture admits only the bare snapshots produced by the old adapter.
+        async fn load_legacy_child(&self, id: &str) -> Result<Option<AgentSnapshot>> {
+            let rows = self.data.read();
+            if self.metadata.read().contains_key(id) {
+                return Err(AgentError::Persistence("metadata present".into()));
+            }
+            Ok(rows.get(id).cloned())
+        }
+
+        // Model atomic comparison for the host-verified migration fixture.
+        async fn remove_legacy_child(&self, id: &str, expected: &AgentSnapshot) -> Result<()> {
+            let mut rows = self.data.write();
+            if serde_json::to_value(rows.get(id))? != serde_json::to_value(expected)? {
+                return Err(AgentError::Persistence("changed".into()));
+            }
+            rows.remove(id);
+            Ok(())
         }
 
         async fn delete(&self, session_id: &str) -> Result<()> {
@@ -1107,15 +1260,15 @@ mod tests {
         );
     }
 
+    // Only the explicitly verified import adapter may expose the old slash key.
     #[tokio::test]
     async fn legacy_session_keys_are_read_and_migrated_on_save() {
         let inner = Arc::new(MemStorage::full());
         let storage = NamespacedStorage::new(inner.clone(), "child");
         let legacy_key = "child/legacy";
-        inner
-            .save(legacy_key, &AgentSnapshot::new("legacy-agent".into()))
-            .await
-            .unwrap();
+        let original = AgentSnapshot::new("legacy-agent".into());
+        inner.save(legacy_key, &original).await.unwrap();
+        let storage = storage.with_verified_legacy("legacy", original);
 
         assert_eq!(
             storage.load("legacy").await.unwrap().unwrap().agent_id,
@@ -1135,6 +1288,7 @@ mod tests {
         );
     }
 
+    // Compare verified import, current precedence and conditional retirement without conflating the agent and registration ID.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sqlite_legacy_session_keys_are_read_migrated_preferred_and_deleted() {
@@ -1149,10 +1303,9 @@ mod tests {
             let inner = Arc::new(ai_agents_storage::SqliteStorage::new(&path).await.unwrap());
             let storage = NamespacedStorage::new(inner.clone(), "child");
             let legacy_key = "child/legacy";
-            inner
-                .save(legacy_key, &AgentSnapshot::new("legacy-agent".into()))
-                .await
-                .unwrap();
+            let original = AgentSnapshot::new("legacy-agent".into());
+            inner.save(legacy_key, &original).await.unwrap();
+            let storage = storage.with_verified_legacy("legacy", original);
 
             assert_eq!(
                 storage.load("legacy").await.unwrap().unwrap().agent_id,
@@ -1166,10 +1319,9 @@ mod tests {
                 .await
                 .unwrap();
             assert!(inner.load(legacy_key).await.unwrap().is_none());
-            inner
-                .save(legacy_key, &AgentSnapshot::new("stale-agent".into()))
-                .await
-                .unwrap();
+            let original = AgentSnapshot::new("stale-agent".into());
+            inner.save(legacy_key, &original).await.unwrap();
+            let storage = storage.with_verified_legacy("legacy", original);
             assert_eq!(
                 storage.load("legacy").await.unwrap().unwrap().agent_id,
                 "current-agent"
@@ -1206,10 +1358,9 @@ mod tests {
             let inner = task_inner;
             let storage = NamespacedStorage::new(inner.clone(), "child");
             let legacy_key = "child/legacy";
-            inner
-                .save(legacy_key, &AgentSnapshot::new("legacy-agent".into()))
-                .await
-                .unwrap();
+            let original = AgentSnapshot::new("legacy-agent".into());
+            inner.save(legacy_key, &original).await.unwrap();
+            let storage = storage.with_verified_legacy("legacy", original);
 
             assert_eq!(
                 storage.load("legacy").await.unwrap().unwrap().agent_id,
@@ -1222,10 +1373,9 @@ mod tests {
                 .await
                 .unwrap();
             assert!(inner.load(legacy_key).await.unwrap().is_none());
-            inner
-                .save(legacy_key, &AgentSnapshot::new("stale-agent".into()))
-                .await
-                .unwrap();
+            let original = AgentSnapshot::new("stale-agent".into());
+            inner.save(legacy_key, &original).await.unwrap();
+            let storage = storage.with_verified_legacy("legacy", original);
             assert_eq!(
                 storage.load("legacy").await.unwrap().unwrap().agent_id,
                 "current-agent"
@@ -1263,6 +1413,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let child = NamespacedStorage::new(inner.clone(), "child");
             let sibling = NamespacedStorage::new(inner.clone(), "sibling");
+            inner.delete("child/legacy").await.unwrap();
             child.delete("legacy").await.unwrap();
             sibling.delete("legacy").await.unwrap();
             inner.delete("parent-session").await.unwrap();

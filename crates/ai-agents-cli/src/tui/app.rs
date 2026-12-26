@@ -39,7 +39,7 @@ use crate::tui::widgets::{
     facts_panel::render_facts_panel,
     help_panel::render_help_panel,
     hint_bar::{HintBarState, render_hint_bar},
-    memory_panel::{MemoryPanelState, render_memory_panel},
+    memory_panel::{MemoryPanelState, render_measured_panel},
     modal::{ModalState, render_modal},
     persona_panel::{PersonaPanelState, render_persona_panel},
     relationship_panel::{
@@ -225,9 +225,20 @@ pub enum PanelSlot {
     Relationship,
 }
 
+#[derive(Default)]
+struct MemoryReading {
+    messages: usize,
+    has_summary: bool,
+    summary: u32,
+    recent: u32,
+    total: u32,
+}
+
 /// Main TUI application state, owning all widgets, agent handle, and input.
 pub struct App {
     agent: Arc<RuntimeAgent>,
+    memory_reading: Option<MemoryReading>,
+    memory_dirty: bool,
     config: CliReplConfig,
     theme: Theme,
     theme_name: String,
@@ -359,6 +370,30 @@ impl App {
         }
     }
 
+    // Only cache measurements. The TUI must not keep its own copy of a sensitive transcript.
+    pub(crate) async fn refresh_memory(&mut self) {
+        if !self.memory_dirty || self.is_thinking || self.host_busy {
+            return;
+        }
+        self.memory_dirty = false;
+        self.memory_reading = self
+            .agent
+            .memory_context()
+            .await
+            .ok()
+            .map(|ctx| MemoryReading {
+                messages: ctx.messages.len(),
+                has_summary: ctx.summary.is_some(),
+                summary: ctx.summary.as_deref().map_or(0, estimate_tokens),
+                recent: ctx
+                    .messages
+                    .iter()
+                    .map(ai_agents::memory::estimate_message_tokens)
+                    .fold(0u32, u32::saturating_add),
+                total: ctx.estimated_tokens(),
+            });
+    }
+
     pub(crate) fn host_output(&mut self, output: crate::session::Output) {
         use crate::session::{OperationResult, Output};
         match output {
@@ -446,6 +481,7 @@ impl App {
                 self.add_system_message(&message);
             }
             Output::Result { generation, result } => {
+                self.memory_dirty = true;
                 if generation != self.host_generation {
                     return;
                 }
@@ -603,6 +639,7 @@ impl App {
     }
 
     pub(crate) fn command_output(&mut self, messages: Vec<String>) {
+        self.memory_dirty = true;
         let actor = self.agent.actor_id();
         self.task_views
             .retain(|_, (view, _)| view.summary.actor_id == actor);
@@ -655,6 +692,8 @@ impl App {
         let bg_fill = theme_bg_color(&theme_name);
         let (turn_tx, turn_rx) = channel(32);
         Self {
+            memory_reading: None,
+            memory_dirty: true,
             composer: Composer::new(config.builtin_commands),
             agent,
             config,
@@ -700,7 +739,11 @@ impl App {
 
     /// Process one incoming event and return whether the app should keep running.
     pub async fn update(&mut self, msg: AppMessage) -> UpdateResult {
+        let active = self.active_turn_id;
         self.drain_turn_messages();
+        self.memory_dirty |= active != self.active_turn_id
+            || matches!(&msg, AppMessage::ChatResponse(_) | AppMessage::ChatError(_))
+            || matches!(&msg,AppMessage::StreamEvent(e) if matches!(**e,AgentStreamEvent::Final(_) | AgentStreamEvent::Chunk(StreamChunk::Error { .. })));
         let editing_images = self.composer.draft.has_items()
             || self.composer.busy()
             || self.composer.command.is_some();
@@ -2129,7 +2172,13 @@ impl App {
             }
             PanelSlot::Memory => {
                 let state = self.build_memory_panel();
-                render_memory_panel(area, frame.buffer_mut(), &state, &self.theme);
+                render_measured_panel(
+                    area,
+                    frame.buffer_mut(),
+                    &state,
+                    &self.theme,
+                    self.memory_reading.as_ref().map(|r| r.total),
+                );
             }
             PanelSlot::Context => {
                 let state = ContextPanelState {
@@ -2166,7 +2215,14 @@ impl App {
             agent_name: info.name.clone(),
             agent_version: info.version.clone(),
             current_state: self.agent.current_state(),
-            budget_percent: self.agent.memory_token_budget().map(|_| 0.0),
+            budget_percent: self
+                .agent
+                .memory_token_budget()
+                .filter(|budget| budget.total > 0)
+                .zip(self.memory_reading.as_ref())
+                .map(|(budget, reading)| {
+                    f64::from(reading.total) * 100.0 / f64::from(budget.total)
+                }),
             is_thinking: self.is_thinking,
             spinner_frame: self.spinner_frame,
             actor_id: self.agent.actor_id(),
@@ -2313,11 +2369,13 @@ impl App {
             .relationship_memory_text()
             .map(|text| estimate_tokens(&text))
             .unwrap_or(0);
+        let unknown = MemoryReading::default();
+        let reading = self.memory_reading.as_ref().unwrap_or(&unknown);
         MemoryPanelState {
-            message_count: 0,
-            has_summary: false,
-            summary_tokens: 0,
-            recent_tokens: 0,
+            message_count: reading.messages,
+            has_summary: reading.has_summary,
+            summary_tokens: reading.summary,
+            recent_tokens: reading.recent,
             facts_tokens,
             relationship_tokens,
             budget_total: budget.map(|b| b.total),
@@ -2786,6 +2844,70 @@ mod tests {
             Theme::default(),
             "dark".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn memory_reading_tracks_restore_and_reset_outside_render() {
+        let mut app = test_app();
+        let memory = ai_agents::memory::CompactingMemory::with_default_config(Arc::new(
+            ai_agents::memory::NoopSummarizer,
+        ));
+        app.agent = Arc::new(
+            AgentBuilder::new()
+                .system_prompt("memory test")
+                .llm(Arc::new(UnusedLlm))
+                .memory(Arc::new(memory))
+                .build()
+                .unwrap()
+                .with_memory_token_budget(Default::default()),
+        );
+        assert!(app.build_status_state().budget_percent.is_none());
+        let mut snap = app.agent.save_state().await.unwrap();
+        snap.memory.summary = Some("summary".into());
+        snap.memory
+            .messages
+            .push(ai_agents::ChatMessage::user("question"));
+        app.agent.restore_state(snap).await.unwrap();
+        app.refresh_memory().await;
+        let panel = app.build_memory_panel();
+        assert_eq!(panel.message_count, 1);
+        assert!(panel.has_summary && panel.recent_tokens > 0 && panel.summary_tokens > 0);
+        assert_eq!(
+            app.build_status_state().budget_percent,
+            panel.budget_percent()
+        );
+        let mut snap = app.agent.save_state().await.unwrap();
+        snap.memory
+            .incomplete_native_exchanges
+            .push(ai_agents::IncompleteNativeExchange {
+                exchange_id: Some("incomplete".into()),
+                run_id: None,
+                missing_result_ids: vec!["unconfirmed".into()],
+                unverified_legacy: false,
+            });
+        app.agent.restore_state(snap).await.unwrap();
+        app.command_output(vec![]);
+        app.refresh_memory().await;
+        let managed = app.agent.memory_context().await.unwrap().estimated_tokens();
+        assert!(managed > panel.summary_tokens + panel.recent_tokens);
+        assert_eq!(app.memory_reading.as_ref().unwrap().total, managed);
+        let pct = f64::from(managed) * 100.0 / f64::from(panel.budget_total.unwrap());
+        assert_eq!(app.build_status_state().budget_percent, Some(pct));
+        let area = Rect::new(0, 0, 50, 20);
+        let mut buf = Buffer::empty(area);
+        render_measured_panel(
+            area,
+            &mut buf,
+            &app.build_memory_panel(),
+            &app.theme,
+            Some(managed),
+        );
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains(&format!("{pct:.0}%")));
+        app.agent.reset().await.unwrap();
+        app.command_output(vec![]);
+        app.refresh_memory().await;
+        assert_eq!(app.memory_reading.unwrap().total, 0);
     }
 
     #[tokio::test]

@@ -75,6 +75,16 @@ struct Fixture {
 }
 // Fixtures use production YAML, frozen aliases and the actual runtime, not a fake interaction executor.
 fn fixture(yaml: &str, main_replies: &[&str], router_replies: &[&str]) -> Fixture {
+    fixture_with_memory(yaml, main_replies, router_replies, None)
+}
+
+// Inject only the persistence boundary under test while preserving real approval and accounting paths.
+fn fixture_with_memory(
+    yaml: &str,
+    main_replies: &[&str],
+    router_replies: &[&str],
+    memory: Option<Arc<dyn ai_agents_memory::Memory>>,
+) -> Fixture {
     let main = super::runner_tests::RecordingProvider::new(main_replies);
     let router = super::runner_tests::RecordingProvider::new(router_replies);
     let mut registry = ai_agents_llm::LLMRegistry::new();
@@ -82,12 +92,16 @@ fn fixture(yaml: &str, main_replies: &[&str], router_replies: &[&str]) -> Fixtur
     registry.register("router", router.clone());
     let effects = Arc::new(AtomicUsize::new(0));
     let finalized = Arc::new(AtomicUsize::new(0));
+    let mut builder = AgentBuilder::from_yaml(yaml)
+        .unwrap()
+        .llm_registry(registry)
+        .auto_configure_features()
+        .unwrap();
+    if let Some(memory) = memory {
+        builder = builder.memory(memory);
+    }
     let agent = Arc::new(
-        AgentBuilder::from_yaml(yaml)
-            .unwrap()
-            .llm_registry(registry)
-            .auto_configure_features()
-            .unwrap()
+        builder
             .tool(Arc::new(Probe(effects.clone())))
             .approval_handler(Arc::new(NoApproval))
             .hooks(Arc::new(Hooks(finalized.clone())))
