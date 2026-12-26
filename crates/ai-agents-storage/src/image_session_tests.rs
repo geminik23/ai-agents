@@ -125,6 +125,7 @@ async fn expiry_uses_exact_instants_and_preserves_shared_objects_until_last_unli
             values: Default::default(),
             fail: AtomicBool::new(false),
             reads: Default::default(),
+            pause_after_put: None,
         });
         let store = external.then(|| ext.clone() as Arc<dyn AttachmentStore>);
         let mut r = request(s, external.then_some(ext.id));
@@ -205,6 +206,7 @@ async fn expiry_child_receipt_survives_external_failure_and_reopen() {
         values: Default::default(),
         fail: AtomicBool::new(false),
         reads: Default::default(),
+        pause_after_put: None,
     });
     let mut r = request(sessions, Some(ext.id));
     r.partition = r.partition.child("worker", "a");
@@ -368,6 +370,54 @@ async fn local_text_deletion_rejects_replacement_or_competing_version() {
     assert!(sessions.load(p, "review").await.unwrap().is_some());
 }
 
+fn assert_busy<T: std::fmt::Debug>(result: Result<T>) {
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, AgentError::Persistence(message) if message == "image session busy; retry after active use"),
+        "{err}"
+    );
+}
+
+#[test]
+fn lock_io_error_is_not_contention_and_does_not_disclose_paths() {
+    let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-sentinel");
+    let err = pin_error(TryLockError::Error(io)).to_string();
+    assert!(err.contains("PermissionDenied"));
+    assert!(!err.contains("busy") && !err.contains("private-sentinel"));
+}
+
+// Model the descriptor a concurrently spawned process can retain until exec, without timing a fork.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn duplicate_descriptor_does_not_extend_image_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let s = db.images.as_ref().unwrap();
+    let current = request(s, None);
+    let generation = current.record.generation;
+    assert_eq!(
+        s.commit(&current, None).await.unwrap(),
+        Outcome::Committed(generation)
+    );
+    let mut stale = request(s, None);
+    stale.expected = Some(stale.record.generation);
+    stale.record.generation.revision += 1;
+
+    for write in [true, false] {
+        let pin = s.pin(write).unwrap();
+        let duplicate = pin.file.try_clone().unwrap();
+        assert_busy(s.commit(&stale, None).await);
+        assert_eq!(s.resolve(&current).await.unwrap(), Outcome::Unknown);
+        drop(pin);
+        assert_eq!(s.commit(&stale, None).await.unwrap(), Outcome::Conflict);
+        assert_eq!(
+            s.resolve(&current).await.unwrap(),
+            Outcome::Committed(generation)
+        );
+        drop(duplicate);
+    }
+}
+
 #[tokio::test]
 async fn conditional_commit_is_atomic_and_receipts_survive_replacement() {
     let tmp = tempfile::tempdir().unwrap();
@@ -419,13 +469,24 @@ async fn conditional_commit_is_atomic_and_receipts_survive_replacement() {
     let mut other = b.clone();
     other.attempt = Uuid::new_v4();
     let (first, second) = tokio::join!(s.commit(&b, None), s.commit(&other, None));
+    let (winner, loser, rejected) = match (first, second) {
+        (Ok(Outcome::Committed(gen_id)), rejected) if gen_id == b.record.generation => {
+            (&b, &other, rejected)
+        }
+        (rejected, Ok(Outcome::Committed(gen_id))) if gen_id == other.record.generation => {
+            (&other, &b, rejected)
+        }
+        outcomes => panic!("no successful conditional write: {outcomes:?}"),
+    };
+    // A serialized loser sees the new generation; an overlapping one cannot acquire the pin.
+    if !matches!(rejected, Ok(Outcome::Conflict)) {
+        assert_busy(rejected);
+    }
     assert_eq!(
-        [first, second]
-            .iter()
-            .filter(|v| matches!(v, Ok(Outcome::Committed(_))))
-            .count(),
-        1
+        s.resolve(winner).await.unwrap(),
+        Outcome::Committed(winner.record.generation)
     );
+    assert_eq!(s.resolve(loser).await.unwrap(), Outcome::NotCommitted);
     assert_eq!(s.resolve(&a).await.unwrap(), Outcome::Committed(g));
     let mut wrong = a.clone();
     wrong.name = "other".into();
@@ -444,10 +505,19 @@ async fn conditional_commit_is_atomic_and_receipts_survive_replacement() {
         s.commit(&c, None).await.unwrap(),
         Outcome::Committed(c.record.generation)
     );
-    assert!(s.delete(&a.partition, &a.name, g).await.is_err());
+    assert!(matches!(s.delete(&a.partition, &a.name, g).await,
+        Err(AgentError::Persistence(message)) if message == "image session generation conflict"));
     let mut stale = b.clone();
     stale.attempt = Uuid::new_v4();
     assert_eq!(s.commit(&stale, None).await.unwrap(), Outcome::Conflict);
+    assert_eq!(s.resolve(&stale).await.unwrap(), Outcome::NotCommitted);
+    assert_eq!(
+        s.resolve(winner).await.unwrap(),
+        Outcome::Committed(winner.record.generation)
+    );
+    let actual = s.load(&c.partition, &c.name).await.unwrap().unwrap();
+    assert_eq!(actual.generation, c.record.generation);
+    assert!(actual.manifest.originals == c.record.manifest.originals);
     db.delete_actor_data("a", "person").await.unwrap();
     assert!(s.load(&a.partition, &a.name).await.unwrap().is_none());
 }
@@ -511,6 +581,7 @@ struct Objects {
     values: Mutex<HashMap<Uuid, OriginalBytes>>,
     fail: AtomicBool,
     reads: std::sync::atomic::AtomicUsize,
+    pause_after_put: Option<tokio::sync::Notify>,
 }
 #[async_trait]
 impl AttachmentStore for Objects {
@@ -519,6 +590,10 @@ impl AttachmentStore for Objects {
     }
     async fn put(&self, _: &Partition, v: Uuid, b: OriginalBytes) -> Result<()> {
         self.values.lock().unwrap().insert(v, b);
+        if let Some(entered) = &self.pause_after_put {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        }
         if self.fail.load(Ordering::Acquire) {
             return Err(error(()));
         }
@@ -542,6 +617,78 @@ impl AttachmentStore for Objects {
         Ok(())
     }
 }
+// The external write is outside a SQL transaction. A second process must still see a live writer.
+#[tokio::test]
+async fn external_prepare_excludes_cleanup_until_cancelled() {
+    const KEY: &str = "AI_AGENTS_IMAGE_PIN_PROBE";
+    if let Some(path) = std::env::var_os(KEY) {
+        // The probe must never create or mutate a database, even if the fixture variable is set by hand.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        assert!(matches!(
+            file.try_lock_shared(),
+            Err(TryLockError::WouldBlock)
+        ));
+        assert!(matches!(file.try_lock(), Err(TryLockError::WouldBlock)));
+        println!("active image writer excluded readers and writers");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db = open(&tmp).await;
+    let s = db.images.as_ref().unwrap();
+    let store = Arc::new(Objects {
+        id: Uuid::new_v4(),
+        values: Default::default(),
+        fail: AtomicBool::new(false),
+        reads: Default::default(),
+        pause_after_put: Some(tokio::sync::Notify::new()),
+    });
+    let request = request(s, Some(store.id));
+    let mut write = s.commit(&request, Some(store.clone()));
+    tokio::select! {
+        result = &mut write => panic!("commit returned before cancellation: {result:?}"),
+        _ = store.pause_after_put.as_ref().unwrap().notified() => {}
+    }
+    assert_eq!(s.resolve(&request).await.unwrap(), Outcome::Unknown);
+    assert_busy(s.cleanup(&request.partition, Some(store.clone())).await);
+    let probe = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "image_sessions::tests::external_prepare_excludes_cleanup_until_cancelled",
+            "--nocapture",
+        ])
+        .env(KEY, &s.lock)
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(std::time::Duration::from_secs(30), probe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("active image writer excluded readers and writers")
+    );
+
+    drop(write);
+    assert_eq!(s.resolve(&request).await.unwrap(), Outcome::NotCommitted);
+    assert!(
+        s.load(&request.partition, &request.name)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.values.lock().unwrap().len(), 1);
+    s.cleanup(&request.partition, Some(store.clone()))
+        .await
+        .unwrap();
+    assert!(store.values.lock().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn pathless_store_recovers_intent_and_defers_collection_until_unpinned() {
     let tmp = tempfile::tempdir().unwrap();
@@ -552,6 +699,7 @@ async fn pathless_store_recovers_intent_and_defers_collection_until_unpinned() {
         values: Default::default(),
         fail: AtomicBool::new(true),
         reads: Default::default(),
+        pause_after_put: None,
     });
     let a = request(s, Some(ext.id));
     assert!(s.commit(&a, Some(ext.clone())).await.is_err());
@@ -588,8 +736,12 @@ async fn pathless_store_recovers_intent_and_defers_collection_until_unpinned() {
         .await
         .unwrap();
     assert_eq!(&*pin.bytes.0, &[0, 255, 42]);
-    assert!(s.delete(&b.partition, &b.name, g).await.is_err());
+    let retained = pin.pin.clone();
+    assert_busy(s.delete(&b.partition, &b.name, g).await);
     drop(pin);
+    assert_busy(s.delete(&b.partition, &b.name, g).await);
+    assert_busy(s.cleanup(&b.partition, Some(ext.clone())).await);
+    drop(retained);
     s.delete(&b.partition, &b.name, g).await.unwrap();
     s.cleanup(&b.partition, Some(ext.clone())).await.unwrap();
     assert!(ext.values.lock().unwrap().is_empty());

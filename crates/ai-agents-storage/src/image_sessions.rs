@@ -8,13 +8,31 @@ use chrono::Utc;
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
 use std::{
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, TryLockError},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 use uuid::Uuid;
+
+// A fork can keep a duplicate descriptor alive past the last logical pin, even with close-on-exec.
+// Only the acquiring process may unlock the shared file description, never a forked copy of the guard.
+pub(super) struct ImagePin {
+    file: File,
+    owner: u32,
+}
+
+impl Drop for ImagePin {
+    fn drop(&mut self) {
+        if self.owner == std::process::id()
+            && let Err(err) = self.file.unlock()
+        {
+            // Closing the handle remains the fallback; a release failure cannot undo a committed write.
+            tracing::warn!(kind = ?err.kind(), os_code = ?err.raw_os_error(), "image session unlock failed");
+        }
+    }
+}
 
 pub(super) struct SqliteImages {
     pool: SqlitePool,
@@ -26,6 +44,19 @@ fn error<T>(_: T) -> AgentError {
     AgentError::Persistence(
         "image session operation failed; check storage, generation and binding".into(),
     )
+}
+// Only contention means the session is busy. Do not disclose the database path in diagnostics.
+fn pin_error(error: TryLockError) -> AgentError {
+    match error {
+        TryLockError::WouldBlock => {
+            AgentError::Persistence("image session busy; retry after active use".into())
+        }
+        TryLockError::Error(err) => AgentError::Persistence(format!(
+            "image session lock failed: {:?} (OS code {:?})",
+            err.kind(),
+            err.raw_os_error()
+        )),
+    }
 }
 fn json(value: &impl serde::Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(error)
@@ -85,7 +116,7 @@ impl SqliteImages {
         self.external.load(Ordering::Acquire)
     }
     // Nonblocking OS pins also exclude another process's recovery while an external write is in progress.
-    fn pin(&self, write: bool) -> Result<File> {
+    fn pin(&self, write: bool) -> Result<ImagePin> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -98,17 +129,18 @@ impl SqliteImages {
         } else {
             file.try_lock_shared()
         };
-        lock.map_err(|_| {
-            AgentError::Persistence("image session busy; retry after active use".into())
-        })?;
-        Ok(file)
+        lock.map_err(pin_error)?;
+        Ok(ImagePin {
+            file,
+            owner: std::process::id(),
+        })
     }
     pub(super) async fn delete_actor(
         &self,
         tx: &mut SqliteConnection,
         agent: &str,
         actor: &str,
-    ) -> Result<File> {
+    ) -> Result<ImagePin> {
         let pin = self.pin(true)?;
         // Legacy actor calls have no tenant or namespace evidence. Never partially erase another partition.
         let blocked: bool = sqlx::query_scalar(
@@ -644,7 +676,9 @@ impl ImageSessions for SqliteImages {
             .map(|c| c.generation)
             != Some(expected)
         {
-            return Err(error(()));
+            return Err(AgentError::Persistence(
+                "image session generation conflict".into(),
+            ));
         }
         Self::unlink(&mut tx, p, &scope, name, expected).await?;
         sqlx::query(ORPHANS)

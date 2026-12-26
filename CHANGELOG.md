@@ -22,6 +22,7 @@
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- SQLite image sessions: release locks when the last user finishes even if a spawned process still holds a duplicate file descriptor
 - Research evaluation: reject missing requested fields and incomplete source coverage in the full catalog comparison, even with a passing judge score
 - Actor facts: honor standard category names, inject nothing for an empty category selection and stop reusing stale context identities
 - Actor deletion: reject deletion while the runtime has pending writes for that actor
