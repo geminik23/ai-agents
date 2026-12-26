@@ -40,9 +40,9 @@ Host-required domain suites also build the separate examples workspace. Prepare 
 
 The context-overflow suite distinguishes two contracts: admissible messages accumulate into compressible old history while the recent tail remains intact, and an oversized first input is refused without a provider request. The former asserts the configured summarizer and actual final request contents; the latter uses `expect_error` plus zero captured LLM requests, not a canned success response.
 
-## Development task suites
+## Task suites
 
-`mocked/autonomy/` exercises typed task operations, automatic state/skill entry, retained decisions, shared composition, domain evidence and isolated real file effects. These APIs are development-only, not the published 1.1.1 contract. Sequential task steps and scenario foreground controls consume the same runtime controller; they do not install production restart hosting.
+`mocked/autonomy/` exercises typed task operations, automatic state/skill entry, retained decisions, shared composition, domain evidence and isolated real file effects. Use the matching CLI and host from this checkout. Sequential task steps and scenario foreground controls consume the same runtime controller; they do not install production restart hosting.
 
 ```sh
 sh examples/eval/mocked/run_mocked_evals.sh --category autonomy
@@ -58,7 +58,7 @@ For `task-domain-evals`, the agent recipe must declare `metadata.domain_eval_con
 
 Other autonomy suites use the standard CLI. `fixtures.files` initializes bounded relative files in the attempt workspace without overwriting existing effects; exact generated tokens can also appear in typed agent and tool-fixture values. Profiles requiring domain adapters cannot be made executable merely by loading their IDs. Mocked providers do not mock command/network/tool effects: keep their fixtures and workspace policy intact.
 
-Development reports use schema 3 and separate scenario success from acknowledged task status. Task observations are bounded and redacted; exact evidence remains assertion-only. Suite observability aggregates observed event prefixes, and task metrics do not double-count cumulative resume snapshots. Unacknowledged cleanup retains files and prevents automatic retries, so do not treat every error as proof that an attempt directory can be removed. Full fields, actions, migration and limitations are in `website/content/docs/evaluation.md`.
+Reports in 1.3 use schema 3 and separate scenario success from acknowledged task status. Task observations are bounded and redacted; exact evidence remains assertion-only. Suite observability aggregates observed event prefixes, and task metrics do not double-count cumulative resume snapshots. Unacknowledged cleanup retains files and prevents automatic retries, so do not treat every error as proof that an attempt directory can be removed. Full fields, actions, migration and limitations are in `website/content/docs/evaluation.md`.
 
 Scenario `interactions` service exact typed decisions for actual independent child tasks while an ordinary parent is still pending. See `independent_research_mocked.yaml`; coordinating task children instead use their original outer pending request. The result keeps parent and child-control evidence separate, retains completed control evidence after an interrupted parent, and rejects ambiguous targets or unavailable assertion sources. Other suites cover objective/capacity/stop/cancel, reviewed replanning, current-cycle progress at exact capacity, unrelated state exit, command failure, unavailable capability refusal and mutation followed by fresh validation.
 
@@ -329,6 +329,6 @@ assert:
 
 Multi-call live scenarios should also declare a scenario `budget`; see the public evaluation guide for call, token, pricing, and retry semantics.
 
-In development builds, `summary.json` with observability includes `provider_usage`. Compare `agent` and `judge` before interpreting combined usage. Check `total.priced`, `total.calls`, `total.partial` and `unknown_attempt_calls` rather than assuming a zero subtotal means a free run. Mock and replay estimates are simulations. A cost budget requires actual configured rates even if the display policy is `zero`.
+In 1.3, `summary.json` with observability includes `provider_usage`. Compare `agent` and `judge` before interpreting combined usage. Check `total.priced`, `total.calls`, `total.partial` and `unknown_attempt_calls` rather than assuming a zero subtotal means a free run. Mock and replay estimates are simulations. A cost budget requires actual configured rates even if the display policy is `zero`.
 
 See `examples/eval/live/README.md` for the live suite registry and risk tags.

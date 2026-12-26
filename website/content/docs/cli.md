@@ -24,19 +24,21 @@ Building the CLI requires Rust 1.94 or newer.
 
 ### From crates.io
 
+Use the registry command once the 1.3 packages are available. Otherwise build from source.
+
 ```sh
-cargo install ai-agents-cli --version '~1.2' --locked
+cargo install ai-agents-cli --version '~1.3' --locked
 ```
 
 ### From source
 
-Build the CLI from the `v1.2.1` release tag using its locked dependencies.
+Use the 1.3 release branch while preparing the release. Record the commit and check for `ai-agents-cli 1.3.0` before running examples.
 
 ```sh
-git clone --branch v1.2.1 https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.3.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 cargo build --release --locked -p ai-agents-cli
-# binary: target/release/ai-agents-cli
+target/release/ai-agents-cli --version
 ```
 
 ### Without installing {#without-installing-development}
@@ -66,7 +68,7 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 #### Work in a repository
 
-On Linux, start the 1.2 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+On Linux, start the 1.3 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
@@ -140,13 +142,13 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
-### Explain model selection (development) {#explain-llms}
+### Explain model selection {#explain-llms}
 
 ```sh
 ai-agents-cli validate examples/yaml/reasoning/hierarchical_routing.yaml --explain-llms
 ```
 
-From a development checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. This binary option is not in 1.2.1. For standalone agents in development builds, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
+From the 1.3 checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. For standalone agents, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
 
 Look for `process.input[0] [process.detect] -> structured (from process.input[0].config.llm)`. Remove just that local `llm` in a copy: the alias becomes `fast` from `llm.router.process.detect`, even though both names use the same model. This is [selection before the call](@/docs/yaml-reference.md#model-selection-diagnostics), not a retry sequence. Selecting an alias does not activate a feature.
 
@@ -154,7 +156,7 @@ The report describes the file as a standalone configuration. It does not load ex
 
 ## Task CLI {#development-task-cli}
 
-These commands describe version 1.2, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
+These commands describe version 1.3, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
 
 ```sh
 cargo run -p ai-agents-cli -- task run agent.yaml "Research the requested topic"
@@ -199,7 +201,7 @@ cargo run -p ai-agents-cli -- run agent.yaml --plain
 cargo run -p ai-agents-cli -- run agent.yaml --plain --stream
 ```
 
-The development TUI also services these workflows through the same foreground driver; use `--plain` for line-oriented interaction. See [development task TUI](@/docs/cli.md#development-task-tui) for the terminal controls. Task lifecycle streaming is distinct from provider token streaming, and a dispatch `Final` with a paused task is not task completion.
+The TUI also services these workflows through the same foreground driver; use `--plain` for line-oriented interaction. See [task TUI](@/docs/cli.md#development-task-tui) for the terminal controls. Task lifecycle streaming is distinct from provider token streaming, and a dispatch `Final` with a paused task is not task completion.
 
 | REPL command | Meaning |
 | --- | --- |
@@ -248,7 +250,7 @@ For configured restart, set `autonomy.restoration_timeout_ms` to a positive whol
 
 Session `/save`/`/load` does not reconstruct tasks. In-memory journals, arbitrary in-flight stack restoration, automatic abandoned-owner takeover and inferred MCP server state remain unsupported restart paths. Existing invocation deadlines and current automatic policy still apply after human review.
 
-The development `eval` command also accepts typed `!task` steps and task assertions through the configured controller. Stock integrations use this CLI directly; domain suites with named Rust adapters use the fixed host route documented by the mocked helper. Development report schema 3, foreground participant controls, migration and timeout/cleanup behavior are described in [task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Custom host executables can install the same domain bindings with `EvalHost`; the helper's fixed marker is not a plugin loader. See the [task walkthrough](@/docs/task-autonomy.md). These development evaluation features do not install default production task reconstruction.
+The `eval` command also accepts typed `!task` steps and task assertions through the configured controller. Stock integrations use this CLI directly; domain suites with named Rust adapters use the fixed host route documented by the mocked helper. Report schema 3, foreground participant controls, migration and timeout/cleanup behavior are described in [task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Custom host executables can install the same domain bindings with `EvalHost`; the helper's fixed marker is not a plugin loader. See the [task walkthrough](@/docs/task-autonomy.md). These evaluation features do not install default production task reconstruction.
 
 ## Eval Options
 
@@ -284,7 +286,7 @@ cargo run -p ai-agents-cli -- eval \
 
 Exit codes: `0` all non-skipped scenarios passed, `1` one or more scenario assertions failed or errored, `2` suite parsing, fixture setup, or runtime setup failed before a useful result was produced.
 
-**Provider usage (development):** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
+**Provider usage:** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
 
 ### Eval suite shape
 
@@ -341,8 +343,8 @@ Implementation notes:
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
 | `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
-| `--attachment-store NAME=DIR` | Development binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
-| `--allow-session-cleanup` | Development binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
+| `--attachment-store NAME=DIR` | CLI binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
+| `--allow-session-cleanup` | CLI binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
 | `--theme <name>`          | Color theme (one-dark, catppuccin-mocha, dracula, tokyo-night, vscode-dark, nord, gruvbox-dark, one-half-light, github-light) |
 
@@ -440,7 +442,7 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/sessions`          | List saved sessions                                                  |
 | `/sessions --actor <id>` | List sessions for an actor (requires `SessionFiltering`; SQLite among built-ins) |
 | `/sessions --tag <tag>` | List sessions matching a tag (requires `SessionFiltering`; SQLite among built-ins) |
-| `/cleanup`           | Development: ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
+| `/cleanup`           | Ordinary session cleanup requires `--allow-session-cleanup` and the original startup actor. Switching actors does not transfer the grant. Persistent images use their own authorized partition. |
 | `/delete <name>`     | Delete a saved session                                               |
 | `/actor`             | Show current actor ID                                                |
 | `/actor set <id>`    | Set actor ID for cross-session memory                                |
@@ -459,9 +461,11 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 
 ---
 
-## Attach images during a conversation (development) {#image-drafts}
+## Attach images during a conversation {#image-drafts}
 
-Use a development build, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. This is not a 1.2.1 feature. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+Use the 1.3 CLI, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+
+For a [save and restart walkthrough](@/examples/_index.md#yaml-session), copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs into a fresh private directory.
 
 **TUI:** type `@` and press Tab at the insertion point, enter a relative filename and press Enter. Tab in the file prompt lists matching files in the working directory or completes a unique match from the bounded candidate list. A supported terminal may paste a dropped path as a candidate; confirm it before reading. Use Alt+A for a separate image command line while editing, or Ctrl+V if your terminal delivers it to the program. Backspace or Delete removes a neighboring chip. A typed `[Image 1]` is just text. Wait for acquisition to finish or press Esc to cancel. To replace a chip in place use Alt+A and `/replace 1 new.png`. Press Enter in the editor to submit, including an image-only turn.
 
@@ -486,7 +490,7 @@ Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all a
 
 **Reuse.** The default `turn` requires reattachment. With `retention: session`, use `/reuse ID` to add a previous original to the next draft. The existing model can suggest a number from the available positions; ignore it to decline or inspect `/images` if ambiguous. No extra classifier runs on each message. Use `/forget-images` to forget temporary selections and consent. Changing actors, resetting or restoring a session invalidates prior selections. Neither mode embeds originals in `/save`; text and generated descriptions can remain sensitive.
 
-### Keep images across restarts (development) {#saved-images}
+### Keep images across restarts {#saved-images}
 
 Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
 
@@ -506,7 +510,7 @@ Use the same database and directory on every run. Keep the identity file, databa
 
 **Parents and children.** Plain `/save` includes children; `/save self` and TUI `/save` target the current agent. Versioned child sessions are scoped by parent lineage and child registration ID. Full saves require compatible namespaced storage. Children commit independently before the parent; inspect partial results before retrying. A busy or unconfirmed save is not a reason to repeat the model request. Repository and configured task-restart hosts do not accept this CLI mode.
 
-**Older databases.** Back up the database and any external store together before changing development builds. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
+**Older databases.** Back up the database and any external store together before upgrading. Child records from builds without parent lineage are not migrated automatically. Do not overwrite or delete an old group to repair a failed restore. If a versioned child is missing, Plain `/delete` retains the parent unless the store can confirm that exact child version was already unlinked. SQLite records this evidence when unlinking a child. After a partial deletion, retry the same group name on the same database; if the evidence is missing, keep the backup and investigate rather than deleting rows by hand. Use a fresh name for a legacy text session. On a dedicated local SQLite database, Plain `/delete` checks the agent and any children in the saved text manifest; TUI deletion targets the current agent only. Conflicting text and versioned records or an unverifiable target can block deletion. Check the database and agent rather than retrying under a different name.
 
 `/forget-images` releases current selections and consent, not saved copies. `/delete` unlinks a save without expiring other saves in its child partitions. `/cleanup` expires sessions and retries reclamation of expired or unlinked objects in the authorized scope. SQLite requires a valid last save time and positive session TTL; omitted or legacy zero TTL does not expire a session. Shared originals remain while referenced and unexpired. Saving again does not renew an original's lifetime. Active reads can block writes or cleanup; release the selection before retrying. External storage cannot provide atomic `/actor delete`. Neither expiry nor unlinking guarantees physical erasure from files, journals or backups.
 
@@ -517,7 +521,7 @@ Use `--plain` to skip the TUI and use the traditional line REPL instead.
 
 ### Task TUI {#development-task-tui}
 
-This section describes version 1.2, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
+This section describes version 1.3, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
 
 `F10` toggles the task view: run/revision/status, readable objective/profile/stage, optional canonical todos, historical tri-state validation, domain progress/stagnation/replan observations, file or non-file artifact references, cumulative turn/LLM/tool/command usage with finite or unlimited allowances, and stored active-time/wall-expiry facts. An inherited wall expiry remains visible even without a task wall budget. `Ctrl+Up/Down` selects an observed run, and `Ctrl+PageUp/PageDown` scrolls its details. These are observations, not fresh completion proofs or UI-enforced clocks. Missing measurements remain unavailable, not zero or Pass. Authoritative final answers return to chat; hiding the task view does not cancel execution.
 
@@ -708,7 +712,7 @@ metadata:
 
 ## Example Session
 
-**Illustrative development output · `run` with `--plain --stream --show-tools`.** Try the [tools example](@/examples/recipe-use-tools.md). Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
+**Illustrative output · `run` with `--plain --stream --show-tools`.** Try the [tools example](@/examples/recipe-use-tools.md). Startup, diagnostics and provisional tool JSON are omitted. A live run sends data to the configured model and can incur charges. The model may also answer without a call.
 
 ```text
 You > Use the calculator for 24 * 17.
@@ -722,7 +726,7 @@ Streamed text has no `Agent:` prefix. With prompt-based tool selection you may s
 
 **`Tools used:` is not proof of success.** Streaming lists calls not already displayed; the non-streaming list can include failed or rejected requests. Check [execution assertions](@/docs/test-and-observe.md#choose-the-evidence-that-proves-the-behavior) and the actual file or service state. A delegated reply can identify the participant with `[Delegated to …]`.
 
-**Illustrative prompts · `--show-state`.** Read the current state in the prompt. Development builds show `[State: working]` if the previous state is unknown, and `[State: idle -> working]` when both states are available.
+**Illustrative prompts · `--show-state`.** Read the current state in the prompt. The CLI shows `[State: working]` if the previous state is unknown, and `[State: idle -> working]` when both states are available.
 
 ```text
 [idle] You > start a new task

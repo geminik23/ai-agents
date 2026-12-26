@@ -4,9 +4,19 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-**Documentation series: 1.2.** Check [platform and host support](@/docs/compatibility.md#task-support-boundaries) or [upgrade from 1.1.2](@/docs/migrating-from-1-1-2.md). For package availability, see [crates.io](https://crates.io/crates/ai-agents).
+**Documentation series: 1.3.** [Upgrade from 1.2](@/docs/migrating-from-1-2.md) or check [platform and host support](@/docs/compatibility.md#task-support-boundaries). For published packages, see [crates.io](https://crates.io/crates/ai-agents).
 
-[Highlights](#highlights-of-v1-2) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
+[Highlights](#highlights-of-v1-3) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
+
+## Highlights of v1.3
+
+| What you can do | Where to start |
+| --- | --- |
+
+| Explain model selection without a network call, then compare the model requested with the one reported. | [Selection diagnostics](@/docs/cli.md#explain-llms) · [Request checks](@/docs/providers.md#request-checks) |
+| Separate agent and judge calls, reported tokens, estimated prices and observed HTTP attempts. | [Usage reports](@/docs/evaluation.md#observability-results) |
+| Reuse a free slot for independent tools and still receive ordered results. Mixed batches remain serial. | [Parallel tools](@/docs/yaml-reference.md#parallel-tools) |
+| Check which sessions and image originals survive a restart and when cleanup is allowed. | [Stored data](@/docs/migrating-from-1-2.md#stored-data) · [Image retention](@/docs/cli.md#saved-images) |
 
 ## Highlights of v1.2
 
@@ -22,16 +32,6 @@ Configured restart covers prepared safe pauses on Linux and macOS with file-back
 ## 1.2.1 maintenance
 
 This patch addresses Rust API documentation builds, rejects invalid [parallel tool limits](@/docs/yaml-reference.md#parallel-tools) and corrects [streaming fallback](@/docs/providers.md#streaming-and-fallback) for the DeepSeek and Phind compatibility presets. The [OpenAI examples](@/docs/providers.md#openai) select Terra and Luna explicitly; existing agent definitions keep their configured models.
-
-## In development
-
-[Parallel tool batches](@/docs/yaml-reference.md#parallel-tools) reuse free slots for independent calls within one model response. Mixed safe and unsafe batches remain serial, and the next model request still waits for ordered results.
-
-[Rust image turns](@/docs/rust-api.md#image-turns) keep text and host-supplied PNG or JPEG images in order for one conversation turn. OpenAI Chat Completions and Responses can receive them, including on tool follow-ups. [Interactive drafts](@/docs/cli.md#image-drafts) and optional in-memory reuse are available in development. [Persistent image sessions](@/docs/cli.md#saved-images) add explicit saving and verified reuse after restart, without automatically resending originals.
-
-[Model selection diagnostics](@/docs/cli.md#explain-llms) show which declaration selected a model. [Main request checks](@/docs/providers.md#request-checks) distinguish local encoding support from permission to dispatch, including on fallback. Cohere and Phind remain available for existing configurations as legacy presets.
-
-[Provider usage reports](@/docs/evaluation.md#observability-results) distinguish the registered request model from a reported model, separate agent and judge calls, and show pricing coverage and known transmission attempts. These changes are not part of the 1.2.1 patch.
 
 ## Up Next
 
@@ -70,6 +70,8 @@ Done means implemented in the indicated series. Check the support table for prer
 | **Stable Foundation Release** | Dynamic spawning, orchestration, persona, actor memory, relationship memory, CLI/TUI, runtime optimization, built-in tools, and release hardening | ✅ Done | v1.0.0 |
 | **Hierarchical LLM Routing** | Typed auxiliary role defaults and local aliases across execution, orchestration, memory, spawning, web extraction, and evaluation | ✅ Done | v1.1.0; one-time documented Rust source-compatibility exception |
 | **Generalized Autonomy Runner** | YAML-configured task runs with lifecycle stages, optional todos, completion gates, validation loops, retained pause/resume, composition and task events | ✅ Done | v1.2.0; [support boundaries](@/docs/compatibility.md#task-support-boundaries) |
+| **Multimodal conversations** | Ordered image input, explicit sharing, optional storage and reselection | ✅ Done | v1.3.0; [image policy](@/docs/yaml-reference.md#image-policy) |
+| **Provider diagnostics** | Role selection, request checks and usage attribution | ✅ Done | v1.3.0; [provider usage](@/docs/evaluation.md#observability-results) |
 | **Python Runtime Bindings** | Native Python package initially covering YAML loading and validation, chat and streaming, context injection, sessions, actor memory, relationships, and observability through the Rust runtime. Task-run bindings are a separate future integration, not part of the first Python package scope. | Planned | Release unassigned |
 | **OpenTelemetry Exporter** | Export privacy-safe `ai-agents` runtime traces through OTLP to external observability backends such as LangSmith, Grafana Tempo, Jaeger, and Datadog. Covers LLM calls, tool calls, skill routing, state transitions, memory operations, multi-agent handoffs, speculative branch outcomes, eval metadata, latency, token usage, and cost estimates. | Planned | Release unassigned; builds on existing observability and tracing |
 | **Realtime & Audio Interfaces** | Typed turn APIs and provider-neutral adapters for audio-input models, realtime speech sessions, runtime delegation, external history sync, interruption handling, and safe committed-text streaming | Planned | Release unassigned |

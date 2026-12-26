@@ -12,7 +12,7 @@ lookup = [
 ]
 +++
 
-**Try it yourself · 1.2 checkout.** [Manage a demo order](#manage-an-order), [repair a repository on Linux](#repair-a-repository-in-the-linux-cli) or [compare cited sources with a Rust host](#follow-a-reference-in-the-current-source-checkout). The supplied live configurations send data to a model provider and may incur charges.
+**Try it yourself · 1.3 checkout.** [Manage a demo order](#manage-an-order), [repair a repository on Linux](#repair-a-repository-in-the-linux-cli) or [compare cited sources with a Rust host](#follow-a-reference-in-the-current-source-checkout). The supplied live configurations send data to a model provider and may incur charges.
 
 **Reproduce a comparison · pinned checkout.** The [scripted repair](#coding-what-happens-after-a-test-fails) and [fixed catalog checks](#research-change-the-question-not-the-corpus) need no model key. The optional live research session is separate.
 
@@ -53,13 +53,13 @@ A price quote, an approval, and a confirmed order are different results. The dem
 
 A function merges overlapping ranges. When it sees `(2, 4)` inside `(1, 10)`, it shrinks the existing range instead of keeping the larger end. Ask the agent to reproduce the bug, fix it and prove the repair. You’ll try the same request in two fresh copies, changing one policy between sessions.
 
-**Before you start:** use Linux with the [1.2 CLI and matching source checkout](@/docs/getting-started.md#installation), rustup with Rust 1.97.0 active, and working bubblewrap (`bwrap` with user namespaces). The checkout supplies a sample project and the complete agent YAML. You don’t need Python or the separate examples workspace build for this exercise.
+**Before you start:** use Linux with the [1.3 CLI and matching source checkout](@/docs/getting-started.md#installation), rustup with Rust 1.97.0 active, and working bubblewrap (`bwrap` with user namespaces). The checkout supplies a sample project and the complete agent YAML. You don’t need Python or the separate examples workspace build for this exercise.
 
 The current YAML uses GPT-6.1 Terra with the [OpenAI Responses API](@/docs/providers.md#openai-responses-development). The recorded comparison below is not a benchmark of that model. Set `OPENAI_API_KEY` in your environment and check that you have access to the model named in the file. Both sessions can send source, conversation and test output to the provider and incur charges, including for completion checks. Use only the disposable projects below.
 
 ### Prepare two clean copies
 
-Start in the **1.2 framework root**, not the historical checkout used for the developer regression. Keep the same shell open. Each parenthesized command below changes directory only for that command.
+Start in the **1.3 framework root**, not the historical checkout used for the developer regression. Keep the same shell open. Each parenthesized command below changes directory only for that command.
 
 ```sh
 lab=$(mktemp -d) &&
@@ -221,7 +221,7 @@ Each task must establish its own reads. In a shared conversation the model may a
 
 ### Follow a reference in the current source checkout
 
-**Switch back to the 1.2 checkout root**, not the pinned lab. Use Cargo and the companion Rust host, not the standard CLI alone. First validate the local declaration without constructing a provider:
+**Switch back to the 1.3 checkout root**, not the pinned lab. Use Cargo and the companion Rust host, not the standard CLI alone. First validate the local declaration without constructing a provider:
 
 ```sh
 cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin task-domain-live -- --agent examples/yaml/autonomy/research_corpus_task.yaml --dry-config-check

@@ -137,7 +137,7 @@ aliases = "coding repository repair regression"
 check = "Inspect the diff and a new test on the changed source."
 page = "verified-workflows"
 routes = [
-  {label = "Try the Linux CLI", setup = "Hosted model", needs = "Linux · 1.2 source · rustup · bubblewrap · paid model, shares source", anchor = "repair-a-repository-in-the-linux-cli"},
+  {label = "Try the Linux CLI", setup = "Hosted model", needs = "Linux · 1.3 source · rustup · bubblewrap · paid model, shares source", anchor = "repair-a-repository-in-the-linux-cli"},
   {label = "Reproduce the comparison", setup = "No-key check", needs = "Pinned source · Linux · rustup · Python · bubblewrap · real edits and tests", anchor = "coding-what-happens-after-a-test-fails"},
 ]
 
@@ -150,7 +150,7 @@ aliases = "order shop replace cancel quote"
 check = "Read the same order ID after a decision. No real payments."
 page = "verified-workflows"
 routes = [
-  {label = "Start the demo shop", setup = "Hosted model", needs = "1.2 source · Cargo · Python 3.11+ · MCP · paid model", anchor = "manage-an-order"},
+  {label = "Start the demo shop", setup = "Hosted model", needs = "1.3 source · Cargo · Python 3.11+ · MCP · paid model", anchor = "manage-an-order"},
 ]
 
 [[workflows]]
@@ -163,7 +163,7 @@ check = "Compare fresh reads and citations. An unspecified fee is not zero."
 page = "verified-workflows"
 routes = [
   {label = "Compare two questions", setup = "No-key check", needs = "Pinned source · Rust host · synthetic catalog · fixed checks", anchor = "research-change-the-question-not-the-corpus"},
-  {label = "Try a follow-up", setup = "Hosted model", needs = "1.2 source · Rust host · synthetic catalog · paid model", anchor = "follow-a-reference-in-the-current-source-checkout"},
+  {label = "Try a follow-up", setup = "Hosted model", needs = "1.3 source · Rust host · synthetic catalog · paid model", anchor = "follow-a-reference-in-the-current-source-checkout"},
 ]
 
 [[workflows]]

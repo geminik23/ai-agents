@@ -23,7 +23,7 @@ Use the `ai-agents` Rust crate to load YAML definitions with `AgentBuilder` or c
 
 **Host a task:** [First round trip](@/docs/task-autonomy.md#3-run-a-real-domain-round-trip-offline) → [Validation](#completion-validation-and-progress-development-only) → [Guarded execution](#guarded-standalone-execution-development-only) → [Prepared restart](#configured-restart-host-development-only). These are not prerequisites for chat.
 
-> Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
+> [Upgrading from 1.2?](@/docs/migrating-from-1-2.md#rust-hosts) Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
 
 ## Adding the Dependency
 
@@ -31,7 +31,7 @@ Add `ai-agents` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.2"
+ai-agents = "1.3"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
@@ -51,7 +51,7 @@ Enable features like this:
 
 ```toml
 [dependencies]
-ai-agents = { version = "1.2", features = ["full"] }
+ai-agents = { version = "1.3", features = ["full"] }
 ```
 
 ---
@@ -83,7 +83,9 @@ Custom providers used for autonomous tasks must explicitly implement `ContextPro
 
 Rust consumers matching every `ContextSource` variant must handle `Instructions`. `SkillExecutionCursor` struct literals must include `prepared_prompt: None`; older serialized cursors without it still deserialize. The new defaulted skill-observer method preserves existing observer implementations. Treat source text, trusted hooks and exact checkpoints as potentially sensitive.
 
-## Rust source compatibility (1.2)
+## Rust source compatibility {#rust-source-compatibility-1-2}
+
+From 1.2, keep existing `RunArgs` and `ChatMessage` literals. For optional image input, use `TurnInput` rather than adding bytes to the message history. See [1.3 host and storage changes](@/docs/migrating-from-1-2.md#rust-hosts).
 
 Version 1.2.0 is a separate exception to the usual v1 SemVer guarantee, including for Stable APIs. Even hosts that never enable tasks may need to update state and skill declarations, message and memory literals, or code that changes runtime context. Handle errors from those changes: a running task may own the state you tried to modify.
 
@@ -114,9 +116,9 @@ let hierarchy = LLMSelector::new("main").with_router_roles(RouterRolesConfig {
 
 Replace an old `router: Some("fast".into())` struct literal with `router: Some(RouterSelector::Alias("fast".into()))`, or prefer the constructor. Replace an explicitly assigned local string with `Some(string)`; do not replace an omitted local with `Some("router")`, because that suppresses role inheritance.
 
-## Send images with one Rust turn (development) {#image-turns}
+## Send images with one Rust turn {#image-turns}
 
-This checkout supports ordered text and in-memory images on the ordinary agent path. This API is not in 1.2.1. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
+Version 1.3 supports ordered text and in-memory images on the ordinary agent path. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
 
 ```rust
 use ai_agents::{Agent, AgentBuilder, ImagePolicy, TurnInput};
@@ -151,7 +153,7 @@ Register models before granting access. No grant, a replaced binding, a differen
 
 Custom providers opt in with `validate_image_generation` (no bytes), `complete_images` and `stream_images`. Forward these methods in transparent wrappers and keep unsupported modes closed. Use `ai_agents::llm::ImageRequest::position()` in the supplied history, not the last user-shaped instruction. Only trusted implementations should receive the parts. Never log, persist or forward originals to another destination. The [direct Chat SDK](#direct-chat-completions-sdk-development) is a separate caller-managed API.
 
-### Saving an image session (development) {#image-session-storage}
+### Saving an image session {#image-session-storage}
 
 Use the [persistent declaration](@/docs/yaml-reference.md#image-policy) and file-backed SQLite (`sqlite` feature) or a compatible injected `AgentStorage`. For a host that accepts session-owned storage, configure the model grant with matching `ImagePolicy` before building. This excerpt assumes a trusted `builder` with registered providers and an authenticated, stable `owner` partition:
 
@@ -187,7 +189,7 @@ For manually wired `NamespacedStorage`, call `AgentStorage::bind_image_child` wi
 
 Hosts supporting external group deletion must implement `ImageSessions::delete_external_child` (unsupported by default). Unlink only the expected child generation and retry unreferenced object collection on an exact receipt, without expiring other saves. A collection error can follow a committed unlink. Retry the group on the same binding. `cleanup` counts expired sessions, not recovered objects. SQLite compares the last saved activity plus a positive session TTL against the cleanup instant; missing, zero, invalid or overflowing deadlines cannot authorize deletion. Original expiry remains independent.
 
-## Generation preflight (development) {#generation-preflight}
+## Generation preflight {#generation-preflight}
 
 Use `AgentSpec::explain_llms()` for a standalone declaration or `ai_agents_cli::run::validate_and_explain_llms` for file and host validation. Neither method constructs model clients. The binary [explanation flag](@/docs/cli.md#explain-llms) extends the executable's parser, not the embedded `Cli`, `ValidateArgs` or `Command` types.
 
@@ -1119,7 +1121,7 @@ Branch observability labels use `RuntimeOptimizationKind` and `RuntimeCommitBeha
 
 `Tool::id()` is the canonical ID used by YAML `tools:`, `tool_security.tools`, `hitl.tools`, eval evidence, recovery policy, and aliases. Display names and localized aliases may be shown to the model, but runtime policy resolves them back to the canonical ID before execution.
 
-In development builds, the runtime can reuse a free [parallel tool slot](@/docs/yaml-reference.md#parallel-tools) before a slower sibling finishes. Implement `Tool::classify_call` when concurrency safety depends on the arguments. Set `concurrency_safe` only when the operation can overlap other safe calls. Being read-only or safe to retry is not by itself a concurrency guarantee. Approval changes and fallback calls are checked against the actual operation before execution.
+The runtime can reuse a free [parallel tool slot](@/docs/yaml-reference.md#parallel-tools) before a slower sibling finishes. Implement `Tool::classify_call` when concurrency safety depends on the arguments. Set `concurrency_safe` only when the operation can overlap other safe calls. Being read-only or safe to retry is not by itself a concurrency guarantee. Approval changes and fallback calls are checked against the actual operation before execution.
 
 Completion hooks can run out of request order. Use the call ID and source in `ToolExecutionRecord` to distinguish a failed call from its fallback, which can share an ID. The model receives one final result per position on normal completion. A start event alone does not prove that the tool body ran.
 
@@ -1714,7 +1716,7 @@ agent.delete_actor_data("customer_42").await?;
 let meta = agent.session_metadata();              // current SessionMetadata
 agent.set_session_metadata(meta)?;                // explicit tags and TTL override restored defaults
 
-// Development: run only when the host has authenticated and authorized this actor.
+// Run only when the host has authenticated and authorized this actor.
 // Initialize storage first. Bind once, independently of the mutable actor selector.
 agent.authorize_session_cleanup("customer_42")?;
 let removed = agent.cleanup_expired_sessions().await?;
@@ -1732,7 +1734,7 @@ let summaries = agent.list_sessions_filtered(&filter).await?;
 
 When `auto_extract: true` (the default), extraction runs after every turn - no manual calls needed. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
 
-Switching actors selects a different cache entry; it does not authorize a different cleanup scope. In development builds `save_parent_with_manifest()` preserves the child manifest, while `save_session()` saves only the parent. A metadata-capable backend must acknowledge the snapshot and metadata together before the runtime publishes a new ordinary session binding. Raw `AgentStorage::save` is a separate host operation.
+Switching actors selects a different cache entry; it does not authorize a different cleanup scope. In 1.3, `save_parent_with_manifest()` preserves the child manifest, while `save_session()` saves only the parent. A metadata-capable backend must acknowledge the snapshot and metadata together before the runtime publishes a new ordinary session binding. Raw `AgentStorage::save` is a separate host operation.
 
 `AgentStorage::cleanup_expired()` remains database-wide administrative maintenance. Implement `cleanup_expired_for` to support actor-scoped expiration. A host enabling fact retention needs `supports_fact_retention()` and `retain_actor_facts()` in addition to `ActorFacts`. Actor-specific reads can sweep managed facts. Cross-actor queries filter without globally deleting data; synchronous cache reads do not perform storage I/O.
 
@@ -1793,7 +1795,7 @@ Automatic updates run after successful turns when `memory.relationships.auto_upd
 Persistent relationship memory requires `StorageCapability::ActorRelationships`, currently provided only by SQLite among the built-in backends. Enable it with the `sqlite` feature:
 
 ```toml
-ai-agents = { version = "1.2", features = ["sqlite"] }
+ai-agents = { version = "1.3", features = ["sqlite"] }
 ```
 
 Configure storage in your YAML:
@@ -1911,7 +1913,7 @@ let agent = AgentBuilder::new()
 
 `ObservabilityManager::generate_report()` drains pending events before returning an `ObservabilityReport`. Use `report.by_purpose` to compare operation costs such as `main_response`, `process_detect`, `disambiguation_clarification`, `facts_extraction`, or `orchestration_aggregation`. `ObservabilityManager::export()` writes the configured report, CSV aggregate, JSONL or JSON raw events, and Prometheus text files.
 
-**Provider usage (development):** `manager.provider_usage()` returns a `ProviderUsage` snapshot of retained calls. `EvalResult::provider_usage()` returns an optional deduplicated snapshot including assertion judges. Use `EvalResult::summary_json()` for the CLI's extended JSON; direct serialization of the original result and `generate_report()` retain their existing Rust shapes. The new types are available under `ai_agents::observability`.
+**Provider usage:** `manager.provider_usage()` returns a `ProviderUsage` snapshot of retained calls. `EvalResult::provider_usage()` returns an optional deduplicated snapshot including assertion judges. Use `EvalResult::summary_json()` for the CLI's extended JSON; direct serialization of the original result and `generate_report()` retain their existing Rust shapes. The new types are available under `ai_agents::observability`.
 
 ```rust
 // After the chat call, or after consuming the stream to completion:

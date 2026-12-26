@@ -2,28 +2,28 @@
 title = "Support and compatibility"
 weight = 60
 template = "docs.html"
-description = "Understand the 1.2 task support boundaries for hosts, storage, platforms and prepared restart."
+description = "Understand the 1.3 task support boundaries for hosts, storage, platforms and prepared restart."
 
 [extra]
 group = "upgrade"
 +++
 
-Upgrading an existing application? See [Migrating from 1.1.2 to 1.2](@/docs/migrating-from-1-1-2.md) before updating your lockfile.
+Upgrading an existing application? Start with [Migrating from 1.2 to 1.3](@/docs/migrating-from-1-2.md). For earlier releases see [Migrating from 1.1.2 to 1.2](@/docs/migrating-from-1-1-2.md) before updating your lockfile.
 
 Building the libraries or CLI requires **Rust 1.94 or newer**, including builds without SQLite. Published 1.1.2 retains its Rust 1.88 minimum. Running a prebuilt CLI does not require installing Rust.
 
-The 1.2 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency.
+The 1.3 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency.
 
 The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML.
 
 ## Task support boundaries
 
-The 1.2 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.
+The 1.3 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.
 
 
 A task continues, pauses or finishes according to configured completion evidence and host decisions. YAML describes common behavior, profiles, stages and policy; Rust integrations supply application services and domain evidence. Research, support, operations, reports, code and tool-free analysis use the same controller. A particular profile does not make tools, filesystem access, todos or SQLite mandatory for every task.
 
-| 1.2 surface | Available behavior | Required host contract or limitation |
+| 1.3 surface | Available behavior | Required host contract or limitation |
 |---|---|---|
 | Ordinary chat and streaming | Existing conversation, state and skill paths | Omitted or disabled autonomy preserves ordinary execution |
 | Explicit task and skill invocation | Named profiles and per-run overrides through Rust and CLI | Required reviews and host ceilings remain effective; overrides belong to that run |
@@ -42,9 +42,9 @@ New task profiles have no implicit cumulative count/time budget. Explicit limits
 
 See [task hosting](@/docs/task-autonomy.md), [YAML configuration](@/docs/yaml-reference.md#development-only-autonomy-configuration), [Rust hosting](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) and [CLI behavior](@/docs/cli.md#development-task-cli) for the actual entry points.
 
-## Provider migration for 1.2
+## Provider migration for 1.3 {#provider-migration-for-1-2}
 
-The 1.2 SDK does not replace every external backend. Check the [framework, direct SDK and raw Rust paths](@/docs/providers.md#provider-support-in-1-2-development) and [omitted model settings](@/docs/migrating-from-1-1-2.md#model-settings). For streaming, check both the main and [fallback provider](@/docs/providers.md#streaming-and-fallback); the `deepseek` and `phind` compatibility presets reject both direct streams and recovery from a failed stream. Rust provider wrappers must forward [the blocking fallback check](@/docs/rust-api.md#streaming).
+The 1.3 SDK does not replace every external backend. Check the [framework, direct SDK and raw Rust paths](@/docs/providers.md#provider-support-in-1-2-development) and [omitted model settings](@/docs/migrating-from-1-1-2.md#model-settings). For streaming, check both the main and [fallback provider](@/docs/providers.md#streaming-and-fallback); the `deepseek` and `phind` compatibility presets reject both direct streams and recovery from a failed stream. Rust provider wrappers must forward [the blocking fallback check](@/docs/rust-api.md#streaming).
 
 ## Rust migration from 1.1.2
 
@@ -70,11 +70,11 @@ Task checkpoints have their own envelope and runtime payload versions. Their dec
 
 ## Features and environments
 
-[Interactive images](@/docs/cli.md#image-drafts) are a development feature, not part of 1.2.1. Local files and explicit HTTPS acquisition are distinct from Linux PNG clipboard integration. Neither current-turn nor running-session retention restores originals after a restart. Opt-in [persistent image sessions](@/docs/rust-api.md#image-session-storage) use file-backed SQLite with separate BLOBs or a registered attachment store. Built-in File and Redis session backends and in-memory SQLite do not implement this contract. The external directory adapter requires trusted private local storage, stable identity and OS locking. External originals exclude atomic actor deletion. Use a dedicated database with no legacy writers. Existing `RunArgs` literals and `run(Cli)` calls are unchanged. The binary accepts `--attachment-store NAME=DIR`; an embedded CLI host can explicitly call `ai_agents_cli::run::run_with_attachment_store(args, binding)` instead. The extra flag belongs to the binary, not the derived `Cli` parser.
+[Interactive images](@/docs/cli.md#image-drafts) are optional in 1.3. Local files and explicit HTTPS acquisition are distinct from Linux PNG clipboard integration. Neither current-turn nor running-session retention restores originals after a restart. Opt-in [persistent image sessions](@/docs/rust-api.md#image-session-storage) use file-backed SQLite with separate BLOBs or a registered attachment store. Built-in File and Redis session backends and in-memory SQLite do not implement this contract. The external directory adapter requires trusted private local storage, stable identity and OS locking. External originals exclude atomic actor deletion. Use a dedicated database with no legacy writers. Existing `RunArgs` literals and `run(Cli)` calls are unchanged. The binary accepts `--attachment-store NAME=DIR`; an embedded CLI host can explicitly call `ai_agents_cli::run::run_with_attachment_store(args, binding)` instead. The extra flag belongs to the binary, not the derived `Cli` parser.
 
 The facade retains `default`, `sqlite`, `redis-storage`, `http-context`, `full-storage` and `full`. A workspace build can unify features from other members, including the CLI. Check an embedded consumer with its own selected features rather than inferring its available APIs from a workspace all-features build.
 
-| Environment or integration | 1.2 support boundary |
+| Environment or integration | 1.3 support boundary |
 |---|---|
 | Linux and macOS configured restart | Configured restart requires file-backed SQLite, compatible bindings, fresh review and valid synchronized kernel time evidence. Process tests on synchronized Linux and macOS hosts cover normal restart and failure recovery. On a macOS runner that reported `STA_UNSYNC`, tests exercised safe refusal before task creation. |
 | Reboot, suspend and clock correction | The same original deadlines and fresh OS evidence are required. Missing evidence or detected discontinuity blocks restoration. These lifecycle transitions have not been exercised in dedicated real-machine experiments. |
