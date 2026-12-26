@@ -38,8 +38,9 @@
                 </a>
                 <nav class="site-nav" aria-label="Main navigation">
                     <ul class="nav-links">
-                        <li><a href="{{ get_url(path='@/docs/_index.md') }}"{% if nav_parts[1] == "docs" or nav_parts[1] == "explore" %} aria-current="page"{% endif %}>Docs</a></li>
+                        <li><a href="{{ get_url(path='@/docs/_index.md') }}"{% if nav_parts[1] == "docs" %} aria-current="page"{% endif %}>Docs</a></li>
                         <li><a href="{{ get_url(path='@/examples/_index.md') }}"{% if nav_parts[1] == "examples" %} aria-current="page"{% endif %}>Examples</a></li>
+                        <li><a href="{{ get_url(path='@/explore/_index.md') }}"{% if nav_parts[1] == "explore" %} aria-current="page"{% endif %}>Explore</a></li>
                         <li><a href="{{ get_url(path='@/roadmap.md') }}"{% if nav_parts[1] == "roadmap" %} aria-current="page"{% endif %}>Roadmap</a></li>
                         <li><a href="{{ get_url(path='@/blog/_index.md') }}"{% if nav_parts[1] == "blog" %} aria-current="page"{% endif %}>Blog</a></li>
                         <li><a href="{{ config.extra.github }}" target="_blank" rel="noopener noreferrer" class="nav-github">GitHub <span aria-hidden="true">↗</span></a></li>
@@ -73,9 +74,13 @@
             </div>
         </footer>
         <dialog class="site-dialog menu-dialog" id="site-menu-dialog" data-site-dialog data-desktop-at="768" aria-labelledby="site-menu-title">
-            <div class="dialog-heading"><h2 id="site-menu-title">Explore</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close site menu">×</button></div>
+            <div class="dialog-heading"><h2 id="site-menu-title">Menu</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close site menu">×</button></div>
             <nav class="dialog-navigation" aria-label="Mobile site navigation">
-                <a href="{{ get_url(path='@/docs/_index.md') }}">Documentation</a><a href="{{ get_url(path='@/examples/_index.md') }}">Examples</a><a href="{{ get_url(path='@/roadmap.md') }}">Roadmap</a><a href="{{ get_url(path='@/blog/_index.md') }}">Blog</a>
+                <a href="{{ get_url(path='@/docs/_index.md') }}"{% if nav_parts[1] == "docs" %} aria-current="page"{% endif %}>Documentation</a>
+                <a href="{{ get_url(path='@/examples/_index.md') }}"{% if nav_parts[1] == "examples" %} aria-current="page"{% endif %}>Examples</a>
+                <a href="{{ get_url(path='@/explore/_index.md') }}"{% if nav_parts[1] == "explore" %} aria-current="page"{% endif %}>Explore</a>
+                <a href="{{ get_url(path='@/roadmap.md') }}"{% if nav_parts[1] == "roadmap" %} aria-current="page"{% endif %}>Roadmap</a>
+                <a href="{{ get_url(path='@/blog/_index.md') }}"{% if nav_parts[1] == "blog" %} aria-current="page"{% endif %}>Blog</a>
                 <a href="{{ config.extra.github }}" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
             </nav>
         </dialog>
