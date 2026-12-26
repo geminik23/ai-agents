@@ -44,6 +44,8 @@ A snapshot restores a conversation. Actor memory lets a new conversation retriev
 
 Use a stable actor ID from your application or, for explicit identification, the CLI's `--actor` option. Agents configured with `identification.method: from_context` instead read their configured context path. Facts and relationships are scoped by `(agent_id, actor_id)`. The host must associate that ID with the intended user; memory configuration does not authenticate the person.
 
+Changing an actor is not a conversation reset. A shared conversation can still contain earlier questions, answers and summaries. Use separate runtimes and authorized storage scopes for independent customers. With `from_context`, supply a nonblank string on every turn. A missing or invalid ID does not authorize reuse of the previous actor’s facts. A turn-specific binding or an admitted task retains its own identity.
+
 Among built-in storage backends, file and Redis support snapshot operations. SQLite additionally supports actor facts, actor relationships, and richer session metadata. Unsupported backend operations return capability errors. Select the backend for the operations you need, not only the storage format you prefer.
 
 Follow the [multi-actor session example](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/session/multi_actor.yaml) to study context-based actor identification and persistence. It reads `player.id`; use `--context player.id=player_1` for that example rather than `--actor`. Keep its storage configuration and required prompt variables when adapting it.

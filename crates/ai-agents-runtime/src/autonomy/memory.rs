@@ -369,6 +369,15 @@ impl Memory for TaskMemory {
     async fn compress(&self, summarizer: Option<&dyn Summarizer>) -> Result<CompressResult> {
         self.inner.compress(summarizer).await
     }
+    /// Forward the backend's atomic estimates rather than measuring the filtered task view.
+    async fn compress_observed(
+        &self,
+    ) -> Result<(
+        CompressResult,
+        Option<ai_agents_memory::MemoryCompressEvent>,
+    )> {
+        self.inner.compress_observed().await
+    }
     /// The decorator does not redefine compression thresholds.
     fn needs_compression(&self) -> bool {
         self.inner.needs_compression()

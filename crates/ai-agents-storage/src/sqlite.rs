@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{AgentError, AgentSnapshot, AgentStorage, Result};
-use ai_agents_core::traits::storage::StorageCapability;
+use ai_agents_core::traits::storage::{ChildSessionMutation, StorageCapability};
 use ai_agents_core::{
     FactCategory, FactFilter, KeyFact, SessionFilter, SessionMetadata, SessionSummary,
 };
@@ -99,6 +99,70 @@ pub struct SqliteStorage {
 
 #[cfg(feature = "sqlite")]
 impl SqliteStorage {
+    async fn write_snapshot(
+        conn: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        snapshot: &AgentSnapshot,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let data =
+            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let message_count = snapshot.memory.messages.len() as i64;
+        let current_state = snapshot
+            .state_machine
+            .as_ref()
+            .map(|state| state.current_state.clone());
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                agent_id = excluded.agent_id,
+                updated_at = excluded.updated_at,
+                message_count = excluded.message_count,
+                current_state = excluded.current_state,
+                data = excluded.data
+            "#,
+        )
+        .bind(session_id)
+        .bind(&snapshot.agent_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(message_count)
+        .bind(&current_state)
+        .bind(&data)
+        .execute(conn)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Ok(())
+    }
+
+    // RC.16's plain save serialized a default SqliteMetadata. This shape is not ownership evidence.
+    // Both reads and retirement require the same independent host binding and reject extra fields or tags.
+    async fn legacy_candidate(
+        conn: &mut sqlx::SqliteConnection,
+        id: &str,
+    ) -> Result<Option<AgentSnapshot>> {
+        let row: Option<(String, String, Option<String>, bool)> = sqlx::query_as(
+            "SELECT agent_id, data, metadata, EXISTS(SELECT 1 FROM session_tags WHERE session_id=?) FROM sessions WHERE session_id=?"
+        ).bind(id).bind(id).fetch_optional(conn).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let Some((owner, raw, metadata, tagged)) = row else {
+            return Ok(None);
+        };
+        let snapshot: AgentSnapshot = serde_json::from_str(&raw)?;
+        let empty = serde_json::to_string(&SqliteMetadata::default())?;
+        if tagged
+            || snapshot.agent_id != owner
+            || !crate::legacy_matches(&raw, &snapshot)?
+            || metadata.is_some_and(|value| value != empty)
+        {
+            return Err(AgentError::Persistence(
+                "legacy child ownership or data changed; original retained".into(),
+            ));
+        }
+        Ok(Some(snapshot))
+    }
+
     /// Opens the actual database and distinguishes file-backed durable commits from process-local SQLite databases.
     pub async fn new(path: &str) -> Result<Self> {
         let pool = Self::connect(path).await?;
@@ -364,6 +428,26 @@ impl SqliteStorage {
         metadata: &M,
         tags: &[String],
     ) -> Result<()> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        Self::write_record(&mut transaction, session_id, snapshot, metadata, tags).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
+    async fn write_record<M: Serialize>(
+        transaction: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        snapshot: &AgentSnapshot,
+        metadata: &M,
+        tags: &[String],
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let data =
             serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
@@ -374,12 +458,6 @@ impl SqliteStorage {
             .state_machine
             .as_ref()
             .map(|state| state.current_state.clone());
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
         let saved = sqlx::query(
             r#"
             INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data, metadata)
@@ -427,10 +505,45 @@ impl SqliteStorage {
                 .map_err(|e| AgentError::Persistence(e.to_string()))?;
         }
 
-        transaction
-            .commit()
+        Ok(())
+    }
+
+    async fn write_metadata(
+        transaction: &mut sqlx::SqliteConnection,
+        session_id: &str,
+        metadata: &SessionMetadata,
+    ) -> Result<()> {
+        let meta_json =
+            serde_json::to_string(metadata).map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let update = sqlx::query("UPDATE sessions SET metadata = ? WHERE session_id = ?")
+            .bind(&meta_json)
+            .bind(session_id)
+            .execute(&mut *transaction)
             .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        if update.rows_affected() == 0 {
+            return Err(AgentError::Persistence(format!(
+                "session not found: {session_id}"
+            )));
+        }
+
+        sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+
+        for tag in &metadata.tags {
+            sqlx::query("INSERT INTO session_tags (session_id, tag) VALUES (?, ?)")
+                .bind(session_id)
+                .bind(tag)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        }
+
+        Ok(())
     }
 
     // Preserve the original extraction timestamp on same-ID updates in both write paths.
@@ -792,37 +905,12 @@ impl AgentStorage for SqliteStorage {
     }
 
     async fn save(&self, session_id: &str, snapshot: &AgentSnapshot) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
-        let data =
-            serde_json::to_string(snapshot).map_err(|e| AgentError::Persistence(e.to_string()))?;
-        let message_count = snapshot.memory.messages.len() as i64;
-        let current_state = snapshot
-            .state_machine
-            .as_ref()
-            .map(|state| state.current_state.clone());
-        sqlx::query(
-            r#"
-            INSERT INTO sessions (session_id, agent_id, created_at, updated_at, message_count, current_state, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(session_id) DO UPDATE SET
-                agent_id = excluded.agent_id,
-                updated_at = excluded.updated_at,
-                message_count = excluded.message_count,
-                current_state = excluded.current_state,
-                data = excluded.data
-            "#,
-        )
-        .bind(session_id)
-        .bind(&snapshot.agent_id)
-        .bind(&now)
-        .bind(&now)
-        .bind(message_count)
-        .bind(&current_state)
-        .bind(&data)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AgentError::Persistence(e.to_string()))?;
-        Ok(())
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Self::write_snapshot(&mut conn, session_id, snapshot).await
     }
 
     async fn save_snapshot_with_metadata(
@@ -853,6 +941,129 @@ impl AgentStorage for SqliteStorage {
         }
     }
 
+    async fn load_session_record(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(AgentSnapshot, Option<SessionMetadata>)>> {
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT agent_id, data, metadata FROM sessions WHERE session_id=?")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let Some((owner, raw, metadata)) = row else {
+            return Ok(None);
+        };
+        let snapshot: AgentSnapshot = serde_json::from_str(&raw)?;
+        if snapshot.agent_id != owner {
+            return Err(AgentError::Persistence("session owner mismatch".into()));
+        }
+        // A bare record has no binding. Do not synthesize a new timestamp on each conditional read.
+        let meta = metadata
+            .as_deref()
+            .map(|json| serde_json::from_str(json).unwrap_or_default());
+        Ok(Some((snapshot, meta)))
+    }
+
+    async fn mutate_child_session(
+        &self,
+        session_id: &str,
+        expected: Option<&(AgentSnapshot, Option<SessionMetadata>)>,
+        change: ChildSessionMutation<'_>,
+    ) -> Result<()> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let row: Option<(String, String, Option<String>)> =
+            sqlx::query_as("SELECT agent_id, data, metadata FROM sessions WHERE session_id=?")
+                .bind(session_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        // Compare the original JSON, not just the deserialized owner. Unknown fields cannot authorize overwriting a record.
+        match (row, expected) {
+            (None, None) => {}
+            (Some((owner, data, raw)), Some((old, meta)))
+                if owner == old.agent_id
+                    && crate::legacy_matches(&data, old)?
+                    && raw
+                        .as_deref()
+                        .map(serde_json::from_str::<serde_json::Value>)
+                        .transpose()?
+                        == meta.as_ref().map(serde_json::to_value).transpose()? =>
+            {
+                let tags: Vec<String> = sqlx::query_scalar(
+                    "SELECT tag FROM session_tags WHERE session_id=? ORDER BY tag",
+                )
+                .bind(session_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+                let mut expected_tags = meta.as_ref().map(|m| m.tags.clone()).unwrap_or_default();
+                expected_tags.sort();
+                if tags != expected_tags {
+                    return Err(AgentError::Persistence("child session tags changed".into()));
+                }
+            }
+            _ => return Err(AgentError::Persistence("child session changed".into())),
+        }
+        match change {
+            ChildSessionMutation::Save(snapshot) => {
+                Self::write_snapshot(&mut tx, session_id, snapshot).await?
+            }
+            ChildSessionMutation::SaveWithMetadata(snapshot, meta) => {
+                Self::write_record(&mut tx, session_id, snapshot, meta, &meta.tags).await?
+            }
+            ChildSessionMutation::Metadata(meta) => {
+                Self::write_metadata(&mut tx, session_id, meta).await?
+            }
+            ChildSessionMutation::Delete => {
+                sqlx::query("DELETE FROM sessions WHERE session_id=?")
+                    .bind(session_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| AgentError::Persistence(e.to_string()))?;
+            }
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
+    async fn load_legacy_child(&self, session_id: &str) -> Result<Option<AgentSnapshot>> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Self::legacy_candidate(&mut conn, session_id).await
+    }
+
+    async fn remove_legacy_child(&self, session_id: &str, expected: &AgentSnapshot) -> Result<()> {
+        // Recheck data and metadata under the writer lock, not on a separate connection.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let current = Self::legacy_candidate(&mut tx, session_id).await?;
+        if serde_json::to_value(current)? != serde_json::to_value(expected)? {
+            return Err(AgentError::Persistence(
+                "legacy child changed; original retained".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM sessions WHERE session_id = ?")
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
     async fn delete(&self, session_id: &str) -> Result<()> {
         sqlx::query("DELETE FROM sessions WHERE session_id = ?")
             .bind(session_id)
@@ -875,42 +1086,13 @@ impl AgentStorage for SqliteStorage {
     // --- Session metadata extensions ---
 
     async fn save_metadata(&self, session_id: &str, metadata: &SessionMetadata) -> Result<()> {
-        let meta_json =
-            serde_json::to_string(metadata).map_err(|e| AgentError::Persistence(e.to_string()))?;
         let mut transaction = self
             .pool
             .begin()
             .await
             .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
-        let update = sqlx::query("UPDATE sessions SET metadata = ? WHERE session_id = ?")
-            .bind(&meta_json)
-            .bind(session_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        if update.rows_affected() == 0 {
-            return Err(AgentError::Persistence(format!(
-                "session not found: {session_id}"
-            )));
-        }
-
-        sqlx::query("DELETE FROM session_tags WHERE session_id = ?")
-            .bind(session_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|e| AgentError::Persistence(e.to_string()))?;
-
-        for tag in &metadata.tags {
-            sqlx::query("INSERT INTO session_tags (session_id, tag) VALUES (?, ?)")
-                .bind(session_id)
-                .bind(tag)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|e| AgentError::Persistence(e.to_string()))?;
-        }
-
+        Self::write_metadata(&mut transaction, session_id, metadata).await?;
         transaction
             .commit()
             .await
@@ -1543,6 +1725,172 @@ fn parse_fact_category(s: &str) -> FactCategory {
 mod tests {
     use super::*;
     use ai_agents_core::{ChatMessage, MemorySnapshot, Role};
+
+    #[tokio::test]
+    async fn legacy_child_rc16_sqlite_preserves_unknown_fields_and_rechecks_tags() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        // RC.16 wrote a default SqliteMetadata object and no summarized_count.
+        let raw = r#"{"version":"1.0.0-rc.16","agent_id":"Reviewer","timestamp":"2026-01-01T00:00:00Z","state_machine":null,"memory":{"messages":[],"summary":null},"context":{}}"#;
+        sqlx::query("INSERT INTO sessions(session_id,agent_id,created_at,updated_at,message_count,data,metadata) VALUES ('worker/review','Reviewer','2026-01-01','2026-01-01',0,?,?)")
+            .bind(raw).bind(r#"{"tags":[],"user_id":null,"custom":{},"priority":null,"expires_at":null}"#)
+            .execute(&db.pool).await.unwrap();
+        let original = db
+            .load_legacy_child("worker/review")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.memory.summarized_count, 0);
+        sqlx::query("UPDATE sessions SET data=json_set(data,'$.unknown',42)")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.remove_legacy_child("worker/review", &original)
+                .await
+                .is_err()
+        );
+        sqlx::query("UPDATE sessions SET data=?")
+            .bind(raw)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO session_tags VALUES ('worker/review','foreign')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.remove_legacy_child("worker/review", &original)
+                .await
+                .is_err()
+        );
+        sqlx::query("DELETE FROM session_tags")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.remove_legacy_child("worker/review", &original)
+            .await
+            .unwrap();
+        assert!(db.load("worker/review").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn child_metadata_only_replacement_invalidates_prior_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.db");
+        let db = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let writer = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let snapshot = AgentSnapshot::new("reviewer".into());
+        let meta = SessionMetadata {
+            actor_id: Some("one".into()),
+            ..Default::default()
+        };
+        db.save_snapshot_with_metadata("review", &snapshot, &meta)
+            .await
+            .unwrap();
+        let observed = db.load_session_record("review").await.unwrap().unwrap();
+        let changed = SessionMetadata {
+            actor_id: Some("two".into()),
+            tags: vec!["keep".into()],
+            ttl_seconds: Some(900),
+            ..meta
+        };
+        writer.save_metadata("review", &changed).await.unwrap();
+        let stale = observed.1.as_ref().unwrap();
+        for change in [
+            ChildSessionMutation::Delete,
+            ChildSessionMutation::Save(&snapshot),
+            ChildSessionMutation::Metadata(stale),
+            ChildSessionMutation::SaveWithMetadata(&snapshot, stale),
+        ] {
+            assert!(
+                db.mutate_child_session("review", Some(&observed), change)
+                    .await
+                    .is_err()
+            );
+        }
+        let current = db.load_session_record("review").await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(&current).unwrap(),
+            serde_json::to_value((&snapshot, &changed)).unwrap()
+        );
+        // A changed index alone must also prevent retirement, even if the JSON still matches.
+        sqlx::query("INSERT INTO session_tags VALUES ('review','other')")
+            .execute(&writer.pool)
+            .await
+            .unwrap();
+        assert!(
+            db.mutate_child_session("review", Some(&current), ChildSessionMutation::Delete)
+                .await
+                .is_err()
+        );
+        writer.save_metadata("review", &changed).await.unwrap();
+        let updated_at = db
+            .get_session_info("review")
+            .await
+            .unwrap()
+            .unwrap()
+            .updated_at;
+        let next = SessionMetadata {
+            tags: vec!["z".into(), "a".into()],
+            ..changed
+        };
+        db.mutate_child_session(
+            "review",
+            Some(&current),
+            ChildSessionMutation::Metadata(&next),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_session_info("review")
+                .await
+                .unwrap()
+                .unwrap()
+                .updated_at,
+            updated_at
+        );
+        let updated = writer.load_session_record("review").await.unwrap().unwrap();
+        assert_eq!(updated.1.as_ref().unwrap().tags, next.tags);
+        db.mutate_child_session("review", Some(&updated), ChildSessionMutation::Delete)
+            .await
+            .unwrap();
+        assert!(writer.load("review").await.unwrap().is_none());
+        writer.close().await;
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn child_replacement_rejects_stale_observations_across_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let db = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let writer = SqliteStorage::new(path.to_str().unwrap()).await.unwrap();
+        let first = AgentSnapshot::new("first".into());
+        let replacement = AgentSnapshot::new("replacement".into());
+        db.mutate_child_session("key", None, ChildSessionMutation::Save(&first))
+            .await
+            .unwrap();
+        writer.save("key", &replacement).await.unwrap();
+        let inspected = (first.clone(), None);
+        for expected in [None, Some(&inspected)] {
+            for next in [
+                ChildSessionMutation::Delete,
+                ChildSessionMutation::Save(&first),
+            ] {
+                assert!(
+                    db.mutate_child_session("key", expected, next)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    writer.load("key").await.unwrap().unwrap().agent_id,
+                    "replacement"
+                );
+            }
+        }
+        writer.close().await;
+        db.close().await;
+    }
 
     async fn create_test_snapshot() -> AgentSnapshot {
         let mut snapshot = AgentSnapshot::new("test-agent".into());

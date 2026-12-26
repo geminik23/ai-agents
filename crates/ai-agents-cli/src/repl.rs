@@ -939,22 +939,33 @@ impl CliRepl {
             return;
         }
 
-        // Save each child agent's session.
         let mut child_count = 0;
+        let mut failed = 0;
         if let Some(registry) = self.agent.spawner_registry() {
             for info in registry.list() {
-                if let Some(agent) = registry.get(&info.id) {
-                    let _ = agent.init_storage().await;
-                    if let Err(e) = agent.save_session(name).await {
-                        eprintln!("  [Warn] Failed to save {}: {}", info.id, e);
-                        continue;
-                    }
-                    child_count += 1;
+                let Some(agent) = registry.get(&info.id) else {
+                    eprintln!("  [Warn] Child {} no longer registered", info.id);
+                    failed += 1;
+                    continue;
+                };
+                let result = match agent.init_storage().await {
+                    Ok(()) => agent.save_session(name).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    eprintln!("  [Warn] Failed to save {}: {}", info.id, error);
+                    failed += 1;
+                    continue;
                 }
+                child_count += 1;
             }
         }
 
-        if child_count > 0 {
+        if failed > 0 {
+            eprintln!(
+                "[Warn] Partial save '{name}': parent committed, {child_count} children acknowledged, {failed} unconfirmed; inspect before restoring"
+            );
+        } else if child_count > 0 {
             println!("Saved session '{}' (parent + {} agents)", name, child_count);
         } else {
             println!("Saved session '{}'", name);
@@ -1206,6 +1217,10 @@ impl CliRepl {
                 ),
                 Err(e) => eprintln!("[Error] {e}"),
             };
+            return;
+        }
+        if let Err(error) = RuntimeAgent::check_session_name(&name) {
+            eprintln!("[Error] {error}");
             return;
         }
         // Read manifest from saved snapshot so we can delete child sessions
@@ -1563,7 +1578,7 @@ impl CliRepl {
     }
 
     async fn print_memory_status(&self) {
-        let snapshot = match self.agent.save_state().await {
+        let snapshot = match self.agent.memory_context().await {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("[Error] Failed to read memory: {}\n", e);
@@ -1571,8 +1586,8 @@ impl CliRepl {
             }
         };
 
-        let msg_count = snapshot.memory.messages.len();
-        let has_summary = snapshot.memory.summary.is_some();
+        let msg_count = snapshot.messages.len();
+        let has_summary = snapshot.summary.is_some();
 
         println!("\n--- Memory Status ---");
 
@@ -1584,7 +1599,7 @@ impl CliRepl {
         }
 
         // Summary info
-        if let Some(ref summary) = snapshot.memory.summary {
+        if let Some(ref summary) = snapshot.summary {
             let tokens = estimate_tokens(summary);
             let preview = preview_text(summary, 80);
             println!("  Summary:  {} tokens", tokens);
@@ -1595,14 +1610,8 @@ impl CliRepl {
 
         // Token budget display
         if let Some(budget) = self.agent.memory_token_budget() {
-            let recent_tokens: u32 = snapshot
-                .memory
-                .messages
-                .iter()
-                .map(estimate_message_tokens)
-                .sum();
+            let recent_tokens: u32 = snapshot.messages.iter().map(estimate_message_tokens).sum();
             let summary_tokens = snapshot
-                .memory
                 .summary
                 .as_ref()
                 .map(|s| estimate_tokens(s))
@@ -1613,7 +1622,7 @@ impl CliRepl {
             } else {
                 estimate_tokens(&relationship_text)
             };
-            let used = recent_tokens + summary_tokens + relationship_tokens;
+            let used = snapshot.estimated_tokens();
             let pct = if budget.total > 0 {
                 used as f64 / budget.total as f64 * 100.0
             } else {
@@ -1621,7 +1630,9 @@ impl CliRepl {
             };
 
             println!();
-            println!("  Token Budget:");
+            println!(
+                "  Managed conversation budget (estimated tokens, including incomplete history):"
+            );
             println!(
                 "    Total:           {:>5} / {:>5} ({:.1}%)",
                 used, budget.total, pct
@@ -1654,38 +1665,21 @@ impl CliRepl {
                 .iter()
                 .map(|f| (f.content.len() as u32 / 4) + 10)
                 .sum();
-            let f_pct = if budget.allocation.facts > 0 {
-                facts_tokens as f64 / budget.allocation.facts as f64 * 100.0
-            } else {
-                0.0
-            };
-            println!(
-                "    Facts:           {:>5} / {:>5} ({:.1}%)",
-                facts_tokens, budget.allocation.facts, f_pct
-            );
-
-            let rel_pct = if budget.allocation.relationships > 0 {
-                relationship_tokens as f64 / budget.allocation.relationships as f64 * 100.0
-            } else {
-                0.0
-            };
-            println!(
-                "    Relationships:   {:>5} / {:>5} ({:.1}%)",
-                relationship_tokens, budget.allocation.relationships, rel_pct
-            );
-
             println!("    Overflow:        {:?}", budget.overflow_strategy);
             println!("    Warning at:      {}%", budget.warn_at_percent);
 
             if facts_count > 0 {
                 println!();
                 println!(
-                    "  Actor Facts: {} stored, {} tokens used",
+                    "  Actor Facts (separate): {} cached, ~{} tokens",
                     facts_count, facts_tokens
                 );
             }
             if relationship_tokens > 0 {
-                println!("  Relationship Memory: {} tokens used", relationship_tokens);
+                println!(
+                    "  Relationship prompt (separate): ~{} tokens",
+                    relationship_tokens
+                );
             }
         }
 
@@ -1830,6 +1824,79 @@ mod tests {
         fn supports(&self, _: ai_agents::llm::LLMFeature) -> bool {
             false
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_manifest_partial_save_and_reserved_delete_preserve_foreign_sessions() {
+        use ai_agents::{
+            AgentBuilder, AgentSnapshot, AgentStorage, SqliteStorage,
+            spawner::{AgentRegistry, AgentSpawner, NamespacedStorage, SpawnedAgent},
+        };
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.db");
+        let db = Arc::new(SqliteStorage::new(path.to_str().unwrap()).await.unwrap());
+        let registry = Arc::new(AgentRegistry::new());
+        for id in ["ok", "blocked"] {
+            let spec = ai_agents::spec::AgentSpec {
+                name: id.into(),
+                system_prompt: "base".into(),
+                ..Default::default()
+            };
+            let child = AgentBuilder::new()
+                .system_prompt("base")
+                .llm(Arc::new(TaskProvider))
+                .storage(Arc::new(NamespacedStorage::new(db.clone(), id)))
+                .build()
+                .unwrap();
+            registry
+                .register(SpawnedAgent::from_runtime(id.into(), child, spec))
+                .await
+                .unwrap();
+        }
+        let parent = AgentBuilder::new()
+            .system_prompt("base")
+            .llm(Arc::new(TaskProvider))
+            .storage(db.clone())
+            .build()
+            .unwrap()
+            .with_spawner_handles(
+                Arc::new(AgentSpawner::new().with_shared_storage(db.clone())),
+                registry,
+            );
+        let repl = CliRepl::new(parent);
+        let key = "a7ns1_session_626c6f636b6564_726576696577";
+        let mut foreign = AgentSnapshot::new("foreign".into());
+        foreign.spawned_agents = Some(vec![ai_agents::SpawnedAgentEntry {
+            id: "ok".into(),
+            name: "ok".into(),
+            spec_yaml: String::new(),
+        }]);
+        db.save(key, &foreign).await.unwrap();
+        let child = NamespacedStorage::new(db.clone(), "ok");
+        child
+            .save(key, &AgentSnapshot::new("nested".into()))
+            .await
+            .unwrap();
+        repl.save_all("review").await;
+        repl.handle_delete(&format!("/delete {key}")).await;
+        db.close().await;
+        let db = Arc::new(SqliteStorage::new(path.to_str().unwrap()).await.unwrap());
+        let child = NamespacedStorage::new(db.clone(), "ok");
+        assert_eq!(
+            db.load("review")
+                .await
+                .unwrap()
+                .unwrap()
+                .spawned_agents
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(child.load("review").await.unwrap().is_some());
+        assert_eq!(child.load(key).await.unwrap().unwrap().agent_id, "nested");
+        assert_eq!(db.load(key).await.unwrap().unwrap().agent_id, "foreign");
+        db.close().await;
     }
 
     #[tokio::test]

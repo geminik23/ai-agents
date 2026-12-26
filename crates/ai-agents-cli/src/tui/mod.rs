@@ -126,6 +126,9 @@ pub(crate) async fn run_prepared_shared(
     let mut input_open = true;
     let mut draw_error = None;
     loop {
+        if !stopping {
+            app.refresh_memory().await;
+        }
         if draw_error.is_none()
             && let Err(error) = terminal.draw(|frame| app.render(frame))
         {

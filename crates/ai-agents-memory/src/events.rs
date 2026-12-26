@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryCompressEvent {
     pub messages_compressed: usize,
+    /// Estimated content tokens in the previous rendered summary and the replaced message prefix.
     pub summary_tokens_before: u32,
+    /// Estimated content tokens in the replacement summary, including retained observations.
     pub summary_tokens_after: u32,
     pub compression_ratio: f64,
 }

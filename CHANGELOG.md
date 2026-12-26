@@ -13,13 +13,21 @@
 - Provider checks: reject incompatible main and fallback requests before dispatch
 
 ### Changed
+- Child sessions: verify legacy slash-key ownership in a trusted host before import and use logical names instead of physical child storage keys
 - Session cleanup: require an explicit host grant for ordinary SQLite cleanup and limit it to the bound agent and actor
 - Actor memory: filter facts by their original extraction date and sweep managed rows on access without enrolling legacy records for deletion
+- Custom memory: supply compression measurements to continue receiving compression events instead of inferred counts
 - Parallel tools: reuse free slots for independent calls while preserving result order and serial execution of mixed batches
 - Prompt tool calls: reject duplicate explicit IDs within a batch while continuing to generate omitted IDs
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Actor facts: honor standard category names, inject nothing for an empty category selection and stop reusing stale context identities
+- Actor deletion: reject deletion while the runtime has pending writes for that actor
+- Conversation history: preserve the current question through history limits without counting it twice or sending an oversized request
+- Session saves: distinguish partial child saves from a fully acknowledged group in the plain CLI
+- Concurrent agents: count failed joins when applying failure policies and reporting participant results
+- Memory diagnostics: report comparable compression estimates and separate managed conversation usage from actor memory
 - Image cleanup: preserve sessions without valid positive lifetimes and avoid expiring unrelated child saves during deletion
 - Windows CLI: show the plain prompt and handle commands without waiting for piped input to close
 - Nested tasks: prevent stack overflow during agent delegation and reject calls back to active ancestors on default thread stacks

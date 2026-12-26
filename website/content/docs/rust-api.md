@@ -1682,9 +1682,22 @@ Redis stays Experimental. The CI service target is a single writable Redis 7.4.1
 
 ---
 
+## Verified legacy import
+
+For ordinary child sessions, `ai_agents_runtime::spawner::NamespacedStorage::new` uses encoded keys. A former `registration/name` key may instead belong to a parent. Work on an isolated backup without other writers. Confirm ownership from independent host records, not just a prefix, a stored agent name or the snapshot being imported. If uncertain, retain the original and stop.
+
+1. Check for a current child using its logical name and an unbound adapter. A current snapshot takes precedence. If both exist, resolve the conflict before writing. The standard spawner never supplies an import grant.
+2. Bind one independently verified snapshot with `with_verified_legacy(logical_name, expected_snapshot)` on the adapter for that registration. Read through the adapter and verify the returned snapshot. SQLite accepts untagged rows without ordinary session metadata, including the exact empty bookkeeping object written by 1.0.0-rc.16. That object alone does not prove ownership. Do not remove tags or metadata to make a record eligible.
+3. Save the verified contents through that adapter. SQLite and Redis recheck the legacy record at deletion. A cleanup error after an acknowledged write means the new save can already be present. File storage does not automatically retire the source. Inspect both records rather than replaying the write.
+4. Drop the migration adapter. Reopen with the normal host and verify the logical name, contents and ownership without the grant before retiring the backup. This does not restore running tasks or authorize image access.
+
+**Old file layouts:** Some pre-release file stores wrote nested paths instead of encoded filenames. The current file backend deliberately does not follow slash names into directories. For a verified nested file, have the host read the specific file from its isolated backup, check its full contents against independent records and save the snapshot under the logical name through a fresh child adapter. Never construct a filesystem path from a supplied session name. Leave the source untouched.
+
+**Custom storage:** Implement `load_session_record` and `mutate_child_session` together for concurrent writers. Reject a stale snapshot or changed metadata before applying the requested `ai_agents_core::traits::storage::ChildSessionMutation`. A metadata-only update must not renew the save time. A new record must still be absent at insertion. These checks do not grant permission to import a legacy record.
+
 ## Actor Memory & Key Facts
 
-Track facts about each actor across sessions. Facts are extracted automatically after each turn and injected into the system prompt on the next session.
+Automatic extraction and injection depend on the configured policies. Switching actors does not discard shared history. Manual and automatic extraction use the identifiable span for the effective actor, not all previous speakers. An ordinary restore does not establish authorship of old messages. If `delete_actor_data` reports pending maintenance, wait for `flush_background_tasks_for_actor` outside callbacks and retry after the active turn ends. Coordinate other runtimes and direct storage writers separately. Use separate runtimes for independent conversations. `memory_context().await` reads sensitive retained conversation state outside a running turn; its estimate is not the provider's reported usage. Custom memory implementations can return comparable before/after estimates through `compress_observed`; the default still calls `compress(None)` but does not fabricate a compression event.
 
 ```rust
 // Set the current actor ID (user, player, other agent).

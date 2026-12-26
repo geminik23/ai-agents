@@ -3,6 +3,9 @@ version: "1.0.0"
 description: "Agent with cross-session actor memory - facts persist across sessions and reload automatically"
 
 # Cross-Session Actor Memory
+# Run from the repository root with synthetic facts. Chat, extraction and summaries can send data to OpenAI and incur charges.
+# Compare /facts in a fresh process with another --actor ID, without loading the original conversation.
+# Exit both processes before removing only the disposable SQLite database you created.
 #
 # The agent remembers facts about each actor across separate sessions.
 # On the first session, no prior facts exist and the agent responds normally.
@@ -17,8 +20,9 @@ description: "Agent with cross-session actor memory - facts persist across sessi
 # The actor ID is set via the --actor flag at the CLI or set_actor_id() in Rust code.
 # The same ID must be used across sessions to connect the two runs.
 #
-# injection.mode: all injects every stored fact into {{ actor_facts }}.
-# Use mode: category to inject only selected categories.
+# injection.mode: all selects current facts up to the prompt cap.
+# Try category with categories: [user_preference] under injection. An empty list selects nothing.
+# Compare the actual prompt in a mock request; /facts checks storage, not disclosure.
 # Use mode: on_demand to store silently and inject manually via the Rust API.
 #
 # Retention hides expired facts. Actor access sweeps newly managed rows, not legacy facts.
@@ -72,14 +76,14 @@ llm:
 
 memory:
   type: compacting
-  max_recent_messages: 20           # keep last 20 messages in full
-  compress_threshold: 15            # summarize when message count exceeds this
+  max_recent_messages: 20           # clamped to 5 with this threshold and the default batch of 10
+  compress_threshold: 15            # compression starts at the threshold, counted in messages
   summarizer_llm: router
 
   # Token budget controls how the context window is divided.
   # allocation values are token counts, not percentages.
   # 1200 + 2000 + 800 = 4000 total tokens.
-  # When token_budget.allocation.facts is set, it overrides actor_memory.injection.max_tokens.
+  # A positive facts allocation overrides injection.max_tokens. Zero falls back to that cap.
   token_budget:
     total: 4000
     allocation:
@@ -90,18 +94,18 @@ memory:
 
   # Actor memory ties all extracted facts to a specific actor identity.
   # On session start, facts for the current actor are loaded from storage
-  # and cached in memory. The cache is cleared automatically when the actor changes.
+  # and cached by actor. Switching actors is not a conversation reset.
   actor_memory:
     enabled: true
     identification:
       method: explicit              # explicit: actor ID set via --actor flag or set_actor_id() API
                                     # from_context: read actor ID from a context path (see multi_actor.yaml)
     injection:
-      mode: all                     # all: inject every stored fact. default: all
+      mode: all                     # default: all current facts within the cap
                                     # category: inject only listed categories
                                     # on_demand: store silently, inject manually via API
       max_tokens: 800               # max tokens for the injected fact block. default: 800
-                                    # overridden by token_budget.allocation.facts when set
+                                    # overridden by a positive facts allocation
     privacy:
       retention_days: 365           # facts older than this are eligible for deletion. null = keep forever
                                     # Full actor deletion is not an expiry sweep.
@@ -109,7 +113,8 @@ memory:
                                     # false: deletion attempts return an error
 
   # Fact extraction runs after each turn when auto_extract is true.
-  # The extractor LLM reads the messages since the last extraction, outputs a JSON array of structured facts, and the framework filters (confidence < 0.5 discarded), deduplicates, and saves them.
+  # The extractor reads recent messages, potentially overlapping after an empty result.
+  # Low-confidence proposals are filtered before deduplication and storage.
   facts:
     enabled: true
     extractor_llm: router           # which LLM alias runs extraction. default: router
