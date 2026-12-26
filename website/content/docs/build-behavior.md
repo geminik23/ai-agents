@@ -32,6 +32,8 @@ These are two different examples. The first has no tool grant. The second needs 
 
 ## Separate a conversation into states
 
+[Compare two ways to handle a sign-in problem](@/explore/support.md): change the current agent’s instructions or route the message to a specialist.
+
 The [support state example](@/examples/recipe-support-states.md) starts in `greeting`, routes to a support category, and can escalate from any state. Its technical branch has nested states for gathering information and proposing a solution.
 
 ```text

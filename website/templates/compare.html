@@ -1,0 +1,128 @@
+{% extends "base.html" %}
+{% block content %}
+{% set sources = load_data(path="catalog/explore.generated.json") %}
+{% set repo = config.extra.github ~ "/blob/main/" %}
+<article class="container section-padding comparison">
+    <nav class="example-breadcrumb" aria-label="Breadcrumb"><a href="{{ get_url(path='@/explore/_index.md') }}">Explore</a> / <span aria-current="page">{{ page.title }}</span></nav>
+    <h1>{{ page.title }}</h1>
+    <p class="experience-lead">{{ page.description }}</p>
+    <div class="compare-board" data-tabs>
+        <header>
+            <p class="compare-label">Structure only · No live calls</p>
+            <p class="compare-question">“{{ page.extra.question }}”</p>
+            <div data-tab-list aria-label="{{ page.extra.control }}">
+                {% for view in page.extra.views %}
+                <button type="button" id="choice-{{ loop.index }}" data-tab aria-controls="view-{{ loop.index }}" aria-selected="{{ loop.first }}">{{ view.label }}</button>
+                {% endfor %}
+            </div>
+        </header>
+        {% for view in page.extra.views %}
+        {% set source = load_data(literal=sources[view.source], format="yaml") %}
+        <section class="compare-panel" id="view-{{ loop.index }}">
+            <ol class="compare-path" aria-label="Illustrative path">
+                {% for step in view.steps %}<li>{{ step }}</li>{% endfor %}
+            </ol>
+            <div class="compare-columns">
+                <div>
+                    <h2>{{ view.title }}</h2>
+                    <p>{{ view.meaning }}</p>
+                    {% if view.input is defined %}
+                    <dl class="compare-details"><dt>What they receive</dt><dd>{{ view.input }}</dd><dt>Who answers</dt><dd>{{ view.output }}</dd></dl>
+                    {% endif %}
+                    <p class="compare-check"><strong>What to check</strong>{{ view.check }}</p>
+                </div>
+                <div class="compare-source">
+                    <p class="compare-label">{{ source.name }} · YAML excerpt</p>
+                    <a href="{{ repo }}{{ view.source }}">{{ view.source | split(pat="/") | last }} ↗</a>
+                    {% if view.state is defined %}
+                        {% set state = source.states.states[view.state] %}
+                        {% set active = state %}
+                        {% if state.states is defined %}
+                            {% set child = view.child | default(value=state.initial) %}
+                            {% set active = state.states[child] %}
+                        {% endif %}
+                        <pre><code>states:
+  initial: {{ source.states.initial }}
+{% if view.state == "confused" %}  fallback: {{ source.states.fallback }}
+  max_no_transition: {{ source.states.max_no_transition }}
+{% elif view.state == "escalation" %}  global_transitions:
+{% for edge in source.states.global_transitions %}    - to: {{ edge.to }}
+      when: {{ edge.when | json_encode }}
+{% endfor %}{% endif %}  states:
+{% if state.delegate is defined %}    routing:
+      transitions:
+{% for edge in source.states.states.routing.transitions %}{% if edge.to == view.state %}        - to: {{ edge.to }}
+          when: {{ edge.when | json_encode }}
+{% endif %}{% endfor %}{% endif %}    <mark>{{ view.state }}</mark>:
+{% if state.states is defined %}      initial: {{ state.initial }}
+      states:
+        <mark>{{ child }}</mark>:
+          prompt: {{ active.prompt | json_encode }}{% elif state.delegate is defined %}      delegate: <mark>{{ state.delegate }}</mark>{% else %}      prompt: {{ active.prompt | json_encode }}{% endif %}</code></pre>
+                        {% if state.delegate is defined %}
+                        {% for agent in source.spawner.auto_spawn %}{% if agent.id == state.delegate %}
+                        <p>Registered child: <a href="{{ repo }}examples/yaml/orchestration/{{ agent.agent }}">{{ agent.agent }} ↗</a></p>
+                        {% endif %}{% endfor %}
+                        {% endif %}
+                        <h3>Possible transitions</h3>
+                        <dl class="compare-details">{% for edge in active.transitions %}<dt><code>{{ edge.to }}</code></dt><dd>{{ edge.when }}</dd>{% endfor %}</dl>
+                    {% elif view.history is defined %}
+                        {% if source.attachments is defined %}
+                        {% set images = source.attachments.images %}
+                        <pre><code>attachments:
+  images:
+    retention: <mark>{{ images.retention }}</mark>
+    store:
+      kind: {{ images.store.kind }}
+    persistent:
+      ttl_seconds: {{ images.persistent.ttl_seconds }}</code></pre>
+                        {% else %}
+                        {% set actor = source.memory.actor_memory.identification %}
+                        <pre><code>memory:
+  type: {{ source.memory.type }}
+  actor_memory:
+    identification:
+      method: {{ actor.method }}
+      context_path: <mark>{{ actor.context_path }}</mark></code></pre>
+                        {% endif %}
+                        <dl class="compare-details">
+                            <dt>Conversation</dt><dd>{{ view.history }}</dd>
+                            <dt>Saved session</dt><dd>{{ view.snapshot }}</dd>
+                            <dt>Actor facts</dt><dd>{{ view.facts }}</dd>
+                            <dt>Original images</dt><dd>{{ view.images }}</dd>
+                        </dl>
+                    {% else %}
+                        {% set initial = source.states.initial %}
+                        {% set entry = source.states.states[initial] %}
+                        <pre><code>states:
+  initial: <mark>{{ initial }}</mark>
+  states:
+{% if entry.pipeline is defined %}    {{ initial }}:
+      pipeline:
+        stages:{% for stage in entry.pipeline.stages %}
+          - {% if stage.id is defined %}id: {{ stage.id }}{% else %}{{ stage }}{% endif %}{% endfor %}
+        timeout_ms: {{ entry.pipeline.timeout_ms }}{% elif entry.concurrent is defined %}    {{ initial }}:
+      concurrent:
+        agents: {{ entry.concurrent.agents | json_encode }}
+        timeout_ms: {{ entry.concurrent.timeout_ms }}
+        aggregation:
+          strategy: {{ entry.concurrent.aggregation.strategy }}
+          synthesizer_llm: {{ entry.concurrent.aggregation.synthesizer_llm }}{% elif entry.group_chat is defined %}    {{ initial }}:
+      group_chat:
+        style: {{ entry.group_chat.style }}
+        max_rounds: {{ entry.group_chat.max_rounds }}
+        termination:
+          method: {{ entry.group_chat.termination.method }}
+          max_stall_rounds: {{ entry.group_chat.termination.max_stall_rounds }}{% else %}{% for edge in entry.transitions %}    {{ edge.to }}:
+      delegate: {{ source.states.states[edge.to].delegate }}
+{% endfor %}{% endif %}</code></pre>
+                        <h3>Registered agents</h3>
+                        <dl class="compare-details">{% for agent in source.spawner.auto_spawn %}<dt>{{ agent.id }}</dt><dd><a href="{{ repo }}examples/yaml/orchestration/{{ agent.agent }}">{{ agent.agent }} ↗</a></dd>{% endfor %}</dl>
+                    {% endif %}
+                </div>
+            </div>
+        </section>
+        {% endfor %}
+    </div>
+    <div class="page-content">{{ page.content | safe }}</div>
+</article>
+{% endblock content %}

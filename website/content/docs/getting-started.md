@@ -20,11 +20,11 @@ Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#yo
 
 ## Installation
 
-For a conversation, you only need the CLI. If you already have it, check `ai-agents-cli --version` for the 1.3 series, then [save your first file](#your-first-agent-cli). **Before publication, [build from source](#option-3-from-source).** The release branch can change; record the commit you build.
+For a conversation, you only need the CLI. If you already have it, check `ai-agents-cli --version` for the 1.3 series, then [save your first file](#your-first-agent-cli). For the full example catalog and fixed tests, use the [tagged source](#option-3-from-source).
 
 ### Option 1: CLI only (fastest)
 
-Once the 1.3 CLI is available on crates.io, install the latest 1.3.x patch without a repository checkout:
+Install the latest 1.3.x patch from crates.io without a repository checkout:
 
 ```sh
 cargo install ai-agents-cli --version '~1.3' --locked
@@ -32,7 +32,7 @@ cargo install ai-agents-cli --version '~1.3' --locked
 
 ### Option 2: As a library
 
-Once the library is published, add this to your `Cargo.toml`. Use `"~1.3"` instead of `"1.3"` if you want only 1.3.x patches rather than later compatible 1.x releases:
+Add this to your `Cargo.toml`. Use `"~1.3"` instead of `"1.3"` if you want only 1.3.x patches rather than later compatible 1.x releases:
 
 ```toml
 [dependencies]
@@ -42,7 +42,7 @@ ai-agents = "1.3"
 ### Option 3: From source
 
 ```sh
-git clone --branch release/v1.3.0 https://github.com/geminik23/ai-agents.git
+git clone --branch v1.3.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
@@ -112,7 +112,7 @@ Using the complete file above, replace just `system_prompt` with `"Answer in exa
 
 ## Your First Agent (Rust)
 
-This example uses the 1.3 library from crates.io after publication. Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
+This example uses the 1.3 library from crates.io. Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
 
 **Cargo.toml · dependencies**
 
@@ -336,7 +336,7 @@ metadata:
 
 ## Next Steps
 
-A longer conversation can still be a chat. Choose what you want to change next:
+A longer conversation can still be a chat. [Compare example configurations](@/explore/_index.md) without running a model, or choose what you want to change next:
 
 | I want to… | Try this |
 | --- | --- |

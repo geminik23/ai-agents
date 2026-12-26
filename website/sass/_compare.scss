@@ -1,0 +1,53 @@
+// Use the shared tab controller; without it the comparisons read as ordinary sections.
+.comparison {
+  h1 { font-size: clamp(2rem, 4vw, 3rem); letter-spacing: -.04em; }
+  .experience-lead { max-width: 68ch; }
+  h2 { font-size: clamp(1.3rem, 2.5vw, 1.75rem); line-height: 1.25; margin: 0 0 .8rem; }
+  h3 { font-size: 1rem; margin: 1rem 0 .5rem; }
+  .page-content { margin-top: 2.5rem; }
+}
+.compare-board {
+  margin-top: 2rem; border: 1px solid var(--border-strong); border-radius: 12px;
+  overflow-wrap: anywhere;
+  header, .compare-panel { padding: clamp(1rem, 3vw, 2rem); }
+  header { border-radius: 12px 12px 0 0; background: var(--bg-surface); }
+  [data-tab-list] { display: none; }
+  &[data-tabs-ready] [data-tab-list] { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: 1rem; }
+  [data-tab] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border-strong); border-radius: 6px;
+    padding: .55rem .8rem; min-height: 44px; font: inherit; font-size: .9rem; cursor: pointer;
+    &:hover { border-color: var(--link); }
+    &[aria-selected=true] { font-weight: 650; text-decoration: underline; text-underline-offset: .25em; background: var(--accent-muted); border-color: var(--accent-text); color: var(--accent-text); }
+  }
+}
+.compare-label { margin: 0; color: var(--accent-text); font-size: .75rem; text-transform: uppercase; font-weight: 650; letter-spacing: .07em; }
+.compare-question { margin: .4rem 0 0; font-size: clamp(1.1rem, 2.4vw, 1.45rem); color: var(--text-heading); }
+.compare-panel { border-top: 1px solid var(--border); }
+.compare-path {
+  display: flex; flex-wrap: wrap; gap: .4rem .75rem; margin: 0 0 1.5rem; padding: 0; list-style: none;
+  font: 600 .85rem/1.6 var(--font-mono); color: var(--text-heading);
+  li + li::before { content: '→'; color: var(--accent-text); margin-right: .75rem; }
+}
+.compare-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(1rem, 3vw, 2.5rem); align-items: start; }
+.compare-source {
+  min-width: 0; padding: 1rem; font-size: .875rem; background: var(--bg-surface); border-radius: 8px;
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .8rem 0; padding: .85rem; background: var(--code-bg); border-radius: 6px; }
+  pre code { font-size: .825rem; background: transparent; white-space: inherit; padding: 0; }
+  mark { background: var(--accent-muted); color: var(--accent-text); font-weight: bold; }
+}
+.compare-details {
+  margin: .75rem 0 0;
+  dt { font-weight: 650; color: var(--text-heading); }
+  dd { margin: .15rem 0 .8rem; color: var(--text-muted); }
+  dd:last-child { margin-bottom: 0; }
+}
+.compare-check {
+  padding: .75rem 1rem; margin: 1.5rem 0 0; border-left: 3px solid var(--accent-text); background: var(--accent-muted); font-size: .925rem;
+  strong { display: block; margin-bottom: .3rem; color: var(--text-heading); }
+}
+@media (max-width: 767px) {
+  .compare-columns { grid-template-columns: minmax(0, 1fr); }
+  .compare-path { display: block; }
+  .compare-board [data-tab] { flex-grow: 1; font-size: .825rem; }
+  .compare-source .code-copy-wrap pre { padding-top: 3.6rem; }
+}

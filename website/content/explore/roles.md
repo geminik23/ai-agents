@@ -5,6 +5,8 @@ template = "roles.html"
 weight = 1
 +++
 
+Choosing a model for an operation differs from [choosing a specialist agent](@/explore/support.md). [Explore all comparisons](@/explore/_index.md).
+
 Hierarchical routing lets auxiliary work use different models while the main response keeps its own model. A mapping under `llm.router` opts into this selection order:
 
 **Local alias → role leaf → group default → router default → main alias.**

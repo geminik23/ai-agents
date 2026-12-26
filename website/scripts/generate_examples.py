@@ -99,6 +99,18 @@ def generate():
         content += [f"- [{DOC_LABELS[doc]}](@/docs/{doc}.md)" for doc in recipe["docs"]]
         content += ["- [All examples](@/examples/_index.md)", ""]
         pages[slug] = "\n".join(frontmatter + content)
+    # Zola can parse YAML, but its templates only read files inside the site root.
+    # Stage just the referenced repository inputs outside static/ and content/.
+    sources = {}
+    for page in sorted((WEBSITE / "content/explore").glob("*.md")):
+        meta = tomllib.loads(page.read_text(encoding="utf-8").split("+++", 2)[1])
+        if meta.get("template") != "compare.html":
+            continue
+        for view in meta["extra"]["views"]:
+            name = view["source"]
+            if name not in sources:
+                sources[name] = repository_file(name, "examples/yaml/").read_text(encoding="utf-8")
+    (WEBSITE / "catalog/explore.generated.json").write_text(json.dumps(sources), encoding="utf-8")
     OUTPUT.mkdir(parents=True, exist_ok=True)
     expected = {f"recipe-{slug}.md" for slug in pages}
     for old in OUTPUT.glob("recipe-*.md"):
