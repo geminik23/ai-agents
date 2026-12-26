@@ -22,6 +22,7 @@
 - Provider guidance: mark Cohere and Phind as legacy without changing existing connections
 
 ### Fixed
+- Research evaluation: reject missing requested fields and incomplete source coverage in the full catalog comparison, even with a passing judge score
 - Actor facts: honor standard category names, inject nothing for an empty category selection and stop reusing stale context identities
 - Actor deletion: reject deletion while the runtime has pending writes for that actor
 - Conversation history: preserve the current question through history limits without counting it twice or sending an oversized request

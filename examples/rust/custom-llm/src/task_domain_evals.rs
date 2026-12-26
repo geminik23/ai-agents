@@ -74,13 +74,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_host(Arc::new(DomainHost));
     let result = runner.run().await?;
     ai_agents_eval::write_outputs(&result, std::path::Path::new(output), true)?;
-    let acceptance = task_live_acceptance::evaluate(contract, &result);
+    let acceptance = task_live_acceptance::evaluate(&contract, &result);
     std::fs::write(
         std::path::Path::new(output).join("acceptance.json"),
         serde_json::to_vec_pretty(&acceptance)?,
     )?;
     println!(
-        "task acceptance ({contract:?}): {}",
+        "task acceptance ({:?}): {}",
+        contract.kind,
         if acceptance.passed {
             "passed"
         } else {
