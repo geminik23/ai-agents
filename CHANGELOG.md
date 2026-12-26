@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 - Unreleased
+## 1.3.0 - 2026-12-26
 
 ### Added
 - Image input: interleave text and images in Rust or the interactive CLI, with explicit host permission and CLI confirmation before sharing originals
