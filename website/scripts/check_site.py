@@ -143,6 +143,9 @@ def check_navigation(pages, base):
         links = [urls[i] + "#" + key for key in page.headings]
         require(page.tocs == ([links] * 3 if links else []), f"Incomplete TOC: {name}")
         headings.extend(links)
+        # The search dialog keys aliases by heading, so a second entry would hide the first.
+        anchors = [entry["anchor"] for entry in extra.get("lookup", [])]
+        require(len(set(anchors)) == len(anchors), f"Duplicate search anchor: {name}")
         for entry in extra.get("lookup", []):
             require(entry["anchor"] in page.headings, f"Bad search alias: {name} {entry}")
     require(hub.lookup == headings, "Search headings differ from Docs bodies")
@@ -150,6 +153,10 @@ def check_navigation(pages, base):
 
 
 def check_tables(pages, base):
+    roadmap = pages[base + "roadmap/"]
+    highlights = roadmap.tables.get("highlights-of-v1-3", [])
+    require(len(highlights) == 4 and all(len(row) == 2 and all(row) for row in highlights),
+            "Missing or malformed v1.3 highlights table")
     examples = pages[base + "examples/"]
     source = (SITE.parent / "examples/README.md").read_text(encoding="utf-8")
     section = source.split("### `yaml/autonomy/`", 1)[1].split("\n### ", 1)[0]

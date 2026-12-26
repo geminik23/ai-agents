@@ -7,8 +7,8 @@ description = "Upgrade existing text agents, check retention and tool policies, 
 [extra]
 group = "upgrade"
 lookup = [
-  { anchor = "stored-data", terms = "upgrade sqlite|session expiry|cleanup grant", note = "Check existing sessions and actor retention before enabling cleanup." },
-  { anchor = "rust-hosts", terms = "RunArgs|image host migration", note = "Keep text callers unchanged and register external stores explicitly." },
+  { anchor = "stored-data", terms = "upgrade sqlite|session expiry|cleanup grant|--allow-session-cleanup|/cleanup", note = "Check existing sessions and actor retention before enabling cleanup." },
+  { anchor = "rust-hosts", terms = "runargs|image host migration|--attachment-store", note = "Keep text callers unchanged and register external stores explicitly." },
 ]
 +++
 

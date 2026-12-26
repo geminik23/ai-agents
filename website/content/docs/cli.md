@@ -8,6 +8,12 @@ description = "Install ai-agents-cli to run YAML agents, validate configuration,
 seo_title = "AI Agents CLI: Run, Validate, and Evaluate YAML Agents"
 group = "reference"
 lookup = [
+  { anchor = "explain-llms", terms = "--explain-llms", note = "Trace model aliases and their sources without calling a provider.", priority = 2 },
+  { anchor = "run-options", terms = "--plain|--allow-session-cleanup|--attachment-store", note = "Choose the terminal mode, authorize session cleanup or bind an image store at startup.", priority = 2 },
+  { anchor = "development-task-cli", terms = "task resume", note = "Resume a prepared task with its run ID and exact revision.", priority = 2 },
+  { anchor = "repl-commands", terms = "/cleanup", note = "Check which sessions the startup grant lets you clean up.", priority = 2 },
+  { anchor = "image-drafts", terms = "/attach|/reuse|/compose|/images", note = "Select images for this turn and confirm what goes to the model.", priority = 2 },
+  { anchor = "saved-images", terms = "pictures.yaml|/reuse|/cleanup|--attachment-store", note = "Save originals, select one after restart and check what cleanup removes." },
   { anchor = "ask-user-behavior", terms = "ask_user", note = "Question tool: answer a prompt in the CLI.", priority = 3 },
 ]
 +++
@@ -493,7 +499,7 @@ Use the actual draft numbers. Only `/compose` interprets `@image:N`; place all a
 
 ### Keep images across restarts {#saved-images}
 
-Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
+Follow the [two-image walkthrough with `pictures.yaml`](@/examples/_index.md#yaml-session) to save two originals and send only the second after restart. Use the [persistent image policy](@/docs/yaml-reference.md#image-policy) with ordinary interactive chat, built-ins and a dedicated single-user SQLite database. The default `turn` and volatile `session` modes never save originals. `store.kind: session` stores originals as separate BLOBs in that database. For `kind: external, name: media`, create an empty private directory outside the model's tool roots and start with:
 
 ```sh
 ai-agents-cli run agent.yaml --attachment-store media=./data/media

@@ -6,6 +6,9 @@ description = "Run YAML and JSONL scenario suites with fixtures, assertions, jud
 
 [extra]
 group = "reference"
+lookup = [
+  { anchor = "observability-results", terms = "provider_usage", note = "Compare reported and estimated usage, agent and judge calls, and missing cost data." },
+]
 +++
 
 Evaluation lets you test an agent through the normal runtime path. A suite is a separate YAML or JSONL file that describes inputs, fixtures, assertions, retries, and output reports.

@@ -7,6 +7,10 @@
 .hero-agents .hero-heading { margin: 0; font-size: clamp(2.8rem, 5vw, 4.25rem); }
 .hero-agents .hero-message { min-width: 0; }
 .hero-agents .hero-actions .btn { transition-property: background-color, border-color, color; }
+.hero-routes {
+  display: flex; flex-wrap: wrap; gap: 0 .95rem; margin-top: .5rem;
+  a { display: inline-flex; align-items: center; min-height: 44px; font-size: .875rem; font-weight: 600; text-decoration: underline; text-underline-offset: .22em; }
+}
 .home-page .hero-agents .hero-subtitle { max-width: none; margin-bottom: .6rem; font-size: clamp(1.2rem, 2vw, 1.55rem); line-height: 1.35; letter-spacing: -.02em; text-wrap: balance; }
 .home-page .hero-agents .hero-description { max-width: none; margin-bottom: 1rem; line-height: 1.5; text-wrap: pretty; }
 .home-page .hero-agents .hero-badges a { width: 6rem; height: 20px; text-align: center; line-height: 20px; font-size: .8rem; }

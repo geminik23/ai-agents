@@ -80,5 +80,13 @@
 .experience-footnote h2 { font-size: 1.15rem; margin: 0 0 0.75rem; }
 .experience-footnote p { color: var(--text-muted); }
 @media (max-width: 1023px) { .home-paths { grid-template-columns: repeat(2, minmax(0, 1fr)); } .role-workbench { gap: 1.25rem; } .role-controls { padding: 1rem; } }
-@media (max-width: 767px) { .home-role-feature, .role-workbench { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; } .home-page .hero-runtime .hero-copy { padding: 0; } }
+@media (max-width: 767px) {
+  .home-role-feature, .role-workbench { grid-template-columns: minmax(0, 1fr); gap: 1.5rem; }
+  .home-page .hero-runtime .hero-copy { padding: 0; }
+  .role-preview { display: contents; }
+  .role-result { grid-row: 1; margin: 0; padding: .85rem 1rem; }
+  .role-result > strong { display: inline-block; margin: 0 0 .25rem .5rem; font-size: 1.15rem; }
+  .role-result > span { display: inline; }
+  .role-workbench .code-window { min-width: 0; }
+}
 @media (max-width: 479px) { .home-paths { grid-template-columns: minmax(0, 1fr); } .execution-heading, .execution-config, .execution-outcome, .execution-footer { padding-inline: 1rem; } .role-chain li { grid-template-columns: minmax(0, 1fr) 95px; padding: 0.65rem; } }

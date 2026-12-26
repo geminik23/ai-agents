@@ -336,12 +336,15 @@ metadata:
 
 ## Next Steps
 
-- **[Runtime architecture](@/docs/concepts.md#architecture)** - see where CLI, Rust and evaluation share the same runtime
-- **[Build Agent Behavior](@/docs/build-behavior.md)** - choose states, skills, context, and processing steps
-- **[Control Execution](@/docs/control-execution.md)** - grant tools explicitly and add approval
-- **[Test and Observe](@/docs/test-and-observe.md)** - verify the behavior you build
+A longer conversation can still be a chat. Choose what you want to change next:
 
-- **[YAML Reference](@/docs/yaml-reference.md)** - the complete spec for agent definition files
+| I want to… | Try this |
+| --- | --- |
+| Change instructions as a conversation progresses | [Move one agent between states](@/docs/build-behavior.md#separate-a-conversation-into-states) or [delegate to a specialist](@/docs/multi-agent-patterns.md#start-with-a-support-router). |
+| Repeat a procedure | [Define a reusable skill](@/docs/build-behavior.md#reuse-work-as-a-skill). |
+| Remember information | [Choose between recent messages, saved sessions and actor facts](@/docs/memory-and-identity.md#choose-what-to-remember). |
+| See whether a tool ran | [Change the calculator grant](@/docs/control-execution.md#check-a-calculator-grant) and [inspect the evidence](@/docs/test-and-observe.md). |
+| Use a different model for a supporting step | [Explore model selection](@/explore/roles.md) without making a request. |
+| Continue toward a goal across turns with checks and limits | [Run a task](@/docs/configure-autonomy-task.md). |
 
-- **[Examples](@/examples/_index.md)** - more patterns: tool use, multi-agent, stateful workflows
-- **[CLI Guide](@/docs/cli.md)** - every command and flag explained
+[Examples](@/examples/_index.md) · [CLI Guide](@/docs/cli.md) · [YAML Reference](@/docs/yaml-reference.md) · [Runtime architecture](@/docs/concepts.md#architecture)
