@@ -19,20 +19,18 @@ cargo install zola --version 0.23.6 --locked
 
 ## Build & Serve
 
-The `build.sh` script syncs `examples/README.md` into the site content before running Zola. Always use it instead of calling `zola` directly.
+Run these commands from the repository root. The wrapper checks the Zola version, syncs `examples/README.md`, generates recipe pages and verifies the recorded demo inputs before invoking Zola. Running Zola directly skips those steps. If Zola is missing, the wrapper attempts a network download of the pinned Linux x86_64 GNU binary; on other platforms install the matching version first.
 
 ```sh
-# Build for production (output goes to public/)
-./website/build.sh build
-
-# Start the local dev server (live-reload on http://127.0.0.1:1111)
-./website/build.sh serve
-
-# Pass extra flags to zola
-./website/build.sh serve -i 0.0.0.0 -p 8080
+sh website/build.sh build
+python3 website/scripts/check_site.py
 ```
 
-> **Note:** Run from the project root or from inside `website/`. The script resolves paths relative to itself.
+The second command reads `website/public/`. Run it only after a successful build so it cannot accidentally validate an earlier output. Check the affected page and its incoming links, not just the exit code. For changes to public contracts, examples or release text, also run `cargo run -p xtask --locked -- public-contract` from the repository root. It checks source consistency, not the rendered pages.
+
+For a local preview, run `sh website/build.sh serve` and open `http://127.0.0.1:1111/`. From inside `website/`, use `sh build.sh serve` instead. The wrapper forwards extra flags, for example `sh website/build.sh serve -i 127.0.0.1 -p 8080`. Stop the preview before the final build.
+
+If the Zola pin changes, update the wrapper's download and version check, the CI download, checksum and version check in `.github/workflows/ci.yml`, and the installation instructions together.
 
 ### Check the homepage walkthroughs locally
 
@@ -44,8 +42,7 @@ The editable instructions and recorded results are in `content/docs/verified-wor
 
 ## Deployment
 
-Push to `main` and Cloudflare Pages (or your CI) runs `./website/build.sh build`.
-The output directory is `website/public/`.
+The GitHub Actions website job validates the build. It does not deploy the site. Cloudflare Pages builds from `main` using the wrapper and serves `website/public/`. After an authorized deployment, compare its source commit with the intended `main` commit and check the live installation instructions. A local build or a working badge does not confirm package availability.
 
 ### Search metadata and canonical URLs
 
@@ -102,15 +99,25 @@ website/
 
 | Content | Where to edit | Rebuilt automatically? |
 |---------|---------------|----------------------|
-| Examples | `examples/README.md` (project root) | Yes, via `build.sh` |
+| Examples index | `examples/README.md` (project root) | Yes, via `build.sh` |
+| Curated recipes | `website/catalog/recipes.toml` and the original `examples/yaml/` files | Yes, via `build.sh` |
 | Docs | `website/content/docs/*.md` | No - edit directly |
+| Roadmap | `website/content/roadmap.md` with `page.html` | No - edit directly |
+| Documentation series | `website/config.toml` under `[extra]` | Templates read `config.extra.version` |
 | Blog | `website/content/blog/*.md` | No - edit directly |
 | Styles | `website/sass/style.scss` | Yes, Zola compiles Sass |
 | Templates | `website/templates/*.html` | Yes, on `zola serve` |
 
+### Links, versions and generated content
+
+- Use Zola source links in site Markdown, for example `[CLI guide](@/docs/cli.md#run)`. For a missing destination, check the source filename and the rendered heading ID. Preserve published fragments when changing headings.
+- Keep `skip_content_templating = ["docs/**", "examples/**"]` in `config.toml`. These pages contain literal agent template expressions. Do not escape the runnable YAML or edit generated pages to work around a rendering problem.
+- Use the workspace major and minor version for stable guides and the exact version for prerelease guides. Check the rendered footer, homepage install command, README status, CLI install commands and Rust dependency snippets. Preserve historical release notes, tagged examples and pinned walkthroughs.
+- Never edit `content/examples/_index.md`, generated `recipe-*.md` pages or `public/` directly. If output is stale, update the original inputs and rerun the wrapper. A clean Git diff for an ignored file does not validate the generated page.
+
 ## Adding a Blog Post
 
-Create a new `.md` file in `content/blog/`:
+For an approved article, create a new `.md` file in `website/content/blog/` from the repository root. Use the intended article date, not an inferred package release date. The blog index sorts dated posts and its template reads `paginator.pages`; review both `content/blog/_index.md` and `templates/blog.html` if pagination changes.
 
 ```sh
 cat > website/content/blog/my-post.md << 'EOF'
@@ -129,9 +136,7 @@ EOF
 
 ## Styling
 
-Global styles live in `sass/style.scss`. Zola compiles Sass automatically.
-The site uses CSS custom properties for dark/light theming - edit the `:root`
-and `[data-theme="light"]` blocks to change colors.
+Zola compiles `sass/style.scss` and its partials. Keep class names synchronized with the owning templates and scripts. For theme changes check the `:root` and `[data-theme="light"]` custom properties, the initial theme and saved preference in `templates/base.html`, and the enabled syntax stylesheet in each theme.
 
 Zola generates `giallo-light.css` and `giallo-dark.css` from the configured
 high-contrast syntax themes during each build. Do not add copies to `static/`:
