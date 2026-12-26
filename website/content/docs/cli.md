@@ -24,7 +24,7 @@ Building the CLI requires Rust 1.94 or newer.
 
 ### From crates.io
 
-Use the registry command once the 1.3 packages are available. Otherwise build from source.
+Before publication, [build from source](#from-source). Once the 1.3 CLI is available on crates.io, install the latest 1.3.x patch:
 
 ```sh
 cargo install ai-agents-cli --version '~1.3' --locked
@@ -37,6 +37,7 @@ Use the 1.3 release branch while preparing the release. Record the commit and ch
 ```sh
 git clone --branch release/v1.3.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
+git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
 target/release/ai-agents-cli --version
 ```

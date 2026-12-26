@@ -12,7 +12,6 @@ description = "What's shipped, what's next, and where the framework is headed."
 
 | What you can do | Where to start |
 | --- | --- |
-
 | Explain model selection without a network call, then compare the model requested with the one reported. | [Selection diagnostics](@/docs/cli.md#explain-llms) · [Request checks](@/docs/providers.md#request-checks) |
 | Separate agent and judge calls, reported tokens, estimated prices and observed HTTP attempts. | [Usage reports](@/docs/evaluation.md#observability-results) |
 | Reuse a free slot for independent tools and still receive ordered results. Mixed batches remain serial. | [Parallel tools](@/docs/yaml-reference.md#parallel-tools) |

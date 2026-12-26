@@ -16,13 +16,14 @@
 
 | Example | What you can try | How you check the result |
 | --- | --- | --- |
-
 | [Coding Agent](examples/README.md#work-in-a-repository) | Ask for a repository change, review the edit and run relevant tests in the Linux CLI. | Inspect the diff and the test results for the changed source. |
 | [Order Resolution Agent](examples/rust/order-resolution/README.md) | Place, look up, amend and cancel an order in a conversation backed by a demo HTTP API. No database installation is needed. | Review each write, then compare the order returned by a fresh API read with the change you approved. |
 
 ## Quick Start
 
-Use Rust **1.94 or newer**. From the 1.3 source checkout, build the CLI with `cargo build --locked -p ai-agents-cli` and put `target/debug` on your `PATH`. Once the 1.3 packages are available on [crates.io](https://crates.io/crates/ai-agents-cli), install the latest patch in the series instead:
+Use Rust **1.94 or newer**. Before the 1.3 packages are available, [build from source](website/content/docs/getting-started.md#option-3-from-source). Record the checkout with `git rev-parse HEAD` and check `target/release/ai-agents-cli --version` before adding `target/release` to your `PATH`.
+
+Once the 1.3 CLI is available on [crates.io](https://crates.io/crates/ai-agents-cli), install the latest patch in that series instead:
 
 ```sh
 cargo install ai-agents-cli --version '~1.3' --locked
@@ -55,7 +56,7 @@ Type a question at the prompt to see the model’s reply. No tools or task profi
 
 ### Use the same YAML from Rust
 
-After publication, add these dependencies to your application’s `Cargo.toml`:
+After publication, add these dependencies to your application’s `Cargo.toml`. The `"1.3"` requirement allows later compatible 1.x releases. Use `"~1.3"` to stay on 1.3.x:
 
 ```toml
 [dependencies]
