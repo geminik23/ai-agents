@@ -34,6 +34,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Request compaction](@/docs/yaml-reference.md#request-compaction) lets chat and autonomous tasks summarize eligible history at a configured percentage of the active input allowance. Stored summary length and memory eviction are separate controls.
+
 [Explicit conversation changes](@/docs/cli.md#new-conversation) separate starting a new conversation from resetting or loading one. The development CLI and [Rust runtime](@/docs/rust-api.md#new-conversation) expose the live conversation identity without using a saved name as proof of ownership.
 
 ## Up Next

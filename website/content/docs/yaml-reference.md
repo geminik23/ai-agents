@@ -1640,8 +1640,10 @@ LLM-based summarization compresses old messages into a rolling summary while kee
 |-------|------|---------|-------------|
 | `type` | `string` | - | Must be `"compacting"` |
 | `max_recent_messages` | `usize` | `50` | Requested recent messages kept verbatim; clamped when it conflicts with the threshold |
-| `compress_threshold` | `usize` | `30` | Compression runs when the stored message count reaches this value |
-| `summarize_batch_size` | `usize` | `10` | Maximum eligible old messages summarized in one operation; zero is normalized to one |
+| `compress_threshold` | `usize` | `30` in count-only mode | Stored message trigger by default. With a percentage, only an explicit positive count adds an alternative request trigger. |
+| `compress_at_context_percent` | integer `1`–`99` | omitted | Development: summarize eligible history before the main request at or above this estimated input percentage. |
+| `max_summary_length` | positive `usize` | `2000` | Development: retained summary length in Unicode scalar values, not generated tokens. Stored incomplete-exchange notices take priority. |
+| `summarize_batch_size` | `usize` | `10` | Target batch size, subject to intact native groups. Zero is normalized to one only in count-only mode; percentage mode requires a positive value. |
 | `summarizer_llm` | `string` | `null` | LLM alias for summarization (use a fast/cheap one) |
 
 ```yaml
@@ -1653,11 +1655,33 @@ memory:
   summarizer_llm: router
 ```
 
-When `max_recent_messages < compress_threshold`, the requested recent tail is preserved and only the older eligible prefix is summarized. When the requested tail is at least the threshold, the runtime clamps it to `compress_threshold - min(max(summarize_batch_size, 1), compress_threshold)` so compression still makes batch progress. With the defaults `50 / 30 / 10`, the effective protected tail is 20 and each threshold cycle summarizes 10 messages. Compression, add, restore, clear, snapshot, and eviction operations are serialized so a summarizer cannot remove a stale message prefix. Snapshots preserve the rolling summary, summarized-message count, and structured observations of incomplete signed native exchanges.
+For unscoped count-only history, when `max_recent_messages < compress_threshold`, the requested recent tail is preserved and only the older eligible prefix is summarized. When the requested tail is at least the threshold, the runtime clamps it to `compress_threshold - min(max(summarize_batch_size, 1), compress_threshold)` so compression still makes batch progress. With the defaults `50 / 30 / 10`, the effective protected tail is 20 and each threshold cycle summarizes 10 messages. Compression, add, restore, clear, snapshot, and eviction operations are serialized so a summarizer cannot remove a stale message prefix. Snapshots preserve the rolling summary, summarized-message count, and structured observations of incomplete signed native exchanges.
 
 Since 1.2, incomplete signed exchanges remain intact until they can be compacted into separately retained advisory observations. Those observations survive later summary merges, summary allocation, and runtime overflow recovery; if they or protected native history cannot fit the final estimated context limit, the request fails rather than silently dropping them. Budgeted helper methods may exceed their soft allocation to preserve this data. Older snapshot suffixes matching the former incomplete-status format are retained as **unverified legacy text** because their origin cannot be established. A missing result does not prove that a tool did not execute, that cleanup completed, or that retry is authorized. General semantic summaries remain lossy and do not replace task evidence.
 
+#### Compact before the next request {#request-compaction}
+
+Development checkout only. This excerpt selects request-local compaction for both ordinary chat and autonomous tasks using built-in compacting memory. The specialized repository CLI does not accept a `memory` block.
+
+```yaml
+max_context_tokens: 1000000
+memory:
+  type: compacting
+  compress_at_context_percent: 80
+  max_summary_length: 25000
+```
+
+With a usable input limit of 1,000,000 this starts at 800,000 estimated tokens. Change `80` to `70` and compare the first summary call at 700,000. The actual limit is the smaller of `max_context_tokens` (default 128,000) and the selected provider binding's known input allowance, including on fallback. If the provider does not supply one, the local setting is the only limit known to the runtime. It does not discover model windows or guarantee the provider will accept the request.
+
+The estimate includes the selected messages, instructions, tool representation, images and controller input, not prior usage or the amount billed. Cached input still occupies context. The target is three quarters of the trigger, not a guarantee. The current question, its live exchanges, required observations and controller feedback cannot be sacrificed to reach it. If no safe batch fits or a summary does not shrink the input, compaction stops. A request still above its final limit must fit after the configured overflow action or it is rejected before main dispatch.
+
+Selecting a percentage replaces automatic post-turn count compression with request-local selection. There is no implicit 30-message trigger or 20-message protection floor in this mode. Set `max_recent_messages` explicitly to protect that many additional past messages. Set `compress_threshold` explicitly to trigger on either condition with one selection pass. `summarize_batch_size` must be positive; complete native groups can change the cut. The stored transcript is not shortened by request compaction. Configure a separate storage budget if needed; a small allocation can exclude history before the percentage is reached.
+
+The configured memory summary and merge models receive eligible historical text and can add calls, cost and latency. The separate context-overflow summarizer still follows its own configuration. Only allow providers that can receive the relevant history. A truncated, filtered, tool-calling or empty model reply is not a usable summary. A stored summary cap is not a provider output limit or a promise that the same amount will fit in the next request.
+
 ### `token_budget`
+
+Development: `truncate_oldest` removes the smallest safe stored prefix covering the estimated excess and checks the result. An impossible trim reports a memory budget error, not a successful summary. A post-turn storage failure can occur after a model or tool has already run. A task with `conversation_context: session` or `task_only` cannot send the entire backing store to a summarizer, even when no percentage is set. This prevents both automatic count-based rolling summaries and extra `summarize_more` calls during that scoped turn. Request compaction still uses eligible history. A percentage-mode task also cannot use `summarize_more` on the backing store. If the stored history remains over budget, the operation fails rather than treating the smaller visible history as proof of compliance.
 
 Omit this block to leave the memory budget disabled. The defaults below apply when you declare the block. The managed estimate includes retained messages, summary and incomplete native history. It is not provider usage or a hard limit on the entire request. History allocation and request recovery preserve the current ordinary question and its subsequent exchanges; if required content cannot fit the context limit, the request fails before main-model dispatch.
 

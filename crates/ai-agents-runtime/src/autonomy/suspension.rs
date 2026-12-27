@@ -77,6 +77,9 @@ pub(crate) struct TaskLoopState {
     // A capacity pause retains the already prepared advisory projection; it is trusted checkpoint data, not authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_instructions: Option<String>,
+    // Only this model position may resume an applied prefix, pending merge or completed no-progress decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_prefix: Option<Box<crate::runtime::PreparedCompaction>>,
 }
 
 // Omit the new marker from legacy cursor images unless it protects completed callback work.
@@ -460,6 +463,7 @@ impl TaskBatchState {
             || self.results[..self.appended].iter().any(Option::is_none)
             || self.loop_state.as_ref().is_some_and(|state| {
                 state.feedback_hook_completed
+                    || state.prepared_prefix.is_some()
                     || state.prepared_instructions.is_some()
                     || state.validate_policy_shape().is_err()
             })

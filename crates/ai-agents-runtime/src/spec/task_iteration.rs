@@ -131,12 +131,13 @@ impl TaskIterationPolicy {
     }
 }
 
-/// A stable text specification, task source presence and optional turn-image restrictions.
+/// A stable text specification with source-aware iteration, image and memory policies.
 #[derive(Debug, Clone)]
 pub struct PreparedAgentSpec {
     spec: AgentSpec,
     policy: TaskIterationPolicy,
     images: Option<crate::ImagePolicy>,
+    compaction: super::CompactionPolicy,
 }
 
 impl PreparedAgentSpec {
@@ -161,12 +162,18 @@ impl PreparedAgentSpec {
             images: crate::ImagePolicy,
         }
         let mut raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+        let compaction = super::CompactionPolicy::take(&mut raw)?;
         let Some(section) = raw
             .as_mapping_mut()
             .and_then(|map| map.remove("attachments"))
         else {
-            let spec = AgentSpec::from_yaml_strict(source)?;
-            return Ok(Self::new(spec, TaskIterationPolicy::from_source(&raw)?));
+            let spec = if compaction == super::CompactionPolicy::default() {
+                AgentSpec::from_yaml_strict(source)?
+            } else {
+                AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?
+            };
+            return Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
+                .with_compaction_policy(compaction);
         };
         if !section.is_mapping()
             || !section["images"].is_mapping()
@@ -180,8 +187,9 @@ impl PreparedAgentSpec {
             .map_err(|e| AgentError::InvalidSpec(format!("attachments.images: {e}")))?;
         attachments.images.validate()?;
         let spec = AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?;
-        Ok(Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
-            .with_image_policy(Some(attachments.images)))
+        Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
+            .with_image_policy(Some(attachments.images))
+            .with_compaction_policy(compaction)
     }
 
     /// Explicitly pairs a typed specification with a host-selected policy.
@@ -190,7 +198,27 @@ impl PreparedAgentSpec {
             spec,
             policy,
             images: None,
+            compaction: Default::default(),
         }
+    }
+
+    /// Apply the same validation to typed hosts and strict YAML before constructing providers.
+    pub fn with_compaction_policy(mut self, policy: super::CompactionPolicy) -> Result<Self> {
+        if policy != super::CompactionPolicy::default() {
+            policy.storage_config(&self.spec.memory)?;
+            if policy.compress_at_context_percent.is_some() && self.spec.max_context_tokens == 0 {
+                return Err(AgentError::InvalidSpec(
+                    "request compaction requires a positive max_context_tokens".into(),
+                ));
+            }
+        }
+        self.compaction = policy;
+        Ok(self)
+    }
+
+    /// Inspect the policy before projecting into legacy parts.
+    pub fn compaction_policy(&self) -> super::CompactionPolicy {
+        self.compaction
     }
 
     /// Retain restrictions when rebuilding a declaration; this method never authorizes a provider.
@@ -204,7 +232,7 @@ impl PreparedAgentSpec {
         self.images
     }
 
-    /// Preserve all declared restrictions across transformations such as fixture interpolation.
+    /// Legacy triple. Preserve compaction_policy separately when transforming a declaration.
     pub fn into_complete_parts(
         self,
     ) -> (AgentSpec, TaskIterationPolicy, Option<crate::ImagePolicy>) {
@@ -213,6 +241,11 @@ impl PreparedAgentSpec {
 
     /// Reject a projection that would lose a policy when only the legacy schema can be returned.
     pub fn try_into_spec(self) -> Result<AgentSpec> {
+        if self.compaction != super::CompactionPolicy::default() {
+            return Err(AgentError::InvalidSpec(
+                "memory compaction policy requires PreparedAgentSpec".into(),
+            ));
+        }
         if self.images.is_some() {
             return Err(AgentError::InvalidSpec(
                 "attachments require PreparedAgentSpec".into(),
@@ -223,7 +256,8 @@ impl PreparedAgentSpec {
 
     // Keep legacy task identities byte-for-byte stable when no image policy was declared.
     pub(crate) fn identity_value(&self) -> Result<serde_json::Value> {
-        self.spec.identity_with_images(self.images)
+        self.spec
+            .identity_with_policies(self.images, self.compaction)
     }
 
     /// Returns the typed schema without discarding the prepared source information.
@@ -243,7 +277,18 @@ impl PreparedAgentSpec {
 
     // Store only restrictions. A legacy reader must reject unknown attachments instead of granting unrestricted access.
     pub(crate) fn to_persistence_yaml(&self) -> Result<String> {
-        let mut spec = serde_yaml::to_string(&self.spec)?;
+        let mut spec = if self.compaction == super::CompactionPolicy::default() {
+            serde_yaml::to_string(&self.spec)?
+        } else {
+            let mut raw = serde_yaml::to_value(&self.spec)?;
+            if let Some(length) = self.compaction.max_summary_length {
+                raw["memory"]["max_summary_length"] = serde_yaml::to_value(length)?;
+            }
+            if let Some(percent) = self.compaction.compress_at_context_percent {
+                raw["memory"]["compress_at_context_percent"] = serde_yaml::to_value(percent)?;
+            }
+            serde_yaml::to_string(&raw)?
+        };
         if let Some(images) = self.images {
             spec.push_str(&serde_yaml::to_string(
                 &serde_json::json!({"attachments":{"images": images}}),
@@ -279,6 +324,22 @@ impl PreparedAgentSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Both auxiliary policies must survive the same child reconstruction and host identity path.
+    #[test]
+    fn compaction_policy_survives_child_persistence() {
+        let source = "name: A\nsystem_prompt: test\nattachments: {images: {max_total_bytes: 3456}}\nmemory: {type: compacting, max_summary_length: 25000, compress_at_context_percent: 70}\n";
+        let prepared = PreparedAgentSpec::from_yaml_strict(source).unwrap();
+        let restored =
+            PreparedAgentSpec::from_persistence_yaml(&prepared.to_persistence_yaml().unwrap())
+                .unwrap();
+        assert_eq!(
+            prepared.identity_value().unwrap(),
+            restored.identity_value().unwrap()
+        );
+        assert_eq!(prepared.compaction_policy(), restored.compaction_policy());
+        assert_eq!(restored.spec().memory.compress_threshold, None);
+    }
 
     // Restored child YAML must not lose a stricter byte limit or turn implicit loop defaults into explicit ones.
     #[test]

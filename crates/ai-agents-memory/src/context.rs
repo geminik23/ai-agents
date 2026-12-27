@@ -242,7 +242,11 @@ impl ConversationContext {
             .map(|s| estimate_tokens(s))
             .unwrap_or(0);
 
-        let message_tokens: u32 = self.messages.iter().map(estimate_message_tokens).sum();
+        let message_tokens = self
+            .messages
+            .iter()
+            .map(estimate_message_tokens)
+            .fold(0u32, u32::saturating_add);
 
         let incomplete_tokens = self
             .incomplete_native_message()
@@ -299,7 +303,9 @@ pub fn estimate_message_tokens(message: &ChatMessage) -> u32 {
         .as_ref()
         .map(|n| estimate_tokens(n))
         .unwrap_or(0);
-    role_tokens + content_tokens + name_tokens
+    role_tokens
+        .saturating_add(content_tokens)
+        .saturating_add(name_tokens)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -68,7 +68,7 @@ pub struct CompactingMemoryConfig {
     #[serde(default = "default_summarize_batch_size")]
     pub summarize_batch_size: usize,
 
-    // FIXME: unlimited length as default value?
+    /// Stored Unicode scalar limit including retained incomplete-exchange observations.
     #[serde(default = "default_max_summary_length")]
     pub max_summary_length: usize,
 }
@@ -271,6 +271,16 @@ impl ai_agents_core::Memory for CompactingMemory {
 
 #[async_trait]
 impl Memory for CompactingMemory {
+    async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
+        let _operation = self.operation_lock.lock().await;
+        let summary = self.summary.read();
+        let fixed = ConversationContext::new()
+            .with_incomplete_native_exchanges(summary.incomplete.clone())
+            .estimated_tokens()
+            .saturating_add(summary.text.as_deref().map_or(0, estimate_tokens));
+        super::trim_stored_prefix(&mut self.messages.write(), fixed, budget)
+    }
+
     fn try_clear_for_new_session(&self) -> Result<()> {
         let _operation = self.operation_lock.try_lock().map_err(|_| {
             ai_agents_core::AgentError::MemoryError("conversation memory is busy".into())

@@ -26,6 +26,7 @@ struct MockLLMProviderInner {
     name: String,
     responses: Vec<LLMResponse>,
     legacy_responses: Vec<String>,
+    input_limit: Option<u32>,
     response_index: usize,
     cycle_responses: bool,
     call_history: Vec<MockCall>,
@@ -53,6 +54,7 @@ impl MockLLMProvider {
                 name: name.into(),
                 responses: Vec::new(),
                 legacy_responses: Vec::new(),
+                input_limit: None,
                 response_index: 0,
                 cycle_responses: false,
                 call_history: Vec::new(),
@@ -65,6 +67,11 @@ impl MockLLMProvider {
                 prompt_tool_support: true,
             })),
         }
+    }
+
+    /// Supply a known usable input window for model-switch and compaction tests.
+    pub fn set_input_token_limit(&mut self, limit: Option<u32>) {
+        self.inner.write().input_limit = limit;
     }
 
     pub fn add_response(&mut self, response: LLMResponse) {
@@ -147,6 +154,7 @@ impl MockLLMProvider {
     pub fn reset(&mut self) {
         let mut inner = self.inner.write();
         inner.responses.clear();
+        inner.input_limit = None;
         inner.legacy_responses.clear();
         inner.response_index = 0;
         inner.cycle_responses = false;
@@ -255,6 +263,9 @@ impl Default for MockLLMProvider {
 
 #[async_trait]
 impl LLMProvider for MockLLMProvider {
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.read().input_limit
+    }
     fn usage_origin(&self) -> ai_agents_core::usage::UsageOrigin {
         ai_agents_core::usage::UsageOrigin::Mock
     }

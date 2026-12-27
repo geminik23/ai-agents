@@ -1070,7 +1070,9 @@ impl RuntimeAgent {
         state: &TaskLoopState,
     ) -> Result<crate::spec::TaskIterationPolicy> {
         state.validate_policy_shape()?;
-        if state.prepared_instructions.is_some() && !self.context_manager.has_instruction_sources()
+        if (state.prepared_prefix.is_some() && self.request_compaction.is_none())
+            || (state.prepared_instructions.is_some()
+                && !self.context_manager.has_instruction_sources())
         {
             return Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into());
         }
@@ -1096,6 +1098,7 @@ impl RuntimeAgent {
         match position {
             TaskStateReturn::BeforeCalls { saved } => {
                 if saved.state.feedback_hook_completed
+                    || saved.state.prepared_prefix.is_some()
                     || saved.state.prepared_instructions.is_some()
                 {
                     return Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into());
@@ -1103,7 +1106,10 @@ impl RuntimeAgent {
                 self.checked_task_loop_policy(&saved.state)?;
             }
             TaskStateReturn::ModelContinue { state } => {
-                if state.feedback_hook_completed || state.prepared_instructions.is_some() {
+                if state.feedback_hook_completed
+                    || state.prepared_prefix.is_some()
+                    || state.prepared_instructions.is_some()
+                {
                     return Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into());
                 }
                 self.checked_task_loop_policy(state)?;
@@ -1212,6 +1218,12 @@ impl RuntimeAgent {
                 pending.prepared_instructions = instructions.clone();
                 *execution.capacity_model.lock() = Some(Box::new(pending));
             }
+            // Compaction is admitted only after the start hook for this exact position. Resume its preparation,
+            // not the callback. The provider boundary still checks the selected history and current limit.
+            let resumed_compaction = state.prepared_prefix.is_some();
+            if let Some(prefix) = state.prepared_prefix.take() {
+                *messages.prepared.get_mut() = Some(*prefix);
+            }
             self.inject_reasoning_prompt(
                 &mut messages,
                 &state.reasoning_mode,
@@ -1255,7 +1267,9 @@ impl RuntimeAgent {
                 })
                 .await?
             } else {
-                self.hooks.on_llm_start(&messages).await;
+                if !resumed_compaction {
+                    self.hooks.on_llm_start(&messages).await;
+                }
                 self.complete_main_llm_with_recovery(llm.clone(), &messages, &mut protocol)
                     .await?
             };

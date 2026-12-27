@@ -18,8 +18,74 @@ pub use events::{
 };
 pub use in_memory::InMemoryStore;
 pub use native::has_legacy_incomplete_summary;
-pub use summarizer::{LLMSummarizer, NoopSummarizer, Summarizer};
+pub use summarizer::{LLMSummarizer, NoopSummarizer, Summarizer, completed_summary};
 pub use token_budget::{MemoryBudgetState, MemoryTokenBudget, OverflowStrategy, TokenAllocation};
+
+// The store holds its mutation lock across inspection, feasibility, removal and verification.
+// A projected task view must never provide the index for this operation.
+fn trim_stored_prefix(
+    messages: &mut Vec<ai_agents_core::ChatMessage>,
+    fixed: u32,
+    budget: u32,
+) -> ai_agents_core::Result<usize> {
+    let total = |items: &[ai_agents_core::ChatMessage]| {
+        items
+            .iter()
+            .map(|m| u64::from(estimate_message_tokens(m)))
+            .sum::<u64>()
+            + u64::from(fixed)
+    };
+    let used = total(messages);
+    let mut excess = used.saturating_sub(u64::from(budget));
+    if excess == 0 {
+        return Ok(0);
+    }
+    let overflow = || ai_agents_core::AgentError::MemoryBudgetExceeded {
+        used: u32::try_from(used).unwrap_or(u32::MAX),
+        budget,
+    };
+    let inspection = native::NativeRetentionInspection::inspect(messages)?;
+    let maximum = inspection
+        .incomplete_suffix_start()
+        .into_iter()
+        .chain(inspection.protected_suffix_start())
+        .min()
+        .unwrap_or(messages.len());
+    let last = messages[..maximum]
+        .iter()
+        .position(|message| {
+            excess = excess.saturating_sub(u64::from(estimate_message_tokens(message)));
+            excess == 0
+        })
+        .ok_or_else(overflow)?;
+    let cut = inspection
+        .safe_prefix_len_between(last + 1, maximum)
+        .ok_or_else(overflow)?;
+    if total(&messages[cut..]) > u64::from(budget) {
+        return Err(overflow());
+    }
+    messages.drain(..cut);
+    Ok(cut)
+}
+
+/// Select an intact history batch without crossing a protected tail or an unresolved exchange.
+/// Prefer finishing a native group at the batch boundary, then try an earlier safe cut.
+pub fn request_summary_prefix(
+    messages: &[ai_agents_core::ChatMessage],
+    maximum: usize,
+    batch: usize,
+) -> ai_agents_core::Result<usize> {
+    let inspection = native::NativeRetentionInspection::inspect(messages)?;
+    let end = inspection
+        .incomplete_suffix_start()
+        .into_iter()
+        .chain(inspection.protected_suffix_start())
+        .fold(maximum.min(messages.len()), usize::min);
+    let requested = batch.min(end);
+    Ok(inspection
+        .safe_prefix_len_between(requested, end)
+        .unwrap_or_else(|| inspection.safe_prefix_len_at_most(requested)))
+}
 
 /// Extended memory trait that preserves the original interface.
 #[async_trait]
@@ -49,6 +115,21 @@ pub trait Memory: ai_agents_core::Memory {
     async fn get_context(&self) -> ai_agents_core::Result<ConversationContext> {
         let messages = self.get_messages(None).await?;
         Ok(ConversationContext::with_messages(messages))
+    }
+
+    /// Estimate the managed store rather than the history a caller is authorized to see.
+    async fn stored_tokens(&self) -> ai_agents_core::Result<u32> {
+        Ok(self.get_context().await?.estimated_tokens())
+    }
+
+    /// Remove the smallest safe prefix under the store's own lock and return the actual count.
+    /// A custom backend without atomic budget enforcement must not guess from a stale projection.
+    async fn trim_to_budget(&self, budget: u32) -> ai_agents_core::Result<usize> {
+        let used = self.stored_tokens().await?;
+        if used > budget {
+            return Err(ai_agents_core::AgentError::MemoryBudgetExceeded { used, budget });
+        }
+        Ok(0)
     }
 
     async fn compress(

@@ -238,11 +238,15 @@ impl LLMConfig {
 
 impl super::AgentSpec {
     // Include only declared restrictions in the identity, keeping prior hashes unchanged for plain agents.
-    pub(crate) fn identity_with_images(
+    pub(crate) fn identity_with_policies(
         &self,
         images: Option<crate::ImagePolicy>,
+        compaction: super::CompactionPolicy,
     ) -> ai_agents_core::Result<serde_json::Value> {
         let mut value = self.identity_value()?;
+        if compaction != super::CompactionPolicy::default() {
+            value["memory_compaction"] = serde_json::to_value(compaction)?;
+        }
         if let Some(images) = images {
             value["attachments"] = serde_json::json!({"images": images});
         }

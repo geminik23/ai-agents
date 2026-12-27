@@ -125,6 +125,10 @@ impl ai_agents_core::Memory for InMemoryStore {
 
 #[async_trait]
 impl Memory for InMemoryStore {
+    async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
+        super::trim_stored_prefix(&mut self.messages.write(), 0, budget)
+    }
+
     fn try_clear_for_new_session(&self) -> Result<()> {
         self.messages.write().clear();
         Ok(())

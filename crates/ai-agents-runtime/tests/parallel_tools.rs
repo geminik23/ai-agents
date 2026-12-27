@@ -543,6 +543,115 @@ async fn parallel_tools_fallback_grant() {
     }
 }
 
+// Compaction at both model positions must not replace the pending operation or the live objective.
+#[tokio::test]
+async fn pressure_across_approval_does_not_replay_a_tool_or_adopt_an_old_objective() {
+    use ai_agents_runtime::autonomy::*;
+    for revise in [false, true] {
+        let trace = Arc::new(Trace::default());
+        let main = model(&[("pending", "review", json!({}))], true);
+        let mut helper = MockLLMProvider::new("summary");
+        helper.set_response("four guests at 20:00");
+        let agent = Arc::new(builder(&trace, &main, "review", "hitl:\n  tools:\n    review: {require_approval: true}\nmax_context_tokens: 4096\nmemory: {type: compacting, summarizer_llm: summary, compress_at_context_percent: 25, summarize_batch_size: 2, max_recent_messages: 2}\n")
+            .llm_alias("summary", Arc::new(helper.clone()))
+            .hooks(Arc::new(ai_agents_hooks::NoopHooks)).build().unwrap());
+        let mut saved = agent.save_state().await.unwrap();
+        for marker in ["four guests", "19:00", "instead 20:00", "protected text"] {
+            saved
+                .memory
+                .messages
+                .push(ai_agents_core::ChatMessage::user(format!(
+                    "{marker} {}",
+                    "x".repeat(2400)
+                )));
+            saved
+                .memory
+                .messages
+                .push(ai_agents_core::ChatMessage::assistant("ack"));
+        }
+        agent.restore_state(saved).await.unwrap();
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "pressure.v1".into()).unwrap(),
+        );
+        let config: AutonomyConfig = serde_yaml::from_str("enabled: true\nmax_turns: 3\nhitl: {on_approval_required: pause_run}\ncompletion: {response_contains: done}\n").unwrap();
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store,
+            "pressure.v1".into(),
+        )
+        .unwrap();
+        let paused = runner.run("S1-current", None).await.unwrap().run;
+        assert_eq!(
+            paused.status,
+            TaskRunStatus::Paused,
+            "{:?}",
+            paused.stop_reason
+        );
+        assert!(trace.events.lock().is_empty());
+        assert_eq!(helper.call_count(), 5);
+        assert_eq!(main.call_count(), 1);
+        let id = &paused.key.run_id;
+        let (revision, input, objective) = if revise {
+            let revised = runner
+                .modify_objective_paused(id, paused.revision, "S2-current", "new target")
+                .await
+                .unwrap();
+            (
+                revised.run.revision,
+                TaskResumeInput::Continue,
+                "S2-current",
+            )
+        } else {
+            (
+                paused.revision,
+                TaskResumeInput::Approval {
+                    request_id: paused.pending.unwrap().id,
+                    result: ApprovalResult::Approved,
+                },
+                "S1-current",
+            )
+        };
+        let finished = runner.resume(id, revision, input).await.unwrap().run;
+        assert_eq!(
+            finished.status,
+            TaskRunStatus::Completed,
+            "{:?}",
+            finished.stop_reason
+        );
+        assert_eq!(main.call_count(), 2);
+        assert_eq!(
+            finished.counters.llm_attempts,
+            (main.call_count() + helper.call_count()) as u64
+        );
+        assert_eq!(
+            trace
+                .events
+                .lock()
+                .iter()
+                .filter(|e| e.as_str() == "pending:review")
+                .count(),
+            usize::from(!revise)
+        );
+        let request = main.last_call().unwrap();
+        for marker in ["four guests at 20:00", "protected text", objective] {
+            assert!(
+                request.messages.iter().any(|m| m.content.contains(marker)),
+                "missing {marker}"
+            );
+        }
+        for call in helper.call_history() {
+            let input = &call.messages[0].content;
+            assert!(
+                !input.contains("-current")
+                    && !input.contains("protected text")
+                    && !input.contains("Autonomy controller")
+            );
+        }
+    }
+}
+
 // The third call is outside the initial wave. A pause must not leave a fake checkpoint hole or replay B/C.
 #[tokio::test]
 async fn parallel_tools_resume_keeps_completed_siblings() {

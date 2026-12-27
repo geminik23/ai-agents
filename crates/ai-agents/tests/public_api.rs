@@ -13,6 +13,50 @@ use ai_agents::tools::{
 };
 use ai_agents::{NativeCallBinding, NativeProviderState, NativeProviderTarget};
 
+// A downstream crate can keep complete literals and opt in without a new required field.
+#[test]
+fn compaction_preserves_existing_memory_literals() {
+    use ai_agents::{CompactingMemoryConfig, CompactionPolicy, MemoryConfig, PreparedAgentSpec};
+    let memory = MemoryConfig {
+        memory_type: "compacting".into(),
+        max_messages: 100,
+        max_recent_messages: None,
+        compress_threshold: None,
+        summarize_batch_size: None,
+        token_budget: None,
+        summarizer_llm: None,
+        actor_memory: None,
+        facts: None,
+        session: None,
+        relationships: None,
+    };
+    let legacy = CompactingMemoryConfig {
+        max_recent_messages: 50,
+        compress_threshold: 30,
+        summarize_batch_size: 10,
+        max_summary_length: 2000,
+    };
+    assert_eq!(
+        memory.to_compacting_config().max_summary_length,
+        legacy.max_summary_length
+    );
+    let policy = CompactionPolicy {
+        max_summary_length: Some(25000),
+        compress_at_context_percent: Some(80),
+    };
+    assert_eq!(
+        policy.storage_config(&memory).unwrap().max_summary_length,
+        25000
+    );
+    let mut spec = AgentSpec::from_yaml_strict("name: consumer\nsystem_prompt: example\n").unwrap();
+    spec.memory = memory;
+    let prepared = PreparedAgentSpec::new(spec, ai_agents::spec::TaskIterationPolicy::configured())
+        .with_compaction_policy(policy)
+        .unwrap();
+    assert_eq!(prepared.compaction_policy(), policy);
+    let _builder = ai_agents::AgentBuilder::from_prepared_spec(prepared);
+}
+
 #[test]
 fn provider_usage_preserves_existing_public_literals() {
     use ai_agents::llm::{FinishReason, LLMChunk, TokenUsage};

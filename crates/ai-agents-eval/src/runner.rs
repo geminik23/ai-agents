@@ -79,6 +79,10 @@ struct RecordingProvider {
 }
 #[async_trait]
 impl ai_agents_core::LLMProvider for RecordingProvider {
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
+    }
+
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }
@@ -1200,6 +1204,7 @@ impl EvalRunner {
         } = params;
         let content = std::fs::read_to_string(agent_path)?;
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
+        let compaction = prepared.compaction_policy();
         let (parsed, task_policy, images) = prepared.into_complete_parts();
         let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
         apply_eval_llm_settings(&mut spec, &self.suite.settings)?;
@@ -1248,7 +1253,8 @@ impl EvalRunner {
         }
         let builder = AgentBuilder::from_prepared_spec_with_base_dir(
             ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy)
-                .with_image_policy(images),
+                .with_image_policy(images)
+                .with_compaction_policy(compaction)?,
             agent_base_dir,
         )
         .llm_registry(llm_registry)
