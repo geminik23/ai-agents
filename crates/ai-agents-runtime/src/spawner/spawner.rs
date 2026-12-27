@@ -79,6 +79,7 @@ struct AdmittedChild {
     task_iteration_policy: crate::spec::TaskIterationPolicy,
     image_policy: Option<crate::ImagePolicy>,
     compaction: crate::spec::CompactionPolicy,
+    fact_interval: usize,
     base_dir: Option<PathBuf>,
 }
 
@@ -473,6 +474,7 @@ impl AgentSpawner {
         prepared: crate::spec::PreparedAgentSpec,
         base_dir: Option<PathBuf>,
     ) -> Result<AdmittedChild> {
+        let fact_interval = prepared.fact_interval();
         let compaction = prepared.compaction_policy();
         let (spec, task_iteration_policy, image_policy) = prepared.into_complete_parts();
         let id = explicit_id.unwrap_or_else(|| self.generate_id(&spec.name));
@@ -483,6 +485,7 @@ impl AgentSpawner {
             task_iteration_policy,
             image_policy,
             compaction,
+            fact_interval,
             base_dir,
         })
     }
@@ -518,11 +521,13 @@ impl AgentSpawner {
             task_iteration_policy,
             image_policy,
             compaction,
+            fact_interval,
             base_dir,
         } = admitted;
 
         let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy)
             .with_image_policy(image_policy)
+            .with_fact_interval(fact_interval)?
             .with_compaction_policy(compaction)?;
         let agent = self.construct_child(&id, prepared, base_dir, None).await?;
         info!(agent_id = %id, name = %spec.name, "Agent spawned");

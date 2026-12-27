@@ -402,6 +402,7 @@ impl AgentRegistry {
                     child.agent.task_iteration_policy().clone(),
                 )
                 .with_image_policy(child.agent.image_policy())
+                .with_fact_interval(child.agent.fact_interval())?
                 .with_compaction_policy(child.agent.compaction_policy())?
                 .to_persistence_yaml()
                 {
@@ -421,6 +422,7 @@ impl AgentRegistry {
                     child.agent.task_iteration_policy().clone(),
                 )
                 .with_image_policy(child.agent.image_policy())
+                .with_fact_interval(child.agent.fact_interval())?
                 .with_compaction_policy(child.agent.compaction_policy())?
                 .to_persistence_yaml()?;
                 entries.push(ai_agents_core::SpawnedAgentEntry {

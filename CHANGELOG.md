@@ -3,14 +3,17 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions
 - Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
 - Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests
 
 ### Changed
+- Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
 - Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Personal memory: separate failed and completed input and avoid repeating relationship changes when retrying storage
 - Summarization: reject incomplete or empty model summaries before replacing history
 - Task recovery: avoid repeating completed compaction calls and start hooks when resuming after a capacity pause
 - Memory budgets: remove the smallest safe prefix needed for the estimated excess and report unsatisfied limits

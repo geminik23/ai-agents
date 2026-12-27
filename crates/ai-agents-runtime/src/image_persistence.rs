@@ -594,6 +594,7 @@ impl RuntimeAgent {
         self.check_autonomy_access()?;
         let h = self.image_host()?;
         let name = &review.name;
+        self.require_settled_inputs()?;
         let snapshot = if children.is_some() {
             self.save_state_full().await?
         } else {

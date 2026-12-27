@@ -34,6 +34,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Incremental actor memory](@/docs/yaml-reference.md#incremental-actor-memory) tracks facts and relationship evaluation separately. Ordinary chat can batch facts by turn while managed tasks settle their own input.
+
 [Request compaction](@/docs/yaml-reference.md#request-compaction) lets chat and autonomous tasks summarize eligible history at a configured percentage of the active input allowance. Stored summary length and memory eviction are separate controls.
 
 [Explicit conversation changes](@/docs/cli.md#new-conversation) separate starting a new conversation from resetting or loading one. The development CLI and [Rust runtime](@/docs/rust-api.md#new-conversation) expose the live conversation identity without using a saved name as proof of ownership.

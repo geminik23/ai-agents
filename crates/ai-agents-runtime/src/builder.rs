@@ -106,6 +106,7 @@ pub struct AgentBuilder {
     task_iteration_policy: crate::spec::TaskIterationPolicy,
     image_policy: Option<crate::ImagePolicy>,
     compaction: crate::spec::CompactionPolicy,
+    fact_interval: usize,
     image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
@@ -164,6 +165,7 @@ impl AgentBuilder {
             .transpose()?;
         if !same_host
             || self.image_policy != prepared.image_policy()
+            || self.fact_interval != prepared.fact_interval()
             || self.compaction != prepared.compaction_policy()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
@@ -213,6 +215,7 @@ impl AgentBuilder {
             task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
             image_policy: None,
             compaction: Default::default(),
+            fact_interval: 1,
             image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
@@ -347,6 +350,7 @@ impl AgentBuilder {
             task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
             image_policy: None,
             compaction: Default::default(),
+            fact_interval: 1,
             image_binding: None,
             max_context_tokens,
             recovery_manager: None,
@@ -386,9 +390,11 @@ impl AgentBuilder {
 
     /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
     pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
+        let fact_interval = prepared.fact_interval();
         let compaction = prepared.compaction_policy();
         let (spec, policy, images) = prepared.into_complete_parts();
         let mut builder = Self::from_spec(spec);
+        builder.fact_interval = fact_interval;
         builder.compaction = compaction;
         builder.image_policy = images;
         builder.task_iteration_policy = policy;
@@ -1508,6 +1514,7 @@ impl AgentBuilder {
             &self.task_iteration_policy,
             self.image_policy,
             self.compaction,
+            self.fact_interval,
         )?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
@@ -1570,6 +1577,7 @@ impl AgentBuilder {
                 &self.task_iteration_policy,
                 self.image_policy,
                 self.compaction,
+                self.fact_interval,
             )?;
             let reasoning_matches = self
                 .reasoning
@@ -2005,6 +2013,7 @@ impl AgentBuilder {
         .with_shared_resource_locks(resource_locks)
         .with_declared_tool_ids(declared_tool_ids);
 
+        agent.set_fact_interval(self.fact_interval);
         agent.set_compaction(self.compaction, request_compaction);
         if let Some(tokens) = self.max_context_tokens {
             agent = agent.with_max_context_tokens(tokens);

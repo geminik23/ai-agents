@@ -20,6 +20,17 @@ pub trait RelationshipEvaluatorTrait: Send + Sync {
         None
     }
 
+    /// Legacy evaluators see only new evidence, never a replay of the reference window.
+    async fn evaluate_target(
+        &self,
+        current: &Relationship,
+        _reference: &[ChatMessage],
+        target: &[ChatMessage],
+        dimensions: &HashMap<String, RelationshipDimensionDefinition>,
+    ) -> Result<RelationshipEvaluation> {
+        self.evaluate_turn(current, target, dimensions).await
+    }
+
     /// Evaluate recent messages and propose relationship changes for the current actor.
     async fn evaluate_turn(
         &self,
@@ -152,7 +163,14 @@ impl RelationshipEvaluator {
         let object = extract_json_object(content).ok_or_else(|| {
             AgentError::LLM("relationship evaluator response did not contain a JSON object".into())
         })?;
-        serde_json::from_str(&object).map_err(|e| {
+        let value: serde_json::Value = serde_json::from_str(&object)?;
+        if !value
+            .get("changes")
+            .is_some_and(serde_json::Value::is_array)
+        {
+            return Err(AgentError::LLM("missing relationship changes array".into()));
+        }
+        serde_json::from_value(value).map_err(|e| {
             AgentError::LLM(format!(
                 "relationship evaluator response could not be parsed: {}",
                 e
@@ -174,11 +192,41 @@ impl RelationshipEvaluatorTrait for RelationshipEvaluator {
         messages: &[ChatMessage],
         dimensions: &HashMap<String, RelationshipDimensionDefinition>,
     ) -> Result<RelationshipEvaluation> {
+        self.evaluate_target(current, &[], messages, dimensions)
+            .await
+    }
+
+    async fn evaluate_target(
+        &self,
+        current: &Relationship,
+        reference: &[ChatMessage],
+        messages: &[ChatMessage],
+        dimensions: &HashMap<String, RelationshipDimensionDefinition>,
+    ) -> Result<RelationshipEvaluation> {
         if messages.is_empty() {
             return Ok(RelationshipEvaluation::default());
         }
 
-        let prompt = self.build_prompt(current, messages, dimensions);
+        let mut prompt = self.build_prompt(current, messages, dimensions);
+        if !reference.is_empty() {
+            let context = reference
+                .iter()
+                .map(|m| format!("{:?}: {}", m.role, m.content))
+                .collect::<Vec<_>>()
+                .join("\n");
+            prompt = format!(
+                "Earlier context for interpretation only. Never score or record these events again:\n{context}\nEvaluate changes only for the new conversation below.\n{prompt}"
+            );
+        }
+        if self
+            .llm
+            .input_token_limit()
+            .is_some_and(|limit| prompt.len().div_ceil(4).saturating_add(4) > limit as usize)
+        {
+            return Err(AgentError::LLM(
+                "relationship input exceeds estimated provider limit".into(),
+            ));
+        }
         let llm_messages = vec![ChatMessage::user(prompt)];
         let config = self.llm.auxiliary_config(1024);
 
@@ -188,8 +236,24 @@ impl RelationshipEvaluatorTrait for RelationshipEvaluator {
             .await
             .map_err(|e| AgentError::LLM(format!("relationship evaluator failed: {}", e)))?;
 
-        match self.parse_response(&response.content) {
+        match self.parse_response(response.completed_text()?) {
             Ok(eval) => {
+                if eval.changes.iter().any(|c| {
+                    !dimensions.contains_key(&c.dimension)
+                        || !(0.0..=1.0).contains(&c.confidence)
+                        || matches!(c.perspective, crate::RelationshipPerspective::Mutual)
+                        || (matches!(current.model, RelationshipModel::OneSided)
+                            && !matches!(
+                                c.perspective,
+                                crate::RelationshipPerspective::AgentToActor
+                            ))
+                }) || eval.notable_event.as_ref().is_some_and(|e| {
+                    e.description.trim().is_empty() || !(0.0..=1.0).contains(&e.significance)
+                }) {
+                    return Err(AgentError::LLM(
+                        "invalid relationship evaluation batch".into(),
+                    ));
+                }
                 debug!(
                     changes = eval.changes.len(),
                     "relationship evaluation parsed"

@@ -242,8 +242,12 @@ impl super::AgentSpec {
         &self,
         images: Option<crate::ImagePolicy>,
         compaction: super::CompactionPolicy,
+        fact_interval: usize,
     ) -> ai_agents_core::Result<serde_json::Value> {
         let mut value = self.identity_value()?;
+        if fact_interval != 1 {
+            value["fact_interval"] = fact_interval.into();
+        }
         if compaction != super::CompactionPolicy::default() {
             value["memory_compaction"] = serde_json::to_value(compaction)?;
         }

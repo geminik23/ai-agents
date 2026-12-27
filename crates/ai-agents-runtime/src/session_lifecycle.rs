@@ -163,6 +163,7 @@ impl RuntimeAgent {
         self.current_session_id.write().take();
         self.clear_session_images();
         self.end_root_turn();
+        self.detach_pending();
         *self.actor_window.write() = ActorWindow::default();
         *self.iteration_count.write() = 0;
         self.tool_call_history.write().clear();

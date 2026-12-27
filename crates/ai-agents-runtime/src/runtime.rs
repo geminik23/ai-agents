@@ -46,6 +46,9 @@ mod request_compaction;
 use request_compaction::MainPrompt;
 pub(crate) use request_compaction::{PreparedCompaction, RequestCompaction};
 
+#[path = "incremental_memory.rs"]
+pub(crate) mod incremental_memory;
+
 #[path = "session_lifecycle.rs"]
 mod session_lifecycle;
 use session_lifecycle::Conversation;
@@ -148,6 +151,7 @@ struct RootTurnAdmission {
 
 #[derive(Clone)]
 struct StoredSessionRestore {
+    pending: Arc<RwLock<incremental_memory::Pending>>,
     images: Option<(Generation, Manifest)>,
     snapshot: AgentSnapshot,
     metadata: Option<ai_agents_core::SessionMetadata>,
@@ -156,6 +160,7 @@ struct StoredSessionRestore {
 struct RuntimeSessionRestorePoint {
     conversation: Conversation,
     actor_window: ActorWindow,
+    pending: Arc<RwLock<incremental_memory::Pending>>,
     images: Option<image_input::ImageSession>,
     snapshot: AgentSnapshot,
     metadata: ai_agents_core::SessionMetadata,
@@ -585,10 +590,11 @@ fn require_complete_stream_text(reason: &FinishReason) -> Result<()> {
     )))
 }
 
-// Only a contiguous span of one actor can be used for automatic personal memory.
-// A new span gets its own counter so a delayed completion cannot advance another actor or a reset session.
+// Recent-history queries stay within the actor span. Automatic work carries its own exact inbox IDs.
+// The count is retained only to read and roll back older checkpoints; it never authorizes a message.
 #[derive(Clone, Default)]
 struct ActorWindow {
+    span: uuid::Uuid,
     owner: Option<String>,
     bounded: bool,
     first: Option<chrono::DateTime<chrono::Utc>>,
@@ -1063,6 +1069,9 @@ pub struct RuntimeAgentState {
     actor_facts_cache: Arc<RwLock<HashMap<String, Vec<ai_agents_core::KeyFact>>>>,
     // Actor maintenance never owns the shared chat transcript.
     actor_window: RwLock<ActorWindow>,
+    pending: RwLock<Arc<RwLock<incremental_memory::Pending>>>,
+    capture: Arc<incremental_memory::Capture>,
+    fact_interval: usize,
     /// Actor memory configuration.
     actor_memory_config: Option<ai_agents_facts::ActorMemoryConfig>,
     /// Facts configuration.
@@ -1293,7 +1302,9 @@ impl RuntimeAgent {
             .validate_router_roles()
             .map_err(|error| AgentError::Config(error.to_string()))?;
         let root_turn_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let capture = Arc::new(incremental_memory::Capture::default());
         let memory: Arc<dyn Memory> = Arc::new(crate::autonomy::TaskMemory::new(
+            capture.clone(),
             memory,
             root_turn_gate.clone(),
         ));
@@ -1380,6 +1391,9 @@ impl RuntimeAgent {
                 fact_extractor: RwLock::new(None),
                 actor_facts_cache: Arc::new(RwLock::new(HashMap::new())),
                 actor_window: RwLock::new(ActorWindow::default()),
+                pending: Default::default(),
+                capture,
+                fact_interval: 1,
                 actor_memory_config: None,
                 facts_config: None,
                 session_metadata: RwLock::new(ai_agents_core::SessionMetadata::default()),
@@ -2321,6 +2335,7 @@ impl RuntimeAgent {
         {
             return Err(AgentError::Other("autonomy runtime owner mismatch".into()));
         }
+        self.retire_personal_run(owner);
         // A dropped or failed release cannot make an undelivered result the next task's context.
         *self.completed_exchange.write() = owner
             .returned_exchange
@@ -2462,6 +2477,13 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        if let Some(actor) = self.effective_actor_id()
+            && self.background_maintenance.has_pending_scope(&actor)
+        {
+            return Err(AgentError::MemoryError(
+                "settle actor maintenance before a manual relationship change".into(),
+            ));
+        }
         crate::autonomy::owned_maintenance(
             "relationship_update",
             self.update_relationship_owned(perspective, dimension, delta, reason),
@@ -2695,12 +2717,14 @@ impl RuntimeAgent {
             let mut window = self.actor_window.write();
             if !window.bounded || window.owner != actor {
                 *window = ActorWindow {
+                    span: uuid::Uuid::new_v4(),
                     owner: actor,
                     bounded: true,
                     ..Default::default()
                 };
             }
         }
+        self.begin_personal_turn();
         self.await_background_before_next_turn().await;
         self.record_session_actor_if_needed();
         if self.actor_memory_config.is_some()
@@ -2713,26 +2737,25 @@ impl RuntimeAgent {
             })
             .await?;
         }
-        if !crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
-        {
-            *self.actor_window.read().count.write() += 1;
-        }
         Ok(())
     }
 
     /// Post-turn lifecycle shared by streaming and non-streaming paths.
     /// Task maintenance owns its full persistence and hook tail, not only the nested model requests.
     async fn post_turn_session_lifecycle(&self) -> Result<()> {
+        // A resumed root may finish its original objective, never a new interaction for the approval itself.
         if crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
+            .is_some_and(|input| input.controller_only() && !self.capture.owned_by(&input.owner))
         {
             return Ok(());
         }
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
-        *self.actor_window.read().count.write() += 1;
+        if let Err(error) = self.seal_personal_turn() {
+            warn!(%error, "actor input not admitted for maintenance");
+            return self.maintenance_failure(error);
+        }
         if !self
             .facts_config
             .as_ref()
@@ -2848,6 +2871,7 @@ impl RuntimeAgent {
         if *self.redispatch_depth.read() == 0 {
             self.root_user_message_committed
                 .store(false, Ordering::SeqCst);
+            self.capture.end_dispatch();
             self.ordinary_input.write().take();
             *self.active_turn_context.write() = None;
             self.active_native_exchanges.write().clear();
@@ -2927,13 +2951,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Runs post-turn facts and relationships only for conversational input, never controller-only turns.
+    /// Schedule consumers only after the root lifecycle has admitted and sealed its exact input.
     async fn run_post_turn_maintenance(&self) -> Result<()> {
-        if crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
-        {
-            return Ok(());
-        }
         let optimization = &self.runtime_config.optimization;
         if !optimization.enabled {
             self.auto_extract_facts().await?;
@@ -2984,213 +3003,14 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Capture the actor window and its counter before scheduling; only this span can consume its inputs.
-    // A queued extraction must recheck age when it starts, not only when it captures the actor.
+    // Defer selection until same-actor predecessors settle without waiting on the foreground turn.
     async fn schedule_facts_background(&self) -> Result<()> {
-        let policy = self.runtime_config.optimization.post_turn.facts.clone();
-        let should_extract = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.enabled && c.auto_extract)
-            .unwrap_or(false);
-        if !should_extract {
-            return Ok(());
-        }
-        if crate::autonomy::current_execution().is_some()
-            && let Some(actor_id) = self.effective_actor_id()
-        {
-            self.flush_background_tasks_for_actor_purpose(
-                &actor_id,
-                RuntimeTaskPurpose::PostTurnFacts,
-            )
-            .await?;
-        }
-        let msgs_since = *self.actor_window.read().count.read();
-        if msgs_since < 2 {
-            return Ok(());
-        }
-        let Some(actor_id) = self.effective_actor_id() else {
-            self.record_skipped_maintenance(
-                "facts",
-                ObservationPurpose::FactsExtraction,
-                "missing_actor",
-                Some(&policy),
-            );
-            return Ok(());
-        };
-        let Some(extractor) = self.fact_extractor.read().clone() else {
-            return Ok(());
-        };
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(error = %error, "failed to snapshot messages for fact extraction");
-                return self.maintenance_failure(error);
-            }
-        };
-        let messages = self.scoped_actor_messages(messages)?;
-        let limit = self.extraction_span(&messages, msgs_since);
-        let recent: Vec<_> = messages.iter().rev().take(limit).rev().cloned().collect();
-        if recent.is_empty() {
-            return Ok(());
-        }
-        let mut existing = self.current_actor_facts(&actor_id);
-        let retention = self.fact_retention_days();
-        let categories = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.custom_categories.clone())
-            .unwrap_or_default();
-        let store = self.fact_store.read().clone();
-        let cache = Arc::clone(&self.actor_facts_cache);
-        let counter = Arc::clone(&self.actor_window.read().count);
-        let hooks = Arc::clone(&self.hooks);
-        let agent_id = self.info.id.clone();
-        let observation = current_observation_context();
-        let key = MaintenanceSequenceKey::actor(
-            agent_id,
-            actor_id.clone(),
-            RuntimeTaskPurpose::PostTurnFacts,
-        );
-        let actor_for_task = actor_id.clone();
-        let task = async move {
-            let run = async move {
-                Self::filter_facts(&mut existing, retention);
-                let mut facts = extractor
-                    .extract(&recent, &existing, Some(&actor_for_task), &categories)
-                    .await?;
-                facts.retain(|fact| {
-                    fact.actor_id
-                        .as_deref()
-                        .is_none_or(|id| id == actor_for_task)
-                });
-                Self::filter_facts(&mut facts, retention);
-                if !facts.is_empty() {
-                    crate::autonomy::work::maintenance_effect();
-                    if let Some(store) = store {
-                        let authoritative = store.add_facts(&actor_for_task, facts.clone()).await?;
-                        cache.write().insert(actor_for_task.clone(), authoritative);
-                    } else {
-                        cache
-                            .write()
-                            .entry(actor_for_task.clone())
-                            .or_default()
-                            .extend(facts.clone());
-                    }
-                    {
-                        let mut count = counter.write();
-                        if *count <= msgs_since {
-                            *count = 0;
-                        } else {
-                            *count -= msgs_since;
-                        }
-                    }
-                    hooks.on_facts_extracted(&actor_for_task, &facts).await;
-                }
-                Ok(())
-            };
-            if let Some(context) = observation {
-                with_observation_context(
-                    context.with_purpose(ObservationPurpose::FactsExtraction),
-                    run,
-                )
-                .await
-            } else {
-                run.await
-            }
-        };
-        self.spawn_or_handle_background(Some(key), task, "facts", &policy)
-            .await
+        Box::pin(self.process_facts(true, false)).await
     }
 
-    // Bound history to the captured actor before applying the relationship message limit.
+    // Relationship work uses a separate sequence key and never advances the facts range.
     async fn schedule_relationship_background(&self) -> Result<()> {
-        let policy = self
-            .runtime_config
-            .optimization
-            .post_turn
-            .relationships
-            .clone();
-        let Some(manager) = self.relationship_manager.as_ref().cloned() else {
-            return Ok(());
-        };
-        let Some(actor_id) = self.effective_actor_id() else {
-            self.record_skipped_maintenance(
-                "relationships",
-                ObservationPurpose::RelationshipUpdate,
-                "missing_actor",
-                Some(&policy),
-            );
-            return Ok(());
-        };
-        if crate::autonomy::current_execution().is_some() {
-            self.flush_background_tasks_for_actor_purpose(
-                &actor_id,
-                RuntimeTaskPurpose::PostTurnRelationship,
-            )
-            .await?;
-        }
-        let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(actor = %actor_id, error = %error, "failed to snapshot messages for relationship update");
-                return self.maintenance_failure(error);
-            }
-        };
-        let mut messages = self.scoped_actor_messages(messages)?;
-        messages.drain(..messages.len().saturating_sub(recent_messages));
-        if messages.is_empty() {
-            return Ok(());
-        }
-        let storage = self.storage.read().clone();
-        let hooks = Arc::clone(&self.hooks);
-        let agent_id = self.info.id.clone();
-        let observation = current_observation_context();
-        let key = MaintenanceSequenceKey::actor(
-            agent_id.clone(),
-            actor_id.clone(),
-            RuntimeTaskPurpose::PostTurnRelationship,
-        );
-        let actor_for_task = actor_id.clone();
-        let task = async move {
-            let run = async move {
-                if manager.config().auto_update.enabled {
-                    let proposal = manager.propose_update(&actor_for_task, &messages).await?;
-                    crate::autonomy::work::maintenance_effect();
-                    let update = manager.apply_evaluation(&actor_for_task, proposal)?;
-                    if !update.changes.is_empty() {
-                        hooks
-                            .on_relationship_change(&actor_for_task, &update.changes)
-                            .await;
-                    }
-                    if let Some(ref event) = update.event {
-                        hooks.on_notable_event(&actor_for_task, event).await;
-                    }
-                }
-                if manager.config().persistence.enabled
-                    && let (Some(storage), Some(value)) =
-                        (storage, manager.relationship_as_value(&actor_for_task)?)
-                {
-                    crate::autonomy::work::maintenance_effect();
-                    storage
-                        .save_relationship(&agent_id, &actor_for_task, &value)
-                        .await?;
-                }
-                Ok(())
-            };
-            if let Some(context) = observation {
-                with_observation_context(
-                    context.with_purpose(ObservationPurpose::RelationshipUpdate),
-                    run,
-                )
-                .await
-            } else {
-                run.await
-            }
-        };
-        self.spawn_or_handle_background(Some(key), task, "relationships", &policy)
-            .await
+        Box::pin(self.process_relationships(true)).await
     }
 
     /// Queues maintenance with its live run lease and restrictions captured before spawning or inline overflow.
@@ -3398,7 +3218,7 @@ impl RuntimeAgent {
         self.format_relationship_for_context().map(|(_, text)| text)
     }
 
-    /// Manually extracts facts under the actual runtime owner; raw host component handles remain a separate trusted boundary.
+    /// Manually extract recent history without moving the automatic receipt or overtaking a pending write.
     pub async fn extract_facts(
         &self,
         last_n: usize,
@@ -3408,6 +3228,13 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        if let Some(actor) = self.effective_actor_id()
+            && self.background_maintenance.has_pending_scope(&actor)
+        {
+            return Err(AgentError::MemoryError(
+                "settle pending actor maintenance before manual extraction".into(),
+            ));
+        }
         crate::autonomy::owned_maintenance(
             "manual_facts",
             self.extract_facts_with_source(last_n, "manual"),
@@ -3428,16 +3255,6 @@ impl RuntimeAgent {
         matches.next().is_none().then_some(position)
     }
 
-    // The turn counter does not count tool exchanges. Include the entire live turn in automatic extraction.
-    fn extraction_span(&self, messages: &[ChatMessage], requested: usize) -> usize {
-        let anchor = self.ordinary_input.read();
-        let Some(input) = anchor.as_ref() else {
-            return requested;
-        };
-        Self::unique_input_position(messages, input)
-            .map_or(requested, |i| requested.max(messages.len() - i))
-    }
-
     // Filter both deduplication input and extracted results without rewriting task or native history.
     async fn extract_facts_with_source(
         &self,
@@ -3456,11 +3273,6 @@ impl RuntimeAgent {
                 "actor changed during extraction".into(),
             ));
         }
-        let last_n = if source == "auto" {
-            self.extraction_span(&messages, last_n)
-        } else {
-            last_n
-        };
         let recent: Vec<_> = messages.iter().rev().take(last_n).rev().cloned().collect();
 
         if recent.is_empty() {
@@ -3845,92 +3657,11 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Relationship updates use the same actor span as background maintenance while retaining task failure semantics.
+    // Ordinary chat may continue after a failed evaluation; managed runs must account for it.
     async fn auto_update_relationship(&self) -> Result<()> {
-        let Some(manager) = self.relationship_manager.as_ref() else {
-            return Ok(());
-        };
-        let Some(actor_id) = self.effective_actor_id() else {
-            return Ok(());
-        };
-        if !manager.config().auto_update.enabled {
-            if let Err(error) = self.persist_actor_relationship(&actor_id).await {
-                return self.maintenance_failure(error);
-            }
-            return Ok(());
-        }
-
-        let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(e) => {
-                warn!(actor = %actor_id, error = %e, "failed to read messages for relationship update");
-                return self.maintenance_failure(e);
-            }
-        };
-        let mut messages = match self.scoped_actor_messages(messages) {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(actor = %actor_id, error = %error, "failed to project native history for relationship update");
-                return self.maintenance_failure(error);
-            }
-        };
-
-        messages.drain(..messages.len().saturating_sub(recent_messages));
-        if messages.is_empty() {
-            return Ok(());
-        }
-        match self
-            .observe_purpose(
-                ObservationPurpose::RelationshipUpdate,
-                manager.propose_update(&actor_id, &messages),
-            )
-            .await
-        {
-            Ok(proposal) => {
-                crate::autonomy::work::maintenance_effect();
-                let update = match manager.apply_evaluation(&actor_id, proposal) {
-                    Ok(update) => update,
-                    Err(error) => return self.maintenance_failure(error),
-                };
-                if !update.changes.is_empty() {
-                    self.hooks
-                        .on_relationship_change(&actor_id, &update.changes)
-                        .await;
-                }
-                if let Some(ref event) = update.event {
-                    self.hooks.on_notable_event(&actor_id, event).await;
-                }
-                let persisted = match self.persist_actor_relationship(&actor_id).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        warn!(actor = %actor_id, error = %e, "failed to persist relationship");
-                        self.maintenance_failure(e)?;
-                        false
-                    }
-                };
-                if !update.changes.is_empty() || update.event.is_some() {
-                    let changed_dimensions: Vec<String> = update
-                        .changes
-                        .iter()
-                        .map(|change| format!("{}:{}", change.perspective, change.dimension))
-                        .collect();
-                    info!(
-                        actor_id = %actor_id,
-                        change_count = update.changes.len(),
-                        changed_dimensions = ?changed_dimensions,
-                        event_present = update.event.is_some(),
-                        persisted = persisted,
-                        "relationship updated"
-                    );
-                } else {
-                    debug!(actor_id = %actor_id, persisted = persisted, "relationship evaluation ran but found no changes");
-                }
-            }
-            Err(e) => {
-                warn!(actor = %actor_id, error = %e, "relationship update failed");
-                self.maintenance_failure(e)?;
-            }
+        if let Err(error) = Box::pin(self.process_relationships(false)).await {
+            warn!(%error, "relationship maintenance failed");
+            return self.maintenance_failure(error);
         }
         Ok(())
     }
@@ -3945,40 +3676,11 @@ impl RuntimeAgent {
         }
     }
 
-    /// Runs conversational fact extraction once; managed failures propagate without changing ordinary best-effort chat.
+    // No-op and failed extraction have distinct receipts even when chat itself succeeds.
     async fn auto_extract_facts(&self) -> Result<()> {
-        let should_extract = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.enabled && c.auto_extract)
-            .unwrap_or(false);
-
-        if !should_extract {
-            debug!("fact extraction skipped because auto extraction is disabled");
-            return Ok(());
-        }
-
-        let msgs_since = *self.actor_window.read().count.read();
-        if msgs_since < 2 {
-            debug!(
-                messages_since_extraction = msgs_since,
-                "fact extraction skipped until threshold is reached"
-            );
-            return Ok(());
-        }
-
-        match self.extract_facts_with_source(msgs_since, "auto").await {
-            Ok(facts) => {
-                if !facts.is_empty() {
-                    *self.actor_window.read().count.write() = 0;
-                } else {
-                    debug!("fact extraction ran but found no new facts");
-                }
-            }
-            Err(e) => {
-                warn!("fact extraction failed: {}", e);
-                self.maintenance_failure(e)?;
-            }
+        if let Err(error) = Box::pin(self.process_facts(false, false)).await {
+            warn!(%error, "fact maintenance failed");
+            return self.maintenance_failure(error);
         }
         Ok(())
     }
@@ -4597,6 +4299,7 @@ impl RuntimeAgent {
             manager.remove(actor_id);
         }
         self.actor_facts_cache.write().remove(actor_id);
+        self.pending.read().write().forget(actor_id);
         // A later extraction must not repopulate erased facts from this actor's pre-deletion span.
         let mut window = self.actor_window.write();
         if window.owner.as_deref() == Some(actor_id) {
@@ -4858,6 +4561,18 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Raw snapshots and versioned image commits cannot silently discard private pending work.
+    pub(super) fn require_settled_inputs(&self) -> Result<()> {
+        if self.background_maintenance.unfinished_count() != 0
+            || !self.pending.read().read().is_empty()
+        {
+            return Err(AgentError::Persistence(
+                "flush pending actor memory before saving".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Restore ordinary session state outside foreground ownership; transcript bytes cannot recreate a live completion receipt.
     pub async fn restore_state(&self, snapshot: AgentSnapshot) -> Result<()> {
         self.check_autonomy_access()?;
@@ -4879,6 +4594,7 @@ impl RuntimeAgent {
         self.clear_session_images();
         self.clear_chat_prefix();
         self.memory.restore(snapshot.memory).await?;
+        self.detach_pending();
         *self.actor_window.write() = ActorWindow {
             bounded: true,
             ..Default::default()
@@ -4922,6 +4638,7 @@ impl RuntimeAgent {
                 .await
                 .map(|_| ());
         }
+        self.require_settled_inputs()?;
         let snapshot = self.save_state().await?;
         storage.save(session_id, &snapshot).await
     }
@@ -4937,6 +4654,7 @@ impl RuntimeAgent {
             self.check_image_storage(storage)?;
             if let Some(record) = self.image_record(session_id).await? {
                 return Ok(Some(StoredSessionRestore {
+                    pending: Default::default(),
                     snapshot: record.snapshot,
                     metadata: Some(record.metadata),
                     images: Some((record.generation, record.manifest)),
@@ -4950,7 +4668,28 @@ impl RuntimeAgent {
         let Some((snapshot, metadata)) = storage.load_session_record(session_id).await? else {
             return Ok(None);
         };
+        let actor = metadata.as_ref().and_then(|m| m.actor_id.as_deref());
+        let inputs = if let Some(actor) = actor {
+            storage
+                .load_session_inputs(session_id, &snapshot, actor)
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !inputs.is_empty()
+            && (snapshot.agent_id != self.info.id
+                || !self
+                    .storage()
+                    .is_some_and(|s| std::ptr::addr_eq(s.as_ref(), storage))
+                || self.background_maintenance.unfinished_count() != 0)
+        {
+            return Err(AgentError::Persistence(
+                "pending input requires the original, idle actor store".into(),
+            ));
+        }
+        let pending = self.decode_session_inputs(inputs, actor)?;
         Ok(Some(StoredSessionRestore {
+            pending,
             snapshot,
             metadata,
             images: None,
@@ -4960,10 +4699,12 @@ impl RuntimeAgent {
     // Retain the live span and its actual counter for rollback, not for export to another runtime.
     async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
         let actor_window = self.actor_window.read().clone();
+        let pending = self.pending.read().clone();
         let conversation = *self.conversation.read();
         Ok(RuntimeSessionRestorePoint {
             conversation,
             actor_window,
+            pending,
             images: self.image_session.as_ref().map(|s| s.read().clone()),
             snapshot: self.save_state().await?,
             metadata: self.session_metadata(),
@@ -4981,6 +4722,7 @@ impl RuntimeAgent {
         let _mutations = self.autonomy_mutations.read().await;
         self.check_autonomy_access()?;
         self.restore_state(stored.snapshot).await?;
+        *self.pending.write() = stored.pending;
         let metadata = stored.metadata.unwrap_or_default();
         if let Some(actor_id) = metadata.actor_id.as_deref() {
             self.set_actor_id(actor_id)?;
@@ -5013,6 +4755,7 @@ impl RuntimeAgent {
             self.clear_actor_id()?;
         }
         *self.actor_window.write() = restore_point.actor_window.clone();
+        *self.pending.write() = restore_point.pending.clone();
         *self.session_metadata.write() = restore_point.metadata.clone();
         *self.current_session_id.write() = restore_point.session_id.clone();
         *self.conversation.write() = restore_point.conversation;
@@ -5162,7 +4905,12 @@ impl RuntimeAgent {
         };
         metadata.last_active = snapshot.timestamp;
         metadata.message_count = snapshot.memory.messages.len();
-        if storage.supports(StorageCapability::SessionMetadata) {
+        let inputs = self.pending_session_inputs(metadata.actor_id.as_deref())?;
+        if !inputs.is_empty() {
+            storage
+                .save_session_inputs(session_id, &snapshot, &metadata, &inputs)
+                .await?;
+        } else if storage.supports(StorageCapability::SessionMetadata) {
             storage
                 .save_snapshot_with_metadata(session_id, &snapshot, &metadata)
                 .await?;
@@ -5275,7 +5023,9 @@ impl RuntimeAgent {
                 .as_ref()
                 .and_then(|registry| registry.get_spawned(&entry.id))
             {
-                if prepared_spec.compaction_policy() != live.agent.compaction_policy() {
+                if prepared_spec.fact_interval() != live.agent.fact_interval()
+                    || prepared_spec.compaction_policy() != live.agent.compaction_policy()
+                {
                     return Err(AgentError::Config(
                         "saved memory policy differs from the live child".into(),
                     ));
@@ -17716,6 +17466,7 @@ Respond in JSON format:
         self.clear_session_images();
         self.clear_chat_prefix();
         self.memory.clear().await?;
+        self.detach_pending();
         *self.actor_window.write() = ActorWindow::default();
         self.active_native_exchanges.write().clear();
         *self.iteration_count.write() = 0;
@@ -20968,7 +20719,7 @@ states:
         assert!(agent.ordinary_input.read().is_none());
     }
 
-    // Rollback must reattach the live counter rather than replacing it with an old numeric copy.
+    // Rollback must reattach the live inbox and legacy counter rather than stale numeric copies.
     #[tokio::test]
     async fn memory_contract_restore_rollback_keeps_actor_counter() {
         let agent = runtime_storage_agent();
@@ -20976,15 +20727,19 @@ states:
         let counter = Arc::new(RwLock::new(4));
         let first = Some(chrono::Utc::now());
         *agent.actor_window.write() = ActorWindow {
+            span: uuid::Uuid::new_v4(),
             owner: Some("one".into()),
             first,
             bounded: true,
             count: counter.clone(),
         };
+        let inbox = agent.pending.read().clone();
         let before = agent.capture_session_restore_point().await.unwrap();
         agent.restore_state(before.snapshot.clone()).await.unwrap();
+        assert!(!Arc::ptr_eq(&agent.pending.read(), &inbox));
         *counter.write() = 2;
         agent.restore_session_restore_point(&before).await.unwrap();
+        assert!(Arc::ptr_eq(&agent.pending.read(), &inbox));
         let window = agent.actor_window.read();
         assert_eq!(window.first, first);
         assert_eq!(window.owner.as_deref(), Some("one"));
@@ -21852,9 +21607,6 @@ states:
             source_message_id: None,
             source_language: None,
         };
-        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
-            .await
-            .unwrap();
         let delayed = Arc::new(Delayed {
             entered: Default::default(),
             release: Default::default(),
@@ -21876,21 +21628,25 @@ states:
             Some(config),
         );
         agent.set_actor_id("one").unwrap();
+        agent.pre_turn_session_lifecycle().await.unwrap();
+        // Seed after the pre-turn sweep so the queued extractor must recheck retention itself.
+        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
+            .await
+            .unwrap();
         agent
             .actor_facts_cache
             .write()
             .insert("one".into(), vec![old]);
-        agent
-            .memory
-            .add_message(ai_agents_core::ChatMessage::user("question"))
-            .await
-            .unwrap();
+        // Manual extraction requires the committed actor boundary, not just a raw memory write.
+        agent.begin_root_turn();
+        agent.commit_root_user_message("question").await.unwrap();
         agent
             .memory
             .add_message(ai_agents_core::ChatMessage::assistant("reply"))
             .await
             .unwrap();
-        *agent.actor_window.read().count.write() = 2;
+        agent.seal_personal_turn().unwrap();
+        agent.end_root_turn();
         let exercise = async {
             tokio::try_join!(agent.schedule_facts_background(), async {
                 delayed.entered.notified().await;

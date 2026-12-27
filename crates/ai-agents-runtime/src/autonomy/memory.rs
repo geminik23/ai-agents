@@ -147,6 +147,7 @@ impl CompletedExchange {
 }
 
 pub(crate) struct TaskMemory {
+    capture: Arc<crate::runtime::incremental_memory::Capture>,
     inner: Arc<dyn Memory>,
     gate: crate::runtime::RootTurnGate,
 }
@@ -168,8 +169,16 @@ impl TaskMemory {
     }
 
     /// The decorator is installed before any turn, and keeps the original storage and compression authority.
-    pub(crate) fn new(inner: Arc<dyn Memory>, gate: crate::runtime::RootTurnGate) -> Self {
-        Self { inner, gate }
+    pub(crate) fn new(
+        capture: Arc<crate::runtime::incremental_memory::Capture>,
+        inner: Arc<dyn Memory>,
+        gate: crate::runtime::RootTurnGate,
+    ) -> Self {
+        Self {
+            capture,
+            inner,
+            gate,
+        }
     }
 
     // A task projection grants access to selected history, not to the store-wide rolling summary or its next batch.
@@ -310,7 +319,16 @@ impl ai_agents_core::Memory for TaskMemory {
                 run_id: input.owner.run_id.clone(),
             });
         }
-        self.inner.add_message(message).await
+        // Observe the acknowledged write before bounded history or post-turn compression can hide it.
+        let operator = OPERATOR_WRITE
+            .try_with(|gate| Arc::ptr_eq(gate, &self.gate))
+            .unwrap_or(false);
+        let readable = self.capture.project(&message, operator);
+        self.inner.add_message(message).await?;
+        if let Some(message) = readable {
+            self.capture.committed(message);
+        }
+        Ok(())
     }
     /// Exact message content and provenance are returned unchanged for native provider replay.
     async fn get_messages(&self, limit: Option<usize>) -> Result<Vec<ChatMessage>> {
