@@ -417,6 +417,14 @@ async fn repeated_draft_original_counts_once_in_catalog_and_twice_on_wire() {
     agent.chat_input(&input).await.unwrap();
     server.await.unwrap();
     assert_eq!(agent.session_images().len(), 1);
+    let previous = agent.session_images()[0];
+    let old_draft = TurnInput::new()
+        .validated_image(agent.select_image(previous).unwrap())
+        .unwrap();
+    agent.start_new_session().await.unwrap();
+    assert!(agent.session_images().is_empty());
+    assert!(agent.select_image(previous).is_err());
+    assert!(agent.check_image_submission(&old_draft).is_err());
 }
 
 #[cfg(feature = "sqlite")]

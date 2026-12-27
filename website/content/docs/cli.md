@@ -432,7 +432,9 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | Command              | Description                                                          |
 | -------------------- | -------------------------------------------------------------------- |
 | `/help`, `?`         | Show available commands                                              |
-| `/reset`             | Clear memory and reset state                                         |
+| `/reset`             | Clear memory and reset state, keeping the existing context |
+| `/new` | Start a [new conversation](#new-conversation) and discard unsaved history (development only) |
+| `/session info` | Show the current conversation ID, generation, storage binding and retained message count (development only) |
 | `/state`             | Show current state machine state                                     |
 | `/history`           | Show state transition history                                        |
 | `/info`              | Show agent name, version, skills, spawned agents                     |
@@ -465,6 +467,22 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/quit`, `/exit`     | Exit the REPL                                                        |
 
 `/quit` and `/exit` always work, even when builtins are disabled.
+
+### Start a new conversation {#new-conversation}
+
+**Development checkout only, not the published 1.3 CLI.** In plain mode or the TUI, finish pending work and decisions first. Use `/save` before switching if you want to keep unsaved history. Then type these commands separately:
+
+```text
+/session info
+/new
+/session info
+```
+
+The ID and generation change, storage binding reads `no`, and the message count starts at zero. A binding means a named save or load was acknowledged, not that every change is saved or the record still exists. `/sessions` lists stored conversations. `/new` does not save, overwrite or delete them. It clears the TUI's previous conversation view, not your terminal's scrollback.
+
+Unlike `/reset`, `/new` reloads `per_session` sources. This can run configured callbacks or file and HTTP requests. The command does not submit a chat turn. It discards temporary image choices and injected context, including `--context` overrides. If a required runtime key has no default, use a [Rust host that supplies the new values](@/docs/rust-api.md#new-conversation) or restart with the required input. A failed switch leaves the old conversation available.
+
+A new conversation is not a logout. The explicit actor, authorized long-term memory and host limits remain. Use a separate runtime for independent users or registered child agents. Finish or cancel an image draft or pending save before switching.
 
 ---
 

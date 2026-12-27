@@ -210,6 +210,11 @@ pub struct FileVersionStore {
 }
 
 impl FileVersionStore {
+    /// Forget session-local reads so a new conversation must inspect a file before writing it.
+    pub fn clear(&self) {
+        self.inner.write().clear();
+    }
+
     /// Captures remembered reads as recovery data; restored writes must still compare actual current file contents.
     pub fn snapshot(&self) -> Vec<FileVersionEvidence> {
         let mut values: Vec<_> = self.inner.read().values().cloned().collect();
@@ -1408,6 +1413,11 @@ pub fn current_task_todo_store() -> ai_agents_core::Result<Option<TodoStore>> {
 }
 
 impl TodoStore {
+    /// A session change must not discard the coordinating run's canonical list.
+    pub fn is_run_bound(&self) -> bool {
+        self.inner.read().binding.is_some()
+    }
+
     /// Return a snapshot of all todo items.
     pub fn list(&self) -> Vec<TodoItem> {
         self.inner.read().items.clone()

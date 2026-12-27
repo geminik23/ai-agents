@@ -3405,6 +3405,40 @@ fn task_subprocess_sqlite_inspection_is_provider_free_and_scoped() {
 }
 
 #[test]
+fn new_session_plain_save_and_load_need_no_model_call() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("storage: {type: sqlite, path: sessions.db}");
+    let out = f.run(
+        &["run", agent.to_str().unwrap(), "--plain"],
+        "/save self prior\n/session info\n/new\n/session info\n/load self prior\n/session info\n/quit\n",
+    );
+    assert_exit(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    let bindings: Vec<_> = text
+        .lines()
+        .filter_map(|s| s.strip_prefix("Storage binding: "))
+        .collect();
+    assert_eq!(bindings, ["yes", "no", "yes"], "{text}");
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn new_session_tui_pty_commands_do_not_send_user_turns() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("tools: []");
+    run_tui_pty(&agent, "/new", "New conversation started", "", "complete");
+    run_tui_pty(
+        &agent,
+        "/session info",
+        "Storage binding: no|Messages: 0",
+        "",
+        "complete",
+    );
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn repl_session_cleanup_stays_bound_to_the_authorized_startup_actor() {
     let f = Fixture::new(&[]);
     let agent=f.agent("storage: {type: sqlite, path: sessions.db}\nmemory: {session: {ttl_seconds: 300, tags: [example]}}");

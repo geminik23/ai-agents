@@ -344,6 +344,11 @@ impl ai_agents_core::Memory for TaskMemory {
 
 #[async_trait]
 impl Memory for TaskMemory {
+    // Only the backing store can guarantee a failed replacement leaves the transcript intact.
+    fn try_clear_for_new_session(&self) -> Result<()> {
+        self.inner.try_clear_for_new_session()
+    }
+
     /// The wrapper cannot make hidden or unwrapped provider work in a custom memory conforming.
     fn supports_task_admission(&self) -> bool {
         self.inner.supports_task_admission()

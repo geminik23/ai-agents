@@ -1470,7 +1470,7 @@ tool_aliases:
 
 The `context` map injects dynamic data into prompts. Values are available as `{{ context.<name>.field }}` in any Jinja2 template.
 
-Non-runtime sources are resolved when the runtime first initializes. `per_turn` sources are then resolved before each turn, so they resolve twice on the first turn: once during initialization and once during per-turn refresh. `once` and `per_session` are both initialized at that first-use boundary today; `RuntimeAgent::reset()` preserves context and does not start a new context session, and loading a snapshot does not automatically invoke `refresh_per_session()`. A snapshot restored into a fresh, not-yet-initialized runtime can therefore be overwritten by initialization. An already initialized runtime preserves restored `once` and `per_session` values, but the next turn replaces restored `per_turn` values. Use explicit source refresh or a newly built runtime when the host requires a new value; do not treat `per_session` as an automatic reset/load hook.
+Non-runtime sources are resolved when the runtime first initializes. `per_turn` sources are then resolved before each turn, so they resolve twice on the first turn: once during initialization and once during per-turn refresh. `once` and `per_session` are both initialized at that first-use boundary today; `RuntimeAgent::reset()` preserves context and does not start a new context session, and loading a snapshot does not automatically invoke `refresh_per_session()`. A snapshot restored into a fresh, not-yet-initialized runtime can therefore be overwritten by initialization. An already initialized runtime preserves restored `once` and `per_session` values, but the next turn replaces restored `per_turn` values. Use explicit source refresh or a newly built runtime when the host requires a new value. In the development checkout, [starting a new conversation](@/docs/rust-api.md#new-conversation) refreshes `per_session` sources without carrying over runtime overrides. This is not an automatic reset/load hook.
 
 ### `type: runtime`
 
@@ -1500,7 +1500,7 @@ Auto-provided by the framework. No host code or external data needed.
 | Source | Fields | Notes |
 |--------|--------|-------|
 | `datetime` | `date`, `time`, `hour`, `minute`, `day_of_week`, `year`, `month`, `day`, `utc`, `local`, `timestamp` | Set `refresh: per_turn` for live clock |
-| `session` | `id`, `started_at` | Set once at session start |
+| `session` | `id`, `started_at` | Generated when this source resolves; not a storage name or live conversation identifier |
 | `agent` | `name`, `version` | From the YAML file itself |
 
 ```yaml

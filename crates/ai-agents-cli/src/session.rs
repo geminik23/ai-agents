@@ -149,6 +149,67 @@ impl std::fmt::Display for InputRejection {
     }
 }
 impl std::error::Error for InputRejection {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationCommand {
+    New,
+    Info,
+    Invalid,
+}
+
+impl ConversationCommand {
+    // Match whole tokens: /sessions lists stored sessions, and malformed commands must not reach the model.
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let command = words.next()?;
+        if command.eq_ignore_ascii_case("/new") {
+            return Some(if words.next().is_none() {
+                Self::New
+            } else {
+                Self::Invalid
+            });
+        }
+        if !command.eq_ignore_ascii_case("/session") {
+            return None;
+        }
+        Some(
+            if words.next().is_some_and(|s| s.eq_ignore_ascii_case("info"))
+                && words.next().is_none()
+            {
+                Self::Info
+            } else {
+                Self::Invalid
+            },
+        )
+    }
+
+    pub(crate) async fn execute(
+        self,
+        agent: &RuntimeAgent,
+        dialog: &crate::image_save::SaveDialog,
+    ) -> Result<String> {
+        match self {
+            Self::New => {
+                if dialog.pending() {
+                    bail!("Finish or cancel the pending save first");
+                }
+                agent.start_new_session().await?;
+                Ok("New conversation started. Previous unsaved history was cleared.".into())
+            }
+            Self::Info => {
+                let info = agent.session_info();
+                Ok(format!(
+                    "Session: {}\nGeneration: {}\nStorage binding: {}\nMessages: {}",
+                    info.id,
+                    info.generation,
+                    if info.storage_bound { "yes" } else { "no" },
+                    info.message_count
+                ))
+            }
+            Self::Invalid => bail!("Usage: /new or /session info"),
+        }
+    }
+}
+
 pub(crate) enum OperationResult {
     Chat(AgentResponse),
     Task(Box<TaskRunResult>),
@@ -187,6 +248,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) conversation_commands: bool,
     pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
@@ -300,6 +362,7 @@ impl FrontendSession {
             output,
             output_failed,
             suppressed_output: false,
+            conversation_commands: false,
             interrupt: Box::pin(tokio::signal::ctrl_c()),
         }
     }
@@ -315,6 +378,7 @@ impl FrontendSession {
                 input,
                 ui: true,
                 ui_generation: 0,
+                conversation_commands: false,
                 endpoint: None,
                 task_observer: None,
                 prompt_sequence: 0,
@@ -849,6 +913,9 @@ impl FrontendSession {
                                 Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                 Err(error)=>pending_output=Some(diagnostic(format!("[control rejected] {error}\n"),self.json)),
                             }
+                        }
+                        Some(Input::Line(line)) if self.conversation_commands && ConversationCommand::parse(&line).is_some() => {
+                            pending_output=Some(diagnostic("Session commands require an idle conversation; input discarded.\n".into(),self.json));
                         }
                         Some(Input::Line(_)) if self.ui => {pending_output=Some(Output::Diagnostic("Use the displayed prompt identity for TUI responses\n".into()));}
                         Some(Input::Line(line)) if crate::attachments::Draft::reserved(line.trim()) => {
@@ -2003,6 +2070,7 @@ mod tests {
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
             input,
+            conversation_commands: false,
             ui: false,
             ui_generation: 0,
             endpoint: None,

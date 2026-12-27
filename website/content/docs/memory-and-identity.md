@@ -42,7 +42,7 @@ The repository has separate [basic](https://github.com/geminik23/ai-agents/blob/
 
 ## Save a session or recognize an actor
 
-A snapshot restores a conversation. Actor memory lets a new conversation retrieve facts about the same actor. These are separate operations; seeing a preference in recent message history does not prove cross-session recall.
+A snapshot restores a conversation. In the development checkout, [start a new conversation](@/docs/cli.md#new-conversation) to discard unsaved chat history and refresh session context without deleting saved conversations. Actor memory lets a new conversation retrieve facts about the same actor. These are separate operations; seeing a preference in recent message history does not prove cross-session recall.
 
 Use a stable actor ID from your application or, for explicit identification, the CLI's `--actor` option. Agents configured with `identification.method: from_context` instead read their configured context path. Facts and relationships are scoped by `(agent_id, actor_id)`. The host must associate that ID with the intended user; memory configuration does not authenticate the person.
 

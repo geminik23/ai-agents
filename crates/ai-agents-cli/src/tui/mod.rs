@@ -164,7 +164,7 @@ pub(crate) async fn run_prepared_shared(
                     _=>{}
                 }
             }
-            Some(messages)=app.commands.next(), if !app.commands.is_empty() => {app.command_output(messages);}
+            Some(output)=app.commands.next(), if !app.commands.is_empty() => {app.finish_command(output);}
             Some(message)=rx.recv() => {app.update(message).await;}
             _=tick.tick() => {app.update(AppMessage::Tick).await;}
         }

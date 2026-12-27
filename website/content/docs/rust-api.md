@@ -1627,7 +1627,25 @@ agent.refresh_context("pricing").await?;
 
 Context values are available to the agent's system prompt via template rendering and to tools during execution. For a YAML `context` source with `type: runtime` and `required: true`, call `set_context` or `update_context` before each turn that needs the value. A missing top-level key fails blocking chat before model work; streaming reports a terminal error chunk without a `Final` response. A YAML `default` satisfies this presence check, and previously supplied values persist across turns and restored sessions. The check does not validate nested fields, types, non-null values, or whether the host refreshed the value this turn; validate these at the host boundary if required.
 
-Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore; call `refresh_context()` for a specific source or construct a new runtime when the host needs an explicit session boundary.
+Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore. Use `refresh_context()` for a specific source.
+
+### Start a new conversation {#new-conversation}
+
+**Development checkout only.** `agent.session_info()` reads local identity, generation, storage binding and retained message count without contacting a model or storage. The opaque ID is not the builtin context UUID, actor ID, a storage name, or an access grant. A named save leaves this ID intact. Reset advances the generation without replacing the ID. Restoring a snapshot replaces the live identity. `storage_bound` records a named save or load, not whether the latest edits have been saved or the record still exists.
+
+```rust
+let old = agent.session_info();
+agent.start_new_session().await?;
+let new = agent.session_info();
+assert_ne!(old.id, new.id);
+assert_eq!(new.message_count, 0);
+```
+
+Use `start_new_session_with_context(values)` instead to supply a `HashMap<String, serde_json::Value>` of explicitly authorized `type: runtime` keys for the new conversation. Other keys are rejected. The runtime fills missing defaults and checks required keys before resolving session sources. It retains resolved `once` sources, not arbitrary same-key overrides or snapshot values. A cold start resolves `once` too. `per_session` is resolved during preparation; `per_turn` waits for the next turn. Instructions still require their live host binding.
+
+Save before switching to keep the previous transcript. On success the conversation starts with empty memory, initial state and configured persona, no previous image selections, session todos or file-read evidence. Explicit actor identity and host limits remain; context-derived identity is resolved again on the next turn. This does not grant access to another user or cancel a task.
+
+Switch only on an idle runtime with exclusively owned conversation resources. A busy turn, protected task, unanswered clarification, live maintenance or registered children can prevent replacement. Provider preparation can perform external I/O; dropping it or receiving an error does not undo external effects. The live conversation is not cleared until preparation succeeds. Built-in stores support the synchronous `Memory::try_clear_for_new_session` contract. Custom stores default to rejection: implement it only if failure leaves all old data intact, or use a separate runtime and store. Ordinary `clear()` and restore behavior are unchanged.
 
 ---
 

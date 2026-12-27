@@ -125,6 +125,11 @@ impl ai_agents_core::Memory for InMemoryStore {
 
 #[async_trait]
 impl Memory for InMemoryStore {
+    fn try_clear_for_new_session(&self) -> Result<()> {
+        self.messages.write().clear();
+        Ok(())
+    }
+
     /// This store preserves message metadata and performs no internal provider work.
     fn supports_task_admission(&self) -> bool {
         true

@@ -32,6 +32,10 @@ Configured restart covers prepared safe pauses on Linux and macOS with file-back
 
 This patch addresses Rust API documentation builds, rejects invalid [parallel tool limits](@/docs/yaml-reference.md#parallel-tools) and corrects [streaming fallback](@/docs/providers.md#streaming-and-fallback) for the DeepSeek and Phind compatibility presets. The [OpenAI examples](@/docs/providers.md#openai) select Terra and Luna explicitly; existing agent definitions keep their configured models.
 
+## In development
+
+[Explicit conversation changes](@/docs/cli.md#new-conversation) separate starting a new conversation from resetting or loading one. The development CLI and [Rust runtime](@/docs/rust-api.md#new-conversation) expose the live conversation identity without using a saved name as proof of ownership.
+
 ## Up Next
 
 The following directions have no assigned release:
