@@ -337,13 +337,23 @@ impl RelationshipManager {
         actor_id: &str,
         messages: &[ChatMessage],
     ) -> Result<RelationshipEvaluation> {
+        self.propose_target(actor_id, &[], messages).await
+    }
+
+    /// Reference messages disambiguate the target but must not produce additional deltas.
+    pub async fn propose_target(
+        &self,
+        actor_id: &str,
+        reference: &[ChatMessage],
+        messages: &[ChatMessage],
+    ) -> Result<RelationshipEvaluation> {
         let relationship = self.get(actor_id).unwrap_or_else(|| {
             Relationship::new(actor_id, None, &self.definitions, self.config.model)
         });
         match &self.evaluator {
             Some(evaluator) => {
                 evaluator
-                    .evaluate_turn(&relationship, messages, &self.definitions)
+                    .evaluate_target(&relationship, reference, messages, &self.definitions)
                     .await
             }
             None => Ok(RelationshipEvaluation::default()),

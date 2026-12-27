@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use tracing::{debug, warn};
+use tracing::debug;
 use uuid::Uuid;
 
 use ai_agents_core::types::{FactCategory, KeyFact};
@@ -23,7 +23,18 @@ pub trait FactExtractor: Send + Sync {
         None
     }
 
+    /// Optional local admission check. This must not dispatch a model or mutate host state.
+    fn accepts_input(
+        &self,
+        _messages: &[ChatMessage],
+        _existing: &[KeyFact],
+        _categories: &[CategoryDefinition],
+    ) -> bool {
+        true
+    }
+
     /// Extract facts from recent messages, given existing facts for deduplication.
+    /// Return an empty success only for a completed no-op; errors leave the input pending.
     async fn extract(
         &self,
         messages: &[ChatMessage],
@@ -52,6 +63,7 @@ impl LLMFactExtractor {
         categories: &[CategoryDefinition],
     ) -> String {
         if let Some(ref custom) = self.config.extraction_prompt {
+            // A host-supplied complete prompt is not consent to append additional transcript data.
             return custom.clone();
         }
 
@@ -158,66 +170,43 @@ impl LLMFactExtractor {
         }
 
         prompt.push_str("\nOutput JSON array only. No explanation.\n");
-
         prompt
     }
 
-    /// Parse the LLM response into KeyFact structs.
-    fn parse_response(&self, response: &str, actor_id: Option<&str>) -> Vec<KeyFact> {
-        // Try to find a JSON array in the response.
-        let json_str = extract_json_array(response);
-        let json_str = match json_str {
-            Some(s) => s,
-            None => {
-                warn!("fact extractor: no JSON array found in LLM response");
-                return vec![];
-            }
-        };
-
-        let parsed: Vec<serde_json::Value> = match serde_json::from_str(&json_str) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!("fact extractor: failed to parse JSON: {}", e);
-                return vec![];
-            }
-        };
-
+    // Reject the entire malformed batch: a surviving subset cannot acknowledge the input range.
+    fn parse_response(&self, response: &str, actor_id: Option<&str>) -> Result<Vec<KeyFact>> {
+        #[derive(serde::Deserialize)]
+        struct Item {
+            category: String,
+            content: String,
+            confidence: f32,
+            actor_id: Option<String>,
+        }
+        let invalid = || ai_agents_core::AgentError::LLM("invalid fact extraction batch".into());
+        let array = extract_json_array(response).ok_or_else(invalid)?;
+        let parsed: Vec<Item> = serde_json::from_str(&array).map_err(|_| invalid())?;
         let now = Utc::now();
         let mut facts = Vec::new();
-
         for item in parsed {
-            let category_str = item
-                .get("category")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let content = item
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let confidence = item
-                .get("confidence")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as f32;
-            let fact_actor = item
-                .get("actor_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| actor_id.map(|s| s.to_string()));
-
-            if content.is_empty() || confidence < 0.5 {
+            if item.content.trim().is_empty()
+                || item.category.trim().is_empty()
+                || !(0.0..=1.0).contains(&item.confidence)
+                || item
+                    .actor_id
+                    .as_deref()
+                    .is_some_and(|id| id.trim().is_empty() || actor_id.is_some_and(|a| a != id))
+            {
+                return Err(invalid());
+            }
+            if item.confidence < 0.5 {
                 continue;
             }
-
-            let category = parse_category(&category_str);
-
             facts.push(KeyFact {
                 id: Uuid::new_v4().to_string(),
-                actor_id: fact_actor,
-                category,
-                content,
-                confidence,
+                actor_id: item.actor_id.or_else(|| actor_id.map(str::to_owned)),
+                category: parse_category(&item.category),
+                content: item.content,
+                confidence: item.confidence,
                 salience: 1.0,
                 extracted_at: now,
                 last_accessed: None,
@@ -225,8 +214,7 @@ impl LLMFactExtractor {
                 source_language: None,
             });
         }
-
-        facts
+        Ok(facts)
     }
 }
 
@@ -235,6 +223,18 @@ impl FactExtractor for LLMFactExtractor {
     /// Frozen managed handles preserve per-request admission without replacing the extractor's implementation.
     fn task_providers(&self) -> Option<Vec<Arc<dyn LLMProvider>>> {
         Some(vec![self.llm.clone()])
+    }
+
+    fn accepts_input(
+        &self,
+        messages: &[ChatMessage],
+        existing: &[KeyFact],
+        categories: &[CategoryDefinition],
+    ) -> bool {
+        self.llm.input_token_limit().is_none_or(|limit| {
+            let prompt = self.build_prompt(messages, existing, categories);
+            prompt.len().div_ceil(4).saturating_add(4) <= limit as usize
+        })
     }
 
     async fn extract(
@@ -248,6 +248,11 @@ impl FactExtractor for LLMFactExtractor {
             return Ok(vec![]);
         }
 
+        if !self.accepts_input(messages, existing_facts, categories) {
+            return Err(ai_agents_core::AgentError::LLM(
+                "fact input exceeds estimated provider limit".into(),
+            ));
+        }
         let prompt = self.build_prompt(messages, existing_facts, categories);
 
         let extraction_messages = vec![ChatMessage {
@@ -264,7 +269,7 @@ impl FactExtractor for LLMFactExtractor {
 
         match response {
             Ok(llm_response) => {
-                let mut facts = self.parse_response(&llm_response.content, actor_id);
+                let mut facts = self.parse_response(llm_response.completed_text()?, actor_id)?;
 
                 // Apply local exact dedup only when method = exact.
                 // With method = llm, the prompt already instructs the LLM to skip duplicates,
@@ -331,6 +336,11 @@ fn extract_json_array(text: &str) -> Option<String> {
                 return Some(inner.to_string());
             }
         }
+    }
+
+    // Do not promote a nested array from a broken outer JSON value to a completed batch.
+    if text.trim_start().starts_with(['{', '[']) || text.trim_end().ends_with('}') {
+        return None;
     }
 
     // Look for the first '[' and last ']'.
@@ -411,7 +421,7 @@ mod tests {
             {"category": "decision", "content": "Chose the premium plan", "confidence": 0.88, "actor_id": null}
         ]"#;
 
-        let facts = extractor.parse_response(response, Some("user_1"));
+        let facts = extractor.parse_response(response, Some("user_1")).unwrap();
         assert_eq!(facts.len(), 2);
         assert_eq!(facts[0].category, FactCategory::UserPreference);
         assert_eq!(facts[0].content, "Prefers vegetarian food");
@@ -429,7 +439,7 @@ mod tests {
             {"category": "decision", "content": "Definitely likes tea", "confidence": 0.9}
         ]"#;
 
-        let facts = extractor.parse_response(response, None);
+        let facts = extractor.parse_response(response, None).unwrap();
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].content, "Definitely likes tea");
     }
@@ -438,8 +448,15 @@ mod tests {
     fn test_parse_response_invalid_json() {
         let extractor = LLMFactExtractor::new(Arc::new(MockLLM), FactsConfig::default());
 
-        let facts = extractor.parse_response("not json at all", None);
-        assert!(facts.is_empty());
+        assert!(extractor.parse_response("[]", None).unwrap().is_empty());
+        for bad in [
+            "not json at all",
+            "[{}]",
+            r#"[{"category":"decision","content":"valid","confidence":0.9},{}]"#,
+            r#"[{"category":"decision","content":"other","confidence":0.9,"actor_id":"two"}]"#,
+        ] {
+            assert!(extractor.parse_response(bad, Some("one")).is_err());
+        }
     }
 
     // Verify that the extraction prompt contains the anti-noise rules that
