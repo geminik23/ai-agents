@@ -1778,7 +1778,8 @@ memory:
 |-------|------|---------|-------------|
 | `enabled` | bool | `false` | Enable fact extraction |
 | `extractor_llm` | string | router | Which named LLM to use for extraction |
-| `auto_extract` | bool | `true` | Extract facts after every turn. Set `false` for manual extraction only |
+| `auto_extract` | bool | `true` | Enable automatic extraction. Set `false` for manual extraction only |
+| `extraction.interval_turns` | integer | `1` | Development checkout: 1 to 256 completed ordinary actor turns per facts batch. Managed tasks settle their own input independently. |
 | `categories` | list | `[]` | Built-in categories: `user_preference`, `user_context`, `decision`, `agreement` |
 | `custom_categories` | list | `[]` | Domain-specific categories with `name` and `description` |
 | `inject_in_context` | bool | `true` | Make facts available as `{{ actor_facts }}` in system prompt |
@@ -1786,11 +1787,28 @@ memory:
 | `dedup.enabled` | bool | `true` | Deduplicate new facts against existing ones |
 | `dedup.method` | string | `exact` | `exact` = run normalized string similarity locally after extraction. `llm` = include existing facts in the extraction prompt and trust the model to skip duplicates (no local post-filter) |
 
+#### Incremental actor memory (development checkout) {#incremental-actor-memory}
+
+This optional fragment requires an identified actor, an available extraction model and actor storage. It is not available in published 1.3. With five consecutive turns from one actor, expect no automatic facts request on the first four and a batch on the fifth. Omit `extraction` for the usual per-turn cadence. Model limits, actor changes and retries can split a batch. A longer interval delays recall and may retain more text; it does not guarantee a particular cost reduction.
+
+```yaml
+memory:
+  facts:
+    enabled: true
+    auto_extract: true
+    extraction:
+      interval_turns: 5
+```
+
+The built-in extractor treats an explicit empty array and validated duplicates as completed input. Incomplete generation, a tool response, malformed items or an unconfirmed write are not successful extraction. A custom `extraction_prompt` remains a complete override; the framework does not append conversation text to it. See [pending input and storage](@/docs/memory-and-identity.md#pending-actor-input) before increasing the interval.
+
 Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In 1.3 these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
 
 Only a positive `token_budget.allocation.facts` overrides `actor_memory.injection.max_tokens`. Zero is not a privacy control. Use `on_demand` or `facts.inject_in_context: false` to disable automatic injection. This does not erase history, suppress extraction or remove a value supplied directly by the host. `facts.categories` guides extraction, not prompt selection.
 
 ### `relationships` (Relationship Memory)
+
+In the development checkout, each eligible turn is a separate evaluation target. The built-in evaluator may use earlier messages from the same actor span for interpretation only. `auto_update.recent_messages` (default 6) bounds target and reference messages together; use a positive value. For a long turn, the operator input takes priority over older intermediate messages. Changing the facts interval does not change relationship cadence. The evaluator must return an explicit `changes` array, including `[]` for no change.
 
 Track how the agent relates to each actor across sessions. Relationship memory is separate from facts: facts describe what the agent knows about an actor, while relationships describe the agent's stance toward that actor. `persistence.enabled: true` requires `ActorRelationships`, currently provided only by SQLite among the built-in backends.
 

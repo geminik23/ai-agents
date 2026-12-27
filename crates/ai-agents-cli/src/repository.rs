@@ -667,8 +667,9 @@ fn declaration(
     if !raw["llm"].is_object() {
         return Err("expected a direct provider configuration".into());
     }
-    let (mut spec, policy, images) =
-        PreparedAgentSpec::from_yaml_strict(yaml)?.into_complete_parts();
+    let prepared = PreparedAgentSpec::from_yaml_strict(yaml)?;
+    let interval = prepared.fact_interval();
+    let (mut spec, policy, images) = prepared.into_complete_parts();
     let root = root.to_str().ok_or("UTF-8 workspace required")?;
     let Some(ContextSource::Runtime { default, .. }) = spec.context.get_mut("workspace_root")
     else {
@@ -730,7 +731,9 @@ fn declaration(
     spec.hitl = Some(Default::default());
     spec.observability.export.write_report = false;
     spec.validate()?;
-    Ok(PreparedAgentSpec::new(spec, policy).with_image_policy(images))
+    Ok(PreparedAgentSpec::new(spec, policy)
+        .with_image_policy(images)
+        .with_fact_interval(interval)?)
 }
 
 fn requires_receipt(gate: &ai_agents::autonomy::CompletionGate, id: &str) -> bool {

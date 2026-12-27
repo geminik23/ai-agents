@@ -60,6 +60,16 @@ Yes. A text snapshot can contain a description of a picture without the original
 
 By contrast, a [SQLite session TTL](@/docs/yaml-reference.md#session-session-metadata) is measured from the last successful save. It determines eligibility for explicit cleanup, not when the session becomes unreadable. For ordinary SQLite sessions the trusted CLI operator must grant cleanup at startup. See [upgrading stored data](@/docs/migrating-from-1-2.md#stored-data) before trying it on a copy.
 
+## Pending actor input (development checkout) {#pending-actor-input}
+
+Automatic facts and relationship updates consume different parts of the same actor's conversation. A successful empty extraction retires its input even if the relationship model fails. Later jobs wait for earlier jobs with the same actor and purpose, then select only unfinished turns within their original range. They cannot claim later messages or move another conversation's progress. The [facts interval](@/docs/yaml-reference.md#incremental-actor-memory) applies to ordinary chat, including streaming, not to controller instructions or manual history extraction.
+
+While work is pending, eligible text can outlive its removal from the main transcript. It may include readable tool exchanges in ordinary chat, not the original image bytes or opaque native replay state. Tasks contribute the admitted operator input, not their internal conversation. Pending targets are bounded to 256 turns and a 1 MiB text allowance including a 128-byte charge per message. The latest relationship reference is separate. An oversized input cannot be admitted: ordinary chat reports a maintenance warning rather than evicting older pending targets, while required task maintenance fails. A chat answer alone is not proof that memory was updated.
+
+To keep an unfinished batch across restart, use an explicit **named SQLite session save** with one matching actor and no outstanding background jobs or uncertain writes. The private pending rows are stored with the session, outside listing metadata. Open the same database with the same agent, permitted actor and consumers. Acknowledging a saved input retires it across saved aliases; deleting or replacing a session removes its pending rows. A write interrupted after its durable fence can prevent loading the affected batch until the original writer settles it. Use a single writer and protect the database and backups. No exactly-once guarantee is made for arbitrary storage or external hooks.
+
+Raw state snapshots are not a queue backup. Drain pending work before using a backend without pending-input support, a multi-actor save or versioned image storage. Saving does not force a model call. Reset and new conversations do not transfer unsaved pending targets. The ordinary `/facts extract` command re-reads identifiable recent history; it does not drain the automatic queue. Rust hosts can [flush pending memory](@/docs/rust-api.md#pending-actor-memory) explicitly.
+
 ## Add relationship memory only when useful
 
 Facts describe what the agent knows about an actor. Relationships describe how it currently relates to that actor. The [support relationship example](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/relationships/support_relationship.yaml) demonstrates dimensions such as trust and rapport alongside actor memory.

@@ -241,6 +241,9 @@ impl RuntimeAgent {
             value["relationships"] = serde_json::to_value(manager.config())?;
         }
         // The legacy configured policy keeps its old digest; source-aware semantics must not alias a different prepared runtime.
+        if self.fact_interval != 1 {
+            value["fact_interval"] = self.fact_interval.into();
+        }
         if self.task_iteration_policy != crate::spec::TaskIterationPolicy::configured() {
             value["task_iteration_policy"] = serde_json::to_value(&self.task_iteration_policy)?;
         }
@@ -309,6 +312,7 @@ impl RuntimeAgent {
             || self.actor_memory_config.is_some()
             || self.relationship_manager.is_some()
         {
+            self.checkpoint_personal_input(&mut value)?;
             value["actor_facts"] = serde_json::to_value(&*self.actor_facts_cache.read())?;
             let window = self.actor_window.read();
             value["extraction_count"] = serde_json::to_value(*window.count.read())?;
@@ -430,6 +434,7 @@ impl RuntimeAgent {
         if let Some(facts) = session.get("actor_facts") {
             *self.actor_facts_cache.write() = serde_json::from_value(facts.clone())?;
         }
+        self.restore_personal_input(session, &owner.run_id, owner.actor_id.as_deref())?;
         // Only an acknowledged checkpoint can restore the bounded input span; old counters carry no actor proof.
         if let Some(count) = session.get("extraction_count") {
             let (owner, first) = if let Some(span) = session.get("extraction_window") {
@@ -438,6 +443,7 @@ impl RuntimeAgent {
                 (self.actor_id(), None)
             };
             *self.actor_window.write() = ActorWindow {
+                span: uuid::Uuid::new_v4(),
                 owner,
                 first,
                 bounded: true,

@@ -138,6 +138,7 @@ pub struct PreparedAgentSpec {
     policy: TaskIterationPolicy,
     images: Option<crate::ImagePolicy>,
     compaction: super::CompactionPolicy,
+    fact_interval: usize,
 }
 
 impl PreparedAgentSpec {
@@ -163,16 +164,37 @@ impl PreparedAgentSpec {
         }
         let mut raw: serde_yaml::Value = serde_yaml::from_str(source)?;
         let compaction = super::CompactionPolicy::take(&mut raw)?;
+        // Preserve complete FactsConfig literals while keeping the new source policy strict.
+        let extraction = raw
+            .get_mut("memory")
+            .and_then(|v| v.get_mut("facts"))
+            .and_then(serde_yaml::Value::as_mapping_mut)
+            .and_then(|m| m.remove("extraction"));
+        let interval = match &extraction {
+            None => 1,
+            Some(section) => section
+                .as_mapping()
+                .filter(|m| m.len() == 1)
+                .and_then(|m| m.get("interval_turns"))
+                .and_then(serde_yaml::Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    AgentError::InvalidSpec(
+                        "memory.facts.extraction requires integer interval_turns".into(),
+                    )
+                })?,
+        };
         let Some(section) = raw
             .as_mapping_mut()
             .and_then(|map| map.remove("attachments"))
         else {
-            let spec = if compaction == super::CompactionPolicy::default() {
+            let spec = if extraction.is_none() && compaction == super::CompactionPolicy::default() {
                 AgentSpec::from_yaml_strict(source)?
             } else {
                 AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?
             };
             return Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
+                .with_fact_interval(interval)?
                 .with_compaction_policy(compaction);
         };
         if !section.is_mapping()
@@ -189,6 +211,7 @@ impl PreparedAgentSpec {
         let spec = AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?;
         Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
             .with_image_policy(Some(attachments.images))
+            .with_fact_interval(interval)?
             .with_compaction_policy(compaction)
     }
 
@@ -199,7 +222,26 @@ impl PreparedAgentSpec {
             policy,
             images: None,
             compaction: Default::default(),
+            fact_interval: 1,
         }
+    }
+
+    /// Count completed actor turns, not messages. A batch must fit the pending turn limit.
+    pub fn with_fact_interval(mut self, turns: usize) -> Result<Self> {
+        if !(1..=crate::runtime::incremental_memory::MAX_TURNS).contains(&turns)
+            || (turns != 1 && self.spec.memory.facts.is_none())
+        {
+            return Err(AgentError::InvalidSpec(
+                "memory.facts.extraction.interval_turns requires 1..256 and a facts block".into(),
+            ));
+        }
+        self.fact_interval = turns;
+        Ok(self)
+    }
+
+    /// Preserve this value separately across projections into the legacy schema.
+    pub fn fact_interval(&self) -> usize {
+        self.fact_interval
     }
 
     /// Apply the same validation to typed hosts and strict YAML before constructing providers.
@@ -241,6 +283,11 @@ impl PreparedAgentSpec {
 
     /// Reject a projection that would lose a policy when only the legacy schema can be returned.
     pub fn try_into_spec(self) -> Result<AgentSpec> {
+        if self.fact_interval != 1 {
+            return Err(AgentError::InvalidSpec(
+                "fact interval requires PreparedAgentSpec".into(),
+            ));
+        }
         if self.compaction != super::CompactionPolicy::default() {
             return Err(AgentError::InvalidSpec(
                 "memory compaction policy requires PreparedAgentSpec".into(),
@@ -257,7 +304,7 @@ impl PreparedAgentSpec {
     // Keep legacy task identities byte-for-byte stable when no image policy was declared.
     pub(crate) fn identity_value(&self) -> Result<serde_json::Value> {
         self.spec
-            .identity_with_policies(self.images, self.compaction)
+            .identity_with_policies(self.images, self.compaction, self.fact_interval)
     }
 
     /// Returns the typed schema without discarding the prepared source information.
@@ -277,10 +324,16 @@ impl PreparedAgentSpec {
 
     // Store only restrictions. A legacy reader must reject unknown attachments instead of granting unrestricted access.
     pub(crate) fn to_persistence_yaml(&self) -> Result<String> {
-        let mut spec = if self.compaction == super::CompactionPolicy::default() {
+        let mut spec = if self.fact_interval == 1
+            && self.compaction == super::CompactionPolicy::default()
+        {
             serde_yaml::to_string(&self.spec)?
         } else {
             let mut raw = serde_yaml::to_value(&self.spec)?;
+            if self.fact_interval != 1 {
+                raw["memory"]["facts"]["extraction"] =
+                    serde_yaml::to_value(serde_json::json!({"interval_turns":self.fact_interval}))?;
+            }
             if let Some(length) = self.compaction.max_summary_length {
                 raw["memory"]["max_summary_length"] = serde_yaml::to_value(length)?;
             }
@@ -324,6 +377,26 @@ impl PreparedAgentSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Persistence must not turn a delayed batch into a per-turn model call.
+    #[test]
+    fn incremental_policy_round_trip() {
+        let source = "name: Room\nsystem_prompt: room\nmemory:\n  facts: {enabled: true, extraction: {interval_turns: 5}}\n";
+        let prepared = PreparedAgentSpec::from_yaml_strict(source).unwrap();
+        let restored =
+            PreparedAgentSpec::from_persistence_yaml(&prepared.to_persistence_yaml().unwrap())
+                .unwrap();
+        assert_eq!(restored.fact_interval(), 5);
+        assert!(restored.try_into_spec().is_err());
+        for invalid in ["0", "257", "null", "false", "1, typo: true"] {
+            assert!(
+                PreparedAgentSpec::from_yaml_strict(
+                    &source.replace(": 5", &format!(": {invalid}"))
+                )
+                .is_err()
+            );
+        }
+    }
 
     // Both auxiliary policies must survive the same child reconstruction and host identity path.
     #[test]

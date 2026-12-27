@@ -16,6 +16,10 @@ The 1.3 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sy
 
 The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML.
 
+## Incremental memory in development
+
+The new [pending actor input](@/docs/memory-and-identity.md#pending-actor-input) is separate from a 1.3 history snapshot. Old snapshots load without assigning prior messages to an actor. Named SQLite saves can now retain additional sensitive text until the input is settled or removed. Back up the database before upgrading, and drain pending work before downgrading or using older writers. File and Redis snapshots do not acquire actor storage. Existing custom extractors should return errors for incomplete results instead of empty successes. See [Rust extension contracts](@/docs/rust-api.md#pending-actor-memory).
+
 ## Task support boundaries
 
 The 1.3 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.

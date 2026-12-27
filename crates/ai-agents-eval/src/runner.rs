@@ -1204,6 +1204,7 @@ impl EvalRunner {
         } = params;
         let content = std::fs::read_to_string(agent_path)?;
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
+        let fact_interval = prepared.fact_interval();
         let compaction = prepared.compaction_policy();
         let (parsed, task_policy, images) = prepared.into_complete_parts();
         let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
@@ -1254,6 +1255,7 @@ impl EvalRunner {
         let builder = AgentBuilder::from_prepared_spec_with_base_dir(
             ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy)
                 .with_image_policy(images)
+                .with_fact_interval(fact_interval)?
                 .with_compaction_policy(compaction)?,
             agent_base_dir,
         )

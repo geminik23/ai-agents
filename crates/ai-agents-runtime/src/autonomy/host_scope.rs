@@ -26,6 +26,7 @@ impl TaskHostScope {
             &TaskIterationPolicy::configured(),
             None,
             Default::default(),
+            1,
             base_dir,
             actor_id,
         )
@@ -42,6 +43,7 @@ impl TaskHostScope {
             prepared.task_iteration_policy(),
             prepared.image_policy(),
             prepared.compaction_policy(),
+            prepared.fact_interval(),
             base_dir,
             actor_id,
         )
@@ -53,6 +55,7 @@ impl TaskHostScope {
         policy: &TaskIterationPolicy,
         images: Option<crate::ImagePolicy>,
         compaction: crate::spec::CompactionPolicy,
+        fact_interval: usize,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
@@ -67,7 +70,14 @@ impl TaskHostScope {
         Ok(Self {
             agent_id: spec.name.clone(),
             actor_id,
-            identity: declaration_identity(spec, &skills, policy, images, compaction)?,
+            identity: declaration_identity(
+                spec,
+                &skills,
+                policy,
+                images,
+                compaction,
+                fact_interval,
+            )?,
             storage: spec.storage.clone(),
         })
     }
@@ -80,8 +90,10 @@ impl TaskHostScope {
         policy: &TaskIterationPolicy,
         images: Option<crate::ImagePolicy>,
         compaction: crate::spec::CompactionPolicy,
+        fact_interval: usize,
     ) -> Result<String> {
-        let identity = declaration_identity(spec, skills, policy, images, compaction)?;
+        let identity =
+            declaration_identity(spec, skills, policy, images, compaction, fact_interval)?;
         if identity != self.identity || spec.name != self.agent_id {
             return Err(AgentError::Config(
                 "task host declaration changed during preparation".into(),
@@ -140,8 +152,9 @@ fn declaration_identity(
     policy: &TaskIterationPolicy,
     images: Option<crate::ImagePolicy>,
     compaction: crate::spec::CompactionPolicy,
+    fact_interval: usize,
 ) -> Result<String> {
-    let spec = spec.identity_with_policies(images, compaction)?;
+    let spec = spec.identity_with_policies(images, compaction, fact_interval)?;
     if *policy == TaskIterationPolicy::configured() {
         let value = serde_json::json!({"contract":1,"spec":spec,"loaded_skills":skills});
         return Ok(format!(

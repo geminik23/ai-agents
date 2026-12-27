@@ -636,6 +636,7 @@ impl RuntimeAgent {
                 None
             };
         owner.telemetry.register(self.observability());
+        self.capture.promote(&owner);
         *self.autonomy_owner.write() = Some(owner.clone());
         *self.pending_automatic_input.write() = None;
         let outcome = Arc::new(automatic::AutomaticOutcome {

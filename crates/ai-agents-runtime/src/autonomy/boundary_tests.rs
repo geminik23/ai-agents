@@ -44,6 +44,7 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
         .apply_session_restore(
             "restored-session",
             StoredSessionRestore {
+                pending: Default::default(),
                 images: None,
                 snapshot,
                 metadata: Some(metadata),
@@ -219,4 +220,68 @@ async fn autonomy_reservation_blocks_direct_host_operations() {
     );
     assert!(agent.transition_to("unrelated").await.is_err());
     agent.release_autonomy_run(&owner).await.unwrap();
+}
+
+// The prepared pause carries the admitted operator, not authority to replay input under a new binding.
+#[tokio::test]
+async fn incremental_reconstruction_requires_the_original_actor_and_run() {
+    // Resolve an actual managed evaluator so reconstruction exercises the same admission as a live task.
+    let agent = crate::AgentBuilder::from_yaml(
+        "name: Room\nsystem_prompt: restore\nmemory:\n  relationships:\n    enabled: true\n    persistence: {enabled: false}\n    auto_update: {enabled: true, llm: router}\n",
+    )
+    .unwrap()
+    .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new("default")))
+    .llm_alias("router", Arc::new(ai_agents_llm::mock::MockLLMProvider::new("router")))
+    .auto_configure_features()
+    .unwrap()
+    .build()
+    .unwrap();
+    agent.set_actor_id("one").unwrap();
+    let owner = agent.reserve_autonomy_run("original".into()).await.unwrap();
+    let input = AutonomyTurnInput {
+        owner: owner.clone(),
+        objective: "original question".into(),
+        controller_message: String::new(),
+        source: AutonomyTurnSource::InitialObjective,
+    };
+    scope_turn(input, async {
+        agent.begin_root_turn();
+        agent.pre_turn_session_lifecycle().await.unwrap();
+        agent
+            .commit_root_user_message("original question")
+            .await
+            .unwrap();
+        agent.end_root_turn();
+    })
+    .await;
+    let saved = agent.task_restore_session().await.unwrap();
+    assert_eq!(
+        saved["personal_draft"]["messages"][0]["content"],
+        "original question"
+    );
+    let snapshot =
+        crate::autonomy::TaskRuntimeCheckpoint::between_turns(agent.save_state().await.unwrap())
+            .unwrap();
+    assert!(
+        agent
+            .restore_personal_input(&saved, "other", Some("one"))
+            .is_err()
+    );
+    assert!(
+        agent
+            .restore_personal_input(&saved, "original", Some("other"))
+            .is_err()
+    );
+    agent.release_autonomy_run(&owner).await.unwrap();
+    assert!(!agent.capture.owned_by(&owner));
+    let restored = agent
+        .reserve_reconstructed_owner("original".into(), Some("one".into()))
+        .await
+        .unwrap();
+    agent
+        .apply_task_reconstruction(&restored, &snapshot, &saved)
+        .await
+        .unwrap();
+    assert!(agent.capture.owned_by(&restored));
+    agent.release_autonomy_run(&restored).await.unwrap();
 }

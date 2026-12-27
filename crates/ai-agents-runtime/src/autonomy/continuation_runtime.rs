@@ -550,6 +550,7 @@ impl RuntimeAgent {
         {
             return Err(AgentError::Other("recovery runtime owner mismatch".into()));
         }
+        self.retire_personal_run(owner);
         *current = None;
         Ok(())
     }

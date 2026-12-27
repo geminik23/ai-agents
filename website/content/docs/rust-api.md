@@ -1789,7 +1789,15 @@ let filter = ai_agents::facts::SessionFilter {
 let summaries = agent.list_sessions_filtered(&filter).await?;
 ```
 
-When `auto_extract: true` (the default), extraction runs after every turn - no manual calls needed. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
+When `auto_extract: true` (the default), automatic extraction normally runs after every eligible turn. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
+
+### Pending actor memory in development {#pending-actor-memory}
+
+`PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_yaml` understand [the facts interval](@/docs/yaml-reference.md#incremental-actor-memory). A typed host can call `prepared.with_fact_interval(5)?`. Preserve `fact_interval()` separately if converting through the legacy parts API. `try_into_spec()` rejects a non-default interval. No additional field is required in `FactsConfig` or `AgentSnapshot` literals.
+
+For an idle ordinary runtime with an identified actor, await `agent.flush_background_tasks().await?` to settle scheduled work, then `agent.flush_pending_memory().await?` to process any remaining automatic batch. The second call can transmit eligible text to configured models and write storage. It does not re-run the main turn. `extract_facts(n)` is a separate manual request and does not change the automatic cursor. Do not invoke these host operations inside an active managed task. An unfinished write may require retrying publication, not another main request. Relationship changes can already be visible in memory during that retry; hooks follow successful settlement.
+
+A `FactExtractor` must return `Err` for failed or partial work and `Ok(Vec::new())` only for a completed no-op. An optional `accepts_input` check must be local and side-effect free. The default `RelationshipEvaluatorTrait::evaluate_target` delegates only the new target to `evaluate_turn`. An override may also receive reference messages. The optional `AgentStorage` pending-input methods require atomic session ownership, deletion and receipt handling; ordinary snapshot support is insufficient. See [storage and recovery limits](@/docs/memory-and-identity.md#pending-actor-input).
 
 Switching actors selects a different cache entry; it does not authorize a different cleanup scope. In 1.3, `save_parent_with_manifest()` preserves the child manifest, while `save_session()` saves only the parent. A metadata-capable backend must acknowledge the snapshot and metadata together before the runtime publishes a new ordinary session binding. Raw `AgentStorage::save` is a separate host operation.
 
