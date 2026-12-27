@@ -300,6 +300,23 @@ impl SqliteStorage {
         .await
         .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
+        // Private maintenance data is session-owned, never copied to the listing metadata.
+        // A legacy writer replacing the snapshot must not leave the previous generation attached.
+        for ddl in [
+            "CREATE TABLE IF NOT EXISTS session_inputs (
+                session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL, agent TEXT NOT NULL, actor TEXT NOT NULL, input_id TEXT NOT NULL,
+                data TEXT NOT NULL, facts INTEGER NOT NULL, relationship INTEGER NOT NULL,
+                PRIMARY KEY(session_id,seq))",
+            "CREATE INDEX IF NOT EXISTS session_inputs_owner ON session_inputs(agent,actor,input_id)",
+            "CREATE TRIGGER IF NOT EXISTS clear_session_inputs AFTER UPDATE OF data ON sessions
+                BEGIN DELETE FROM session_inputs WHERE session_id=OLD.session_id; END",
+            "CREATE TRIGGER IF NOT EXISTS erase_session_inputs AFTER DELETE ON sessions
+                BEGIN DELETE FROM session_inputs WHERE session_id=OLD.session_id; END",
+        ] {
+            sqlx::query(ddl).execute(&self.pool).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+        }
+
         // actor_facts table for cross-session fact persistence.
         sqlx::query(
             r#"
@@ -913,6 +930,118 @@ impl AgentStorage for SqliteStorage {
         Self::write_snapshot(&mut conn, session_id, snapshot).await
     }
 
+    fn supports_session_inputs(&self) -> bool {
+        true
+    }
+
+    async fn save_session_inputs(
+        &self,
+        id: &str,
+        snapshot: &AgentSnapshot,
+        meta: &SessionMetadata,
+        inputs: &[serde_json::Value],
+    ) -> Result<()> {
+        let actor = meta
+            .actor_id
+            .as_deref()
+            .ok_or_else(|| AgentError::Persistence("pending inputs require an actor".into()))?;
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        Self::write_record(&mut tx, id, snapshot, meta, &meta.tags).await?;
+        for (seq, input) in inputs.iter().enumerate() {
+            if input["actor"].as_str() != Some(actor) || input["id"].as_str().is_none() {
+                return Err(AgentError::Persistence("input owner mismatch".into()));
+            }
+            sqlx::query("INSERT INTO session_inputs(session_id,seq,agent,actor,input_id,data,facts,relationship) VALUES(?,?,?,?,?,?,?,?)")
+                .bind(id).bind(seq as i64).bind(&snapshot.agent_id).bind(actor).bind(input["id"].as_str())
+                .bind(serde_json::to_string(input)?).bind(input["facts"].as_bool()).bind(input["relationship"].as_bool())
+                .execute(&mut *tx).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
+    async fn load_session_inputs(
+        &self,
+        id: &str,
+        snapshot: &AgentSnapshot,
+        actor: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        // Recheck the exact snapshot, not just the mutable display name, in the same read as the pending rows.
+        let rows: Vec<(String,Option<String>,Option<i64>,Option<i64>)> = sqlx::query_as(
+            "SELECT json_extract(s.data,'$.timestamp'),p.data,p.facts,p.relationship FROM sessions s LEFT JOIN session_inputs p ON p.session_id=s.session_id
+             AND p.agent=s.agent_id AND p.actor=? WHERE s.session_id=? AND s.agent_id=? AND json_extract(s.metadata,'$.actor_id')=? ORDER BY p.seq")
+            .bind(actor).bind(id).bind(&snapshot.agent_id).bind(actor).fetch_all(&self.pool).await.map_err(|e| AgentError::Persistence(e.to_string()))?;
+        let Some((raw, ..)) = rows.first() else {
+            return Err(AgentError::Persistence("session owner changed".into()));
+        };
+        if raw.parse::<DateTime<Utc>>().ok() != Some(snapshot.timestamp) {
+            return Err(AgentError::Persistence("session revision changed".into()));
+        }
+        let mut inputs = Vec::new();
+        for (_, data, facts, relationship) in rows {
+            let Some(data) = data else {
+                continue;
+            };
+            if facts == Some(2) || relationship == Some(2) {
+                return Err(AgentError::Persistence(
+                    "actor write outcome is unsettled".into(),
+                ));
+            }
+            let mut input: serde_json::Value = serde_json::from_str(&data)?;
+            input["facts"] = (facts == Some(1)).into();
+            input["relationship"] = (relationship == Some(1)).into();
+            inputs.push(input);
+        }
+        Ok(inputs)
+    }
+
+    async fn settle_memory_inputs(
+        &self,
+        agent: &str,
+        actor: &str,
+        ids: &[String],
+        facts: bool,
+        done: bool,
+    ) -> Result<()> {
+        // 1 is pending, 2 is an uncertain effect, 0 is acknowledged. Aliases share the same input ID.
+        let statement = if facts {
+            "UPDATE session_inputs SET facts=? WHERE agent=? AND actor=? AND input_id=? AND facts<>0"
+        } else {
+            "UPDATE session_inputs SET relationship=? WHERE agent=? AND actor=? AND input_id=? AND relationship<>0"
+        };
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        for id in ids {
+            sqlx::query(statement)
+                .bind(if done { 0 } else { 2 })
+                .bind(agent)
+                .bind(actor)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        }
+        sqlx::query(
+            "DELETE FROM session_inputs WHERE agent=? AND actor=? AND facts=0 AND relationship=0",
+        )
+        .bind(agent)
+        .bind(actor)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AgentError::Persistence(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))
+    }
+
     async fn save_snapshot_with_metadata(
         &self,
         session_id: &str,
@@ -1501,6 +1630,13 @@ impl AgentStorage for SqliteStorage {
             None
         };
         super::sqlite_tasks::delete_actor_tasks(&mut transaction, agent_id, actor_id).await?;
+
+        sqlx::query("DELETE FROM session_inputs WHERE agent=? AND actor=?")
+            .bind(agent_id)
+            .bind(actor_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|e| AgentError::Persistence(e.to_string()))?;
 
         sqlx::query("DELETE FROM actor_facts WHERE agent_id = ? AND actor_id = ?")
             .bind(agent_id)
@@ -2153,6 +2289,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(physical, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_input_fences_and_session_cleanup_share_the_snapshot_lifetime() {
+        let db = SqliteStorage::in_memory().await.unwrap();
+        let snapshot = AgentSnapshot::new("room".into());
+        let meta = SessionMetadata {
+            actor_id: Some("one".into()),
+            ..Default::default()
+        };
+        let input =
+            serde_json::json!({"actor":"one", "id":"batch", "facts":true, "relationship":true});
+        let saved = std::slice::from_ref(&input);
+        for name in ["overwrite", "delete", "expire"] {
+            db.save_session_inputs(name, &snapshot, &meta, saved)
+                .await
+                .unwrap();
+            assert_eq!(
+                db.load_session_inputs(name, &snapshot, "one")
+                    .await
+                    .unwrap(),
+                saved
+            );
+            assert!(
+                db.load_session_inputs(name, &snapshot, "two")
+                    .await
+                    .is_err()
+            );
+        }
+        let ids = ["batch".to_string()];
+        db.settle_memory_inputs("room", "one", &ids, true, false)
+            .await
+            .unwrap();
+        assert!(
+            db.load_session_inputs("overwrite", &snapshot, "one")
+                .await
+                .is_err()
+        );
+        db.settle_memory_inputs("room", "one", &ids, true, true)
+            .await
+            .unwrap();
+        let remaining = db
+            .load_session_inputs("expire", &snapshot, "one")
+            .await
+            .unwrap();
+        assert_eq!(remaining[0]["facts"], false);
+        assert_eq!(remaining[0]["relationship"], true);
+        db.save_snapshot_with_metadata("overwrite", &snapshot, &meta)
+            .await
+            .unwrap();
+        db.delete("delete").await.unwrap();
+        let names: Vec<String> = sqlx::query_scalar("SELECT session_id FROM session_inputs")
+            .fetch_all(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(names, ["expire"]);
+        db.expire_sessions(Utc::now() + chrono::Duration::days(1))
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM session_inputs")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        db.close().await;
     }
 
     #[tokio::test]
