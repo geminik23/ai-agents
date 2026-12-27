@@ -161,6 +161,12 @@ pub enum GenerationSupport {
 /// out of the box.
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Known usable input tokens for this binding, after any shared-window output reservation.
+    /// Unknown limits must not be inferred from model names or prior usage. Transparent wrappers delegate.
+    fn input_token_limit(&self) -> Option<u32> {
+        None
+    }
+
     /// Fixed request model of this binding, not a registry alias or a billing receipt.
     /// Dynamic providers can leave it unknown. Transparent wrappers should delegate.
     fn configured_model(&self) -> Option<&str> {

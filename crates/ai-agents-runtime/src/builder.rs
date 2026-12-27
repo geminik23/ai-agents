@@ -105,6 +105,7 @@ pub struct AgentBuilder {
     max_iterations: Option<u32>,
     task_iteration_policy: crate::spec::TaskIterationPolicy,
     image_policy: Option<crate::ImagePolicy>,
+    compaction: crate::spec::CompactionPolicy,
     image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
@@ -163,6 +164,7 @@ impl AgentBuilder {
             .transpose()?;
         if !same_host
             || self.image_policy != prepared.image_policy()
+            || self.compaction != prepared.compaction_policy()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
             || self.automatic_options.config_identity != options.config_identity
@@ -210,6 +212,7 @@ impl AgentBuilder {
             max_iterations: None,
             task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
             image_policy: None,
+            compaction: Default::default(),
             image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
@@ -343,6 +346,7 @@ impl AgentBuilder {
             max_iterations,
             task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
             image_policy: None,
+            compaction: Default::default(),
             image_binding: None,
             max_context_tokens,
             recovery_manager: None,
@@ -382,8 +386,10 @@ impl AgentBuilder {
 
     /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
     pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
+        let compaction = prepared.compaction_policy();
         let (spec, policy, images) = prepared.into_complete_parts();
         let mut builder = Self::from_spec(spec);
+        builder.compaction = compaction;
         builder.image_policy = images;
         builder.task_iteration_policy = policy;
         builder
@@ -1501,6 +1507,7 @@ impl AgentBuilder {
             &self.skills,
             &self.task_iteration_policy,
             self.image_policy,
+            self.compaction,
         )?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
@@ -1562,6 +1569,7 @@ impl AgentBuilder {
                 &self.skills,
                 &self.task_iteration_policy,
                 self.image_policy,
+                self.compaction,
             )?;
             let reasoning_matches = self
                 .reasoning
@@ -1721,37 +1729,67 @@ impl AgentBuilder {
         } else {
             (None, None)
         };
-        // Create memory after LLM registry is ready (needed for CompactingMemory summarizer)
-        let memory = self.memory.unwrap_or_else(|| {
-            if let Some(ref spec) = self.spec {
-                if spec.memory.is_compacting() {
-                    let summarizer_llm = role_summary.or_else(|| {
-                        spec.memory
-                            .summarizer_llm
-                            .as_ref()
-                            .and_then(|alias| llm_registry.get(alias).ok())
-                            .or_else(|| llm_registry.router().ok())
-                            .or_else(|| llm_registry.default().ok())
-                    });
+        // Bind the same managed summary and merge roles for storage and request-local compaction.
+        // A custom backend must not silently ignore the declaration or acquire new model calls.
+        let mut request_compaction = None;
+        if self.compaction != Default::default() && self.memory.is_some() {
+            return Err(AgentError::Config(
+                "memory compaction settings require built-in compacting memory".into(),
+            ));
+        }
+        let memory: Arc<dyn Memory> = if let Some(memory) = self.memory {
+            memory
+        } else if let Some(ref spec) = self.spec {
+            if spec.memory.is_compacting() {
+                let summarizer_llm = role_summary.or_else(|| {
+                    spec.memory
+                        .summarizer_llm
+                        .as_ref()
+                        .and_then(|alias| llm_registry.get(alias).ok())
+                        .or_else(|| llm_registry.router().ok())
+                        .or_else(|| llm_registry.default().ok())
+                });
 
-                    let summarizer: Arc<dyn Summarizer> = match summarizer_llm {
-                        Some(llm) => {
-                            let mut summarizer = LLMSummarizer::new(llm);
-                            if let Some(merge) = role_merge {
-                                summarizer = summarizer.with_merge_llm(merge);
+                let config = self.compaction.storage_config(&spec.memory)?;
+                let summarizer: Arc<dyn Summarizer> = match summarizer_llm {
+                    Some(llm) => {
+                        let mut summarizer = LLMSummarizer::new(llm);
+                        if let Some(merge) = role_merge {
+                            summarizer = summarizer.with_merge_llm(merge);
+                        }
+                        if let Some(percent) = self.compaction.compress_at_context_percent {
+                            let limit = self.max_context_tokens.unwrap_or(spec.max_context_tokens);
+                            if limit == 0
+                                || memory_local.is_some_and(|alias| !llm_registry.has(alias))
+                            {
+                                return Err(AgentError::Config("request compaction needs a positive limit and a bound summarizer".into()));
                             }
+                            let bound = Arc::new(summarizer.with_input_limit(limit));
+                            request_compaction =
+                                Some(Box::new(crate::runtime::RequestCompaction::new(
+                                    percent,
+                                    &spec.memory,
+                                    bound.clone(),
+                                )));
+                            bound
+                        } else {
                             Arc::new(summarizer)
                         }
-                        None => Arc::new(NoopSummarizer),
-                    };
-                    let config = spec.memory.to_compacting_config();
-                    return Arc::new(CompactingMemory::new(summarizer, config));
-                }
-                Arc::new(InMemoryStore::new(spec.memory.max_messages))
+                    }
+                    None if self.compaction.compress_at_context_percent.is_some() => {
+                        return Err(AgentError::Config(
+                            "request compaction requires a summary model".into(),
+                        ));
+                    }
+                    None => Arc::new(NoopSummarizer),
+                };
+                Arc::new(CompactingMemory::new(summarizer, config))
             } else {
-                Arc::new(InMemoryStore::new(100))
+                Arc::new(InMemoryStore::new(spec.memory.max_messages))
             }
-        });
+        } else {
+            Arc::new(InMemoryStore::new(100))
+        };
 
         // Configure persona before freezing tools (evolve tool may need registration).
         let persona_manager: Option<Arc<ai_agents_persona::PersonaManager>> =
@@ -1967,6 +2005,7 @@ impl AgentBuilder {
         .with_shared_resource_locks(resource_locks)
         .with_declared_tool_ids(declared_tool_ids);
 
+        agent.set_compaction(self.compaction, request_compaction);
         if let Some(tokens) = self.max_context_tokens {
             agent = agent.with_max_context_tokens(tokens);
         }

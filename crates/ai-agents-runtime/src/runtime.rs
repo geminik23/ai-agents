@@ -41,6 +41,11 @@ tokio::task_local! {
     static TOOL_FALLBACK_REQUEST: std::cell::RefCell<Option<(ToolExecutionRequest, ToolFallbackState)>>;
 }
 
+#[path = "request_compaction.rs"]
+mod request_compaction;
+use request_compaction::MainPrompt;
+pub(crate) use request_compaction::{PreparedCompaction, RequestCompaction};
+
 #[path = "session_lifecycle.rs"]
 mod session_lifecycle;
 use session_lifecycle::Conversation;
@@ -990,6 +995,8 @@ pub struct RuntimeAgentState {
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
+    compaction: crate::spec::CompactionPolicy,
+    request_compaction: Option<Box<RequestCompaction>>,
     recovery_manager: RecoveryManager,
     tool_security: ToolSecurityEngine,
     process_processor: Option<ProcessProcessor>,
@@ -1329,6 +1336,8 @@ impl RuntimeAgent {
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
+                compaction: Default::default(),
+                request_compaction: None,
                 recovery_manager: RecoveryManager::default(),
                 tool_security: ToolSecurityEngine::default(),
                 process_processor: None,
@@ -4868,6 +4877,7 @@ impl RuntimeAgent {
         }
         self.completed_exchange.write().take();
         self.clear_session_images();
+        self.clear_chat_prefix();
         self.memory.restore(snapshot.memory).await?;
         *self.actor_window.write() = ActorWindow {
             bounded: true,
@@ -5265,6 +5275,11 @@ impl RuntimeAgent {
                 .as_ref()
                 .and_then(|registry| registry.get_spawned(&entry.id))
             {
+                if prepared_spec.compaction_policy() != live.agent.compaction_policy() {
+                    return Err(AgentError::Config(
+                        "saved memory policy differs from the live child".into(),
+                    ));
+                }
                 if prepared_spec.image_policy() != live.agent.image_policy() {
                     return Err(AgentError::Config(
                         "saved child image policy differs from the live child".into(),
@@ -5732,6 +5747,7 @@ impl RuntimeAgent {
     }
 
     // Selects overflow summarization independently of compacting memory and keeps native-safe boundaries.
+    // A partial provider reply must not replace history, even in this temporary projection.
     async fn summarize_context(
         &self,
         messages: &mut Vec<ChatMessage>,
@@ -5798,6 +5814,22 @@ impl RuntimeAgent {
         )?;
 
         let summary_msgs = vec![ChatMessage::user(&summary_prompt)];
+        let summary_limit = summarizer
+            .input_token_limit()
+            .into_iter()
+            .chain(
+                self.request_compaction
+                    .as_ref()
+                    .map(|_| self.max_context_tokens),
+            )
+            .min();
+        if summary_limit.is_some_and(|limit| {
+            ai_agents_memory::estimate_message_tokens(&summary_msgs[0]) > limit
+        }) {
+            return Err(AgentError::MemoryError(
+                "context summary exceeds auxiliary input limit".into(),
+            ));
+        }
         let response = self
             .observe_purpose(
                 ObservationPurpose::Summarization,
@@ -5807,7 +5839,7 @@ impl RuntimeAgent {
 
         let summary_message = ChatMessage::system(format!(
             "[Previous conversation summary]\n{}",
-            response.content
+            ai_agents_memory::completed_summary(response)?
         ));
 
         *messages = vec![system_msg, summary_message];
@@ -6327,7 +6359,7 @@ impl RuntimeAgent {
         ephemeral_user_message: Option<&str>,
         include_tool_prompt: bool,
         include_validation_feedback: bool,
-    ) -> Result<Vec<ChatMessage>> {
+    ) -> Result<MainPrompt> {
         let instructions = self.load_work_instructions().await?;
         self.build_messages_with_instructions(
             fire_persona_hooks,
@@ -6351,7 +6383,7 @@ impl RuntimeAgent {
         include_tool_prompt: bool,
         include_validation_feedback: bool,
         instructions: Option<&str>,
-    ) -> Result<Vec<ChatMessage>> {
+    ) -> Result<MainPrompt> {
         let mut system_prompt = self
             .get_effective_system_prompt_with_persona_hooks(fire_persona_hooks, include_tool_prompt)
             .await?;
@@ -6368,7 +6400,13 @@ impl RuntimeAgent {
         let mut context = self.memory.get_context().await?;
         let incomplete_native = context.incomplete_native_message();
         context.incomplete_native_exchanges.clear();
-        let live_count = if ephemeral_user_message.is_none()
+        let live_count = if self.request_compaction.is_some()
+            && ephemeral_user_message.is_none()
+            && (ImageTurn::current(self).is_some()
+                || crate::autonomy::current_turn_input(&self.root_turn_gate).is_some())
+        {
+            self.protected_input_count(&context.messages)?
+        } else if ephemeral_user_message.is_none()
             && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
         {
             let anchor = self.ordinary_input.read();
@@ -6388,7 +6426,9 @@ impl RuntimeAgent {
         };
         let history = if let Some(ref budget) = self.memory_token_budget {
             let mut allocation = budget.allocation.clone();
-            let required = context.messages[context.messages.len() - live_count..]
+            let protect =
+                live_count.saturating_add(self.request_compaction.as_ref().map_or(0, |p| p.recent));
+            let required = context.messages[context.messages.len().saturating_sub(protect)..]
                 .iter()
                 .map(ai_agents_memory::estimate_message_tokens)
                 .fold(0u32, u32::saturating_add);
@@ -6397,6 +6437,32 @@ impl RuntimeAgent {
         } else {
             context.to_llm_messages()
         };
+        // Preserve the actual selected indices; never infer controller or feedback boundaries from model text.
+        let start = 1 + usize::from(incomplete_native.is_some());
+        let mut history_range = start..start + history.len().saturating_sub(live_count);
+        // A controller-only continuation must never submit its own operator objective as past material.
+        // Keep the entire signed turn intact if its native start depends on that message.
+        if self.request_compaction.is_some()
+            && let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate)
+            && input.controller_only()
+            && let Some(operator) = history.iter().rposition(|m| {
+                m.role == ai_agents_core::Role::User
+                    && m.provenance
+                        .as_ref()
+                        .is_none_or(|p| p.run_id == input.owner.run_id && p.operator_input)
+            })
+        {
+            if operator > 0
+                || !inspect_native_history(&history)
+                    .map_err(|e| AgentError::MemoryError(e.to_string()))?
+                    .exchanges()
+                    .is_empty()
+            {
+                history_range.end = history_range.end.min(start + operator);
+            } else {
+                history_range.start = (start + 1).min(history_range.end);
+            }
+        }
         messages.extend(history);
         if let Some(user_message) = ephemeral_user_message {
             messages.push(ChatMessage::user(user_message));
@@ -6454,7 +6520,8 @@ impl RuntimeAgent {
                 .map_or(0, |message| self.estimate_tokens(&message.content)),
         );
 
-        if total_tokens > self.max_context_tokens {
+        // Opt-in requests defer lossy recovery until reasoning, tools and the real target are known.
+        if self.request_compaction.is_none() && total_tokens > self.max_context_tokens {
             debug!(
                 total = total_tokens,
                 limit = self.max_context_tokens,
@@ -6520,14 +6587,24 @@ impl RuntimeAgent {
             )));
         }
         let final_tokens = self.estimate_total_tokens(&messages);
-        if final_tokens > self.max_context_tokens {
+        if self.request_compaction.is_none() && final_tokens > self.max_context_tokens {
             return Err(AgentError::LLM(format!(
                 "Context overflow after recovery: {final_tokens} tokens > {} limit",
                 self.max_context_tokens
             )));
         }
         self.validate_active_native_history(&messages, true)?;
-        Ok(messages)
+        Ok(MainPrompt {
+            messages,
+            history: history_range,
+            live: live_count + usize::from(ephemeral_user_message.is_some()),
+            committed_chat: self.request_compaction.is_some()
+                && ephemeral_user_message.is_none()
+                && crate::autonomy::current_execution().is_none()
+                && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+                && self.ordinary_input.read().is_some(),
+            prepared: Default::default(),
+        })
     }
 
     // Freeze the provider's tool protocol and effective grants for the current turn.
@@ -6739,8 +6816,8 @@ impl RuntimeAgent {
         corrective: bool,
     ) -> Result<(std::borrow::Cow<'a, [ChatMessage]>, Option<LLMToolRequest>)> {
         if protocol.use_native {
-            self.validate_work_request_budget(messages)?;
-            if self.needs_work_request_budget_check() {
+            if self.request_compaction.is_none() && self.needs_work_request_budget_check() {
+                self.validate_work_request_budget(messages)?;
                 let definitions = serde_json::to_string(&protocol.definitions)?;
                 let total = self
                     .estimate_total_tokens(messages)
@@ -6766,7 +6843,9 @@ impl RuntimeAgent {
                 ));
             }
             let prompt = self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
-            self.validate_work_request_budget(&prompt)?;
+            if self.request_compaction.is_none() {
+                self.validate_work_request_budget(&prompt)?;
+            }
             Ok((std::borrow::Cow::Owned(prompt), None))
         }
     }
@@ -6801,13 +6880,20 @@ impl RuntimeAgent {
     async fn complete_main_attempt_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &mut MainToolProtocol,
         corrective: bool,
     ) -> Result<LLMResponse> {
         // Provider-owned protocol/history failures must remain terminal before generic retry classification or configured fallback can hide corruption.
-        let (messages, tools) =
-            self.prepare_main_generation(llm.as_ref(), messages, protocol, corrective)?;
+        let (rendered, tools) =
+            self.prepare_main_generation(llm.as_ref(), prompt, protocol, corrective)?;
+        let messages = Box::pin(self.fit_main_request(
+            llm.as_ref(),
+            prompt,
+            std::borrow::Cow::Borrowed(&rendered),
+            tools.as_ref(),
+        ))
+        .await?;
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
         let turn = ImageTurn::current(self);
@@ -6852,6 +6938,16 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
+                        // The original protocol stays frozen, but the fallback can have a smaller input window.
+                        let fitted = Box::pin(self.fit_main_request(
+                            fallback.as_ref(),
+                            prompt,
+                            std::borrow::Cow::Borrowed(&rendered),
+                            tools.as_ref(),
+                        ))
+                        .await?;
+                        let mut request = ai_agents_core::GenerationRequest::new(&fitted);
+                        request.tools = tools.as_ref();
                         Self::check_generation(fallback.as_ref(), &request)?;
                         self.invoke_main_provider(fallback.as_ref(), &request)
                             .await
@@ -6943,11 +7039,13 @@ impl RuntimeAgent {
     async fn complete_main_llm_once(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &MainToolProtocol,
     ) -> Result<LLMResponse> {
-        let (messages, tools) =
-            self.prepare_main_generation(llm.as_ref(), messages, protocol, false)?;
+        let (rendered, tools) =
+            self.prepare_main_generation(llm.as_ref(), prompt, protocol, false)?;
+        let messages =
+            Box::pin(self.fit_main_request(llm.as_ref(), prompt, rendered, tools.as_ref())).await?;
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
         Self::check_generation(llm.as_ref(), &request)?;
@@ -6968,7 +7066,7 @@ impl RuntimeAgent {
     async fn complete_main_llm_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        messages: &MainPrompt,
         protocol: &mut MainToolProtocol,
     ) -> Result<LLMResponse> {
         let primary_allows_prompt = protocol.allow_prompt_tools;
@@ -7008,13 +7106,21 @@ impl RuntimeAgent {
     async fn open_main_stream_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &mut MainToolProtocol,
     ) -> Result<MainStreamSource> {
         debug_assert!(
             protocol.choice.is_none(),
             "streaming raw path must not run with explicit tool choice"
         );
+        let fitted = Box::pin(self.fit_main_request(
+            llm.as_ref(),
+            prompt,
+            std::borrow::Cow::Borrowed(prompt),
+            None,
+        ))
+        .await?;
+        let messages = fitted.as_ref();
         self.validate_work_request_budget(messages)?;
         let mut request = ai_agents_core::GenerationRequest::new(messages);
         request.streaming = true;
@@ -7065,6 +7171,16 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
+                        let fitted = Box::pin(self.fit_main_request(
+                            fallback.as_ref(),
+                            prompt,
+                            std::borrow::Cow::Borrowed(prompt),
+                            None,
+                        ))
+                        .await?;
+                        let messages = fitted.as_ref();
+                        let mut request = ai_agents_core::GenerationRequest::new(messages);
+                        request.streaming = true;
                         if fallback.supports(LLMFeature::Streaming) {
                             Self::check_generation(fallback.as_ref(), &request)?;
                             let stream = self
@@ -12742,7 +12858,8 @@ OVERALL: PASS/FAIL"#,
 
     // Threshold and overflow compression share event accounting and propagate mandatory failures.
     async fn check_memory_compression(&self) -> Result<()> {
-        if self.memory.needs_compression() {
+        // In percentage mode both triggers share the same pre-dispatch projection, never an unscoped post-turn summary.
+        if self.request_compaction.is_none() && self.memory.needs_compression() {
             self.compress_memory_once().await?;
         }
 
@@ -12753,6 +12870,7 @@ OVERALL: PASS/FAIL"#,
         Ok(())
     }
 
+    // Warnings describe the authorized view; actual eviction works only against the backing store.
     async fn check_memory_budget(&self) {
         let Some(ref budget) = self.memory_token_budget else {
             return;
@@ -12795,7 +12913,7 @@ OVERALL: PASS/FAIL"#,
             .messages
             .iter()
             .map(ai_agents_memory::estimate_message_tokens)
-            .sum();
+            .fold(0u32, u32::saturating_add);
         let recent_budget = budget.allocation.recent_messages;
         if recent_budget > 0 {
             let warn_threshold =
@@ -12825,14 +12943,14 @@ OVERALL: PASS/FAIL"#,
         }
     }
 
-    // Additional compactions must each report their own measurements and make progress.
+    // Compare storage with storage, even when a task sees only a subset of the retained history.
+    // Additional compactions must make progress and cannot consume the same prefix twice.
     async fn handle_memory_overflow(&self) -> Result<()> {
         let Some(ref budget) = self.memory_token_budget else {
             return Ok(());
         };
 
-        let context = self.memory.get_context().await?;
-        let used_tokens = context.estimated_tokens();
+        let used_tokens = self.memory.stored_tokens().await?;
 
         if used_tokens <= budget.total {
             return Ok(());
@@ -12840,31 +12958,56 @@ OVERALL: PASS/FAIL"#,
 
         match budget.overflow_strategy {
             OverflowStrategy::TruncateOldest => {
-                let tokens_to_free = used_tokens - budget.total;
-                let messages_to_evict = self.calculate_eviction_count(tokens_to_free);
-                if messages_to_evict > 0 {
-                    self.evict_messages(messages_to_evict, EvictionReason::TokenBudgetExceeded)
-                        .await?;
+                let removed = self.memory.trim_to_budget(budget.total).await?;
+                let used = self.memory.stored_tokens().await?;
+                if removed > 0 {
+                    self.clear_chat_prefix();
+                    self.hooks
+                        .on_memory_evict(&MemoryEvictEvent {
+                            reason: EvictionReason::TokenBudgetExceeded,
+                            messages_evicted: removed,
+                            importance_scores: vec![],
+                        })
+                        .await;
+                }
+                if removed == 0 || used > budget.total {
+                    return Err(AgentError::MemoryBudgetExceeded {
+                        used,
+                        budget: budget.total,
+                    });
                 }
             }
             OverflowStrategy::SummarizeMore => {
-                let max_attempts = context.total_messages.max(1);
+                // A scoped request cannot authorize an auxiliary model to inspect the unfiltered backing store.
+                if self.request_compaction.is_some()
+                    && crate::autonomy::current_turn_input(&self.root_turn_gate).is_some()
+                {
+                    return Err(AgentError::MemoryBudgetExceeded {
+                        used: used_tokens,
+                        budget: budget.total,
+                    });
+                }
+                let max_attempts = self.memory.len().max(1);
+                let mut previous = used_tokens;
                 for _ in 0..max_attempts {
                     match self.compress_memory_once().await? {
                         CompressResult::Compressed {
                             messages_summarized,
                             ..
                         } if messages_summarized > 0 => {
-                            let context = self.memory.get_context().await?;
-                            if context.estimated_tokens() <= budget.total {
+                            let used = self.memory.stored_tokens().await?;
+                            if used <= budget.total {
                                 return Ok(());
                             }
+                            if used >= previous {
+                                break;
+                            }
+                            previous = used;
                         }
                         _ => break,
                     }
                 }
-                let context = self.memory.get_context().await?;
-                let used_tokens = context.estimated_tokens();
+                let used_tokens = self.memory.stored_tokens().await?;
                 if used_tokens > budget.total {
                     return Err(AgentError::MemoryBudgetExceeded {
                         used: used_tokens,
@@ -12878,25 +13021,6 @@ OVERALL: PASS/FAIL"#,
                     budget: budget.total,
                 });
             }
-        }
-        Ok(())
-    }
-
-    fn calculate_eviction_count(&self, tokens_to_free: u32) -> usize {
-        // Estimate ~50 tokens per message on average
-        ((tokens_to_free as f64 / 50.0).ceil() as usize).max(1)
-    }
-
-    async fn evict_messages(&self, count: usize, reason: EvictionReason) -> Result<()> {
-        let evicted = self.memory.evict_oldest(count).await?;
-        if !evicted.is_empty() {
-            let event = MemoryEvictEvent {
-                reason,
-                messages_evicted: evicted.len(),
-                importance_scores: vec![],
-            };
-            self.hooks.on_memory_evict(&event).await;
-            debug!(count = evicted.len(), "Messages evicted from memory");
         }
         Ok(())
     }
@@ -14620,6 +14744,7 @@ Respond in JSON format:
                         deferred_final: None,
                         feedback_hook_completed: false,
                         prepared_instructions: None,
+                        prepared_prefix: None,
                     };
                     let position = crate::autonomy::location::TaskStateReturn::BeforeCalls {
                         saved: Box::new(crate::autonomy::interaction::TaskModelCalls {
@@ -14818,6 +14943,7 @@ Respond in JSON format:
                 deferred_final: None,
                 feedback_hook_completed: false,
                 prepared_instructions: None,
+                prepared_prefix: None,
             }),
         )
         .await
@@ -15075,10 +15201,17 @@ Respond in JSON format:
             let retry_messages = self
                 .build_messages_internal(true, None, false, false)
                 .await?;
+            let fitted = Box::pin(self.fit_main_request(
+                llm,
+                &retry_messages,
+                std::borrow::Cow::Borrowed(&retry_messages),
+                None,
+            ))
+            .await?;
             let retry_response = self
                 .observe_purpose(
                     ObservationPurpose::ReflectionEvaluation,
-                    llm.complete(&retry_messages, None),
+                    llm.complete(&fitted, None),
                 )
                 .await
                 .map_err(|e| AgentError::LLM(e.to_string()))?;
@@ -15194,6 +15327,7 @@ Respond in JSON format:
                     deferred_final: Some(state),
                     feedback_hook_completed: false,
                     prepared_instructions: None,
+                    prepared_prefix: None,
                 }),
             )
             .await?;
@@ -17580,6 +17714,7 @@ Respond in JSON format:
         }
         self.completed_exchange.write().take();
         self.clear_session_images();
+        self.clear_chat_prefix();
         self.memory.clear().await?;
         *self.actor_window.write() = ActorWindow::default();
         self.active_native_exchanges.write().clear();
@@ -28904,38 +29039,121 @@ process:
         assert_eq!(user_msg.content, "hello world");
     }
 
-    // ═══════════════════════════════════════════════════════════
-    // Integration Test 2.1.7: Memory compression triggers
-    // ═══════════════════════════════════════════════════════════
+    // A bounded transcript alone cannot prove the provider received the merged correction and the protected tail.
     #[tokio::test]
     async fn test_integration_memory_compression() {
-        let yaml = r#"
-name: MemoryAgent
-system_prompt: "You are helpful."
-memory:
-  type: compacting
-  max_messages: 100
-  compress_threshold: 5
-  max_recent_messages: 3
-  summarize_batch_size: 2
-"#;
-        // Provide enough responses for compression to trigger
-        let responses: Vec<&str> = (0..8).map(|_| "Response from assistant.").collect();
-        let mock = mock_with_responses(responses);
-        let builder = AgentBuilder::from_yaml(yaml).unwrap();
-        let agent = builder.llm(Arc::new(mock)).build().unwrap();
-
-        // Send enough messages to trigger compression
-        for i in 0..6 {
-            let _ = agent.chat(&format!("Message {}", i)).await.unwrap();
+        use ai_agents_memory::{CompactingMemory, CompactingMemoryConfig, LLMSummarizer};
+        let main = Arc::new(mock_with_responses(vec!["answer"]));
+        let batches = Arc::new(mock_with_responses(vec![
+            "four seats",
+            "change to 20:00",
+            "window",
+        ]));
+        let merges = Arc::new(mock_with_responses(vec![
+            "four at 20:00",
+            "four at 20:00 by window",
+        ]));
+        let memory = Arc::new(CompactingMemory::new(
+            Arc::new(LLMSummarizer::new(batches.clone()).with_merge_llm(merges.clone())),
+            CompactingMemoryConfig {
+                max_recent_messages: 8,
+                compress_threshold: 8,
+                summarize_batch_size: 4,
+                ..Default::default()
+            },
+        ));
+        let agent = AgentBuilder::new()
+            .system_prompt("book")
+            .llm(main.clone())
+            .memory(memory.clone())
+            .build()
+            .unwrap();
+        for (i, text) in [
+            "four guests",
+            "19:00",
+            "instead 20:00",
+            "confirmed",
+            "near window",
+            "quiet",
+            "recent marker",
+            "last reply",
+            "question now",
+        ]
+        .iter()
+        .enumerate()
+        {
+            agent.chat(text).await.unwrap();
+            let count = (i + 1).saturating_sub(2) / 2;
+            assert_eq!(batches.call_count(), count);
+            assert_eq!(merges.call_count(), count.saturating_sub(1));
         }
+        assert_eq!(memory.summarized_count(), 12);
+        for (call, marker) in
+            batches
+                .call_history()
+                .iter()
+                .zip(["four guests", "instead 20:00", "near window"])
+        {
+            assert!(call.messages[0].content.contains(marker));
+        }
+        let history = merges.call_history();
+        for (call, pair) in history.iter().zip([
+            ["four seats", "change to 20:00"],
+            ["four at 20:00", "window"],
+        ]) {
+            assert!(pair.iter().all(|s| call.messages[0].content.contains(s)));
+        }
+        assert_eq!(main.call_count(), 9);
+        let request = main.last_call().unwrap();
+        for marker in [
+            "four at 20:00 by window",
+            "recent marker",
+            "last reply",
+            "question now",
+        ] {
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|m| m.content.contains(marker))
+                    .count(),
+                1
+            );
+        }
+        assert!(!request.messages.iter().any(|m| m.content.contains("19:00")));
+    }
 
-        // Memory should have compressed - verify it didn't crash
-        // and that messages are bounded
-        let messages = agent.memory.get_messages(None).await.unwrap();
-        // With compress_threshold=5 and max_recent_messages=3,
-        // after 6 turns (12 messages), compression should have run
-        assert!(messages.len() <= 12); // At most all messages if no compression, fewer if compressed
+    // Equal excess requires different prefix lengths; an empty removal must not masquerade as budget compliance.
+    #[tokio::test]
+    async fn memory_contract_minimal_eviction() {
+        use ai_agents_memory::{MemoryTokenBudget, OverflowStrategy, estimate_message_tokens};
+        for (width, count) in [(24, 10), (384, 1)] {
+            let agent = AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(mock_with_responses(vec!["answer"])))
+                .build()
+                .unwrap()
+                .with_memory_token_budget(MemoryTokenBudget {
+                    total: 5,
+                    overflow_strategy: OverflowStrategy::TruncateOldest,
+                    ..Default::default()
+                });
+            let first = ChatMessage::user("x".repeat(width));
+            assert_eq!(estimate_message_tokens(&first) * count, 100);
+            for _ in 0..count {
+                agent.memory.add_message(first.clone()).await.unwrap();
+            }
+            agent
+                .memory
+                .add_message(ChatMessage::assistant("tail"))
+                .await
+                .unwrap();
+            agent.handle_memory_overflow().await.unwrap();
+            let ctx = agent.memory_context().await.unwrap();
+            assert_eq!(ctx.estimated_tokens(), 5);
+            assert_eq!(ctx.messages[0].content, "tail");
+            assert_eq!(ctx.summarized_count, 0);
+        }
     }
 
     // YAML with multiple LLMs

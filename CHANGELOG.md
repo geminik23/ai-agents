@@ -4,6 +4,16 @@
 
 ### Added
 - Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
+- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests
+
+### Changed
+- Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
+- Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
+
+### Fixed
+- Summarization: reject incomplete or empty model summaries before replacing history
+- Task recovery: avoid repeating completed compaction calls and start hooks when resuming after a capacity pause
+- Memory budgets: remove the smallest safe prefix needed for the estimated excess and report unsatisfied limits
 
 ## 1.3.0 - 2026-12-26
 

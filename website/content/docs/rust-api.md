@@ -67,11 +67,11 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 use ai_agents::{AgentBuilder, context::{ContextManager, ScopedInstructionFiles}, spec::PreparedAgentSpec};
 
 fn bind_rules(prepared: PreparedAgentSpec, root: &Path, targets: &[PathBuf]) -> ai_agents::Result<AgentBuilder> {
-    let (spec, policy) = prepared.into_parts();
+    let spec = prepared.spec();
     let source = ScopedInstructionFiles::new(root, targets, &["AGENTS.md".to_owned()])?;
     let manager = Arc::new(ContextManager::new(spec.context.clone(), spec.name.clone(), spec.version.clone()));
     manager.register_provider("workspace_rules", Arc::new(source));
-    Ok(AgentBuilder::from_prepared_spec(PreparedAgentSpec::new(spec, policy)).context_manager(manager))
+    Ok(AgentBuilder::from_prepared_spec(prepared).context_manager(manager))
 }
 ```
 
@@ -1400,6 +1400,30 @@ let agent = AgentBuilder::new()
 ---
 
 ## Custom Memory
+
+### Request compaction in development
+
+Use `AgentBuilder::from_yaml` or `PreparedAgentSpec::from_yaml_strict` for the [new memory settings](@/docs/yaml-reference.md#request-compaction). A typed host can select the same policy without changing existing `MemoryConfig` literals. This excerpt expects a prepared declaration with `memory.type: compacting`; it does not install or authorize any providers.
+
+```rust
+use ai_agents::{AgentBuilder, CompactionPolicy, PreparedAgentSpec};
+
+fn with_compaction(source: PreparedAgentSpec) -> ai_agents::Result<AgentBuilder> {
+    let prepared = source.with_compaction_policy(CompactionPolicy {
+        max_summary_length: Some(25_000),
+        compress_at_context_percent: Some(80),
+    })?;
+    Ok(AgentBuilder::from_prepared_spec(prepared))
+}
+```
+
+Pass the prepared declaration through to the builder and `TaskHostScope::from_prepared_spec`. The legacy two- and three-part projections do not include this policy. When rebuilding a declaration, retain `compaction_policy()` separately and reapply it. `try_into_spec()` rejects a lossy conversion. The old storage factories still take their original typed settings; `CompactionPolicy::storage_config` resolves the storage fields only. Request compaction requires runtime assembly and cannot be enabled by constructing a standalone memory store. Supplying a custom memory override together with either new declaration is rejected.
+
+A provider can implement `LLMProvider::input_token_limit()` to return the usable input allowance after reserving output space once for a shared window. The default is `None`. Forward this value through wrappers. The main request and each auxiliary binding can have different limits. Estimates are not token usage receipts.
+
+### Backend behavior
+
+Development: `Memory::stored_tokens()` describes the managed store, not a filtered task projection. Implement `trim_to_budget` to select and remove a safe prefix atomically and report its actual size. Without this capability an over-budget custom store fails rather than guessing a deletion count. Pure eviction does not increase the summarized count.
 
 Implement the `Memory` trait to control how conversation history is stored:
 

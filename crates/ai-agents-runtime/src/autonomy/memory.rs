@@ -172,6 +172,13 @@ impl TaskMemory {
         Self { inner, gate }
     }
 
+    // A task projection grants access to selected history, not to the store-wide rolling summary or its next batch.
+    // Use the same live owner and policy for model reads and both automatic compression triggers.
+    fn projection(&self) -> Option<(super::AutonomyTurnInput, super::TaskConversationContext)> {
+        let input = super::current_turn_input(&self.gate)?;
+        Some((input, super::current_execution()?.conversation_context()?))
+    }
+
     // Select runs using their live completion bindings, leaving persisted native messages untouched.
     fn select_messages(
         source: Vec<ChatMessage>,
@@ -307,9 +314,7 @@ impl ai_agents_core::Memory for TaskMemory {
     }
     /// Exact message content and provenance are returned unchanged for native provider replay.
     async fn get_messages(&self, limit: Option<usize>) -> Result<Vec<ChatMessage>> {
-        if let Some(input) = super::current_turn_input(&self.gate)
-            && let Some(policy) = super::current_execution().and_then(|e| e.conversation_context())
-        {
+        if let Some((input, policy)) = self.projection() {
             let mut messages =
                 Self::select_messages(self.inner.get_messages(None).await?, &input, policy, false);
             if let Some(limit) = limit {
@@ -349,6 +354,16 @@ impl Memory for TaskMemory {
         self.inner.try_clear_for_new_session()
     }
 
+    // Stored budgets belong to the complete backing history, not the selected task projection.
+    async fn stored_tokens(&self) -> Result<u32> {
+        self.inner.stored_tokens().await
+    }
+
+    // Forward the budget, never a prefix length inferred from scoped messages.
+    async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
+        self.inner.trim_to_budget(budget).await
+    }
+
     /// The wrapper cannot make hidden or unwrapped provider work in a custom memory conforming.
     fn supports_task_admission(&self) -> bool {
         self.inner.supports_task_admission()
@@ -362,30 +377,33 @@ impl Memory for TaskMemory {
     /// Unscoped consumers keep the backend projection; scoped runs consume only attributable history.
     async fn get_context(&self) -> Result<ConversationContext> {
         let context = self.inner.get_context().await?;
-        let Some(input) = super::current_turn_input(&self.gate) else {
-            return Ok(context);
-        };
-        let Some(policy) = super::current_execution().and_then(|e| e.conversation_context()) else {
+        let Some((input, policy)) = self.projection() else {
             return Ok(context);
         };
         Self::scoped_context(context, &input, policy)
     }
-    /// Compression remains owned by the existing implementation, not a second task memory store.
+    /// Only an unscoped caller may submit the backing store to a summarizer.
     async fn compress(&self, summarizer: Option<&dyn Summarizer>) -> Result<CompressResult> {
+        if self.projection().is_some() {
+            return Ok(CompressResult::NotNeeded);
+        }
         self.inner.compress(summarizer).await
     }
-    /// Forward the backend's atomic estimates rather than measuring the filtered task view.
+    /// Overflow can request compression without checking the count trigger. Leave the real storage budget enforceable.
     async fn compress_observed(
         &self,
     ) -> Result<(
         CompressResult,
         Option<ai_agents_memory::MemoryCompressEvent>,
     )> {
+        if self.projection().is_some() {
+            return Ok((CompressResult::NotNeeded, None));
+        }
         self.inner.compress_observed().await
     }
-    /// The decorator does not redefine compression thresholds.
+    /// Scoped tasks use request-local history, never an automatic write to the global summary.
     fn needs_compression(&self) -> bool {
-        self.inner.needs_compression()
+        self.projection().is_none() && self.inner.needs_compression()
     }
 }
 

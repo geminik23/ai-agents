@@ -218,7 +218,7 @@ pub mod memory {
         MemoryTokenBudget, NoopSummarizer, OverflowStrategy, Summarizer, TokenAllocation,
         estimate_message_tokens, estimate_tokens,
     };
-    pub use ai_agents_runtime::spec::MemoryConfig;
+    pub use ai_agents_runtime::spec::{CompactionPolicy, MemoryConfig};
 
     pub fn create_memory(memory_type: &str, max_messages: usize) -> Arc<dyn Memory> {
         match memory_type {
@@ -336,11 +336,11 @@ pub mod spec {
     pub use ai_agents_observability::ObservabilityConfig;
     pub use ai_agents_runtime::spec::{
         AgentSpec, AutoSpawnEntry, CliHitlMetadata, CliHitlStyle, CliMetadata, CliPromptStyle,
-        FileStorageConfig, LLMConfig, LLMConfigOrSelector, LLMSelector, ManagementToolsConfig,
-        MemoryConfig, OrchestrationToolsConfig, PreparedAgentSpec, RedisStorageConfig,
-        RuntimeConfig, SpawnerConfig, SpawnerToolGrantConfig, SqliteStorageConfig, StorageConfig,
-        StructuredToolEntry, TaskIterationPolicy, TemplateSource, ToolAliasesConfig, ToolConfig,
-        ToolEntry,
+        CompactionPolicy, FileStorageConfig, LLMConfig, LLMConfigOrSelector, LLMSelector,
+        ManagementToolsConfig, MemoryConfig, OrchestrationToolsConfig, PreparedAgentSpec,
+        RedisStorageConfig, RuntimeConfig, SpawnerConfig, SpawnerToolGrantConfig,
+        SqliteStorageConfig, StorageConfig, StructuredToolEntry, TaskIterationPolicy,
+        TemplateSource, ToolAliasesConfig, ToolConfig, ToolEntry,
     };
 }
 
@@ -636,9 +636,9 @@ pub use memory::{
 };
 pub use skill::{SkillDefinition, SkillExecutor, SkillLoader, SkillRef, SkillRouter, SkillStep};
 pub use spec::{
-    AgentSpec, FileStorageConfig, LLMConfig, LLMSelector, MemoryConfig, PreparedAgentSpec,
-    RedisStorageConfig, RuntimeConfig as SpecRuntimeConfig, SqliteStorageConfig, StorageConfig,
-    TaskIterationPolicy, ToolAliasesConfig, ToolConfig,
+    AgentSpec, CompactionPolicy, FileStorageConfig, LLMConfig, LLMSelector, MemoryConfig,
+    PreparedAgentSpec, RedisStorageConfig, RuntimeConfig as SpecRuntimeConfig, SqliteStorageConfig,
+    StorageConfig, TaskIterationPolicy, ToolAliasesConfig, ToolConfig,
 };
 pub use template::TemplateLoader;
 pub use tools::HttpTool;

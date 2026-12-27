@@ -154,6 +154,7 @@ impl RuntimeAgent {
         let mut current = self.conversation.write();
         let next = Conversation::new(current.generation.wrapping_add(1));
         self.memory.try_clear_for_new_session()?;
+        self.clear_chat_prefix();
         publish_context();
         self.context_initialized.store(true, Ordering::SeqCst);
         self.disambiguation_epoch.fetch_add(1, Ordering::SeqCst);

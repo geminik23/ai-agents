@@ -25,6 +25,7 @@ impl TaskHostScope {
             spec,
             &TaskIterationPolicy::configured(),
             None,
+            Default::default(),
             base_dir,
             actor_id,
         )
@@ -40,6 +41,7 @@ impl TaskHostScope {
             prepared.spec(),
             prepared.task_iteration_policy(),
             prepared.image_policy(),
+            prepared.compaction_policy(),
             base_dir,
             actor_id,
         )
@@ -50,6 +52,7 @@ impl TaskHostScope {
         spec: &AgentSpec,
         policy: &TaskIterationPolicy,
         images: Option<crate::ImagePolicy>,
+        compaction: crate::spec::CompactionPolicy,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
@@ -64,7 +67,7 @@ impl TaskHostScope {
         Ok(Self {
             agent_id: spec.name.clone(),
             actor_id,
-            identity: declaration_identity(spec, &skills, policy, images)?,
+            identity: declaration_identity(spec, &skills, policy, images, compaction)?,
             storage: spec.storage.clone(),
         })
     }
@@ -76,8 +79,9 @@ impl TaskHostScope {
         skills: &[SkillDefinition],
         policy: &TaskIterationPolicy,
         images: Option<crate::ImagePolicy>,
+        compaction: crate::spec::CompactionPolicy,
     ) -> Result<String> {
-        let identity = declaration_identity(spec, skills, policy, images)?;
+        let identity = declaration_identity(spec, skills, policy, images, compaction)?;
         if identity != self.identity || spec.name != self.agent_id {
             return Err(AgentError::Config(
                 "task host declaration changed during preparation".into(),
@@ -135,8 +139,9 @@ fn declaration_identity(
     skills: &[SkillDefinition],
     policy: &TaskIterationPolicy,
     images: Option<crate::ImagePolicy>,
+    compaction: crate::spec::CompactionPolicy,
 ) -> Result<String> {
-    let spec = spec.identity_with_images(images)?;
+    let spec = spec.identity_with_policies(images, compaction)?;
     if *policy == TaskIterationPolicy::configured() {
         let value = serde_json::json!({"contract":1,"spec":spec,"loaded_skills":skills});
         return Ok(format!(

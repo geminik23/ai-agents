@@ -371,8 +371,8 @@ pub(super) struct ImageTurn {
     destination: Arc<dyn LLMProvider>,
     parts: Vec<InputPart>,
     projection: String,
-    anchor: OnceLock<ChatMessage>,
-    estimated_tokens: u32,
+    pub(super) anchor: OnceLock<ChatMessage>,
+    pub(super) estimated_tokens: u32,
     scope: uuid::Uuid,
     images: Vec<ValidatedImage>,
 }

@@ -12,7 +12,7 @@ mod tool;
 
 pub use ai_agents_llm::{LLMRole, RouterRolesConfig, RouterSelector};
 pub use llm::{CliHitlMetadata, CliHitlStyle, CliMetadata, CliPromptStyle, LLMConfig, LLMSelector};
-pub use memory::MemoryConfig;
+pub use memory::{CompactionPolicy, MemoryConfig};
 pub use provider::ToolAliasesConfig;
 pub use spawner::{
     AutoSpawnEntry, ManagementToolsConfig, OrchestrationToolsConfig, SpawnerConfig,

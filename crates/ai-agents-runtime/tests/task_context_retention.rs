@@ -596,6 +596,24 @@ async fn task_rejects_final_tool_protocol_growth_before_dispatch_without_instruc
     }
 }
 
+// Ordinary protocol additions participate only when the new policy is selected.
+#[tokio::test]
+async fn request_compaction_counts_final_tool_schema_before_main_dispatch() {
+    for native in [false, true] {
+        let mut provider = MockLLMProvider::new("ordinary-context");
+        provider.set_tool_choice(Some(ToolChoice::Auto));
+        provider.set_feature_support(LLMFeature::FunctionCalling, true);
+        provider.set_native_tool_support(native);
+        let provider = Arc::new(provider);
+        let agent = AgentBuilder::from_yaml(
+            "name: ordinary-context\nsystem_prompt: base\ntools: [large_schema_probe]\nmemory: {type: compacting, compress_at_context_percent: 80}\n",
+        ).unwrap().llm(provider.clone()).max_context_tokens(512).auto_configure_features().unwrap()
+            .tool(Arc::new(LargeSchemaProbe)).build().unwrap();
+        assert!(agent.chat("ordinary").await.is_err());
+        assert_eq!(provider.call_count(), 0, "native={native}");
+    }
+}
+
 #[tokio::test]
 async fn ordinary_chat_keeps_its_existing_tool_protocol_budget_behavior() {
     for native in [false, true] {

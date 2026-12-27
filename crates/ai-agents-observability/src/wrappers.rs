@@ -114,6 +114,9 @@ impl LLMProvider for ObservedLLMProvider {
     fn image_destination(&self) -> Option<String> {
         self.inner.image_destination()
     }
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
+    }
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }
