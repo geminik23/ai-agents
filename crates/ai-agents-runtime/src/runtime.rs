@@ -41,6 +41,11 @@ tokio::task_local! {
     static TOOL_FALLBACK_REQUEST: std::cell::RefCell<Option<(ToolExecutionRequest, ToolFallbackState)>>;
 }
 
+#[path = "session_lifecycle.rs"]
+mod session_lifecycle;
+use session_lifecycle::Conversation;
+pub use session_lifecycle::ConversationInfo;
+
 #[path = "image_input.rs"]
 mod image_input;
 use ai_agents_core::attachments::{Generation, Manifest};
@@ -144,6 +149,7 @@ struct StoredSessionRestore {
 }
 
 struct RuntimeSessionRestorePoint {
+    conversation: Conversation,
     actor_window: ActorWindow,
     images: Option<image_input::ImageSession>,
     snapshot: AgentSnapshot,
@@ -1012,6 +1018,7 @@ pub struct RuntimeAgentState {
     state_transition_reserved: AtomicBool,
     /// Structured persona manager for identity, evolution, and secrets.
     persona_manager: Option<Arc<ai_agents_persona::PersonaManager>>,
+    initial_persona: Option<Box<ai_agents_persona::PersonaSnapshot>>,
     /// Skill ID that triggered the current pending disambiguation.
     /// Set by try_skill_route() when skill-level disambiguation triggers clarification.
     /// Read by run_loop() when clarification resolves to route directly to the skill.
@@ -1055,8 +1062,10 @@ pub struct RuntimeAgentState {
     facts_config: Option<ai_agents_facts::FactsConfig>,
     /// Session-scoped metadata (tags, ttl, actor roster).
     session_metadata: RwLock<ai_agents_core::SessionMetadata>,
-    /// Session id currently bound to this runtime instance.
+    // A named save and an unsaved trace can both set current_session_id. Neither is a live generation.
     current_session_id: RwLock<Option<String>>,
+    conversation: RwLock<Conversation>,
+    session_defaults: ai_agents_facts::SessionConfig,
     // Neither a restored Actor nor a YAML value can manufacture a cleanup grant.
     cleanup_grant: std::sync::OnceLock<(Arc<dyn AgentStorage>, String)>,
     metadata_override: RwLock<Option<(Vec<String>, Option<u64>)>>,
@@ -1344,6 +1353,7 @@ impl RuntimeAgent {
                 disambiguation_admission: tokio::sync::RwLock::new(()),
                 state_transition_reserved: AtomicBool::new(false),
                 persona_manager: None,
+                initial_persona: None,
                 pending_skill_id: RwLock::new(None),
                 pending_automatic_input: Default::default(),
                 current_plan: RwLock::new(None),
@@ -1365,6 +1375,8 @@ impl RuntimeAgent {
                 facts_config: None,
                 session_metadata: RwLock::new(ai_agents_core::SessionMetadata::default()),
                 current_session_id: RwLock::new(None),
+                conversation: RwLock::new(Conversation::new(0)),
+                session_defaults: Default::default(),
                 cleanup_grant: std::sync::OnceLock::new(),
                 metadata_override: RwLock::new(None),
                 relationship_manager: None,
@@ -3962,7 +3974,9 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    /// Keep the configured baseline separate from later evolution and snapshot contents.
     pub fn with_persona(mut self, manager: Arc<ai_agents_persona::PersonaManager>) -> Self {
+        self.initial_persona = Some(Box::new(manager.snapshot()));
         self.persona_manager = Some(manager);
         self
     }
@@ -4589,8 +4603,9 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Install defaults only at construction. Legacy restores must not silently acquire an expiry.
-    pub(crate) fn initialize_session_metadata(&self, config: ai_agents_facts::SessionConfig) {
+    // New conversations use construction defaults, never a previous snapshot's tags or expiry.
+    pub(crate) fn initialize_session_metadata(&mut self, config: ai_agents_facts::SessionConfig) {
+        self.session_defaults = config.clone();
         let mut meta = self.session_metadata.write();
         meta.tags = config.tags;
         meta.ttl_seconds = config.ttl_seconds;
@@ -4880,6 +4895,9 @@ impl RuntimeAgent {
             relationship_manager.restore_from_value(relationship_value)?;
         }
 
+        // A snapshot replaces the live generation but only a named load can establish a storage binding.
+        let mut conversation = self.conversation.write();
+        *conversation = Conversation::new(conversation.generation.wrapping_add(1));
         info!(agent_id = %snapshot.agent_id, "State restored");
         Ok(())
     }
@@ -4932,7 +4950,9 @@ impl RuntimeAgent {
     // Retain the live span and its actual counter for rollback, not for export to another runtime.
     async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
         let actor_window = self.actor_window.read().clone();
+        let conversation = *self.conversation.read();
         Ok(RuntimeSessionRestorePoint {
+            conversation,
             actor_window,
             images: self.image_session.as_ref().map(|s| s.read().clone()),
             snapshot: self.save_state().await?,
@@ -4964,6 +4984,7 @@ impl RuntimeAgent {
         }
         *self.session_metadata.write() = metadata;
         *self.current_session_id.write() = Some(session_id.to_string());
+        self.conversation.write().storage_bound = true;
         self.apply_image_record(session_id, stored.images);
         Ok(())
     }
@@ -4984,6 +5005,7 @@ impl RuntimeAgent {
         *self.actor_window.write() = restore_point.actor_window.clone();
         *self.session_metadata.write() = restore_point.metadata.clone();
         *self.current_session_id.write() = restore_point.session_id.clone();
+        *self.conversation.write() = restore_point.conversation;
         self.rollback_images(restore_point.images.clone());
         Ok(())
     }
@@ -5146,6 +5168,7 @@ impl RuntimeAgent {
             live.last_active = metadata.last_active;
             live.message_count = metadata.message_count;
         }
+        self.conversation.write().storage_bound = true;
         drop(lease);
         drop(root);
         if previous.as_deref() != Some(session_id) {
@@ -17565,6 +17588,9 @@ Respond in JSON format:
         if let Some(ref sm) = self.state_machine {
             sm.reset();
         }
+        // Reset invalidates prior work without creating a new context session or changing the binding.
+        let mut conversation = self.conversation.write();
+        conversation.generation = conversation.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -19193,6 +19219,7 @@ mod tests {
 
         let legacy_stream = agent.chat_stream("stream owner").await.unwrap();
         assert!(agent.root_turn_gate.try_lock().is_err());
+        assert!(agent.start_new_session().await.is_err());
         let blocking = tokio::spawn(async move { blocking_agent.chat("blocked").await.unwrap() });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), complete_events.recv())
@@ -19668,6 +19695,7 @@ mod tests {
 
         agent.chat("Send it").await.unwrap();
         agent.chat("The report to Ada").await.unwrap();
+        assert!(agent.start_new_session().await.is_err());
         agent.reset().await.unwrap();
         assert!(agent.pending_skill_id.read().is_none());
         assert!(
@@ -21416,6 +21444,68 @@ states:
                 .to_string()
                 .contains("retention_days")
         );
+    }
+
+    // Check the next model request and reopen the original row rather than equating an empty UI with isolation.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn new_session_detaches_without_deleting_or_replaying_saved_history() {
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let model = Arc::new(mock_with_response("answer"));
+        let agent = AgentBuilder::from_yaml(
+            "name: Demo\nsystem_prompt: test\nmemory: {session: {tags: [one], ttl_seconds: 90}}\n",
+        )
+        .unwrap()
+        .llm(model.clone())
+        .storage(db)
+        .build()
+        .unwrap();
+        agent.set_actor_id("first").unwrap();
+        agent.chat("previous-secret").await.unwrap();
+        let original = agent.session_info();
+        assert!(!original.storage_bound);
+        agent.save_session("saved").await.unwrap();
+        assert!(agent.session_info().storage_bound);
+        assert_eq!(agent.session_info().id, original.id);
+        agent.set_actor_id("next").unwrap();
+        agent.todo_store().set(vec![ai_agents_tools::TodoItem {
+            id: "one".into(),
+            content: "private todo".into(),
+            active_form: None,
+            status: Default::default(),
+        }]);
+        agent
+            .tools
+            .file_version_store()
+            .record(ai_agents_tools::FileVersionEvidence {
+                path: "old.txt".into(),
+                sha256: "test".into(),
+                size_bytes: 1,
+                modified_unix_ms: None,
+            });
+        agent.start_new_session().await.unwrap();
+        let next = agent.session_info();
+        assert!(!next.storage_bound);
+        assert!(agent.current_session_id.read().is_none());
+        assert_eq!(agent.session_metadata().actors, ["next"]);
+        assert_eq!(agent.session_metadata().tags, ["one"]);
+        assert_eq!(agent.session_metadata().ttl_seconds, Some(90));
+        assert!(agent.tools.file_version_store().snapshot().is_empty());
+        assert!(agent.todo_store().list().is_empty());
+        assert_eq!(model.call_count(), 1);
+        agent.chat("next-question").await.unwrap();
+        let sent = model.last_call().unwrap().messages;
+        assert!(sent.iter().any(|m| m.content.contains("next-question")));
+        assert!(!sent.iter().any(|m| m.content.contains("previous-secret")));
+        agent.set_actor_id("first").unwrap();
+        assert!(agent.load_session("saved").await.unwrap());
+        assert_ne!(agent.session_info().id, next.id);
+        assert!(agent.session_info().storage_bound);
+        assert_eq!(
+            agent.memory.get_messages(None).await.unwrap()[0].content,
+            "previous-secret"
+        );
+        assert_eq!(model.call_count(), 2);
     }
 
     // Test the same full save as the plain CLI, explicit overrides, and host-only cleanup authority.
@@ -32297,6 +32387,200 @@ skills:
         assert_eq!(warm_provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(warm.get_context()["session_data"]["call"], 1);
         assert_eq!(warm.get_context()["session_data"]["marker"], "original");
+    }
+
+    // Poll the original blocking turn to the provider barrier so a queued replacement cannot run after it.
+    #[tokio::test]
+    async fn new_session_rejects_a_blocking_turn_and_pending_maintenance() {
+        struct Block;
+        #[async_trait]
+        impl ContextProvider for Block {
+            // Keep the root gate until this turn is dropped.
+            async fn get(&self, _: &str, _: &Value) -> Result<Value> {
+                std::future::pending().await
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent
+            .register_context_provider("counter", Arc::new(Block))
+            .unwrap();
+        let before = agent.session_info();
+        {
+            let mut active = Box::pin(agent.chat("held"));
+            assert!(futures::poll!(&mut active).is_pending());
+            assert!(agent.start_new_session().await.is_err());
+        }
+        let (release, wait) = tokio::sync::oneshot::channel();
+        agent
+            .background_maintenance
+            .spawn(None, async move {
+                wait.await.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(agent.start_new_session().await.is_err());
+        release.send(()).unwrap();
+        agent.flush_background_tasks().await.unwrap();
+        assert_eq!(agent.session_info(), before);
+    }
+
+    // A host edit that wins during a slow callback must not disappear behind a stale replacement.
+    #[tokio::test]
+    async fn new_session_rechecks_host_edits_before_committing() {
+        struct Paused(tokio::sync::Notify);
+        #[async_trait]
+        impl ContextProvider for Paused {
+            // The first poll parks until the test has changed the host input.
+            async fn get(&self, _: &str, _: &Value) -> Result<Value> {
+                self.0.notified().await;
+                Ok(Value::from("staged"))
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent.chat("retained").await.unwrap();
+        let before = agent.session_info();
+        let provider = Arc::new(Paused(Default::default()));
+        agent
+            .register_context_provider("counter", provider.clone())
+            .unwrap();
+        let mut operation = Box::pin(agent.start_new_session());
+        assert!(futures::poll!(&mut operation).is_pending());
+        agent.set_context("host", Value::from("updated")).unwrap();
+        provider.0.notify_one();
+        assert!(operation.await.is_err());
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["host"], "updated");
+        assert_eq!(agent.get_context()["session_data"]["marker"], "first");
+    }
+
+    // Exercise the real context and memory boundaries, including identical actors in consecutive conversations.
+    #[tokio::test]
+    async fn new_session_is_distinct_from_reset_and_refreshes_only_session_sources() {
+        let agent = AgentBuilder::from_yaml(
+            r#"
+name: Lifecycle
+system_prompt: 'Session {{ context.visit.call }}'
+context:
+  stable: {type: callback, name: stable, refresh: once}
+  visit: {type: callback, name: visit, refresh: per_session}
+  turn: {type: callback, name: turn, refresh: per_turn}
+  tenant: {type: runtime, required: true}
+  ephemeral: {type: runtime, default: fresh}
+"#,
+        )
+        .unwrap()
+        .llm(Arc::new(mock_with_response("ok")))
+        .build()
+        .unwrap();
+        for name in ["stable", "visit", "turn"] {
+            agent
+                .register_context_provider(
+                    name,
+                    Arc::new(CountingContextProvider {
+                        marker: name,
+                        calls: Default::default(),
+                    }),
+                )
+                .unwrap();
+        }
+        agent.set_actor_id("same").unwrap();
+        agent.set_context("tenant", Value::from("prior")).unwrap();
+        agent
+            .set_context("ephemeral", Value::from("private"))
+            .unwrap();
+        agent
+            .set_context("extra", Value::from("old result"))
+            .unwrap();
+        agent.chat("old question").await.unwrap();
+        let before = agent.session_info();
+        assert_eq!(before.message_count, 2);
+        assert!(agent.start_new_session().await.is_err());
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["extra"], "old result");
+        agent
+            .start_new_session_with_context(HashMap::from([("tenant".into(), Value::from("next"))]))
+            .await
+            .unwrap();
+        let after = agent.session_info();
+        assert_ne!(after.id, before.id);
+        assert_ne!(after.generation, before.generation);
+        assert_eq!(after.message_count, 0);
+        assert!(!after.storage_bound);
+        assert_eq!(agent.actor_id().as_deref(), Some("same"));
+        let values = agent.get_context();
+        assert_eq!(values["stable"]["call"], 1);
+        assert_eq!(values["visit"]["call"], 2);
+        assert_eq!(values["tenant"], "next");
+        assert_eq!(values["ephemeral"], "fresh");
+        assert!(!values.contains_key("extra") && !values.contains_key("turn"));
+        agent.chat("new question").await.unwrap();
+        assert_eq!(agent.get_context()["turn"]["call"], 3);
+        assert_eq!(agent.get_context()["visit"]["call"], 2);
+        assert_eq!(agent.session_info().message_count, 2);
+        agent.reset().await.unwrap();
+        assert_eq!(agent.session_info().id, after.id);
+        assert_eq!(agent.get_context()["visit"]["call"], 2);
+    }
+
+    // A failed provider or dropped preparation cannot publish staged values, even after the old transcript exists.
+    #[tokio::test]
+    async fn new_session_failure_and_cancellation_leave_the_previous_turn_usable() {
+        struct Interrupt(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl ContextProvider for Interrupt {
+            // The second poll never completes, so the caller can drop it without a timing race.
+            async fn get(&self, _: &str, values: &Value) -> Result<Value> {
+                assert!(values.get("private").is_none());
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(AgentError::Other("unavailable".into())),
+                    1 => std::future::pending().await,
+                    _ => Ok(Value::from("ready")),
+                }
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent.chat("retained").await.unwrap();
+        agent
+            .set_context("private", Value::from("original"))
+            .unwrap();
+        agent
+            .register_context_provider("counter", Arc::new(Interrupt(Default::default())))
+            .unwrap();
+        let before = agent.session_info();
+        let original = agent.get_context();
+        assert!(agent.start_new_session().await.is_err());
+        {
+            let mut pending = Box::pin(agent.start_new_session());
+            assert!(futures::poll!(&mut pending).is_pending());
+            assert!(agent.start_new_session().await.is_err());
+            assert_eq!(agent.session_info(), before);
+            assert_eq!(agent.get_context(), original);
+        }
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context(), original);
+        agent.chat("still usable").await.unwrap();
+        assert_eq!(agent.session_info().message_count, 4);
+        agent.start_new_session().await.unwrap();
+        assert_eq!(agent.get_context()["session_data"], "ready");
+        assert_eq!(agent.session_info().message_count, 0);
     }
 
     #[tokio::test]

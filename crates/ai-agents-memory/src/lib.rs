@@ -24,6 +24,16 @@ pub use token_budget::{MemoryBudgetState, MemoryTokenBudget, OverflowStrategy, T
 /// Extended memory trait that preserves the original interface.
 #[async_trait]
 pub trait Memory: ai_agents_core::Memory {
+    /// Commit an empty conversation synchronously, or return an error without changing the old one.
+    /// Implement only for an exclusively owned conversation store. No I/O, callbacks or deferred writes.
+    /// Ordinary async clear and snapshot/restore do not guarantee this failure or cancellation boundary.
+    fn try_clear_for_new_session(&self) -> ai_agents_core::Result<()> {
+        Err(ai_agents_core::AgentError::MemoryError(
+            "memory does not support atomic session replacement; use a separate runtime and store"
+                .into(),
+        ))
+    }
+
     /// Declares preserved message provenance and managed admission for every internal provider call.
     /// Custom implementations default to unsupported rather than letting a task silently bypass its ledger.
     fn supports_task_admission(&self) -> bool {

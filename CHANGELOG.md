@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.0 - Unreleased
+
+### Added
+- Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
+
 ## 1.3.0 - 2026-12-26
 
 ### Added

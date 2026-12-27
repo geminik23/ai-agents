@@ -15,6 +15,10 @@ struct Pending {
 #[derive(Clone, Default)]
 pub(crate) struct SaveDialog(Arc<tokio::sync::Mutex<Option<Pending>>>);
 impl SaveDialog {
+    pub(crate) fn pending(&self) -> bool {
+        self.0.try_lock().map_or(true, |slot| slot.is_some())
+    }
+
     pub async fn command(
         &self,
         agent: &Arc<RuntimeAgent>,

@@ -98,6 +98,7 @@ async fn ad_final_paused_actor_deletion_and_session_identity_preserve_both_stora
         let before = store.load(&paused.run.key.run_id).await.unwrap().unwrap();
         assert!(before.owner_token.is_none());
         assert!(agent.delete_actor_data("actor").await.is_err());
+        assert!(agent.start_new_session().await.is_err());
         assert!(agent.save_session("foreign").await.is_err());
         assert!(agent.set_session_metadata(Default::default()).is_err());
         assert_eq!(agent.current_session_id.read().as_deref(), Some("original"));

@@ -99,6 +99,20 @@ pub fn render_help_panel(area: Rect, buf: &mut Buffer, theme: &Theme) {
             Span::styled("Exit", theme.value_style),
         ]),
         Line::from(vec![
+            Span::styled(" /new      ", theme.label_style),
+            Span::styled(
+                "New conversation (discard unsaved history)",
+                theme.value_style,
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled(" /session info  ", theme.label_style),
+            Span::styled(
+                "Current conversation and storage binding",
+                theme.value_style,
+            ),
+        ]),
+        Line::from(vec![
             Span::styled(" /reset    ", theme.label_style),
             Span::styled("Clear memory", theme.value_style),
         ]),

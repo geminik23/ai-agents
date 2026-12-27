@@ -246,8 +246,8 @@ impl BackgroundMaintenanceQueue {
         }
     }
 
-    // In-progress drains still occupy capacity until their underlying tasks actually return.
-    fn unfinished_count(&self) -> usize {
+    // Session replacement must reject live callbacks rather than wait for work that might need the root gate.
+    pub(crate) fn unfinished_count(&self) -> usize {
         self.tasks
             .lock()
             .iter()

@@ -784,6 +784,7 @@ impl RuntimeAgent {
                 }
                 let changed = self.current_session_id.read().as_ref() != Some(name);
                 *self.current_session_id.write() = Some(name.clone());
+                self.conversation.write().storage_bound = true;
                 *self.session_metadata.write() = request.record.metadata;
                 // A save does not replace the conversation. Never recycle a visible number within this epoch.
                 current.publish(name, generation, request.record.manifest, handles);

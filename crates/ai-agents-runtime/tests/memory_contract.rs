@@ -393,6 +393,15 @@ async fn custom_memory_never_substitutes_missing_or_ambiguous_input() {
             .memory(memory)
             .build()
             .unwrap();
+        // A legacy backend may mutate before returning a clear error. Never use it as a transactional reset.
+        agent.set_context("keep", serde_json::json!(true)).unwrap();
+        let before = agent.session_info();
+        assert!(matches!(
+            agent.start_new_session().await,
+            Err(ai_agents_core::AgentError::MemoryError(_))
+        ));
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["keep"], true);
         assert!(matches!(
             agent.chat("same").await,
             Err(ai_agents_core::AgentError::MemoryError(_))

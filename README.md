@@ -98,6 +98,8 @@ A Rust host can [send ordered text and images](website/content/docs/rust-api.md#
 
 The runtime also reuses capacity in [independent tool batches](website/content/docs/yaml-reference.md#parallel-tools). When one call finishes, another can start without waiting for a slower sibling. The model still receives results in request order.
 
+**Development checkout only:** use [`/session info` and `/new`](website/content/docs/cli.md#new-conversation) to inspect or replace the current conversation without restarting the CLI. Save first if you need the current history. The published 1.3 CLI does not include these commands.
+
 ## Documentation
 
 [Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)

@@ -23,6 +23,7 @@ use super::composer::Composer;
 use crate::attachments::{Action, Draft, Submission};
 use crate::question::response_from_default;
 use crate::repl::{CliReplConfig, ReplMode};
+use crate::session::ConversationCommand;
 use crate::stream_reconcile::unique_tool_names;
 use crate::stream_terminal::{
     INCOMPLETE_STREAM_ERROR, StreamDriveControl, StreamDriveOutcome,
@@ -302,7 +303,12 @@ pub struct App {
     last_result: Option<Box<crate::session::SessionResult>>,
     save_dialog: crate::image_save::SaveDialog,
     pub(crate) commands:
-        futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, Vec<String>>>,
+        futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, CommandOutput>>,
+}
+
+pub(crate) enum CommandOutput {
+    Messages(Vec<String>),
+    NewConversation(String),
 }
 
 struct PendingQuestionState {
@@ -612,30 +618,80 @@ impl App {
             );
             return;
         }
+        let conversation = ConversationCommand::parse(input);
+        if conversation == Some(ConversationCommand::New)
+            && (self.is_thinking
+                || self.pending_question.is_some()
+                || self.host_prompt.is_some()
+                || self.composer.busy()
+                || self.composer.draft.waiting()
+                || self.composer.draft.has_items())
+        {
+            self.add_toast("Finish the pending question, operation or image draft first.");
+            return;
+        }
         let agent = self.agent.clone();
         let input = input.to_owned();
         let dialog = self.save_dialog.clone();
         self.commands.push(Box::pin(async move {
+            if let Some(command) = conversation {
+                return match command.execute(&agent, &dialog).await {
+                    Ok(text) if command == ConversationCommand::New => {
+                        CommandOutput::NewConversation(text)
+                    }
+                    Ok(text) => CommandOutput::Messages(vec![text]),
+                    Err(error) => CommandOutput::Messages(vec![format!("[Error] {error}")]),
+                };
+            }
             let cmd = input
                 .split_whitespace()
                 .next()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             if cmd == "/save-confirm" || (cmd == "/save" && agent.persistent_images()) {
-                return vec![
+                return CommandOutput::Messages(vec![
                     dialog
                         .command(&agent, &input, false)
                         .await
                         .unwrap_or_else(|e| format!("[Error] {e:#}")),
-                ];
+                ]);
             }
             let mut context = CommandContext {
                 agent,
                 messages: vec![],
             };
             context.run(&input).await;
-            context.messages
+            CommandOutput::Messages(context.messages)
         }));
+    }
+
+    // Only a committed replacement retires the old display, even if both sessions have the same actor.
+    pub(crate) fn finish_command(&mut self, output: CommandOutput) {
+        match output {
+            CommandOutput::Messages(messages) => self.command_output(messages),
+            CommandOutput::NewConversation(message) => {
+                self.chat = ChatState::new();
+                self.chat.show_tool_calls = self.config.show_tool_calls;
+                self.chat.show_timing = self.config.show_timing;
+                self.composer = Composer::new(self.config.builtin_commands);
+                self.input = TextArea::default();
+                self.completions.close();
+                self.hidden_modal = None;
+                self.modal = None;
+                self.toasts.clear();
+                self.memory_reading = None;
+                self.task_views.clear();
+                self.task_selected = 0;
+                self.task_scroll = 0;
+                self.last_result = None;
+                self.timeline.clear();
+                self.last_tool_call = None;
+                self.current_tools.clear();
+                self.observed_tool_names.clear();
+                self.host_generation = self.host_generation.wrapping_add(1);
+                self.command_output(vec![message]);
+            }
+        }
     }
 
     pub(crate) fn command_output(&mut self, messages: Vec<String>) {
@@ -1558,6 +1614,14 @@ impl App {
     async fn handle_slash_command(&mut self, input: &str) -> UpdateResult {
         let lower = input.to_lowercase();
         let trimmed = lower.as_str();
+        if ConversationCommand::parse(trimmed).is_some() {
+            if self.config.builtin_commands {
+                self.schedule_command(input);
+            } else {
+                self.add_toast("Built-in session commands are disabled.");
+            }
+            return UpdateResult::Continue;
+        }
         if self.host_busy
             && (trimmed.starts_with("/context set ") || trimmed.starts_with("/context unset "))
         {
@@ -2844,6 +2908,43 @@ mod tests {
             Theme::default(),
             "dark".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn new_session_command_retires_display_only_after_commit() {
+        use futures::StreamExt;
+        let mut app = test_app();
+        app.agent.set_actor_id("shared").unwrap();
+        app.add_system_message("private message");
+        app.timeline.push_back("previous task".into());
+        let old = app.agent.session_info();
+        app.host_busy = true;
+        app.handle_slash_command("/new").await;
+        assert!(app.commands.is_empty());
+        app.host_busy = false;
+        for command in ["/new extra", "/session info"] {
+            app.handle_slash_command(command).await;
+            let result = app.commands.next().await.unwrap();
+            app.finish_command(result);
+            assert_eq!(app.agent.session_info(), old);
+            assert!(!app.timeline.is_empty());
+        }
+        assert!(
+            app.chat
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains(&old.id.to_string())
+        );
+        app.handle_slash_command("/new").await;
+        let result = app.commands.next().await.unwrap();
+        app.finish_command(result);
+        assert_ne!(app.agent.session_info().id, old.id);
+        assert_eq!(app.agent.actor_id().as_deref(), Some("shared"));
+        assert!(app.timeline.is_empty());
+        assert_eq!(app.chat.messages.len(), 1);
+        assert!(app.chat.messages[0].content.contains("New conversation"));
     }
 
     #[tokio::test]

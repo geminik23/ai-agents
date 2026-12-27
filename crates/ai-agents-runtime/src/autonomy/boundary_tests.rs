@@ -52,6 +52,10 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
         .await
         .unwrap();
     let owner = agent.reserve_autonomy_run("run".into()).await.unwrap();
+    let protected = agent.session_info();
+    assert!(protected.storage_bound);
+    assert!(agent.start_new_session().await.is_err());
+    assert_eq!(agent.session_info(), protected);
     assert_eq!(owner.actor_id.as_deref(), Some("restored-actor"));
     assert_eq!(
         agent.current_session_id.read().as_deref(),

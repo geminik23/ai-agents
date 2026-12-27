@@ -9,6 +9,8 @@ use serde_json;
 #[cfg(test)]
 use crate::stream_terminal::{INCOMPLETE_STREAM_ERROR, StreamDriveOutcome};
 
+use crate::session::ConversationCommand;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplMode {
     Chat,
@@ -162,6 +164,8 @@ pub struct CliRepl {
     command_handler: Option<CommandHandler>,
     task_observer: Option<std::sync::Arc<dyn CliTaskObserver>>,
     startup_task: Option<crate::session::RestoredTask>,
+    // After explicit replacement, an actor-scoped store can still contain runs from the old conversation.
+    conversation_runs: Option<std::collections::HashSet<String>>,
 }
 
 // Manual Debug impl because CommandHandler (a boxed closure) doesn't implement Debug.
@@ -190,6 +194,7 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: None,
+            conversation_runs: None,
         }
     }
 
@@ -201,6 +206,7 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: Some(restored),
+            conversation_runs: None,
         }
     }
 
@@ -285,6 +291,7 @@ impl CliRepl {
     // Polls operations in the original task so the terminal session and foreground work share one lifetime.
     async fn run_loop(mut self, mut io: crate::session::FrontendSession) -> anyhow::Result<()> {
         io.task_observer.clone_from(&self.task_observer);
+        io.conversation_commands = self.config.builtin_commands;
         if let Some(ref welcome) = self.config.welcome {
             println!("{}", welcome);
             println!();
@@ -423,6 +430,34 @@ impl CliRepl {
                     continue;
                 }
 
+                if self.config.builtin_commands
+                    && let Some(cmd) = ConversationCommand::parse(input)
+                {
+                    if cmd == ConversationCommand::New && (draft.waiting() || draft.has_items()) {
+                        io.write(
+                            "Finish or cancel the image draft before starting a new session.\n",
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let Some(result) = io
+                        .observe(Box::pin(cmd.execute(&self.agent, &save_dialog)))
+                        .await
+                    else {
+                        break;
+                    };
+                    match result {
+                        Ok(text) => {
+                            if cmd == ConversationCommand::New {
+                                self.conversation_runs = Some(Default::default());
+                                draft = Draft::new(self.config.builtin_commands && terminal_input);
+                            }
+                            io.write(format!("{text}\n")).await?;
+                        }
+                        Err(error) => io.write(format!("[Error] {error}\n")).await?,
+                    }
+                    continue;
+                }
                 // Task commands retain the same runtime; they are not routed back into model input.
                 if let Some(rest) = input.strip_prefix("/task run ") {
                     let (profile, objective) = if let Some(rest) = rest.strip_prefix("--profile ") {
@@ -483,7 +518,13 @@ impl CliRepl {
                         );
                         break;
                     }
+                    if let Some(runs) = &mut self.conversation_runs {
+                        runs.extend(result.results.keys().cloned());
+                    }
                     if let crate::session::OperationResult::Task(initial) = result.primary {
+                        if let Some(runs) = &mut self.conversation_runs {
+                            runs.insert(initial.run.key.run_id.clone());
+                        }
                         let done = result
                             .results
                             .get(&initial.run.key.run_id)
@@ -578,6 +619,9 @@ impl CliRepl {
                 );
                 break;
             }
+            if let Some(runs) = &mut self.conversation_runs {
+                runs.extend(result.results.keys().cloned());
+            }
             if let crate::session::OperationResult::Chat(response) = result.primary {
                 if let Some(message) = suggestion(&self.agent, &response.content) {
                     io.write(format!("\n{message}\n")).await?;
@@ -639,12 +683,27 @@ impl CliRepl {
                 let runner = self.agent.task_runner()?;
                 if input == "/task list" {
                     for row in runner.task_store().list().await? {
+                        if self
+                            .conversation_runs
+                            .as_ref()
+                            .is_some_and(|runs| !runs.contains(&row.key.run_id))
+                        {
+                            continue;
+                        }
                         println!("{} {} {:?}", row.key.run_id, row.revision, row.status);
                     }
                 } else {
-                    let view = runner
-                        .task_display(input.trim_start_matches("/task show ").trim())
-                        .await?;
+                    let id = input.trim_start_matches("/task show ").trim();
+                    if self
+                        .conversation_runs
+                        .as_ref()
+                        .is_some_and(|runs| !runs.contains(id))
+                    {
+                        return Err(ai_agents::error::AgentError::Other(
+                            "No observed run in this conversation".into(),
+                        ));
+                    }
+                    let view = runner.task_display(id).await?;
                     println!("{}", serde_json::to_string_pretty(&view)?);
                 }
                 Ok::<_, ai_agents::error::AgentError>(())
@@ -784,7 +843,13 @@ impl CliRepl {
         );
         println!("  /help, ?             Show this help message");
         println!("  /quit, /exit         Exit the REPL");
-        println!("  /reset               Clear memory and reset state");
+        println!("  /new                 Start a new conversation; discard unsaved history");
+        println!(
+            "  /session info        Show conversation identity, generation, binding and message count"
+        );
+        println!(
+            "  /reset               Clear memory and reset state without refreshing session context"
+        );
         println!("  /state               Show current state");
         println!("  /history             Show state transition history");
         println!("  /info                Show agent information");
@@ -1897,6 +1962,53 @@ mod tests {
         assert_eq!(child.load(key).await.unwrap().unwrap().agent_id, "nested");
         assert_eq!(db.load(key).await.unwrap().unwrap().agent_id, "foreign");
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn new_session_plain_commands_are_local_and_distinct_from_sessions() {
+        use crate::session::{FrontendSession, Input, Output};
+        use ai_agents::Agent;
+        assert!(ConversationCommand::parse("/sessions").is_none());
+        let agent = ai_agents::AgentBuilder::new()
+            .system_prompt("test")
+            .llm(std::sync::Arc::new(TaskProvider))
+            .build()
+            .unwrap();
+        agent.chat("before").await.unwrap();
+        let old = agent.session_info();
+        let repl = CliRepl::new(agent);
+        let live = repl.agent.clone();
+        let (io, input, mut output) = FrontendSession::embedded();
+        for command in [
+            "/new extra",
+            "/session info",
+            "/new",
+            "/session info",
+            "/quit",
+        ] {
+            input.send(Input::Line(command.into())).await.unwrap();
+        }
+        let reader = async move {
+            let mut text = String::new();
+            while let Some(event) = output.recv().await {
+                match event {
+                    Output::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                    Output::Text(s) => text.push_str(&s),
+                    _ => {}
+                }
+            }
+            text
+        };
+        let (result, output) = tokio::join!(repl.run_with_io(io), reader);
+        result.unwrap();
+        let new = live.session_info();
+        assert_eq!(new.generation, old.generation + 1);
+        assert_eq!(new.message_count, 0);
+        assert!(output.contains("Usage: /new"));
+        assert!(output.contains(&old.id.to_string()) && output.contains(&new.id.to_string()));
+        assert!(output.contains("Messages: 2") && output.contains("Messages: 0"));
     }
 
     #[tokio::test]
