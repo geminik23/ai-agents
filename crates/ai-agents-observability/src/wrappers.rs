@@ -17,6 +17,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+tokio::task_local! { static PRIVATE_PAYLOAD: (); }
+
+/// Keep transient tool excerpts out of first-party prompt, argument and error capture, without suppressing accounting.
+pub async fn private_payload<F: std::future::Future>(future: F) -> F::Output {
+    PRIVATE_PAYLOAD.scope((), future).await
+}
+
+fn private() -> bool {
+    PRIVATE_PAYLOAD.try_with(|_| ()).is_ok()
+}
+
 /// LLMProvider wrapper that measures calls while preserving the inner provider API.
 pub struct ObservedLLMProvider {
     inner: Arc<dyn LLMProvider>,
@@ -92,6 +103,9 @@ impl ObservedLLMProvider {
         span: &mut SpanGuard,
         messages: &[ChatMessage],
     ) -> Result<(), LLMError> {
+        if private() {
+            return Ok(());
+        }
         let projected = Self::observation_messages(messages)?;
         if self.manager.config().privacy.include_prompts {
             span.set_payload(serde_json::json!({"messages": projected}));
@@ -182,7 +196,7 @@ impl LLMProvider for ObservedLLMProvider {
                 } else if self.manager.config().tokens.estimate_when_missing {
                     span.set_tokens(estimate_usage(messages, &response.content));
                 }
-                if self.manager.config().privacy.include_responses {
+                if !private() && self.manager.config().privacy.include_responses {
                     span.set_payload(serde_json::json!({"response": response.content}));
                 }
                 Ok(response)
@@ -190,7 +204,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 Err(error)
             }
@@ -223,7 +241,7 @@ impl LLMProvider for ObservedLLMProvider {
                 } else if self.manager.config().tokens.estimate_when_missing {
                     span.set_tokens(estimate_usage(messages, &response.content));
                 }
-                if self.manager.config().privacy.include_responses {
+                if !private() && self.manager.config().privacy.include_responses {
                     span.set_payload(serde_json::json!({"response": response.content}));
                 }
                 Ok(response)
@@ -231,7 +249,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 Err(error)
             }
@@ -303,7 +325,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 return Err(error);
             }
@@ -478,7 +504,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args":args.clone()}));
         }
         let result = self.inner.execute_task_question(args, answer, ctx).await;
@@ -541,7 +567,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args":args.clone()}));
         }
         let result = self.inner.execute_task(args, ctx).await;
@@ -569,7 +595,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args": args.clone()}));
         }
         let result = self.inner.execute(args, ctx).await;
@@ -665,7 +691,11 @@ impl Stream for ObservedLLMStream {
                 if let Some(span) = &mut this.span {
                     span.set_error(ObservationError::new(
                         llm_error_kind(error),
-                        error.to_string(),
+                        if private() {
+                            "private request failed".to_string()
+                        } else {
+                            error.to_string()
+                        },
                     ));
                 }
                 this.finish(false);

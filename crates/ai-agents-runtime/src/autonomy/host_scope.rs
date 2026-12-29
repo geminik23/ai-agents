@@ -27,6 +27,7 @@ impl TaskHostScope {
             None,
             Default::default(),
             1,
+            Default::default(),
             base_dir,
             actor_id,
         )
@@ -44,18 +45,21 @@ impl TaskHostScope {
             prepared.image_policy(),
             prepared.compaction_policy(),
             prepared.fact_interval(),
+            prepared.output_policy(),
             base_dir,
             actor_id,
         )
     }
 
     // Source policy is part of the namespace because equal materialized defaults may have different task-loop semantics.
+    #[allow(clippy::too_many_arguments)]
     fn from_parts(
         spec: &AgentSpec,
         policy: &TaskIterationPolicy,
         images: Option<crate::ImagePolicy>,
         compaction: crate::spec::CompactionPolicy,
         fact_interval: usize,
+        output: crate::ToolOutputPolicy,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
@@ -77,12 +81,14 @@ impl TaskHostScope {
                 images,
                 compaction,
                 fact_interval,
+                output,
             )?,
             storage: spec.storage.clone(),
         })
     }
 
     // The execution builder compares its once-loaded definitions, not a second filesystem sample which could hide a preparation race.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate_prepared(
         &self,
         spec: &AgentSpec,
@@ -91,9 +97,17 @@ impl TaskHostScope {
         images: Option<crate::ImagePolicy>,
         compaction: crate::spec::CompactionPolicy,
         fact_interval: usize,
+        output: crate::ToolOutputPolicy,
     ) -> Result<String> {
-        let identity =
-            declaration_identity(spec, skills, policy, images, compaction, fact_interval)?;
+        let identity = declaration_identity(
+            spec,
+            skills,
+            policy,
+            images,
+            compaction,
+            fact_interval,
+            output,
+        )?;
         if identity != self.identity || spec.name != self.agent_id {
             return Err(AgentError::Config(
                 "task host declaration changed during preparation".into(),
@@ -153,8 +167,9 @@ fn declaration_identity(
     images: Option<crate::ImagePolicy>,
     compaction: crate::spec::CompactionPolicy,
     fact_interval: usize,
+    output: crate::ToolOutputPolicy,
 ) -> Result<String> {
-    let spec = spec.identity_with_policies(images, compaction, fact_interval)?;
+    let spec = spec.identity_with_policies(images, compaction, fact_interval, output)?;
     if *policy == TaskIterationPolicy::configured() {
         let value = serde_json::json!({"contract":1,"spec":spec,"loaded_skills":skills});
         return Ok(format!(

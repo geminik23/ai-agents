@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Tool output: opt into bounded retention, literal search and line reads from a previous execution with a Rust host or Linux repository session
 - Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions
 - Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
 - Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests

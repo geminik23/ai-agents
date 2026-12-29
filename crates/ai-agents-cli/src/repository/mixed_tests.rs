@@ -88,7 +88,7 @@ states: {initial: work, states: {work: {}}}
         provider.add_response(response);
     }
     let agent = AgentBuilder::from_prepared_spec(declaration(yaml, root, None)?)
-        .tools(workspace_tools(&state)?)
+        .tools(workspace_tools(&state, false)?)
         .hooks(state.clone())
         .llm(Arc::new(provider.clone()))
         .auto_configure_features()?
@@ -193,5 +193,47 @@ completion: {validator_passed: work}
             .iter()
             .any(|m| m.content.contains("Changed to nine"))
     );
+    Ok(())
+}
+
+// Validate both repository modes without requesting operator consent or starting any process.
+#[test]
+fn output_grants_survive_repository_preparation_only_with_memory_policy() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let root = fixture.path();
+    let yaml = r#"name: Lookup
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tool_output: {enabled: true, storage: {mode: memory, ttl_seconds: 15}}
+tools: [command, read_output, search_output]
+context: {workspace_root: {type: runtime, required: true}}
+tool_security: {enabled: true, fail_closed: true}
+states: {initial: work, states: {work: {tools: [read_output]}}}
+"#;
+    let policy = local::Policy::default();
+    for local in [None, Some(&policy)] {
+        let prepared = declaration(yaml, root, local)?;
+        assert_eq!(prepared.output_policy().storage.ttl_seconds, Some(15));
+        for id in ["read_output", "search_output"] {
+            assert!(prepared.spec().tool_security.tools.contains_key(id));
+        }
+        assert_eq!(
+            prepared.spec().states.as_ref().unwrap().states["work"]
+                .tools
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(declaration(&yaml.replace("mode: memory", "mode: disk"), root, local).is_err());
+        assert!(
+            declaration(
+                &yaml.replace("enabled: true, storage", "enabled: false, storage"),
+                root,
+                local
+            )
+            .is_err()
+        );
+    }
     Ok(())
 }

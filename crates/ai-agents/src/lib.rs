@@ -531,7 +531,6 @@ pub mod tools {
         ToolPolicyBindings, ToolPolicyDecisionRecord, ToolResult, ToolSafetyMetadata,
         ToolSideEffectLevel,
     };
-    pub use ai_agents_tools::lsp;
     pub use ai_agents_tools::{
         AskUserTool, CalculatorTool, CommandExecutionState, CommandRequest, CommandResponse,
         CommandRunner, CommandRunnerSlot, CommandTool, ConditionEvaluator, CopyPathTool,
@@ -552,6 +551,7 @@ pub mod tools {
         file_version_evidence,
     };
     pub use ai_agents_tools::{HttpTool, generate_schema};
+    pub use ai_agents_tools::{lsp, output};
 }
 
 /// MCP (Model Context Protocol) integration types.
@@ -649,7 +649,8 @@ pub use tools::{
 
 pub use ai_agents_runtime::{
     ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
-    ImageSessionLimits, ImageStore, PersistentLimits, StoreName, TurnInput, ValidatedImage,
+    ImageSessionLimits, ImageStore, OutputHost, OutputMode, OutputPreview, OutputRetrieval,
+    OutputStorage, PersistentLimits, StoreName, ToolOutputPolicy, TurnInput, ValidatedImage,
 };
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,

@@ -107,6 +107,8 @@ pub struct AgentBuilder {
     image_policy: Option<crate::ImagePolicy>,
     compaction: crate::spec::CompactionPolicy,
     fact_interval: usize,
+    output: crate::ToolOutputPolicy,
+    output_host: Option<Box<crate::OutputHost>>,
     image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
@@ -165,6 +167,7 @@ impl AgentBuilder {
             .transpose()?;
         if !same_host
             || self.image_policy != prepared.image_policy()
+            || self.output != prepared.output_policy()
             || self.fact_interval != prepared.fact_interval()
             || self.compaction != prepared.compaction_policy()
             || self.automatic_options.store.is_some()
@@ -216,6 +219,8 @@ impl AgentBuilder {
             image_policy: None,
             compaction: Default::default(),
             fact_interval: 1,
+            output: Default::default(),
+            output_host: None,
             image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
@@ -351,6 +356,8 @@ impl AgentBuilder {
             image_policy: None,
             compaction: Default::default(),
             fact_interval: 1,
+            output: Default::default(),
+            output_host: None,
             image_binding: None,
             max_context_tokens,
             recovery_manager: None,
@@ -388,12 +395,20 @@ impl AgentBuilder {
         builder
     }
 
+    /// Grant storage and disclosure to one destination. YAML must also select the feature and grant the reader tools.
+    pub fn tool_output_host(mut self, host: crate::OutputHost) -> Self {
+        self.output_host = Some(Box::new(host));
+        self
+    }
+
     /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
     pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
+        let output = prepared.output_policy();
         let fact_interval = prepared.fact_interval();
         let compaction = prepared.compaction_policy();
         let (spec, policy, images) = prepared.into_complete_parts();
         let mut builder = Self::from_spec(spec);
+        builder.output = output;
         builder.fact_interval = fact_interval;
         builder.compaction = compaction;
         builder.image_policy = images;
@@ -1515,6 +1530,7 @@ impl AgentBuilder {
             self.image_policy,
             self.compaction,
             self.fact_interval,
+            self.output,
         )?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
@@ -1578,6 +1594,7 @@ impl AgentBuilder {
                 self.image_policy,
                 self.compaction,
                 self.fact_interval,
+                self.output,
             )?;
             let reasoning_matches = self
                 .reasoning
@@ -1631,6 +1648,13 @@ impl AgentBuilder {
             .ok_or_else(|| AgentError::Config("System prompt is required".into()))?;
 
         let mut tools = self.tools.unwrap_or_default();
+        if self.output.enabled {
+            for id in crate::runtime::tool_output::READERS {
+                tools
+                    .register(Arc::new(crate::runtime::tool_output::Reader(id)))
+                    .map_err(|e| AgentError::Config(e.to_string()))?;
+            }
+        }
 
         if self
             .llm_registry
@@ -2013,6 +2037,11 @@ impl AgentBuilder {
         .with_shared_resource_locks(resource_locks)
         .with_declared_tool_ids(declared_tool_ids);
 
+        crate::runtime::tool_output::Store::install(
+            &mut agent,
+            self.output,
+            self.output_host.map(|v| *v),
+        )?;
         agent.set_fact_interval(self.fact_interval);
         agent.set_compaction(self.compaction, request_compaction);
         if let Some(tokens) = self.max_context_tokens {

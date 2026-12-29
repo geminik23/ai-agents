@@ -574,6 +574,7 @@ impl RuntimeAgent {
     }
 
     /// Appends only the completed ordered prefix; later parallel results remain in the exact batch checkpoint.
+    // Bound each newly committed slot once; native checkpoint comparisons must see the exact committed bytes.
     pub(super) async fn append_task_batch_prefix(
         &self,
         state: &mut TaskBatchState,
@@ -595,6 +596,11 @@ impl RuntimeAgent {
                 Err(error) => format!("Error: {error}"),
             };
             let call = &state.calls[state.appended];
+            let bounded = self.bound_slot(state.calls.len(), call, &output)?;
+            if bounded != output {
+                state.results[state.appended] = Some(Ok(bounded.clone()));
+            }
+            let output = bounded;
             self.memory
                 .add_message(Self::tool_result_message(call, &output, native)?)
                 .await?;
@@ -755,6 +761,7 @@ impl RuntimeAgent {
 
     /// Resumes one bound interaction under a fresh gate; timeout closes history without polling pending work.
     /// Persisted call IDs and answers never bypass current shared authorization.
+    /// A resumed reader inherits the original batch size, not the remaining number of calls.
     pub(crate) async fn resume_task_batch(
         &self,
         input: crate::autonomy::AutonomyTurnInput,
@@ -874,9 +881,11 @@ impl RuntimeAgent {
                                 .filter(|receipt| receipt.call_id == approval.call_id)
                                 .cloned()
                                 .collect(),
-                            crate::autonomy::scope_task_batch(
+                            crate::autonomy::scope_task_batch(self.in_output_slot(
+                                batch.calls.len(),
+                                &batch.calls[index],
                                 self.execute_tool_smart(&batch.calls[index]),
-                            ),
+                            )),
                         ),
                     );
                     let output = match result {
@@ -1274,8 +1283,7 @@ impl RuntimeAgent {
                 self.complete_main_llm_with_recovery(llm.clone(), &messages, &mut protocol)
                     .await?
             };
-            self.hooks
-                .on_llm_complete(&response, start.elapsed().as_millis() as u64)
+            self.publish_model_completion(&response, start.elapsed().as_millis() as u64, &protocol)
                 .await;
             let content = response.content.trim();
             if let Some(calls) = self.parse_main_tool_calls(content, &protocol)? {

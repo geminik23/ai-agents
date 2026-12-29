@@ -20,6 +20,12 @@ The Linux repository CLI defaults to restricted offline Cargo tests. Its [truste
 
 The new [pending actor input](@/docs/memory-and-identity.md#pending-actor-input) is separate from a 1.3 history snapshot. Old snapshots load without assigning prior messages to an actor. Named SQLite saves can now retain additional sensitive text until the input is settled or removed. Back up the database before upgrading, and drain pending work before downgrading or using older writers. File and Redis snapshots do not acquire actor storage. Existing custom extractors should return errors for incomplete results instead of empty successes. See [Rust extension contracts](@/docs/rust-api.md#pending-actor-memory).
 
+## Retained output in development {#output-limits}
+
+[Output lookup](@/docs/yaml-reference.md#retained-tool-output) requires a live host and the original runtime, actor, conversation generation and, when applicable, task owner and objective. A changed host revision, state, policy, registry or command runner can invalidate a reference. Stored references do not reopen output after restart. Child declarations do not inherit a parent's live grant. The standard repository CLI supports memory only. Do not enable the feature in another host unless it supplies its own grant.
+
+Output-enabled streaming buffers model decisions. A request containing a transient excerpt is dispatched once at the runtime level, without automatic fallback, and cannot be combined with image input. Private reader calls requiring signed native replay are rejected rather than rewriting provider state. A reader that itself needs to park for approval or capacity cannot resume from redacted operands; the exchange stops. An approval for another tool in the same batch can still resume. Raw excerpts are not intended as durable evidence. User-visible answers, ordinary producer previews, approved operands, host integrations and externally captured model traffic still require their own privacy controls.
+
 ## Task support boundaries
 
 The 1.3 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.

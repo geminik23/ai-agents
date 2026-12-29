@@ -154,6 +154,22 @@ impl Check {
             Proof::FreshFile { path, text } => matches!(artifact_matches(path, text), Ok(false)),
         }
     }
+    pub(super) fn stdout_target(&self) -> Option<&str> {
+        match &self.evidence {
+            Proof::StdoutLine { line } => Some(line),
+            Proof::FreshFile { .. } => None,
+        }
+    }
+
+    // I/O failure is not a negative observation. A pre-existing matching file proves no fresh effect.
+    pub(super) fn verified(&self, fresh: bool, line: Option<bool>) -> Option<bool> {
+        match &self.evidence {
+            Proof::StdoutLine { .. } => line,
+            Proof::FreshFile { path, text } if fresh => artifact_matches(path, text).ok(),
+            _ => None,
+        }
+    }
+
     pub fn matches(&self, receipt: &Value) -> bool {
         if !command::finished(receipt) {
             return false;

@@ -135,9 +135,80 @@ pub(super) fn finished(receipt: &Value) -> bool {
         && receipt["termination"] == "exited"
 }
 
+// A shortened Cargo log cannot establish the origin of a matching line. Keep the strict legacy gate.
+pub(super) fn assess(
+    process: Option<ai_agents::tools::output::ProcessEvidence>,
+    receipt: &Value,
+    name: &str,
+    local: bool,
+    check: Option<&local::Check>,
+    fresh: bool,
+) -> outcomes::Receipt {
+    use outcomes::Receipt::*;
+    let Some(process) = process else {
+        return Unavailable;
+    };
+    if process.exit != 0 {
+        return Failed;
+    }
+    if let Some(check) = check {
+        return match check.verified(fresh, process.stdout_line) {
+            Some(true) => Verified,
+            Some(false) => Failed,
+            None => Unavailable,
+        };
+    }
+    if !local && passed(receipt, name) {
+        Verified
+    } else {
+        Unavailable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_display_is_not_failure_or_authority() {
+        use ai_agents::tools::output::ProcessEvidence;
+        use outcomes::Receipt::*;
+        let receipt = json!({"execution_state":"finished","termination":"exited","success":true,"exit_code":0,"truncated":true,"stdout":"test boundary ... ok"});
+        let proof = Some(ProcessEvidence {
+            exit: 0,
+            stdout_line: Some(true),
+        });
+        assert_eq!(
+            assess(proof, &receipt, "boundary", false, None, true),
+            Unavailable
+        );
+        let check: local::Check = serde_json::from_value(
+            json!({"id":"test","argv":["check"],"evidence":{"type":"stdout_line","line":"ok"}}),
+        )
+        .unwrap();
+        assert_eq!(
+            assess(proof, &receipt, "", true, Some(&check), true),
+            Verified
+        );
+        assert_eq!(
+            assess(None, &receipt, "", true, Some(&check), true),
+            Unavailable
+        );
+        assert_eq!(
+            assess(
+                Some(ProcessEvidence {
+                    exit: 1,
+                    stdout_line: None
+                }),
+                &receipt,
+                "",
+                true,
+                Some(&check),
+                true
+            ),
+            Failed
+        );
+    }
+
     #[test]
     fn named_test_requires_complete_successful_execution() {
         let receipt = json!({

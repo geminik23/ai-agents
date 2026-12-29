@@ -915,3 +915,214 @@ async fn failed_edit_context_reaches_the_model() {
         );
     }
 }
+
+// This runner exercises the command adapter and both logical streams, without launching a process.
+struct CatalogCommand(AtomicUsize);
+#[async_trait]
+impl CommandRunner for CatalogCommand {
+    async fn run_command(&self, _: CommandRequest, ctx: ToolExecutionContext) -> CommandResponse {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let stderr = format!(
+            "{}lookup-key: middle-diagnostic\nanswer-from-range\n{}",
+            "line\n".repeat(5000),
+            "line\n".repeat(4998)
+        );
+        ai_agents_tools::output::capture_command(&ctx, "separate-stream", &stderr);
+        CommandResponse {
+            success: false,
+            exit_code: Some(1),
+            termination: "exited".into(),
+            execution_state: ai_agents_tools::CommandExecutionState::Finished,
+            truncated: true,
+            stderr: "line ... line".into(),
+            ..Default::default()
+        }
+    }
+}
+
+const LOOKUP_YAML: &str = "name: CommandLookup\nsystem_prompt: inspect\ntools: [command, read_output, search_output]\ntool_output: {enabled: true}\ntool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n    read_output: {}\n    search_output: {}\n    command:\n      allow_without_confirmation: true\n      max_output_chars: 1024\n      allowed_commands: [{argv: [fixture]}]\n      working_dirs: [.]\n";
+
+#[tokio::test]
+async fn command_search_and_read_use_original_stream_without_replay() {
+    let yaml = LOOKUP_YAML;
+    let mut provider = MockLLMProvider::new("command-search");
+    let calls = Arc::new(CatalogCommand(0.into()));
+    let trace = Arc::new(RecordHooks::default());
+    let agent = AgentBuilder::from_yaml(yaml)
+        .unwrap()
+        .llm(Arc::new(provider.clone()))
+        .auto_configure_features()
+        .unwrap()
+        .tool_output_host(ai_agents_runtime::OutputHost::memory(
+            "default",
+            ["command"],
+        ))
+        .hooks(trace.clone())
+        .build()
+        .unwrap();
+    agent.set_command_runner(calls.clone());
+    let run = |model: &mut MockLLMProvider, tool: &str, args: Value| {
+        model.set_responses(
+            vec![
+                json!({"tool":tool,"arguments":args}).to_string(),
+                "done".into(),
+            ],
+            false,
+        )
+    };
+    run(&mut provider, "command", json!({"argv":["fixture"]}));
+    agent.chat("inspect").await.unwrap();
+    let preview = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(!preview.contains("middle-diagnostic"));
+    let receipt: Value = serde_json::from_str(&preview).unwrap();
+    let id = receipt["output_ref"].as_str().unwrap();
+    run(
+        &mut provider,
+        "search_output",
+        json!({"ref":id,"stream":"stderr","query":"lookup-key"}),
+    );
+    agent.chat("find").await.unwrap();
+    let search = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(
+        search.contains("middle-diagnostic") && !search.contains("answer-from-range"),
+        "last response: {search}; calls: {:?}",
+        trace
+            .0
+            .lock()
+            .iter()
+            .map(|r| (&r.canonical_id, r.executed, r.success, &r.policy.outcome))
+            .collect::<Vec<_>>()
+    );
+    let found: Value = serde_json::from_str(search.lines().last().unwrap()).unwrap();
+    assert_eq!(found["matches"], json!([5001]));
+    run(
+        &mut provider,
+        "read_output",
+        json!({"ref":id,"stream":"stderr","start_line":found["matches"][0],"limit":2}),
+    );
+    agent.chat("read").await.unwrap();
+    let read = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(read.contains("answer-from-range") && !read.contains("separate-stream"));
+    let saved = serde_json::to_string(&agent.save_state().await.unwrap()).unwrap();
+    for secret in ["lookup-key", "middle-diagnostic", "answer-from-range"] {
+        assert!(!saved.contains(secret));
+    }
+    assert_eq!(calls.0.load(Ordering::SeqCst), 1);
+    let records = trace.0.lock();
+    assert_eq!(records.len(), 3);
+    for (record, tool) in records
+        .iter()
+        .zip(["command", "search_output", "read_output"])
+    {
+        assert_eq!(record.canonical_id, tool);
+        assert!(record.executed && record.success);
+        assert!(
+            !serde_json::to_string(record)
+                .unwrap()
+                .contains("lookup-key")
+        );
+    }
+}
+
+// A synthetic operator sets the next mock decision from the actual receipt, never from a guessed reference.
+struct ReceiptScript(MockLLMProvider);
+#[async_trait]
+impl AgentHooks for ReceiptScript {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        if record.canonical_id == "command" {
+            let reference = record.metadata["_retained_output"]["output_ref"]
+                .as_str()
+                .unwrap();
+            self.0.clone().set_responses(vec![json!({"id":"search","tool":"search_output","arguments":{"ref":reference,"stream":"stderr","query":"lookup-key"}}).to_string(),"done".into()],false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_output_page_is_not_checkpoint_or_hook_payload() {
+    let mut model = MockLLMProvider::new("task-output");
+    model.set_response(
+        json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}}).to_string(),
+    );
+    let producer = Arc::new(CatalogCommand(0.into()));
+    let agent = Arc::new(
+        AgentBuilder::from_yaml(LOOKUP_YAML)
+            .unwrap()
+            .llm(Arc::new(model.clone()))
+            .auto_configure_features()
+            .unwrap()
+            .hooks(Arc::new(ReceiptScript(model.clone())))
+            .tool_output_host(ai_agents_runtime::OutputHost::memory(
+                "default",
+                ["command"],
+            ))
+            .build()
+            .unwrap(),
+    );
+    agent.set_command_runner(producer.clone());
+    let store =
+        Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "lookup.v1".into()).unwrap());
+    let config = serde_yaml::from_str(
+        "enabled: true\nmax_turns: 3\nmax_llm_calls: 4\ncompletion: {response_contains: done}\n",
+    )
+    .unwrap();
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store.clone(),
+        "lookup.v1".into(),
+    )
+    .unwrap();
+    let result = runner.run("inspect", None).await.unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+    assert_eq!(result.run.evidence.tool_calls.len(), 2);
+    let search = &result.run.evidence.tool_calls[1].record;
+    assert!(search.executed && search.success && search.canonical_id == "search_output");
+    let history = model.call_history();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("middle-diagnostic"))
+    );
+    let checkpoint = store
+        .load(&result.run.key.run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .payload
+        .to_string();
+    for marker in ["middle-diagnostic", "lookup-key", "answer-from-range"] {
+        assert!(
+            !checkpoint.contains(marker),
+            "unexpected private marker: {marker}"
+        );
+    }
+}

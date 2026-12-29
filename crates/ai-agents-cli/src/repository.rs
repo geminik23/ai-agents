@@ -49,7 +49,8 @@ struct Review {
 // The foreground owns a single review at a time. The transcript is evidence, never a grant.
 struct CommandProof {
     revision: String,
-    passed: bool,
+    verdict: outcomes::Receipt,
+    process: Option<ai_agents::tools::output::ProcessEvidence>,
     artifact: Option<(u64, u64, i64, i64)>,
     operands: Value,
 }
@@ -326,6 +327,7 @@ impl ai_agents_core::autonomy::TaskFinalAdmission for ClosedTurn {
 }
 
 struct RepositoryTool {
+    output_enabled: bool,
     inner: RepositoryImplementation,
     state: Arc<State>,
 }
@@ -336,6 +338,20 @@ impl Tool for RepositoryTool {
         let RepositoryImplementation::Tool(inner) = &self.inner else {
             return None;
         };
+        // Pin the runner, but keep the outer review and revision checks and never attest a generic fixed command.
+        if self.output_enabled
+            && self.id() == "command"
+            && !*self.state.awaiting_validation.lock().unwrap()
+        {
+            let mut binding = inner.bind_host_operation()?;
+            binding.operation = "repository.reviewed_command";
+            binding.tool = Arc::new(Self {
+                output_enabled: self.output_enabled,
+                inner: RepositoryImplementation::Tool(binding.tool),
+                state: self.state.clone(),
+            });
+            return Some(binding);
+        }
         if !matches!(self.id(), "command" | "file_edit" | "file_write")
             || !*self.state.awaiting_validation.lock().unwrap()
         {
@@ -344,6 +360,7 @@ impl Tool for RepositoryTool {
         Some(ai_agents_core::HostToolBinding {
             operation: "repository.closed_turn",
             tool: Arc::new(Self {
+                output_enabled: self.output_enabled,
                 inner: RepositoryImplementation::Tool(inner.clone()),
                 state: self.state.clone(),
             }),
@@ -518,7 +535,18 @@ impl Tool for RepositoryTool {
             .as_ref()
             .and_then(|p| p.check(&args, &self.state.root));
         let fresh = check.is_some_and(local::Check::ready);
-        let result = self.inner.execute(operands, ctx).await;
+        let observe = id == "command" && ai_agents::tools::output::participating(&ctx);
+        let (result, process) = if observe {
+            let line = check.and_then(local::Check::stdout_target);
+            ai_agents::tools::output::observe_process(
+                &ctx,
+                line,
+                self.inner.execute(operands, ctx.clone()),
+            )
+            .await
+        } else {
+            (self.inner.execute(operands, ctx).await, None)
+        };
         if mutation && performed(&result.output) && result.success {
             let path = path.expect("guarded mutation returned a receipt without a path");
             self.state.refresh().ok();
@@ -530,29 +558,60 @@ impl Tool for RepositoryTool {
             let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
             let named_test = args["expected_test"].as_str().unwrap_or_default();
             let artifact = check.and_then(local::Check::artifact_version);
-            let passed = result.success
+            use outcomes::Receipt;
+            let verdict = if observe {
+                command::assess(
+                    process,
+                    &receipt,
+                    named_test,
+                    self.state.local.is_some(),
+                    check,
+                    fresh,
+                )
+            } else if result.success
                 && if self.state.local.is_some() {
                     fresh && check.is_some_and(|c| c.matches(&receipt))
                 } else {
                     command::passed(&receipt, named_test)
-                };
+                }
+            {
+                Receipt::Verified
+            } else {
+                Receipt::Failed
+            };
+            let passed = verdict == Receipt::Verified;
             if !passed
-                && (self.state.local.is_none() || check.is_some() || !command::finished(&receipt))
+                && (self.state.local.is_none()
+                    || check.is_some()
+                    || if observe {
+                        process.is_none_or(|p| p.exit != 0)
+                    } else {
+                        !command::finished(&receipt)
+                    })
             {
                 *self.state.awaiting_validation.lock().unwrap() = true;
             }
             if self.state.current() == version
                 && let Some(ref revision) = version
             {
-                self.state.tested.lock().unwrap().insert(
-                    call.clone(),
-                    CommandProof {
+                // A reused provider ID is ambiguous, never substitute a newer verdict for an earlier observation.
+                self.state
+                    .tested
+                    .lock()
+                    .unwrap()
+                    .entry(call.clone())
+                    .and_modify(|proof| {
+                        proof.verdict = Receipt::Unavailable;
+                        proof.process = None;
+                        proof.operands = Value::Null;
+                    })
+                    .or_insert_with(|| CommandProof {
                         revision: revision.clone(),
-                        passed,
+                        verdict,
+                        process,
                         artifact,
                         operands: args.clone(),
-                    },
-                );
+                    });
             }
             self.state.record(json!({"event":if self.state.local.is_none() || check.is_some(){"test"}else{"command"},"check":check.map(|c|&c.id),"verified":passed && version.is_some() && self.state.current()==version,"call":call,"args":args,"success":receipt["success"],"output":result.output}));
         }
@@ -577,7 +636,15 @@ fn declaration(
     for tool in tools {
         if !matches!(
             tool.as_str(),
-            Some("file_read" | "file_edit" | "file_write" | "file_list" | "command")
+            Some(
+                "file_read"
+                    | "file_edit"
+                    | "file_write"
+                    | "file_list"
+                    | "command"
+                    | "read_output"
+                    | "search_output"
+            )
         ) && !(local.is_some() && matches!(tool.as_str(), Some("grep" | "glob")))
         {
             return Err("unsupported repository tool".into());
@@ -597,6 +664,7 @@ fn declaration(
                     | "tools"
                     | "context"
                     | "tool_security"
+                    | "tool_output"
                     | "autonomy"
                     | "states"
                     | "max_iterations"
@@ -668,6 +736,17 @@ fn declaration(
         return Err("expected a direct provider configuration".into());
     }
     let prepared = PreparedAgentSpec::from_yaml_strict(yaml)?;
+    let output = prepared.output_policy();
+    if output.enabled && output.storage.mode != ai_agents::OutputMode::Memory {
+        return Err("repository output requires memory storage".into());
+    }
+    if !output.enabled
+        && tools
+            .iter()
+            .any(|t| matches!(t.as_str(), Some("read_output" | "search_output")))
+    {
+        return Err("output readers require tool_output.enabled".into());
+    }
     let interval = prepared.fact_interval();
     let (mut spec, policy, images) = prepared.into_complete_parts();
     let root = root.to_str().ok_or("UTF-8 workspace required")?;
@@ -728,11 +807,28 @@ fn declaration(
         }
         spec.tool_security.tools.insert(id.into(), effective);
     }
+    // Reader registration alone must not bypass fail-closed admission or grant a command.
+    if output.enabled {
+        for id in ["read_output", "search_output"] {
+            if tools.contains(&json!(id)) {
+                if spec
+                    .tool_security
+                    .tools
+                    .get(id)
+                    .is_some_and(|policy| !policy.blocked_paths.is_empty())
+                {
+                    return Err("output references do not accept path policies".into());
+                }
+                spec.tool_security.tools.entry(id.into()).or_default();
+            }
+        }
+    }
     spec.hitl = Some(Default::default());
     spec.observability.export.write_report = false;
     spec.validate()?;
     Ok(PreparedAgentSpec::new(spec, policy)
         .with_image_policy(images)
+        .with_output_policy(output)?
         .with_fact_interval(interval)?)
 }
 
@@ -799,6 +895,18 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
         );
     }
     let prepared = declaration(yaml, &root, local.as_ref())?;
+    let output = prepared.output_policy();
+    if output.enabled && !check_only {
+        println!(
+            "Retain command output in memory and allow granted readers to share excerpts with the default model. Type retain to allow this session:"
+        );
+        std::io::stdout().flush()?;
+        let mut choice = String::new();
+        std::io::stdin().read_line(&mut choice)?;
+        if choice.trim() != "retain" {
+            return Err("output retention declined".into());
+        }
+    }
     for (key, _) in &context {
         if local.is_none()
             || matches!(
@@ -949,7 +1057,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     let cargo = (command_enabled && state.local.is_none())
         .then(installed_toolchain)
         .transpose()?;
-    let registry = workspace_tools(&state)?;
+    let registry = workspace_tools(&state, output.enabled)?;
     if state.local.is_none() {
         println!(
             "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output."
@@ -969,7 +1077,15 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     } else {
         security
     };
-    let agent = AgentBuilder::from_prepared_spec(prepared)
+    let mut builder = AgentBuilder::from_prepared_spec(prepared);
+    if output.enabled {
+        let target = state.clone();
+        builder = builder.tool_output_host(
+            ai_agents::OutputHost::memory("default", ["command"])
+                .with_revision(move || target.current()),
+        );
+    }
+    let agent = builder
         .tools(registry)
         .hooks(state.clone())
         .auto_configure_llms()?
@@ -1010,7 +1126,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     Ok(())
 }
 
-fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
+fn workspace_tools(state: &Arc<State>, output_enabled: bool) -> Result<ToolRegistry> {
     let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
     let mut base = ToolRegistry::new();
     guard.install(&mut base)?;
@@ -1039,6 +1155,7 @@ fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
             _ => RepositoryImplementation::Tool(base.get(id).ok_or("workspace tool missing")?),
         };
         registry.register(Arc::new(RepositoryTool {
+            output_enabled,
             inner,
             state: state.clone(),
         }))?;

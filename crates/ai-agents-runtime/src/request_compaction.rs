@@ -140,7 +140,7 @@ fn message_cost(message: &ChatMessage) -> u64 {
 }
 
 // This is the representation actually sent, not the total of previous provider usage.
-fn input_cost(messages: &[ChatMessage]) -> u64 {
+pub(super) fn input_cost(messages: &[ChatMessage]) -> u64 {
     messages.iter().map(message_cost).sum()
 }
 

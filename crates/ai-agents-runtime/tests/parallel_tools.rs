@@ -1098,3 +1098,70 @@ async fn parallel_tools_changed_operation() {
         assert_eq!(events.iter().filter(|e| *e == "B:write").count(), 1);
     }
 }
+
+// Unlike a pause in slot zero, this has both a committed prefix and a parked completed suffix.
+#[tokio::test]
+async fn output_slots_survive_a_middle_approval_without_repeating_the_prefix() {
+    use ai_agents_runtime::autonomy::*;
+    let trace = Arc::new(Trace::default());
+    let model = model(
+        &[
+            ("first", "probe", json!({})),
+            ("middle", "review", json!({})),
+            ("last", "probe", json!({})),
+        ],
+        true,
+    );
+    let agent=Arc::new(builder(&trace,&model,"probe, review","tool_output: {enabled: true, preview: {max_batch_chars: 900}}\nhitl: {tools: {review: {require_approval: true}}}\n")
+        .tool_output_host(ai_agents_runtime::OutputHost::memory("default",["probe"]))
+        .hooks(Arc::new(ai_agents_hooks::NoopHooks)).build().unwrap());
+    let store =
+        Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "slots.v1".into()).unwrap());
+    let config:AutonomyConfig=serde_yaml::from_str("enabled: true\nmax_turns: 3\nhitl: {on_approval_required: pause_run}\ncompletion: {response_contains: done}\n").unwrap();
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store.clone(),
+        "slots.v1".into(),
+    )
+    .unwrap();
+    let paused = runner.run("batch", None).await.unwrap();
+    assert_eq!(paused.run.status, TaskRunStatus::Paused);
+    let id = &paused.run.key.run_id;
+    let snapshot = store.load(id).await.unwrap().unwrap();
+    let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload).unwrap();
+    assert_eq!(payload.counters.tool_attempts, 2);
+    let result = runner
+        .resume(
+            id,
+            snapshot.revision,
+            TaskResumeInput::Approval {
+                request_id: payload.pending.unwrap().id,
+                result: ApprovalResult::Approved,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    let events = trace.events.lock();
+    for call in ["first:end", "middle:end", "last:end"] {
+        assert_eq!(events.iter().filter(|event| *event == call).count(), 1);
+    }
+    let history = model.call_history();
+    assert_eq!(history.len(), 2);
+    let bodies: Vec<_> = history[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == ai_agents_core::Role::Function)
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    for (message, id) in bodies.iter().zip(["first", "middle", "last"]) {
+        assert!(message.content.chars().count() <= 300);
+        let value: Value = serde_json::from_str(&message.content).unwrap();
+        assert_eq!(value["id"], id);
+        if id != "middle" {
+            assert_eq!(value["output"]["capture"], "unsupported");
+        }
+    }
+}
