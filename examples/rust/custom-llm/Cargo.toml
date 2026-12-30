@@ -19,6 +19,10 @@ reqwest = { version = "0.12", features = ["json", "stream"] }
 tracing = { workspace = true }
 
 [[bin]]
+name = "ordinary-turns"
+path = "src/ordinary_turns.rs"
+
+[[bin]]
 name = "output-lookup"
 path = "src/output_lookup.rs"
 

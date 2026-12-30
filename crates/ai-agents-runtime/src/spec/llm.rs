@@ -125,7 +125,10 @@ pub struct LLMConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_calling: Option<bool>,
 
-    /// Opt in to provider-native or runtime-enforced tool selection.
+    /// Select provider-native or runtime-enforced tool handling for a model decision.
+    /// Omission and YAML null leave the provider default.
+    /// Explicit `none` disables tool-call parsing for the decision.
+    /// A tool grant controls execution separately and never selects a response parser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
 

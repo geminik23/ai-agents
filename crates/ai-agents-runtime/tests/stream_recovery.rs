@@ -646,3 +646,94 @@ async fn isolated_legacy_stream_backends() {
         }
     }
 }
+
+// Method counts distinguish buffering from a stream that happened to finish in one chunk.
+#[tokio::test]
+async fn explicit_choice_buffers_each_decision_while_omission_streams() {
+    use ai_agents_llm::ToolChoice;
+    for choice in [None, Some(ToolChoice::None), Some(ToolChoice::Auto)] {
+        let mut primary = MockLLMProvider::new("primary");
+        primary.set_tool_choice(choice.clone());
+        primary.set_response("done");
+        let primary = Calls::new(primary);
+        let backup = outage();
+        let events = run(primary.clone(), backup.clone(), false).await;
+        assert_success(&events);
+        assert_eq!(
+            primary.counts(),
+            if choice.is_some() { (0, 1) } else { (1, 0) }
+        );
+        assert_eq!(backup.counts(), (0, 0));
+    }
+}
+
+// A fallback cannot reinterpret a data-only decision even if its own default supports prompt tools.
+#[tokio::test]
+async fn explicit_none_preserves_tool_shaped_text_across_stream_fallback() {
+    use ai_agents_llm::ToolChoice;
+    const BODY: &str = r#"{"tool":"calculator","arguments":{"expression":"1+2"}}"#;
+    for optimized in [false, true] {
+        let mut primary = MockLLMProvider::new("primary");
+        primary.set_tool_choice(Some(ToolChoice::None));
+        primary.set_error("fixture unavailable");
+        let primary = Calls::new(primary);
+        let mut backup = MockLLMProvider::new("backup");
+        backup.set_response(BODY);
+        let backup = Calls::new(backup);
+        let events = run(primary.clone(), backup.clone(), optimized).await;
+        let finals = events
+            .iter()
+            .filter_map(|event| {
+                if let AgentStreamEvent::Final(reply) = event {
+                    assert!(reply.tool_calls.is_none());
+                    Some(reply.content.as_str())
+                } else {
+                    assert!(!matches!(
+                        event,
+                        AgentStreamEvent::Chunk(
+                            StreamChunk::Error { .. }
+                                | StreamChunk::ToolCallStart { .. }
+                                | StreamChunk::ToolResult { .. }
+                        )
+                    ));
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finals, [BODY]);
+        assert_eq!(primary.counts(), (0, 1));
+        assert_eq!(backup.counts(), (0, 1));
+    }
+}
+
+// A backup's own default does not replace the primary's already selected prompt protocol.
+#[tokio::test]
+async fn setting_none_only_on_the_backup_does_not_disable_the_primary_protocol() {
+    let primary = outage();
+    let mut backup = MockLLMProvider::new("backup");
+    backup.set_tool_choice(Some(ai_agents_llm::ToolChoice::None));
+    backup.set_responses(
+        vec![
+            r#"{"tool":"calculator","arguments":{"expression":"1+2"}}"#.into(),
+            "done".into(),
+        ],
+        false,
+    );
+    let backup = Calls::new(backup);
+    let events = run(primary.clone(), backup.clone(), false).await;
+    assert_success(&events);
+    assert_eq!(primary.counts(), (2, 0));
+    assert_eq!(backup.counts(), (2, 0));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(
+                e,
+                AgentStreamEvent::Chunk(StreamChunk::ToolResult {
+                    name, success: true, ..
+                }) if name == "calculator"
+            ))
+            .count(),
+        1
+    );
+}

@@ -603,6 +603,37 @@ Google tool input schemas are sent through `parametersJsonSchema` and must descr
 
 With explicit `tool_choice`, `chat_stream()` buffers the provider decision before emitting committed text or existing runtime tool events. The framework does not expose a separate provider-native streaming tool-call API in v1.
 
+#### Keep a JSON proposal as data {#json-proposals}
+
+Use `tools: []` to grant no ordinary tools. To keep a proposed call as text, also use `tool_choice: none`. For example, the following declaration targets local Ollama. Replace `local` with an installed model before running against that service.
+
+```yaml
+name: Proposals
+system_prompt: "Return one JSON object proposing an action for review."
+llm:
+  provider: ollama
+  model: local
+  tool_choice: none
+tools: []
+```
+
+To compare both settings without contacting a provider, run `cargo run --bin ordinary-turns` in `examples/rust/custom-llm`. The scripted provider supports prompt tools. It returns one of these bodies and sends a different reply if called again.
+
+- The tool body is `{"tool":"echo","arguments":{"message":"probe"}}`.
+- The action body is `{"action":"suggest","choice":"blue"}`.
+
+| First body | `tools` | `tool_choice` | Model entries | First body kept | Echo record (`executed`, `success`) |
+|---|---|---|---:|---|---|
+| Tool | `[]` | omitted | 2 | No | `false, false` |
+| Tool | `[echo]` | omitted | 2 | No | `true, true` |
+| Tool | `[]` | `none` | 1 | Yes | No record |
+| Tool | `[echo]` | `none` | 1 | Yes | No record |
+| Action | `[]` | omitted | 1 | Yes | No record |
+
+On this prompt path `null` matches omission. Explicit `auto` is different. With no grant, the tool proposal fails the active choice check before the executor. The sample input then has one provider entry, no successful response and no tool record. With a grant and prompt fallback, `auto` can use the tool. A native-only adapter can keep the same plain JSON as text.
+
+These counts describe the scripted replies. A denied call can still cost a follow-up model request. Model entries alone do not establish HTTP attempt counts or charges. For streaming, consume the [final dispatch result](@/docs/rust-api.md#ordinary-stream-inputs) once and [validate its content](@/docs/rust-api.md#json-as-data).
+
 ### Named LLMs - `llms`
 
 Define multiple named LLM configurations when you need different models for different roles (routing, summarization, evaluation).

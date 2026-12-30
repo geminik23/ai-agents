@@ -686,6 +686,8 @@ When you type `/` in the input area, a floating completion popup appears above t
 
 ### Streaming
 
+For a [JSON proposal](@/docs/yaml-reference.md#json-proposals), configure `tool_choice: none` on the primary model. An empty tool grant can still produce a denied request and a follow-up model call on prompt-compatible providers. An explicit choice can delay the first visible text while the runtime checks the decision. See the [ordinary event stream contract](@/docs/rust-api.md#ordinary-stream-inputs).
+
 `--stream` requests streaming; it cannot add streaming to a backend. The `deepseek` and `phind` presets reject direct token streaming and [fallback from a failed stream](@/docs/providers.md#streaming-and-fallback). For blocking chat, omit the flag and make sure `metadata.cli.streaming` is not enabled.
 
 On a streaming text path, provisional tokens appear in the chat area. [Buffered decisions](@/docs/rust-api.md#streaming), including explicit `tool_choice`, can deliver committed text in one chunk. The finalized response becomes the authoritative stored message, replacing the preview when output processing, reflection, or a committed transition changed the text. If the event stream ends without a final response or terminal error, the CLI and TUI report an incomplete-stream error instead of treating provisional content as completed; the TUI also clears its preview and active tool state. Pressing Esc while a turn is active abandons that turn's local display and clears the spinner, preview, and active tool state. It does not cancel the spawned runtime/provider request, but later events from the abandoned turn are ignored and cannot overwrite or clear a newer turn.

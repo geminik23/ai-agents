@@ -658,6 +658,10 @@ Overrides inform framework routing and validation. They are not model parameters
 
 **Omitted or `null`** leaves the policy unset. Presets that allow prompt tools can interpret a model’s JSON reply as a tool request. **Ollama Cloud is different:** omission exposes no tools and tool-shaped text stays text. Use `tool_choice: auto` with a tool-capable Cloud model and explicit grants.
 
+**To receive a proposed action as text**, use `tool_choice: none`. An empty tool grant still allows prompt interpretation on compatible adapters. In the [offline JSON comparison](@/docs/yaml-reference.md#json-proposals), an interpreted but denied proposal costs another provider entry. The runtime keeps the primary decision's choice on fallback and can narrow prompt support to match the backup. Set `none` on the primary to disable parsing for this decision. Setting it only on the backup does not replace an active prompt protocol. A native-only fallback cannot receive a request that requires an incompatible prompt protocol. Final processing can still transform text.
+
+An explicit choice, including `none`, buffers the model decision before the runtime emits content or tool events. Omission or `null` can use incremental delivery when the provider and other settings permit it. Check the [ordinary stream lifecycle](@/docs/rust-api.md#ordinary-stream-inputs) and the [fallback contract](#streaming-and-fallback) when comparing the first visible text.
+
 `auto` opts into native selection where supported. `none` explicitly disables tool exposure and tool-call parsing for that decision. The following limits apply to framework generation, not direct SDK calls or choice-only routing.
 
 | Provider | Native `auto` | Native `required` / `specific` | Behavior when native choice is unavailable |
