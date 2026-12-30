@@ -1,3 +1,8 @@
+//! Run `cargo run --bin save-restore-session` from `examples/rust/storage` with OPENAI_API_KEY set.
+//! Chat and rolling summaries send messages to configured providers and may incur charges.
+//! Flow: /load unused-name -> chat -> /save demo -> /load demo
+//! An absent name keeps the current conversation. After restarting, load the same name and check the restored message count.
+//! Protect ./save_restore_sessions.db and remove the test database after closing the REPL.
 use ai_agents::{AgentBuilder, Result, SqliteStorage};
 use ai_agents_cli::{CliRepl, CommandResult, init_tracing};
 use std::sync::Arc;
@@ -33,6 +38,8 @@ fn handle_command(
             if arg.is_empty() {
                 println!("Usage: /load <session_id>\n");
             } else {
+                // Only Ok(false) means no record. A rejected snapshot keeps the current session.
+                // Rebuild with isolated memory if a custom store cannot confirm recovery.
                 match block_on(agent.load_from(storage, &arg)) {
                     Ok(true) => {
                         // Show what was restored so the user can see it worked.

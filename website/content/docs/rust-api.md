@@ -1691,13 +1691,13 @@ Use `start_new_session_with_context(values)` instead to supply a `HashMap<String
 
 Save before switching to keep the previous transcript. On success the conversation starts with empty memory, initial state and configured persona, no previous image selections, session todos or file-read evidence. Explicit actor identity and host limits remain; context-derived identity is resolved again on the next turn. This does not grant access to another user or cancel a task.
 
-Switch only on an idle runtime with exclusively owned conversation resources. A busy turn, protected task, unanswered clarification, live maintenance or registered children can prevent replacement. Provider preparation can perform external I/O; dropping it or receiving an error does not undo external effects. The live conversation is not cleared until preparation succeeds. Built-in stores support the synchronous `Memory::try_clear_for_new_session` contract. Custom stores default to rejection: implement it only if failure leaves all old data intact, or use a separate runtime and store. Ordinary `clear()` and restore behavior are unchanged.
+Switch only on an idle runtime with exclusively owned conversation resources. A busy turn, protected task, unanswered clarification, live maintenance or registered children can prevent replacement. Provider preparation can perform external I/O; dropping it or receiving an error does not undo external effects. The live conversation is not cleared until preparation succeeds. Built-in stores support the synchronous `Memory::try_clear_for_new_session` contract. Custom stores default to rejection: implement it only if failure leaves all old data intact, or use a separate runtime and store. The synchronous clear contract is separate from [snapshot restoration](#restoring-an-idle-session).
 
 ---
 
 ## Session Persistence
 
-Save and restore full agent state - conversation history, state machine position, and context:
+Use a configured store to save conversation history, state machine position and context under a name.
 
 ```rust
 // Save the current session
@@ -1715,6 +1715,24 @@ let sessions = agent.list_sessions().await?;
 // Delete a session
 agent.delete_session("session-abc-123").await?;
 ```
+
+### Restoring an idle session
+
+**Development checkout.** Finish the current turn, drop or finish any open stream, settle background work and resolve active tasks before replacing a conversation. Keep exclusive control of the backing stores and raw state, context and memory handles. A saved session cannot authorize a task continuation or a previously reviewed action.
+
+| Call | On success |
+|------|------------|
+| `restore_state(snapshot)` | Replaces the conversation without binding a storage name. |
+| `load_session(name)` or `load_from(store, name)` | Returns `Ok(true)` and binds the loaded name. Only an absent record returns `Ok(false)`. Read failures, incompatible data and busy runtimes return `Err`. |
+| `restore_session_full(name)` | Validates the parent, retained children and staged children before publishing their state and registry membership together. Returns the child count. A missing required record is an error. |
+
+For example, an unknown state path or an unreadable snapshot for an enabled persona or relationship manager leaves the current conversation, pending confirmation and unexpired output references intact. A nested state path must exist in the current machine. A missing or empty state leaves the current state unchanged. Successful replacement invalidates old output references, image selections and pending confirmations. A late registry conflict can also invalidate image selections. Select again from the current catalog. Expired or revoked access stays invalid.
+
+Built-in memory stores prepare a local replacement before committing. A custom `ai_agents_memory::Memory` can implement `prepare_session_restore` to return an infallible synchronous commit with no callbacks, I/O or deferred work. Preparation and dropping an unused commit must leave the store unchanged.
+
+The default custom path captures a snapshot before calling asynchronous `restore`. On failure the runtime attempts compensation and checks the restored snapshot against the original. A verified rollback allows continued use. If a write is interrupted or recovery cannot be verified, chat, saving, task resumption and further restoration fail. Rebuild the affected runtimes with isolated memory and a known good snapshot. During an unsettled restore `session_info()` shows the last committed status. It cannot prove the backing store is safe. Compensation does not undo external effects. Registry hooks run after publication, so cancellation during notification can leave a committed replacement.
+
+### Storage capabilities
 
 Storage methods advertise support through `AgentStorage::supports(StorageCapability)`. Unsupported extended operations return `AgentError::UnsupportedStorageCapability`.
 
@@ -1904,7 +1922,9 @@ use ai_agents::persistence::create_storage;
 
 let storage = create_storage(&storage_config).await?;
 agent.save_to(storage.as_ref(), "my-session").await?;
-agent.load_from(storage.as_ref(), "my-session").await?;
+if !agent.load_from(storage.as_ref(), "my-session").await? {
+    println!("No saved session. The current conversation is unchanged.");
+}
 ```
 
 ---
