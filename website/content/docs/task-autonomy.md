@@ -212,6 +212,8 @@ A failed comparison may need another document or just a corrected answer. In `re
 
 For a contrast on the same host, change `premature_finish.rework.evidence` from `continue` to `summarize_and_stop`. A missing document now stops the task; an answer-only correction can still continue. [Rework policies](@/docs/yaml-reference.md#validation-rework) never replace the host's evidence or approval checks.
 
+In a development checkout, an installed validator can also [share selected evidence](@/docs/rust-api.md#task-working-context) with the next primary request. The [repository adapter](@/docs/yaml-reference.md#repository-working-context) offers this as a separate opt-in. The runner still enforces the same tool restrictions and checks the result again.
+
 ## 6. Read results without overclaiming
 
 | Observation | What it proves | What it does not prove |

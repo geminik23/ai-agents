@@ -590,6 +590,46 @@ Manual retained resume is the default controller delivery endpoint; no `Question
 
 Development Rust migration: exhaustive `PrematureFinishConfig` and `LimitConfig` literals add `on_unavailable: None`, and exhaustive `TaskPendingKind` matches handle `Limit`. `ValidationObservationExecutor::capacity_reason` has an additive default of no preflight wait. `ValidationDriverState::capacity_reason` distinguishes a capacity `Suspended` outcome from an external or executor interaction; preserve the live predecessor and original attempt when driving it again. JSON-only restore remains audit-only. No checkpoint-envelope version, package version, MSRV, new provider adapter or executable migration guarantee is introduced.
 
+### Share task evidence with the next request (development) {#task-working-context}
+
+An installed `AutonomyValidator` can implement `working_context(&self, config: &Value, result: &ValidationResult) -> Option<TaskWorkingContext>`. The default returns `None`. The callback is a pure selection from the host's own acknowledged assessment. Use it to distinguish an existing artifact from a missing report, for example. Choose [rework restrictions](@/docs/rust-api.md#validation-rework) separately.
+
+This helper is for an adapter that has already verified one output and independently confirmed that the required explanation is missing.
+
+```rust
+use ai_agents::autonomy::{
+    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext,
+};
+
+fn missing_report() -> TaskWorkingContext {
+    TaskWorkingContext::new(vec![
+        RequirementFact {
+            kind: RequirementKind::Artifact,
+            status: RequirementStatus::Satisfied,
+            required: Some(1),
+            verified: 1,
+        },
+        RequirementFact {
+            kind: RequirementKind::Response,
+            status: RequirementStatus::Missing,
+            required: Some(1),
+            verified: 0,
+        },
+    ])
+}
+```
+
+Only return `Some(missing_report())` for that assessment. Count distinct observations on the checked version. Leave `required` unset when the count is unknown. The controller sends the objective revision, check position, cycle, generation, freshness and selected facts in the first coordinating model request of the next cycle. Position is one-based in the bound checks. The generation is a task counter. When a host supplies a revision, `checked_version` and `current_version` use the position where that version first appeared among validations for this target and goal. A new version with no check yet has a null `current_version`. Private host revision tokens, validator diagnostics and arbitrary metrics stay out of this view.
+
+The runner selects required checks for the same run, objective, stage, binding and attempt. A changed target invalidates the old details. The next view can say `recheck_required`. A change during dispatch can stop the request. A capacity resume recomputes eligibility and preserves completed preparation. The selected view is protected from history compaction and goes only to the primary model. The runner makes one attempt without its usual retry or fallback. Provider-internal transport behavior remains the provider's responsibility. Hooks that observe requests must protect their inputs. Hosts own the evidence and must synchronize external writes and revocations with their revision source.
+
+Use these methods only with observations the host has verified and may disclose. The sequence comes from `observation.identity.sequence` in the task's tool evidence.
+
+- `with_read(sequence)` and `with_lines(sequence, first, last)` select a complete read under a bound target revision. The line range is one-based and inclusive. The final request marks `visible` only when the matching original result survives selection and compaction. A summary or a previous page receipt cannot stand in for the original. A new read still goes through the tool policy. Honor explicit refresh requests and read-before-write rules.
+- `with_output_lines(sequence, "stderr", 5001, 2)` selects a possible `read_output` request for two lines of an earlier producer. Use `stdout` or `stderr` for command streams and `text` for a text result. This needs [retained output](@/docs/yaml-reference.md#retained-tool-output), a live host grant and the matching destination. The lookup hint contains a reference and a range. The model must request the read and pass current admission before it receives any bytes. An unavailable reference leaves the range unverified.
+
+Across the request the runner accepts up to 32 required facts and eight optional read or output selections. Keep the serialized view within 8 KiB. Excess optional selections are counted as omitted. Invalid counts, an oversized required view or insufficient room for the protected input can stop the task before dispatch. No selection marks a requirement complete or increases a resource allowance.
+
 ### Rework restrictions {#validation-rework}
 
 `AutonomyValidator::rework(&ValidationResult)` defaults to `None`. An installed adapter can return `Some(ValidationRework::Stop)`, `Clarify`, `Response`, `Evidence` or `Repair` for its own failed required check. The callback is pure: classify the acknowledged result, do not run another observation, mutate state or parse a diagnostic string. A classified `Unknown` permits clarification, not automatic execution. Optional checks do not impose restrictions.
@@ -1719,6 +1759,8 @@ let agent = AgentBuilder::from_yaml_file("agent.yaml")?
 | `on_notable_event`          | Relationship: a notable relationship event was stored |
 
 `on_tool_start` and `on_tool_complete` are executor request-lifecycle notifications, not per-retry invocation notifications or proof that `Tool::execute` ran. A request can finalize without a start hook or after a start hook without invoking the implementation. Use `on_tool_execution_record` and treat `ToolExecutionRecord.executed` as the authoritative invocation flag.
+
+In development builds, tool result metadata can add domain receipts. Matching keys cannot replace facts already recorded by the executor, including the final call classification and policy or state snapshots. Give custom fields distinct names. A tool that returns a read-only label after an admitted write still advances the task's mutation generation.
 
 ---
 
