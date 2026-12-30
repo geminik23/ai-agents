@@ -452,6 +452,33 @@ fn unavailable_case_cannot_authorize_repair_or_a_repeat() {
     );
 }
 
+impl CommandProof {
+    // The comparison tool and completion gate must agree on both source and external artifact freshness.
+    pub(super) fn invalidation(
+        &self,
+        revision: Option<&str>,
+        check: Option<&local::Check>,
+    ) -> Option<Receipt> {
+        if Some(self.revision.as_str()) != revision {
+            return Some(Receipt::StaleSource);
+        }
+        // Both a successful and a failed artifact check describe the version actually inspected.
+        // A subsequent replacement may justify rechecking, but never grants permission to repair it.
+        if self.artifact != check.and_then(local::Check::artifact_version) {
+            return Some(Receipt::StaleArtifact);
+        }
+        // A missing file and an unreadable path both lack a version. Only a confirmed absence
+        // can preserve an earlier negative observation, and neither can preserve a pass.
+        if let Some(check) = check.filter(|check| check.checks_artifact())
+            && self.artifact.is_none()
+            && (self.verdict == Receipt::Verified || check.verified(true, None) != Some(false))
+        {
+            return Some(Receipt::Unavailable);
+        }
+        None
+    }
+}
+
 // Match an earlier command against the live workspace and the selected external artifact.
 fn current_verdict(
     proof: Option<&CommandProof>,
@@ -467,21 +494,8 @@ fn current_verdict(
     if !eligible || !success || proof.verdict == Receipt::Unavailable {
         return Receipt::Unavailable;
     }
-    if proof.revision != revision {
-        return Receipt::StaleSource;
-    }
-    // Both a successful and a failed artifact check describe the version actually inspected.
-    // A subsequent replacement may justify rechecking, but never grants permission to repair it.
-    if proof.artifact != check.and_then(local::Check::artifact_version) {
-        return Receipt::StaleArtifact;
-    }
-    // A missing file and an unreadable path both lack a version. Only a confirmed absence
-    // can preserve an earlier negative observation, and neither can preserve a pass.
-    if let Some(check) = check.filter(|check| check.checks_artifact())
-        && proof.artifact.is_none()
-        && (proof.verdict == Receipt::Verified || check.verified(true, None) != Some(false))
-    {
-        return Receipt::Unavailable;
+    if let Some(change) = proof.invalidation(Some(revision), check) {
+        return change;
     }
     if proof.verdict != Receipt::Verified {
         return proof.verdict;

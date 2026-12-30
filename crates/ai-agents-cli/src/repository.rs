@@ -29,6 +29,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Mutex;
+mod changes;
 #[path = "repository/command.rs"]
 mod command;
 #[path = "repository/evidence.rs"]
@@ -185,9 +186,12 @@ impl CliTaskObserver for State {
     }
 
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
-        self.refresh().map_err(|e| e.to_string())?;
+        let version = self.refresh().map_err(|e| e.to_string())?;
         if let Some(selection) = &self.selection {
-            selection.begin();
+            selection.begin(&self.root);
+            if self.current().as_ref() != Some(&version) {
+                return Err("Workspace changed while preparing selected files".into());
+            }
         }
         self.record(json!({"event":"request","input":input}));
         self.tested.lock().unwrap().clear();
@@ -306,6 +310,7 @@ enum RepositoryImplementation {
     Tool(Arc<dyn Tool>),
     Grep(ai_agents::tools::GrepTool),
     Glob(ai_agents::tools::GlobTool),
+    List(FileListTool),
 }
 
 impl std::ops::Deref for RepositoryImplementation {
@@ -315,6 +320,7 @@ impl std::ops::Deref for RepositoryImplementation {
             Self::Tool(tool) => tool.as_ref(),
             Self::Grep(tool) => tool,
             Self::Glob(tool) => tool,
+            Self::List(tool) => tool,
         }
     }
 }
@@ -466,7 +472,7 @@ impl Tool for RepositoryTool {
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
         let id = self.id();
         let path = args["path"].as_str().map(Path::new);
-        if path.is_some_and(|p| !tree::accessible(&self.state.root, p)) {
+        if path.is_some_and(|p| !tree::discoverable(&self.state.root, p)) {
             return ToolResult::error("Path is outside the visible repository");
         }
         if id == "file_list" && (args["include_hidden"] == true || args["recursive"] == true) {
@@ -474,7 +480,9 @@ impl Tool for RepositoryTool {
         }
         if matches!(
             &self.inner,
-            RepositoryImplementation::Grep(_) | RepositoryImplementation::Glob(_)
+            RepositoryImplementation::Grep(_)
+                | RepositoryImplementation::Glob(_)
+                | RepositoryImplementation::List(_)
         ) {
             let Some(path) = path else {
                 return ToolResult::error("absolute search path required");
@@ -493,6 +501,9 @@ impl Tool for RepositoryTool {
             }
             let visible = |p: &Path| tree::discoverable(&self.state.root, p);
             let result = match &self.inner {
+                RepositoryImplementation::List(tool) => {
+                    tool.execute_with_path_filter(args, ctx, &visible).await
+                }
                 RepositoryImplementation::Glob(tool) => {
                     tool.execute_with_path_filter(args, ctx, &visible).await
                 }
@@ -538,6 +549,11 @@ impl Tool for RepositoryTool {
             operands.as_object_mut().unwrap().remove("expected_test");
         }
         let version = self.state.current();
+        let reading = if id == "file_read" && self.state.selection.is_some() {
+            path.and_then(|p| Watch::for_file(&self.state.root, p).ok())
+        } else {
+            None
+        };
         let check = self
             .state
             .local
@@ -565,15 +581,20 @@ impl Tool for RepositoryTool {
         };
         if id == "file_read"
             && result.success
+            && let (Some(selection), Some(path)) = (&self.state.selection, path)
+        {
+            let observed = reading.filter(|watch| {
+                watch.current().is_some()
+                    && serde_json::from_str::<Value>(&result.output)
+                        .is_ok_and(|v| v["version"].is_object())
+            });
+            selection.read(&self.state.root, path, observed);
+        }
+        if id == "file_read"
+            && result.success
             && let Some(revision) = &version
             && self.state.current() == version
         {
-            if let (Some(selection), Some(path)) = (&self.state.selection, path)
-                && serde_json::from_str::<Value>(&result.output)
-                    .is_ok_and(|v| v["version"].is_object())
-            {
-                selection.read(path);
-            }
             // The same workspace watch must span the entire read. A later watch cannot endorse old bytes.
             result
                 .metadata
@@ -661,6 +682,9 @@ fn declaration(
                 "file_read"
                     | "grep"
                     | "glob"
+                    | "workspace_changes"
+                    | "git_status"
+                    | "git_diff"
                     | "file_edit"
                     | "file_write"
                     | "file_list"
@@ -852,10 +876,24 @@ fn declaration(
                 .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
                 .collect();
         }
-        if matches!(id, "grep" | "glob") {
+        if matches!(id, "grep" | "glob" | "file_list") {
             effective.blocked_paths.extend(read_blocks.iter().cloned());
         }
         spec.tool_security.tools.insert(id.into(), effective);
+    }
+    // Inspections operate on one file. The CLI selection and path policy are both required.
+    for id in changes::TOOLS {
+        if tools.contains(&json!(id)) {
+            let policy = spec.tool_security.tools.entry(id.into()).or_default();
+            policy.read_paths = vec![root.to_owned()];
+            policy.allow_without_confirmation = true;
+            policy.blocked_paths = policy
+                .blocked_paths
+                .iter()
+                .map(|p| Path::new(root).join(p).to_string_lossy().into_owned())
+                .chain(read_blocks.iter().cloned())
+                .collect();
+        }
     }
     // Reader registration alone must not bypass fail-closed admission or grant a command.
     if output.enabled {
@@ -980,10 +1018,17 @@ pub(crate) async fn run_selected(
             );
         }
     }
-    if !check_only && selection.is_some() {
-        println!(
-            "Sharing selected workspace context at {root:?}. Applicable AGENTS.md files can enter work requests. Instructions do not grant tools."
-        );
+    if !check_only && let Some(files) = &selection {
+        if files.instructions {
+            println!(
+                "Sharing applicable AGENTS.md instructions for selected files at {root:?}. Instructions do not grant tools."
+            );
+        }
+        if files.comparisons.is_some() {
+            println!(
+                "Selected files at {root:?} can share changed ranges and, when granted, committed and staged data. The task keeps a bounded baseline in memory."
+            );
+        }
     }
     if !check_only && !share {
         println!(
@@ -1151,15 +1196,19 @@ pub(crate) async fn run_selected(
     } else {
         security
     };
-    let context_manager = state.selection.as_ref().map(|_| {
-        let manager = Arc::new(ai_agents::context::ContextManager::new(
-            spec.context.clone(),
-            spec.name.clone(),
-            spec.version.clone(),
-        ));
-        manager.register_provider(selection::SOURCE, state.clone());
-        manager
-    });
+    let context_manager = state
+        .selection
+        .as_ref()
+        .filter(|f| f.instructions)
+        .map(|_| {
+            let manager = Arc::new(ai_agents::context::ContextManager::new(
+                spec.context.clone(),
+                spec.name.clone(),
+                spec.version.clone(),
+            ));
+            manager.register_provider(selection::SOURCE, state.clone());
+            manager
+        });
     let mut builder = AgentBuilder::from_prepared_spec(prepared);
     if let Some(manager) = context_manager {
         builder = builder.context_manager(manager);
@@ -1219,8 +1268,22 @@ fn workspace_tools(
     let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
     let mut base = ToolRegistry::new();
     guard.install(&mut base)?;
-    base.register(Arc::new(FileListTool::new()))?;
     let mut registry = ToolRegistry::new();
+    if let Some(data) = state
+        .selection
+        .as_ref()
+        .and_then(|s| s.comparisons.as_ref())
+    {
+        data.bind(base.file_version_store())?;
+        for id in changes::TOOLS {
+            if grants.contains(id) {
+                registry.register(Arc::new(changes::Inspection {
+                    id,
+                    state: state.clone(),
+                }))?;
+            }
+        }
+    }
     for id in [
         "grep",
         "glob",
@@ -1231,6 +1294,7 @@ fn workspace_tools(
         "command",
     ] {
         let inner = match id {
+            "file_list" => RepositoryImplementation::List(FileListTool::new()),
             "grep" if grants.contains(id) => {
                 RepositoryImplementation::Grep(ai_agents::tools::GrepTool::new())
             }

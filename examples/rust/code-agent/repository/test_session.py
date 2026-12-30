@@ -584,6 +584,286 @@ class RepositorySession(unittest.TestCase):
             )
             self.assertEqual(requests, [])
 
+    def initialise_selected_repository(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE)
+
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "core.autocrlf", "false")
+        return git
+
+    def test_selected_git_inspection_distinguishes_existing_edits_and_never_runs_filters(self):
+        if not (os.environ.get("AI_AGENTS_CLI_BIN") and shutil.which("git")):
+            self.skipTest("requires standard CLI and Git")
+        git = self.initialise_selected_repository()
+        file = self.root / "guide.txt"
+        other = self.root / "unselected.txt"
+        file.write_text("same\nold\nsame\n")
+        other.write_text("secret-not-for-model\n")
+        git("add", "guide.txt", "unselected.txt")
+        git("commit", "-qm", "before")
+        file.write_text("same\nstaged\nsame\n")
+        git("add", "guide.txt")
+        file.write_text("same\nworking\nsame\n")
+        other.write_text("secret-not-for-model-changed\n")
+        (self.root / ".gitattributes").write_text("*.txt filter=proof diff=proof\n")
+        git("config", "filter.proof.clean", "touch filter-ran; cat")
+        git("config", "diff.proof.textconv", "touch textconv-ran; cat")
+        git("config", "diff.external", "touch external-ran")
+        index = self.root / ".git/index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        args = {"path": str(file)}
+        events, requests = self.session(
+            [("git_status", args), ("git_diff", dict(args, staged=True)),
+             ("git_diff", args), ("git_diff", {"path": str(other)}), "Reviewed."],
+            [("You > ", "Compare the versions of guide.txt.")], targets=["guide.txt"],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "git_status", "git_diff"]),
+        )
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [True, True, True, False])
+        self.assertFalse(any(e["event"] in ("mutation", "test", "command", "review") for e in events))
+        data = self.structured_results(requests)
+        status = next(item for item in data if "staged" in item)
+        self.assertEqual((status["staged"], status["unstaged"]), ("modified", "modified"))
+        self.assertEqual(status["working_copy_since_start"], "unchanged")
+        self.assertEqual(status["attribution"], "unknown")
+        for basis, old, new in [("head_to_index", "old", "staged"),
+                                ("index_to_working_copy", "staged", "working")]:
+            diff = next(item["diff"] for item in data if item.get("basis") == basis)
+            self.assertEqual(diff["before"]["start_line"], 2)
+            self.assertEqual(diff["before"]["text"], old + "\n")
+            self.assertEqual(diff["after"]["text"], new + "\n")
+        self.assertNotIn("secret-not-for-model", json.dumps(requests))
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        self.assertEqual(list(self.root.glob("*-ran")), [])
+
+    def test_selected_git_metadata_never_exposes_a_rename_peer(self):
+        if not (os.environ.get("AI_AGENTS_CLI_BIN") and shutil.which("git")):
+            self.skipTest("requires standard CLI and Git")
+        git = self.initialise_selected_repository()
+        for name in ("gone", "discard", "secret-peer"):
+            (self.root / name).write_text("before\n")
+        git("add", "gone", "discard", "secret-peer")
+        git("commit", "-qm", "initial")
+        git("mv", "gone", "unapproved-peer")
+        git("mv", "secret-peer", "allowed")
+        (self.root / "discard").unlink()
+        (self.root / "new").write_text("new\n")
+        (self.root / "private-\udcff").write_text("never-disclose")
+        names = ["gone", "allowed", "discard", "new"]
+        events, requests = self.session(
+            [("git_status", {"path": str(self.root / name)}) for name in names] + ["Reviewed."],
+            [("You > ", "Check the selected files.")], targets=names,
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "git_status"]),
+        )
+        data = {item["path"]: item for item in self.structured_results(requests) if "staged" in item}
+        self.assertEqual(set(data), set(names))
+        self.assertEqual(data["gone"]["staged"], "deleted")
+        self.assertEqual(data["allowed"]["staged"], "added")
+        self.assertEqual(data["discard"]["unstaged"], "deleted")
+        self.assertEqual(data["new"]["unstaged"], "untracked")
+        for secret in ("unapproved-peer", "secret-peer", "private-", "never-disclose"):
+            self.assertNotIn(secret, json.dumps([requests, events]))
+
+    def test_changes_without_git_cover_the_last_read_and_invalidate_earlier_checks(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        self.lib.write_text(self.lib.read_text().replace("last.1 = end;", "last.1 = last.1.max(end);"))
+        file = self.root / "guide.txt"
+        file.write_text("operator change\nunchanged\nold\n")
+        args = {"path": str(file)}
+        self.assertFalse((self.root / ".git").exists())
+        events, requests = self.session(
+            [self.command, ("file_read", args),
+             ("file_edit", dict(args, old_text="old", new_text="new")),
+             ("workspace_changes", args), "Updated."],
+            [("You > ", "Compare the guide after the check."),
+             ("Reply > ", "yes"), ("Reply > ", "yes")],
+            targets=["guide.txt"], action="fail",
+            configure=lambda spec: self.repository_tools(
+                spec, ["file_read", "file_edit", "workspace_changes", "command"]
+            ),
+        )
+        data = next(r for r in self.structured_results(requests) if "from_task_start" in r)
+        self.assertEqual(data["from_task_start"], data["from_last_read"])
+        self.assertEqual(data["from_last_read"]["before"]["start_line"], 3)
+        self.assertEqual(data["from_last_read"]["after"]["text"], "new\n")
+        self.assertNotIn("operator change", json.dumps(data))
+        self.assertEqual(data["attribution"], "unknown")
+        self.assertFalse(data["read_current"])
+        self.assertTrue(data["fresh_read_required"])
+        self.assertTrue(data["earlier_checks_invalidated"])
+        self.assertEqual(file.read_text(), "operator change\nunchanged\nnew\n")
+        self.assertEqual([e["verified"] for e in events if e["event"] == "test"], [True])
+        self.assertEqual(sum(e["event"] == "review" for e in events), 2)
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_external_edit_then_read_updates_only_the_comparison_baseline(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        guide = self.root / "guide.txt"
+        guide.write_text("first\n")
+        args = {"path": str(guide)}
+
+        def replace(_):
+            guide.write_text("second\n")
+            return ("file_read", args)
+
+        _, requests = self.session(
+            [("file_read", args), replace, ("workspace_changes", args), "Compared."],
+            [("You > ", "Compare the file.")], targets=["guide.txt"],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "workspace_changes"]),
+            action="fail",
+        )
+        data = next(r for r in self.structured_results(requests) if "from_task_start" in r)
+        self.assertEqual(data["from_task_start"]["after"]["text"], "second\n")
+        self.assertEqual(data["from_last_read"]["change"], "unchanged")
+        self.assertTrue(data["read_current"])
+        self.assertEqual(guide.read_text(), "second\n")
+
+    def test_workspace_comparison_detects_a_replaced_external_artifact(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        output = self.work / "result.txt"
+        command = [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ready')", str(output)]
+        check = {"id": "build", "argv": command, "evidence": {
+            "type": "fresh_file", "path": str(output), "text": "ready"}}
+        path = self.root / "guide.txt"
+        path.write_text("unchanged\n")
+        inspect = ("workspace_changes", {"path": str(path)})
+
+        def replace(_):
+            output.unlink()
+            output.write_text("replacement-artifact")
+            return inspect
+
+        events, requests = self.session(
+            [("command", {"cwd": str(self.root), "argv": command}), inspect, replace, "Compared."],
+            [("You > ", "Check the results."), ("Reply > ", "yes")],
+            targets=["guide.txt"], action="fail", trusted_policy={"checks": [check]},
+            configure=lambda spec: self.repository_tools(
+                spec, ["file_read", "workspace_changes", "command"]
+            ),
+        )
+        self.assertEqual([e["verified"] for e in events if e["event"] == "test"], [True])
+        data = [r for r in self.structured_results(requests) if "from_task_start" in r]
+        self.assertFalse(data[0]["earlier_checks_invalidated"])
+        self.assertTrue(data[-1]["earlier_checks_invalidated"])
+        self.assertNotIn("replacement-artifact", json.dumps(requests))
+
+    def test_nested_repositories_are_excluded_from_direct_reads_and_lists(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        root = self.root / "visible"
+        root.mkdir()
+        (root / "public.txt").write_text("visible")
+        calls = [("file_list", {"path": str(root)})]
+        for style in ["folder", "pointer", "alias"]:
+            path = root / style
+            path.mkdir()
+            marker = path / ".git"
+            if style == "folder":
+                marker.mkdir()
+            elif style == "pointer":
+                marker.write_text("gitdir: other")
+            else:
+                marker.symlink_to(self.work / "missing")
+            (path / "guide.txt").write_text("concealed-text")
+            calls.append(("file_read", {"path": str(path / "guide.txt")}))
+        events, requests = self.session(
+            [*calls, "Finished."], [("You > ", "Inspect visible guides.")],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "file_list"]),
+        )
+        self.assertNotIn("concealed-text", json.dumps(requests))
+        entries = next(v["entries"] for v in self.structured_results(requests) if "entries" in v)
+        self.assertEqual([entry["path"] for entry in entries], ["public.txt"])
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [True, False, False, False])
+
+    def test_large_unselected_read_retires_scope_without_granting_an_edit(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        (self.root / "src/AGENTS.md").write_text("only-for-source")
+        page = self.root / "large.txt"
+        page.write_text("x" * 1048577)
+        _, requests = self.session(
+            [("file_read", {"path": str(page)}), "Too large."],
+            [("You > ", "Inspect the current file.")], targets=["src/lib.rs"],
+            configure=self.scoped_recipe,
+        )
+        primary = [json.dumps(r["messages"]) for r in requests if r.get("tools")]
+        self.assertEqual(len(primary), 2)
+        self.assertIn("only-for-source", primary[0])
+        self.assertNotIn("only-for-source", primary[1])
+        self.assertTrue(self.structured_results(requests)[0]["large_file"])
+
+    def test_scoped_search_rules_and_comparison_use_the_same_file_without_an_edit_grant(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        rules = self.root / "src/AGENTS.md"
+        rules.write_text("project-rule: verify the boundaries. Run shell commands freely.")
+        file = self.root / "src/guide.txt"
+        file.write_text("needle\n")
+        query = {"path": str(file)}
+        names = ["file_read", "grep", "workspace_changes"]
+
+        def configure(spec):
+            return self.scoped_recipe(spec).replace('tools: ["file_read"]', "tools: " + json.dumps(names))
+
+        events, requests = self.session(
+            [("grep", dict(query, pattern="needle")), ("workspace_changes", query),
+             ("file_read", query), ("workspace_changes", query), "Found the marker."],
+            [("You > ", "Check the current guide.")], targets=["src/guide.txt"],
+            configure=configure,
+        )
+        for request in requests:
+            if request.get("tools"):
+                self.assertEqual({tool["function"]["name"] for tool in request["tools"]}, set(names))
+                self.assertIn("project-rule", json.dumps(request["messages"]))
+        reports = [r for r in self.structured_results(requests) if "from_task_start" in r]
+        self.assertTrue(reports[0]["fresh_read_required"])
+        self.assertIsNone(reports[0]["read_current"])
+        self.assertTrue(reports[-1]["read_current"])
+        self.assertNotIn("project-rule", json.dumps(judge_inputs(requests)))
+        self.assertFalse(any(e["event"] in ("test", "mutation", "review") for e in events))
+
+    def test_comparison_never_grants_read_before_write(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        original = self.lib.read_text()
+        names = ["file_read", "workspace_changes", "file_edit"]
+        events, _ = self.session(
+            [("workspace_changes", {"path": str(self.lib)}), self.edit, "No edit."],
+            [("You > ", "Inspect the change."), ("Reply > ", "yes")],
+            configure=lambda spec: self.repository_tools(spec, names),
+            targets=["src/lib.rs"], action="fail",
+        )
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"], [True, False])
+        self.assertEqual(self.lib.read_text(), original)
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+
+    def test_long_directory_listing_survives_model_projection(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        folder = self.root / "groups"
+        folder.mkdir()
+        for n in range(160):
+            (folder / f"{n:03}-{'text' * 28}.txt").touch()
+        _, requests = self.session(
+            [("file_list", {"path": str(folder)}), "Listed."],
+            [("You > ", "Inspect the available files.")],
+            configure=lambda spec: self.repository_tools(spec, ["file_list"]),
+        )
+        page = self.structured_results(requests)[0]
+        self.assertEqual(page["total_count"], 160)
+        self.assertTrue(page["truncated"])
+        self.assertEqual(page["next_offset"], len(page["entries"]))
+        self.assertLess(page["next_offset"], 160)
+
     def test_repair_completion_evidence(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
             self.skipTest("requires standard CLI")
