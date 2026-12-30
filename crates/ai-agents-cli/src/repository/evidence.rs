@@ -194,6 +194,18 @@ fn command_rework(
     }
 }
 
+#[test]
+fn unavailable_case_cannot_authorize_repair_or_a_repeat() {
+    let check = ReworkCall::new("command", &json!({"expected_test":"boundary"})).unwrap();
+    let disposition = |status| command_rework(std::iter::once((Some(status), Some(check.clone()))));
+    assert_eq!(disposition(Receipt::Unavailable), ValidationRework::Clarify);
+    assert_eq!(disposition(Receipt::Failed), ValidationRework::Repair);
+    assert_eq!(
+        disposition(Receipt::StaleSource),
+        ValidationRework::Evidence(BTreeSet::from([check]))
+    );
+}
+
 impl Evidence {
     fn assess(
         &self,
@@ -255,18 +267,23 @@ impl Evidence {
                     None => Receipt::Unavailable,
                     Some(_) if !eligible || revision.is_none() => Receipt::Unavailable,
                     Some(_) if attestation.is_none() => Receipt::StaleSource,
-                    Some(p) if !tool.success || !p.passed => Receipt::Failed,
+                    Some(p) if p.verdict != Receipt::Verified => p.verdict,
+                    Some(_) if !tool.success => Receipt::Unavailable,
                     Some(p) if p.artifact != check.and_then(local::Check::artifact_version) => {
                         Receipt::StaleArtifact
                     }
-                    Some(_)
-                        if check.map_or_else(
-                            || command::passed(&receipt, name),
-                            |c| c.matches(&receipt),
-                        ) =>
+                    Some(p)
+                        if p.process.is_some()
+                            && check.is_some_and(local::Check::checks_artifact)
+                            && (p.artifact.is_none()
+                                || !check
+                                    .is_some_and(|c| c.verified(true, None) == Some(true))) =>
                     {
-                        Receipt::Verified
+                        Receipt::Unavailable
                     }
+                    // The live runner already examined libtest's dedicated channel. Never re-grade its preview.
+                    Some(p) if local.is_none() || p.process.is_some() => Receipt::Verified,
+                    Some(_) if check.is_some_and(|c| c.matches(&receipt)) => Receipt::Verified,
                     Some(_) => Receipt::Failed,
                 };
                 let current = status == Receipt::Verified;
@@ -292,13 +309,19 @@ impl Evidence {
                     check.map(|c| c.id.clone())
                 };
                 // History explains the work sequence but never satisfies a final check or process outcome.
-                let observed_exit = (eligible
-                    && proof.is_some()
-                    && !tool.output_truncated
-                    && receipt["execution_state"] == "finished"
-                    && receipt["termination"] == "exited")
-                    .then(|| receipt["exit_code"].as_i64())
-                    .flatten();
+                let observed_exit = proof
+                    .filter(|_| eligible)
+                    .and_then(|p| p.process)
+                    .map(|p| i64::from(p.exit))
+                    .or_else(|| {
+                        (eligible
+                            && proof.is_some()
+                            && !tool.output_truncated
+                            && receipt["execution_state"] == "finished"
+                            && receipt["termination"] == "exited")
+                            .then(|| receipt["exit_code"].as_i64())
+                            .flatten()
+                    });
                 let exit = observed_exit.filter(|_| attestation.is_some());
                 fact["observed_exit"] = json!(observed_exit);
                 fact["evidence_status"] = json!(status.code());
@@ -335,8 +358,13 @@ impl Evidence {
 
                 if current {
                     // The relevance judge receives the finished receipt used by the selected check.
-                    fact["verified_result"] =
-                        json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]});
+                    fact["verified_result"] = if proof.is_some_and(|p| p.process.is_some())
+                        || tool.metadata.contains_key("_retained_output")
+                    {
+                        json!({"exit_code":exit,"verified":true})
+                    } else {
+                        json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]})
+                    };
                     has_current_pass = true;
                 }
                 fact["command"] = argv.clone();

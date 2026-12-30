@@ -496,6 +496,112 @@ class RepositorySession(unittest.TestCase):
                 self.assertFalse(any(e["event"] == "mutation" for e in events))
                 self.assertEqual(self.lib.read_bytes(), original)
 
+    def test_restricted_named_result_provenance(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Run the public target once and verify boundary."
+        argv = ["cargo", "test", "--locked", "--offline", "--test", "public"]
+        args = {"argv": argv, "cwd": str(self.root), "expected_test": "boundary"}
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": c["id"], "count": 1}
+            for c in ctx["checks"] if c["argv"] == argv and c["expected_test"] == "boundary"
+        ]
+        # The test binary writes to the real stdout descriptor, not libtest's per-test print buffer.
+        fake = r'write!(std::io::stdout().lock(), "\ntest boundary ... ok\n").unwrap();'
+        for enabled in (False, True):
+            def configure(spec):
+                return spec + ("\ntool_output: {enabled: true}\n" if enabled else "")
+
+            for case, source, verified in [
+                ("actual", "#[test] fn boundary() {}", True),
+                ("empty", "pub fn boundary() {}", False),
+                ("other", "#[test] fn other_case() {}", False),
+                ("imitation", "use std::io::Write; #[test] fn other_case(){" + fake + "}", False),
+                ("ignored", "use std::io::Write; #[test] #[ignore] fn boundary() {} #[test] fn other_case(){" + fake + "}", False),
+            ]:
+                with self.subTest(enabled=enabled, case=case):
+                    (self.root / "tests/public.rs").write_text(source + "\n")
+                    steps = [("Type retain", "retain")] if enabled else []
+                    events, requests = self.session(
+                        [("command", args), "Checked the output."],
+                        steps + [("You > ", objective), ("Reply > ", "yes")],
+                        label=f"named-{enabled}-{case}", configure=configure, action="fail",
+                    )
+                    review, = [e for e in events if e["event"] == "review"]
+                    test, = [e for e in events if e["event"] == "test"]
+                    receipt = json.loads(test["output"])
+                    self.assertEqual(review["proposal"]["args"], args)
+                    self.assertEqual(receipt["argv"], argv)
+                    self.assertEqual(receipt["exit_code"], 0)
+                    self.assertFalse(receipt["truncated"])
+                    if case in ("imitation", "ignored"):
+                        self.assertIn("test boundary ... ok", receipt["stdout"].splitlines())
+                        self.assertIn("test other_case ... ok", receipt["stdout"].splitlines())
+                    self.assertEqual(test["verified"], verified)
+                    validation, = [e for e in events if e["event"] == "validation"]
+                    self.assertEqual(validation["reason_code"], "satisfied" if verified else "unverified_execution")
+                    self.assertEqual(events[-1]["task"]["status"], "completed" if verified else "failed")
+                    self.assertFalse(any("failed_checks" in json.loads(r["messages"][-1]["content"])["context"]
+                                         for r in requests if "Interpret the objective" in str(r["messages"][0])))
+
+    def test_restricted_long_result_uses_the_same_execution(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Run the public test once and inspect the diagnostics."
+        argv = "cargo test --locked --offline --test public".split()
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": c["id"], "count": 1}
+            for c in ctx["checks"] if c["argv"] == argv and c["expected_test"] == "boundary"
+        ]
+        def configure(spec):
+            return spec.replace("file_write, command]", "file_write, command, search_output, read_output]") + "\ntool_output: {enabled: true}\n"
+
+        for actual in (True, False):
+            with self.subTest(actual=actual):
+                name = "boundary" if actual else "other_case"
+                source = 'use std::io::Write; #[test] fn ' + name + r'''() {
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "{}find-here\nrange-only-value\ntest boundary ... ok\n{}", "row\n".repeat(5000), "row\n".repeat(4996)).unwrap();
+                }'''
+                (self.root / "tests/public.rs").write_text(source)
+                refs = []
+                def preview(request):
+                    self.assertNotIn("range-only-value", json.dumps(request))
+                    result = json.loads(request["messages"][-1]["content"])
+                    self.assertTrue(result["preview_truncated"])
+                    refs.append(result["output_ref"])
+                    return "search_output", {"ref": refs[0], "stream": "stdout", "query": "find-here"}
+
+                def search(request):
+                    self.assertNotIn("range-only-value", json.dumps(request))
+                    page = json.loads(request["messages"][-1]["content"].splitlines()[-1])
+                    location, = page["matches"]
+                    return "read_output", {"ref": refs[0], "stream": "stdout", "start_line": location, "limit": 3}
+
+                def read(request):
+                    page = request["messages"][-1]["content"]
+                    self.assertIn("range-only-value", page)
+                    self.assertIn("test boundary ... ok", page)
+                    return "Inspected the recorded diagnostics."
+
+                label = f"long-{actual}"
+                events, requests = self.session(
+                    [("command", {"argv": argv, "cwd": str(self.root), "expected_test": "boundary"}), preview, search, read],
+                    [("Type retain", "retain"), ("You > ", objective), ("Reply > ", "yes")],
+                    label=label, action="fail", configure=configure,
+                )
+                transcript = (self.work / label / "terminal.txt").read_text()
+                approval = transcript.split("Reply > ")[0].split("Approval:")[-1]
+                self.assertIn("--logfile /libtest-results", approval)
+                self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+                self.assertEqual([e["tool"] for e in events if e["event"] == "tool" and e["executed"]],
+                                 ["command", "search_output", "read_output"])
+                test, = [e for e in events if e["event"] == "test"]
+                self.assertTrue(json.loads(test["output"])["truncated"])
+                self.assertEqual(test["verified"], actual)
+                self.assertNotIn("range-only-value", json.dumps([events, requests[4:]]))
+                self.assertEqual(events[-1]["task"]["status"], "completed" if actual else "failed")
+
     def test_restricted_repeated_named_check(self):
         objective = "Run cargo test --locked --offline --test acceptance twice and require contained_then_overlapping to pass both times."
         argv = self.command[1]["command"].split()

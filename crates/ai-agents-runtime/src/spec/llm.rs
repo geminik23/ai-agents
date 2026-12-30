@@ -243,8 +243,12 @@ impl super::AgentSpec {
         images: Option<crate::ImagePolicy>,
         compaction: super::CompactionPolicy,
         fact_interval: usize,
+        output: crate::ToolOutputPolicy,
     ) -> ai_agents_core::Result<serde_json::Value> {
         let mut value = self.identity_value()?;
+        if output.enabled {
+            value["tool_output"] = serde_json::to_value(output)?;
+        }
         if fact_interval != 1 {
             value["fact_interval"] = fact_interval.into();
         }

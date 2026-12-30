@@ -10,9 +10,10 @@ impl RuntimeAgent {
     /// A framework-selected interaction retains its return position before any host response or transition effect.
     /// Clarification questions use the configured HITL deadline so timeout settlement can retire the exact exchange without semantic replay.
     /// The original human-response clock spans publication, claim and final application.
+    /// A route decision may pause before the model batch has committed its private arguments.
     pub(super) async fn park_task_interaction(
         &self,
-        kind: TaskInteractionKind,
+        mut kind: TaskInteractionKind,
         approval: Option<ApprovalRequest>,
         question: Option<Value>,
     ) -> Result<bool> {
@@ -97,6 +98,9 @@ impl RuntimeAgent {
         } else {
             None
         };
+        if let TaskInteractionKind::StateApproval { return_to, .. } = &mut kind {
+            self.project_output_route(return_to, Some(&request_id))?;
+        }
         let state = TaskInteraction {
             id: id.clone(),
             kind,
@@ -394,6 +398,7 @@ impl RuntimeAgent {
 
     /// Resumes the admitted non-tool location, retaining selected skill/input context through escalation without repeating routing or processing.
     /// Future erasure keeps optional semantic/transition drivers out of nested model polling frames.
+    /// Only a rejected route can need the original alternative, not a transition that already won.
     pub(super) fn resume_task_interaction_batch(
         &self,
         mut input: crate::autonomy::AutonomyTurnInput,
@@ -578,6 +583,8 @@ impl RuntimeAgent {
                                     result,
                                     ApprovalResult::Approved | ApprovalResult::Modified { .. }
                                 );
+                                let mut position = (**return_to).clone();
+                                self.resume_output_route(&mut position, &batch.approvals[0].request_id, approved)?;
                                 let transitioned = if approved {
                                     if let Some(input) = processed_input {
                                         self.commit_root_user_message(input).await?;
@@ -595,10 +602,7 @@ impl RuntimeAgent {
                                 } else {
                                     false
                                 };
-                                Box::pin(self.resume_state_return_outcome(
-                                    (**return_to).clone(),
-                                    transitioned,
-                                ))
+                                Box::pin(self.resume_state_return_outcome(position, transitioned))
                                 .await
                             }
                             (

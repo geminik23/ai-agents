@@ -139,6 +139,7 @@ pub struct PreparedAgentSpec {
     images: Option<crate::ImagePolicy>,
     compaction: super::CompactionPolicy,
     fact_interval: usize,
+    output: crate::ToolOutputPolicy,
 }
 
 impl PreparedAgentSpec {
@@ -163,6 +164,18 @@ impl PreparedAgentSpec {
             images: crate::ImagePolicy,
         }
         let mut raw: serde_yaml::Value = serde_yaml::from_str(source)?;
+        let declaration = raw.as_mapping_mut().and_then(|m| m.remove("tool_output"));
+        let output: crate::ToolOutputPolicy = match declaration.as_ref() {
+            Some(v) if v.is_mapping() => serde_yaml::from_value(v.clone())
+                .map_err(|e| AgentError::InvalidSpec(format!("tool_output: {e}")))?,
+            Some(_) => {
+                return Err(AgentError::InvalidSpec(
+                    "tool_output must be a mapping".into(),
+                ));
+            }
+            None => Default::default(),
+        };
+        output.validate()?;
         let compaction = super::CompactionPolicy::take(&mut raw)?;
         // Preserve complete FactsConfig literals while keeping the new source policy strict.
         let extraction = raw
@@ -188,12 +201,16 @@ impl PreparedAgentSpec {
             .as_mapping_mut()
             .and_then(|map| map.remove("attachments"))
         else {
-            let spec = if extraction.is_none() && compaction == super::CompactionPolicy::default() {
+            let spec = if declaration.is_none()
+                && extraction.is_none()
+                && compaction == super::CompactionPolicy::default()
+            {
                 AgentSpec::from_yaml_strict(source)?
             } else {
                 AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?
             };
             return Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
+                .with_output_policy(output)?
                 .with_fact_interval(interval)?
                 .with_compaction_policy(compaction);
         };
@@ -211,6 +228,7 @@ impl PreparedAgentSpec {
         let spec = AgentSpec::from_yaml_strict(&serde_yaml::to_string(&raw)?)?;
         Self::new(spec, TaskIterationPolicy::from_source(&raw)?)
             .with_image_policy(Some(attachments.images))
+            .with_output_policy(output)?
             .with_fact_interval(interval)?
             .with_compaction_policy(compaction)
     }
@@ -223,7 +241,23 @@ impl PreparedAgentSpec {
             images: None,
             compaction: Default::default(),
             fact_interval: 1,
+            output: Default::default(),
         }
+    }
+
+    /// Keep storage restrictions separate from the live grant and stable AgentSpec literals.
+    pub fn with_output_policy(mut self, policy: crate::ToolOutputPolicy) -> Result<Self> {
+        policy.validate()?;
+        self.output = if policy.enabled {
+            policy
+        } else {
+            Default::default()
+        };
+        Ok(self)
+    }
+    /// Preserve this restriction when rebuilding a prepared declaration.
+    pub fn output_policy(&self) -> crate::ToolOutputPolicy {
+        self.output
     }
 
     /// Count completed actor turns, not messages. A batch must fit the pending turn limit.
@@ -274,7 +308,7 @@ impl PreparedAgentSpec {
         self.images
     }
 
-    /// Legacy triple. Preserve compaction_policy separately when transforming a declaration.
+    /// Legacy triple. Preserve compaction_policy, fact_interval and output_policy separately when rebuilding a declaration.
     pub fn into_complete_parts(
         self,
     ) -> (AgentSpec, TaskIterationPolicy, Option<crate::ImagePolicy>) {
@@ -283,6 +317,11 @@ impl PreparedAgentSpec {
 
     /// Reject a projection that would lose a policy when only the legacy schema can be returned.
     pub fn try_into_spec(self) -> Result<AgentSpec> {
+        if self.output.enabled {
+            return Err(AgentError::InvalidSpec(
+                "tool_output requires PreparedAgentSpec".into(),
+            ));
+        }
         if self.fact_interval != 1 {
             return Err(AgentError::InvalidSpec(
                 "fact interval requires PreparedAgentSpec".into(),
@@ -303,8 +342,12 @@ impl PreparedAgentSpec {
 
     // Keep legacy task identities byte-for-byte stable when no image policy was declared.
     pub(crate) fn identity_value(&self) -> Result<serde_json::Value> {
-        self.spec
-            .identity_with_policies(self.images, self.compaction, self.fact_interval)
+        self.spec.identity_with_policies(
+            self.images,
+            self.compaction,
+            self.fact_interval,
+            self.output,
+        )
     }
 
     /// Returns the typed schema without discarding the prepared source information.
@@ -342,6 +385,11 @@ impl PreparedAgentSpec {
             }
             serde_yaml::to_string(&raw)?
         };
+        if self.output.enabled {
+            spec.push_str(&serde_yaml::to_string(
+                &serde_json::json!({"tool_output": self.output}),
+            )?);
+        }
         if let Some(images) = self.images {
             spec.push_str(&serde_yaml::to_string(
                 &serde_json::json!({"attachments":{"images": images}}),
@@ -379,6 +427,37 @@ mod tests {
     use super::*;
 
     // Persistence must not turn a delayed batch into a per-turn model call.
+    // A serialized declaration carries limits, never the original store or its live model binding.
+    #[test]
+    fn output_policy_round_trip_preserves_identity_without_grants() {
+        let plain = "name: sample\nsystem_prompt: test\n";
+        let base = PreparedAgentSpec::from_yaml_strict(plain).unwrap();
+        let disabled = PreparedAgentSpec::from_yaml_strict(&format!(
+            "{plain}tool_output: {{enabled: false}}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            base.identity_value().unwrap(),
+            disabled.identity_value().unwrap()
+        );
+        let selected = PreparedAgentSpec::from_yaml_strict(&format!(
+            "{plain}tool_output: {{enabled: true, preview: {{max_batch_chars: 900}}}}\n"
+        ))
+        .unwrap();
+        let restored =
+            PreparedAgentSpec::from_persistence_yaml(&selected.to_persistence_yaml().unwrap())
+                .unwrap();
+        assert_ne!(
+            base.identity_value().unwrap(),
+            restored.identity_value().unwrap()
+        );
+        assert_eq!(
+            selected.identity_value().unwrap(),
+            restored.identity_value().unwrap()
+        );
+        assert_eq!(restored.output_policy().preview.max_batch_chars, 900);
+    }
+
     #[test]
     fn incremental_policy_round_trip() {
         let source = "name: Room\nsystem_prompt: room\nmemory:\n  facts: {enabled: true, extraction: {interval_turns: 5}}\n";

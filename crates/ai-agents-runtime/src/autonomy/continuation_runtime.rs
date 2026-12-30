@@ -531,7 +531,7 @@ impl RuntimeAgent {
         outcome
     }
 
-    /// Cleanup may be retried after terminal acknowledgement, but cannot clear a newer owner or skip actual maintenance quiescence.
+    /// Reconciled cleanup retires the old owner's private continuations only after actual maintenance quiescence.
     pub(crate) async fn release_reconciled_autonomy_owner(
         &self,
         owner: &Arc<crate::autonomy::RunOwner>,
@@ -551,6 +551,7 @@ impl RuntimeAgent {
             return Err(AgentError::Other("recovery runtime owner mismatch".into()));
         }
         self.retire_personal_run(owner);
+        self.retire_private_output(owner);
         *current = None;
         Ok(())
     }
@@ -574,6 +575,7 @@ impl RuntimeAgent {
     }
 
     /// Appends only the completed ordered prefix; later parallel results remain in the exact batch checkpoint.
+    // Bound each newly committed slot once; native checkpoint comparisons must see the exact committed bytes.
     pub(super) async fn append_task_batch_prefix(
         &self,
         state: &mut TaskBatchState,
@@ -595,6 +597,11 @@ impl RuntimeAgent {
                 Err(error) => format!("Error: {error}"),
             };
             let call = &state.calls[state.appended];
+            let bounded = self.bound_slot(state.calls.len(), call, &output)?;
+            if bounded != output {
+                state.results[state.appended] = Some(Ok(bounded.clone()));
+            }
+            let output = bounded;
             self.memory
                 .add_message(Self::tool_result_message(call, &output, native)?)
                 .await?;
@@ -755,6 +762,7 @@ impl RuntimeAgent {
 
     /// Resumes one bound interaction under a fresh gate; timeout closes history without polling pending work.
     /// Persisted call IDs and answers never bypass current shared authorization.
+    /// A resumed reader inherits the original batch size and live authorization, never the journal's masked arguments.
     pub(crate) async fn resume_task_batch(
         &self,
         input: crate::autonomy::AutonomyTurnInput,
@@ -786,7 +794,7 @@ impl RuntimeAgent {
                 .resume_task_location_batch(input, batch, request_id, result)
                 .await;
         }
-        let approval = batch
+        let mut approval = batch
             .approvals
             .iter()
             .find(|approval| approval.request_id == request_id)
@@ -833,15 +841,26 @@ impl RuntimeAgent {
                         })
                         .collect();
                     self.remember_active_native_exchange(&batch.content)?;
-                    self.validate_active_native_history(
-                        &self.memory.get_messages(None).await?,
-                        false,
-                    )?;
+                    let history = self.memory.get_messages(None).await?;
+                    self.check_output_replay(&history)?;
+                    self.validate_active_native_history(&history, false)?;
                     let index = batch
                         .calls
                         .iter()
                         .position(|call| call.id == approval.call_id)
                         .ok_or(crate::autonomy::TaskRunStorageError::InvalidCheckpoint)?;
+                    let private = self.reopen_output_slot(&mut batch, index, &mut approval)?;
+                    let call = private.as_ref().unwrap_or(&batch.calls[index]);
+                    // A configured timeout disposition cannot consent to private disclosure.
+                    let result = if private.is_some()
+                        && crate::autonomy::suspension::timeout_approved(request_id)
+                    {
+                        crate::autonomy::suspension::BatchResponse::Approval(
+                            ApprovalResult::Rejected { reason: None },
+                        )
+                    } else {
+                        result
+                    };
                     let question_timed_out = matches!(
                         result,
                         crate::autonomy::suspension::BatchResponse::QuestionTimeout
@@ -874,9 +893,12 @@ impl RuntimeAgent {
                                 .filter(|receipt| receipt.call_id == approval.call_id)
                                 .cloned()
                                 .collect(),
-                            crate::autonomy::scope_task_batch(
-                                self.execute_tool_smart(&batch.calls[index]),
-                            ),
+                            crate::autonomy::scope_task_batch(self.in_output_slot(
+                                batch.calls.len(),
+                                index,
+                                call,
+                                self.execute_tool_smart(call),
+                            )),
                         ),
                     );
                     let output = match result {
@@ -918,6 +940,9 @@ impl RuntimeAgent {
                                     .retain(|old| old.request.call_id != cursor.request.call_id);
                                 batch.executor_cursors.push(cursor);
                             }
+                            if let Some(call) = &private {
+                                self.park_output_slot(&mut batch, call)?;
+                            }
                             batch.loop_state = Some(state);
                             let execution = crate::autonomy::current_execution().unwrap();
                             Box::pin(execution.retain_message_batch(&self.info.id, batch.clone()))
@@ -926,6 +951,9 @@ impl RuntimeAgent {
                             return Err(AgentError::TaskSuspended(id));
                         }
                         output => {
+                            if private.is_some() {
+                                batch.authorized.retain(|a| a.call_id != approval.call_id);
+                            }
                             if matches!(&output, Err(AgentError::HITLRejected(_))) {
                                 batch.rejected = true;
                             }
@@ -1274,8 +1302,7 @@ impl RuntimeAgent {
                 self.complete_main_llm_with_recovery(llm.clone(), &messages, &mut protocol)
                     .await?
             };
-            self.hooks
-                .on_llm_complete(&response, start.elapsed().as_millis() as u64)
+            self.publish_model_completion(&response, start.elapsed().as_millis() as u64, &protocol)
                 .await;
             let content = response.content.trim();
             if let Some(calls) = self.parse_main_tool_calls(content, &protocol)? {

@@ -722,7 +722,7 @@ impl AutonomyRunner {
     /// Consumes only the frozen host decision and then reenters its controller, preserving original clocks and counted work.
     /// Capacity-driver bounds and logical custody are rechecked after claim/consumption acknowledgements, not reset by the host response.
     /// Host question UIs may return the standard structured free-text response; only an explicit usable answer is normalized to controller guidance.
-    /// Capacity feedback rechecks the original live target before claim, while cancellation remains available without that proof.
+    /// Capacity feedback and pending private pages require current sources before claim; cancellation needs neither proof.
     pub(super) async fn resume_host_boundary(
         &self,
         snapshot: TaskRunSnapshot,
@@ -925,6 +925,8 @@ impl AutonomyRunner {
         }
         // A retained model cursor must match the live runtime before this response consumes the pending capacity review.
         if let Some(model) = limit.and_then(|limit| limit.model.as_ref()) {
+            self.agent
+                .check_output_wait(&owner, payload.objective_revision)?;
             self.agent.checked_task_loop_policy(model)?;
             if model.feedback_hook_completed
                 && payload

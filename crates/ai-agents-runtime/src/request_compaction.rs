@@ -140,7 +140,7 @@ fn message_cost(message: &ChatMessage) -> u64 {
 }
 
 // This is the representation actually sent, not the total of previous provider usage.
-fn input_cost(messages: &[ChatMessage]) -> u64 {
+pub(super) fn input_cost(messages: &[ChatMessage]) -> u64 {
     messages.iter().map(message_cost).sum()
 }
 
@@ -239,7 +239,7 @@ impl RuntimeAgent {
     }
 
     // The request is fully rendered here. Reuse this decision for transport retries, not for another model's limit.
-    // This function never calls request assembly, hooks, tools or recursive main-response recovery.
+    // Protect live replay before handing a prefix to a summarizer, even when an excerpt adds a synthetic user message.
     pub(super) async fn fit_main_request<'a>(
         &self,
         provider: &dyn LLMProvider,
@@ -261,7 +261,10 @@ impl RuntimeAgent {
         let image_cost = ImageTurn::current(self).map_or(0, |turn| turn.estimated_tokens);
         let fixed = u64::from(tool_cost) + u64::from(image_cost);
         let original = fixed + input_cost(&rendered);
-        let range = prompt.history.clone();
+        let mut range = prompt.history.clone();
+        range.end = self
+            .output_history_end(&rendered, range.end)?
+            .max(range.start);
         let history = &rendered[range.clone()];
         let maximum = history.len().saturating_sub(policy.recent);
         let available = request_summary_prefix(history, maximum, maximum)?;

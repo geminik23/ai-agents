@@ -30,6 +30,8 @@ pub(crate) struct RunOwner {
     pub(crate) responses: parking_lot::Mutex<
         std::collections::BTreeMap<String, Arc<super::response::RetainedResponse>>,
     >,
+    // Private continuations have no serialized counterpart capable of authorizing execution after restart.
+    pub(crate) output_pauses: parking_lot::Mutex<crate::runtime::tool_output::PrivatePauses>,
     // Finishing reflection/output still belongs to the original script until deliberate state-transition evaluation begins.
     pub(crate) skill_finishing: parking_lot::Mutex<
         std::collections::BTreeMap<String, Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>,
@@ -49,7 +51,7 @@ impl RunOwner {
         Self::with_previous_exchange(run_id, gate, actor_id, None)
     }
 
-    /// Ordinary admission can carry one live contextual reference from this runtime and actor.
+    /// A new run never inherits pending lookups or approval bindings from its preceding exchange.
     pub(crate) fn with_previous_exchange(
         run_id: String,
         gate: crate::runtime::RootTurnGate,
@@ -74,6 +76,7 @@ impl RunOwner {
             state_scope: Default::default(),
             prepared: Default::default(),
             responses: Default::default(),
+            output_pauses: Default::default(),
             skill_finishing: Default::default(),
             interaction_delivery: AtomicBool::new(true),
             abandoned: AtomicBool::new(false),

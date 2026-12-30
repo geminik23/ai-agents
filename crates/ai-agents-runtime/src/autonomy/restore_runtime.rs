@@ -241,6 +241,9 @@ impl RuntimeAgent {
             value["relationships"] = serde_json::to_value(manager.config())?;
         }
         // The legacy configured policy keeps its old digest; source-aware semantics must not alias a different prepared runtime.
+        if self.tool_output_policy().enabled {
+            value["tool_output"] = serde_json::to_value(self.tool_output_policy())?;
+        }
         if self.fact_interval != 1 {
             value["fact_interval"] = self.fact_interval.into();
         }

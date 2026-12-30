@@ -1383,6 +1383,33 @@ A [development Linux repository host](@/docs/cli.md#trusted-local-commands-devel
 
 `command` is not a shell. Granting the tool is not enough: the command policy must include an exact `allowed_commands` argv entry or a `command_templates` entry before the built-in can execute. `commands.allow` is legacy command-name matching and does not replace the exact argv allowlist.
 
+### Retained tool output {#retained-tool-output}
+
+Development checkout only. To inspect a long result without running its producer again, use a [Rust host](@/docs/rust-api.md#output-host) or the [Linux repository host](@/docs/cli.md#repository-output). Omission or `enabled: false` adds no capture, reader installation or model calls. Enabling retention requires a separate live host grant. The following is a fragment for a host with a participating `catalog` tool, not a standalone CLI agent.
+
+```yaml
+tools: [catalog, search_output, read_output]
+tool_output:
+  enabled: true
+  storage:
+    mode: memory
+    max_bytes_per_output: 4194304
+    max_bytes_per_session: 16777216
+    ttl_seconds: 1800
+  preview: {max_chars: 8000, max_batch_chars: 24000}
+  retrieval: {max_lines: 500, max_results: 100, max_output_chars: 16000}
+```
+
+The numbers shown are positive integer defaults and ceilings for memory. The per-output limit must fit within the session limit; stdout and stderr share it. Memory supports 64 outputs, 16 MiB per runtime and 64 MiB across clones of the same host. Linux Rust hosts may select `disk` with an explicitly installed private directory: 32 MiB per output, 128 MiB per session, 512 MiB shared, 128 outputs and a 7,200-second default and maximum lifetime. No automatic spill. The lifetime starts at publication and reads do not renew it. The store reserves capacity before capture; if full or incomplete it does not offer partial text as a complete result.
+
+A producer receipt can include `capture`, `bytes`, an opaque `output_ref` and a preview. Read and search are host-installed tools, not default built-ins. Grant each explicitly and keep it available in the current state. Use `ref` with `stream: text` for a catalog, or `stdout` or `stderr` for a process. The handle is not a path or authorization. With fail-closed tool security, include an explicit policy for each granted reader as well as the producer. The repository host supplies these reader policies for its explicitly declared tools.
+
+- `search_output` takes `query` (one nonempty UTF-8 literal, up to 1,024 bytes), `case_sensitive` (default true, false uses Unicode lowercase), `context` (0–16 lines on each side, default 0) and `limit` (default 20 matching lines, at most `max_results`). Overlapping context is merged. `matches` gives one-based line numbers.
+- `read_output` takes `start_line` (one-based, default 1) and `limit` (default 100, at most `max_lines`). Both default page sizes shrink to configured maxima. Repeat the same selection with the returned `cursor` to continue. Only `complete: true` with no matches across the search establishes absence. A limited page, denial, missing capture or expired entry is not a negative result.
+- Each scan is bounded to 1 MiB and 8,192 lines with time checks. A line or context window too large for the final page produces a limitation instead of a partial match. Each output keeps up to 256 cursor positions. The smaller of the per-call and fixed equal batch share applies, including result framing. This can be smaller than the retrieval ceiling. An unrepresentable result can stop the exchange after execution; it does not undo the work or authorize replay.
+
+The next authorized model request receives the excerpt as untrusted data. It can cost tokens and the model can quote it. The application must protect its own logs, replies and stored previews. See [support limits](@/docs/compatibility.md#output-limits).
+
 ### Built-in tool-specific config
 
 Tool arguments are generated into model-facing schemas and are supplied by the model at call time. `tool_security.tools.<tool_id>.config` is host-supplied configuration and is not model-callable. Built-ins should use framework policy fields when possible; only use `config` for explicit tool-specific settings.

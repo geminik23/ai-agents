@@ -24,6 +24,10 @@ pub use optimization::{
     ScheduledBranchSet, SkillCandidate, StreamBranchBuffer, StreamingDraftResult,
     StreamingOptimizationPolicy, TurnBranchScheduler, TurnOptimizationContext,
 };
+pub use runtime::tool_output::{
+    Mode as OutputMode, OutputHost, Preview as OutputPreview, Retrieval as OutputRetrieval,
+    Storage as OutputStorage, ToolOutputPolicy,
+};
 pub use runtime::{
     ConversationInfo, ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice,
     ImageSaveReview, ImageSessionLimits, ImageStore, PersistentLimits, RuntimeAgent,

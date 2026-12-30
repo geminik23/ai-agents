@@ -170,10 +170,16 @@ pub(crate) struct TaskExecutorCursor {
     pub retry_index: u32,
     #[serde(default)]
     pub invoked: bool,
+    // A synchronous review can precede a capacity pause. Transfer its original binding only if this hop actually parks.
+    #[serde(skip)]
+    pub direct_reviews: Vec<(
+        BatchAuthorization,
+        std::sync::Arc<super::response::RetainedResponse>,
+    )>,
 }
 
 impl TaskExecutorCursor {
-    // Each logical hop owns its lifecycle and retry position independently of the model call ID.
+    // Each hop owns its retry position and live approvals independently of the model call ID.
     pub(crate) fn new(request: ToolExecutionRequest, ancestry: Vec<String>) -> Self {
         Self {
             request,
@@ -181,6 +187,7 @@ impl TaskExecutorCursor {
             started_at: None,
             retry_index: 0,
             invoked: false,
+            direct_reviews: Vec::new(),
         }
     }
 }

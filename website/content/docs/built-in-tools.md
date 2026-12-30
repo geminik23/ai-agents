@@ -138,6 +138,8 @@ The built-in logging hook and the shared executor omit raw tool arguments and to
 | `move_path` | Required `source_path`, `destination_path`. Optional `overwrite=false`, `create_parent_dirs=false`, `dry_run=false`. | Same path-mutation output as `copy_path`. | Apply: write, `local_write`; dry run: `none`. `read_write(source_path)`, `write(destination_path)`. |
 | `delete_path` | Required `path`. Optional `recursive=false`, `dry_run=false`; directories require `recursive=true`. | Same path-mutation output, using `path`; `deleted`, `recursive`, byte/item counts, and summary describe the result. | Apply: delete, `destructive`; dry run: `none`. `write(path)`. Refuses to delete a configured write root. |
 
+[Retained output readers](@/docs/yaml-reference.md#retained-tool-output) are installed by an explicitly configured development host, not by the default built-in registry. A command result can be shortened even when its separately retained streams are complete.
+
 ## Host-backed and session tools
 
 | Canonical ID | Inputs and defaults | Stable successful output | Safety, approval, and bindings |

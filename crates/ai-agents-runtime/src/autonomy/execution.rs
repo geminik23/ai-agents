@@ -517,6 +517,11 @@ impl RunExecution {
         self.lifecycle.read().0.conversation_context
     }
 
+    // A paused task may keep its owner while changing goals, so the run ID alone cannot authorize output.
+    pub(crate) fn output_revision(&self) -> Option<u64> {
+        self.scope.read().as_ref().map(|s| s.objective_revision)
+    }
+
     /// Child operation cursors share the coordinator cycle rather than restarting their own allowance.
     pub(crate) fn current_cycle(&self) -> u64 {
         self.scope.read().as_ref().map_or(0, |scope| scope.cycle)
@@ -1527,6 +1532,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     }
     /// Only a response with an acknowledged ledger write can support a subsequent decoder failure.
     /// A returned transport error still consumes its original allowance without proving receipt.
+    /// The ledger retains receipt and pricing evidence, not a second copy of private reader operands.
     async fn settle_priced_llm(
         &self,
         id: &str,
@@ -1534,6 +1540,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
         settlement: Option<ProviderCostSettlement>,
     ) -> std::result::Result<(), LLMError> {
         let received = result.get("response").is_some_and(Value::is_object);
+        let result = crate::RuntimeAgent::output_settlement(result);
         self.settle_with_cost(id, result, false, settlement)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))?;
@@ -1544,7 +1551,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     }
     /// Store failure is an execution failure, never a model success that bypasses the journal.
     async fn settle_llm(&self, id: &str, result: Value) -> std::result::Result<(), LLMError> {
-        self.settle(id, result, false)
+        self.settle(id, crate::RuntimeAgent::output_settlement(result), false)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))
     }

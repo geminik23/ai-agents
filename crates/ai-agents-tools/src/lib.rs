@@ -6,6 +6,7 @@ mod footprint;
 
 pub mod lsp;
 pub mod mcp;
+pub mod output;
 mod provider;
 mod registry;
 pub mod security;

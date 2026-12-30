@@ -421,7 +421,16 @@ impl RuntimeAgent {
     }
 
     /// A non-model tool batch carries its actual source and location rather than inventing model loop/history state.
-    pub(super) async fn retain_location_batch(&self, location: TaskLocation) -> Result<()> {
+    /// A selected transition can park its actions, but it no longer needs executable losing drafts.
+    pub(super) async fn retain_location_batch(&self, mut location: TaskLocation) -> Result<()> {
+        let actions = match &mut location {
+            TaskLocation::Actions(actions) => Some(actions.as_mut()),
+            TaskLocation::Skill(skill) => skill.actions.as_deref_mut(),
+            TaskLocation::Observation(_) => None,
+        };
+        if let Some(actions) = actions {
+            self.project_output_route(&mut actions.return_to, None)?;
+        }
         location.validate()?;
         let request = location.request()?.clone();
         let execution = crate::autonomy::current_execution()

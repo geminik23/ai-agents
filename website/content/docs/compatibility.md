@@ -20,6 +20,18 @@ The Linux repository CLI defaults to restricted offline Cargo tests. Its [truste
 
 The new [pending actor input](@/docs/memory-and-identity.md#pending-actor-input) is separate from a 1.3 history snapshot. Old snapshots load without assigning prior messages to an actor. Named SQLite saves can now retain additional sensitive text until the input is settled or removed. Back up the database before upgrading, and drain pending work before downgrading or using older writers. File and Redis snapshots do not acquire actor storage. Existing custom extractors should return errors for incomplete results instead of empty successes. See [Rust extension contracts](@/docs/rust-api.md#pending-actor-memory).
 
+## Retained output in development {#output-limits}
+
+[Output lookup](@/docs/yaml-reference.md#retained-tool-output) requires a live host and the original runtime, actor, conversation generation and, when applicable, task owner and objective. A changed host revision, state, policy, registry or command runner can invalidate a reference. Stored references do not reopen output after restart. Child declarations do not inherit a parent's live grant. The standard repository CLI supports memory only. Do not enable the feature in another host unless it supplies its own grant.
+
+Output-enabled streaming buffers model decisions. A managed lookup can pause for approval or capacity and continue with the same live task owner. If the model budget is exhausted after a lookup, the host can revise the limit and resume without repeating the lookup. Only a confirmed refusal before model admission permits this reuse. A request carrying an excerpt is not automatically retried or sent to a fallback, and cannot be combined with image input.
+
+For native tool calls, the runtime keeps private replay material in memory for the active exchange and restores the original provider message only on the pinned model request. A subsequent call may require that original protocol history again, not another copy of the excerpt. Missing or expired material, a changed target or an incompatible provider can stop the exchange. This is not a promise of compatibility with every remote provider.
+
+Keep the original process alive through these waits. Restart preparation refuses a pending private lookup, excerpt or replay because the checkpoint cannot restore the private material. This refusal leaves the live pause available for cancellation. A timeout does not approve a private lookup.
+
+Increasing the model limit does not renew the output lifetime. If the source expires while waiting for approval or model capacity, the host cannot use that pause to retrieve or send the result. Cancel the paused task at its current revision instead of retrying the approval or running the producer again. Protect the [local review channel](@/docs/rust-api.md#output-host), ordinary producer previews, user-visible answers and any traffic your host captures separately.
+
 ## Task support boundaries
 
 The 1.3 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.

@@ -34,6 +34,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Retained tool output](@/docs/yaml-reference.md#retained-tool-output) lets a participating host search and read omitted lines without running the producer again. Private lookups can [resume in the same process](@/docs/compatibility.md#output-limits) after approval or a capacity wait. This is an opt-in development API, not a feature of the published 1.3 packages.
+
 [Incremental actor memory](@/docs/yaml-reference.md#incremental-actor-memory) tracks facts and relationship evaluation separately. Ordinary chat can batch facts by turn while managed tasks settle their own input.
 
 [Request compaction](@/docs/yaml-reference.md#request-compaction) lets chat and autonomous tasks summarize eligible history at a configured percentage of the active input allowance. Stored summary length and memory eviction are separate controls.
