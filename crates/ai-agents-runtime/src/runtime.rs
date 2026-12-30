@@ -1,4 +1,5 @@
 use crate::autonomy::{approval_clock, suspension::ToolGate};
+use ai_agents_core::autonomy::TaskFinalAdmission;
 use async_trait::async_trait;
 use futures::stream::{Stream, StreamExt};
 use parking_lot::RwLock;
@@ -2321,6 +2322,7 @@ impl RuntimeAgent {
 
     /// Releases only the exact owner after acknowledged settlement and maintenance quiescence, then retires private response and skill bindings.
     /// Close work admission before waiting for the gate so a captured producer cannot race cleanup.
+    /// Retire only this run's transient pages and local reviews, without refunding outstanding readers.
     pub(crate) async fn release_autonomy_run(
         &self,
         owner: &Arc<crate::autonomy::RunOwner>,
@@ -2340,6 +2342,7 @@ impl RuntimeAgent {
             return Err(AgentError::Other("autonomy runtime owner mismatch".into()));
         }
         self.retire_personal_run(owner);
+        self.retire_private_output(owner);
         // A dropped or failed release cannot make an undelivered result the next task's context.
         *self.completed_exchange.write() = owner
             .returned_exchange
@@ -2870,14 +2873,14 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Releases the ordinary input anchor and unsent chat pages on completion, error or stream drop, never on nested redispatch.
+    /// Release the root's ephemeral material, except for an exact parked task continuation, never on nested redispatch.
     fn end_root_turn(&self) {
         if *self.redispatch_depth.read() == 0 {
             self.root_user_message_committed
                 .store(false, Ordering::SeqCst);
             self.capture.end_dispatch();
             if let Some(store) = &self.output_store {
-                store.discard_pages();
+                store.discard_pages(&self.info.id);
             }
             self.ordinary_input.write().take();
             *self.active_turn_context.write() = None;
@@ -6648,7 +6651,7 @@ impl RuntimeAgent {
         }
     }
 
-    // Ephemeral pages are authorized for one destination and may not enter ordinary retry or fallback.
+    // Ephemeral pages and live provider replay are authorized for one destination, outside ordinary retry or fallback.
     // Retry eligible failures without changing the active tool contract on fallback.
     async fn complete_main_attempt_with_recovery(
         &self,
@@ -6710,7 +6713,7 @@ impl RuntimeAgent {
             .await;
 
         match primary_result {
-            Ok(response) => Ok(response),
+            Ok(response) => self.check_output_origin(&llm, response),
             Err(ai_agents_recovery::RetryFailure::Terminal { error, .. }) => {
                 Err(AgentError::LLM(error.to_string()))
             }
@@ -6739,9 +6742,11 @@ impl RuntimeAgent {
                         let mut request = ai_agents_core::GenerationRequest::new(&fitted);
                         request.tools = tools.as_ref();
                         Self::check_generation(fallback.as_ref(), &request)?;
-                        self.invoke_main_provider(fallback.as_ref(), &request)
+                        let reply = self
+                            .invoke_main_provider(fallback.as_ref(), &request)
                             .await
-                            .map_err(|error| AgentError::LLM(error.to_string()))
+                            .map_err(|error| AgentError::LLM(error.to_string()))?;
+                        self.check_output_origin(&fallback, reply)
                     }
                     LLMFailureAction::FallbackResponse { message } => {
                         if matches!(
@@ -6825,7 +6830,7 @@ impl RuntimeAgent {
         Ok((response, compliant))
     }
 
-    // Feedback is disclosed to one explicitly selected provider attempt; retries, corrective calls and fallbacks require a fresh decision.
+    // Feedback is disclosed once; a resulting private exchange must originate with the pinned provider.
     async fn complete_main_llm_once(
         &self,
         llm: Arc<dyn LLMProvider>,
@@ -6843,6 +6848,7 @@ impl RuntimeAgent {
             .invoke_main_provider(llm.as_ref(), &request)
             .await
             .map_err(|error| AgentError::LLM(error.to_string()))?;
+        let response = self.check_output_origin(&llm, response)?;
         let (response, compliant) = self.normalize_main_provider_response(response, protocol)?;
         if !compliant {
             return Err(AgentError::LLM(
@@ -7118,11 +7124,12 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Confirms a custom memory retained the committed assistant marker before any tool side effect is admitted.
+    // Check ordinary signatures and live-only replay projections before any tool side effect is admitted.
     async fn remember_committed_native_exchange(&self, content: &str) -> Result<()> {
         self.remember_active_native_exchange(content)?;
-        if !self.active_native_exchanges.read().is_empty() {
+        if !self.active_native_exchanges.read().is_empty() || self.needs_live_output() {
             let messages = self.memory.get_messages(None).await?;
+            self.check_output_replay(&messages)?;
             self.validate_active_native_history(&messages, false)?;
         }
         Ok(())
@@ -7404,7 +7411,7 @@ impl RuntimeAgent {
 
     /// Builds evidence with the exact generations and logical executor-hop identity used by the corresponding decision.
     /// Retained task timing starts at the original lifecycle, not the most recent host resume.
-    /// Output lookup operands stay out of the persisted record and completion hooks.
+    /// Output lookup operands and approval notes stay out of both the persisted policy and the error channel.
     #[allow(clippy::too_many_arguments)]
     fn record_from_parts_at(
         &self,
@@ -7435,9 +7442,15 @@ impl RuntimeAgent {
         let lookup =
             self.output_store.is_some() && tool_output::READERS.contains(&canonical_id.as_str());
         let mut approval = approval;
+        let mut policy = policy;
+        let mut output = output;
         if lookup && let Some(review) = &mut approval {
             review.modified_arguments = None;
             review.reason = None;
+            if matches!(policy.outcome, PermissionOutcome::RequiresApproval) {
+                output = "Private output review did not authorize execution".into();
+                policy.reason = Some(output.clone());
+            }
         }
         ToolExecutionRecord {
             call_id: request.call_id.clone(),
@@ -8210,6 +8223,7 @@ impl RuntimeAgent {
 
     // Finish policy, review and lock admission before polling a potentially nested tool.
     // Denials publish their record here; only the live, locked binding can continue to attempt admission.
+    // Reader review templates may render locally but cannot carry private inputs into a localization model.
     async fn prepare_tool_execution<'a>(
         &self,
         request: ToolExecutionRequest,
@@ -8870,6 +8884,10 @@ impl RuntimeAgent {
         }
 
         let hitl_lang_ctx = self.build_hitl_language_context();
+        // Local templates and condition checks still see exact values. A translation model is not a reader destination.
+        let localization = (!(self.output_store.is_some()
+            && tool_output::READERS.contains(&canonical_id.as_str())))
+        .then_some(self.llm_registry.as_ref());
         if let Some(ref hitl_engine) = self.hitl_engine {
             let check_result = self
                 .observe_purpose(
@@ -8879,7 +8897,7 @@ impl RuntimeAgent {
                         &executed_arguments,
                         &hitl_lang_ctx,
                         self.approval_handler.as_ref(),
-                        Some(&self.llm_registry),
+                        localization,
                     ),
                 )
                 .await?;
@@ -9002,7 +9020,7 @@ impl RuntimeAgent {
                         &executed_arguments,
                         &hitl_lang_ctx,
                         self.approval_handler.as_ref(),
-                        Some(&self.llm_registry),
+                        localization,
                     ),
                 )
                 .await?;
@@ -14776,7 +14794,7 @@ Respond in JSON format:
     /// is a stream; the blocking loop passes `None`. Tool start events are pushed before execution so the collected order
     /// reflects when each call was admitted, not when it finished.
     /// Batch configuration errors terminate the turn rather than becoming resumable or model-visible tool results.
-    /// Only the executor receives raw lookup arguments; transition and history projections carry no private query.
+    /// Only the live execution retains unresolved lookup operands; saved cursors and history agree on their projection.
     async fn handle_tool_calls(
         &self,
         processed_input: &str,
@@ -14790,6 +14808,7 @@ Respond in JSON format:
         // Check if a transition should fire before executing the LLM's tool call.
         // If a transition fires, on_enter actions handle the tool call correctly
         // (with proper URLs from YAML), so skip the LLM's tool call.
+        let original_content = content;
         let retained = self.retained_calls(content, &tool_calls)?;
         let content = retained.as_ref().map_or(content, |(body, _)| body.as_str());
         let transition_content = native_readable_projection(content)
@@ -14817,7 +14836,8 @@ Respond in JSON format:
             return Ok(ToolCallOutcome::TransitionFired);
         }
 
-        // Store the assistant's tool-call message so the LLM sees its own decision in conversation history. Without this, the model only sees the tool result and may repeat the same call.
+        // Keep replay state only for the selected tool branch, never a discarded transition proposal.
+        self.pin_output_replay(original_content, content)?;
         self.memory
             .add_message(ChatMessage::assistant(content))
             .await?;
@@ -14833,29 +14853,15 @@ Respond in JSON format:
         }
         let results =
             crate::autonomy::scope_task_batch(self.execute_tools_parallel(&tool_calls)).await?;
-        // Exact pending authorization cannot be rebuilt from redacted reader arguments. Never persist a mismatched cursor.
-        if let Some((_, safe)) = &retained
-            && results
-                .iter()
-                .zip(tool_calls.iter().zip(safe))
-                .any(|((_, r), (raw, redacted))| {
-                    matches!(r, Err(AgentError::TaskSuspended(_))) && raw != redacted
-                })
-        {
-            return Err(AgentError::Config(
-                "private lookup cannot be suspended with replayable arguments".into(),
-            ));
-        }
-        let tool_calls = retained
-            .as_ref()
-            .map_or(tool_calls, |(_, calls)| calls.clone());
+        let original = tool_calls;
+        let tool_calls = retained.as_ref().map_or(&original, |(_, calls)| calls);
         if let Some(execution) = crate::autonomy::current_execution() {
             let approvals = execution.take_parked_approvals(&self.info.id);
             if !approvals.is_empty() {
                 let mut state = crate::autonomy::TaskBatchState {
                     version: 1,
                     content: content.into(),
-                    calls: tool_calls,
+                    calls: tool_calls.clone(),
                     results: results
                         .into_iter()
                         .map(|(_, result)| match result {
@@ -14882,6 +14888,11 @@ Respond in JSON format:
                             .collect()
                     },
                 };
+                for (index, call) in original.iter().enumerate() {
+                    if state.results[index].is_none() {
+                        self.park_output_slot(&mut state, call)?;
+                    }
+                }
                 self.append_task_batch_prefix(&mut state, all_tool_calls)
                     .await?;
                 let id = state.approvals[0].request_id.clone();
@@ -15082,7 +15093,7 @@ Respond in JSON format:
 
     /// Post-transition regeneration starts after the selected transition and actions, never by repeating extractors or incrementing the root twice.
     /// A batch configuration error must also stop the regenerated loop without feeding the error to the model.
-    /// Ordinary regeneration still needs the live input; defer destructive compression until its replacement is recorded.
+    /// Ordinary regeneration still needs the live input and any committed private replay; defer destructive compression.
     async fn post_transition_processing(
         &self,
         processed_input: &str,
@@ -15210,6 +15221,7 @@ Respond in JSON format:
                 let history = retained
                     .as_ref()
                     .map_or(final_content.as_str(), |(body, _)| body.as_str());
+                self.pin_output_replay(&final_content, history)?;
                 self.memory
                     .add_message(ChatMessage::assistant(history))
                     .await?;
@@ -17663,6 +17675,7 @@ Respond in JSON format:
     // Do not solicit consent for a tool still blocked by a prerequisite. Admission rechecks the live stage after review.
     // Only configured reviews may approve by timeout. Real human consent expires even after handler return.
     // Parked requests retain their original clocks through the owner instead of starting a new direct wait.
+    // Private reviews have an exact local recipient; audit hooks receive status without operands or free-form notes.
     async fn request_bound_approval(
         &self,
         check_result: HITLCheckResult,
@@ -17725,7 +17738,20 @@ Respond in JSON format:
         } else {
             None
         };
-        self.hooks.on_approval_requested(&request).await;
+        let private = tool_review.filter(|review| {
+            self.output_store.is_some() && tool_output::READERS.contains(&review.tool.id())
+        });
+        let projected = private.map(|_| {
+            let mut safe = request.clone();
+            safe.context.clear();
+            safe.message.clear();
+            if let ApprovalTrigger::Tool { args, .. } = &mut safe.trigger {
+                *args = Value::Null;
+            }
+            safe
+        });
+        let observed = projected.as_ref().unwrap_or(&request);
+        self.hooks.on_approval_requested(observed).await;
         let timeout = deadline
             .map(|at| at.saturating_duration_since(approval_clock::now()))
             .or(request.timeout);
@@ -17778,8 +17804,16 @@ Respond in JSON format:
                 .await
         };
 
+        let mut observed_result = raw_result.clone();
+        if private.is_some() {
+            match &mut observed_result {
+                ApprovalResult::Modified { changes } => changes.clear(),
+                ApprovalResult::Rejected { reason } => *reason = None,
+                _ => (),
+            }
+        }
         self.hooks
-            .on_approval_result(&request.id, &raw_result)
+            .on_approval_result(&request.id, &observed_result)
             .await;
 
         // A blocking handler can outlive Tokio's timer. A late yes is not an explicit timeout disposition.
@@ -17826,10 +17860,14 @@ Respond in JSON format:
                 ApprovalResult::Timeout => {
                     if let Some(ref engine) = self.hitl_engine {
                         match engine.config().on_timeout {
-                            TimeoutAction::Approve if gate == ToolGate::Configured => (
-                                ApprovalResolvedOutcome::Approved,
-                                Ok(ApprovalResult::Approved),
-                            ),
+                            TimeoutAction::Approve
+                                if gate == ToolGate::Configured && private.is_none() =>
+                            {
+                                (
+                                    ApprovalResolvedOutcome::Approved,
+                                    Ok(ApprovalResult::Approved),
+                                )
+                            }
                             TimeoutAction::Reject | TimeoutAction::Approve => {
                                 let reason = Some("Timeout".to_string());
                                 (
@@ -17861,8 +17899,19 @@ Respond in JSON format:
                 }
             };
 
+        let mut outcome = outcome;
+        if let Some(review) = private {
+            match &mut outcome {
+                ApprovalResolvedOutcome::Modified { changes } => changes.clear(),
+                ApprovalResolvedOutcome::Rejected { reason } => *reason = None,
+                _ => (),
+            }
+            if let Ok(result) = &effective_result {
+                self.remember_reader_review(&request, result, gate, review, deadline)?;
+            }
+        }
         self.hooks
-            .on_approval_resolved(&request, &raw_result, &outcome)
+            .on_approval_resolved(observed, &observed_result, &outcome)
             .await;
 
         if let Some(at) = deadline
@@ -17982,7 +18031,7 @@ Respond in JSON format:
     }
 
     // Poll bounded siblings in the parent task. Completion order frees capacity, never determines result ownership.
-    // Drain even on per-call error before either consumer commits the ordered results.
+    // Bind each slot before polling and drain even on per-call error before committing ordered results.
     async fn collect_tool_batch(
         &self,
         tool_calls: &[ToolCall],
@@ -18014,13 +18063,18 @@ Respond in JSON format:
 
         if !self.parallel_tools.enabled || tool_calls.len() <= 1 || !can_run_parallel {
             let mut results = Vec::new();
-            for tc in tool_calls {
+            for (index, tc) in tool_calls.iter().enumerate() {
                 let result = self
                     .observe_purpose(
                         current_observation_context()
                             .map(|context| context.purpose)
                             .unwrap_or_default(),
-                        self.in_output_slot(tool_calls.len(), tc, self.execute_tool_smart(tc)),
+                        self.in_output_slot(
+                            tool_calls.len(),
+                            index,
+                            tc,
+                            self.execute_tool_smart(tc),
+                        ),
                     )
                     .await;
                 results.push((tc.id.clone(), result));
@@ -18046,6 +18100,7 @@ Respond in JSON format:
                         let result = self
                             .in_output_slot(
                                 tool_calls.len(),
+                                index,
                                 call,
                                 self.execute_model_tool(call, Some(gate)),
                             )

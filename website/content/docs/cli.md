@@ -91,6 +91,8 @@ With retention enabled, an operator-registered local check can use an independen
 
 A passing check needs the current source, a successful exit and one unambiguous `ok` record for the exact `expected_test` in that channel. A test printing a success line on stdout cannot supply it. A missing, ignored, ambiguous, malformed or oversized report (over 1 MiB) cannot prove success. An unsuccessful exit without a matching failure record does not establish that the case ran and failed. Inspect `unverified_execution` before deciding what to do next.
 
+An ignored test with a free-form reason can make the whole report ambiguous, even when a different test passed. If you need to verify just one case, review a target and an exact case filter before approving the command. The host does not narrow a previously approved command on its own.
+
 Use only trusted repositories with the standard Rust test harness. This channel separates normal output from results; it does not authenticate hostile code that writes directly to the result pipe. Custom harnesses are unsupported. The Rust harness marks `--logfile` deprecated; an incompatible toolchain may reject it. The host never falls back to grading stdout or running a second command.
 
 #### Why a passing check may not finish the task

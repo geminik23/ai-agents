@@ -1045,6 +1045,9 @@ async fn command_search_and_read_use_original_stream_without_replay() {
     }
 }
 
+#[path = "support/output_continuation.rs"]
+mod output_continuation;
+
 // A synthetic operator sets the next mock decision from the actual receipt, never from a guessed reference.
 struct ReceiptScript(MockLLMProvider);
 #[async_trait]

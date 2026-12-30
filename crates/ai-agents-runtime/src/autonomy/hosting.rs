@@ -565,6 +565,7 @@ impl AutonomyRunner {
 
     /// Projects only a validated pending prompt for the exact requested revision; it grants no response or restoration authority.
     /// The host authenticates its recipient and keeps sensitive prompt data separate from display/export snapshots.
+    /// Only the exact locally retained pause can supply private reader operands to this review channel.
     pub async fn task_interaction(
         &self,
         run_id: &str,
@@ -586,7 +587,17 @@ impl AutonomyRunner {
         let Some(pending) = payload.pending.as_ref() else {
             return Ok(None);
         };
-        let prompt = prompt(pending, &payload.settings, payload.last_response.as_deref())?;
+        let mut prompt = prompt(pending, &payload.settings, payload.last_response.as_deref())?;
+        if let Some(paused) = self.paused.lock().get(run_id)
+            && let Some(review) = paused
+                .owner
+                .output_pauses
+                .lock()
+                .review(pending, payload.objective_revision)?
+        {
+            paused.owner.check()?;
+            prompt = review;
+        }
         // Project the original root review clock; nested leaf deadlines never authorize an outer response.
         let controller_expires_at = if pending.reviewed_action.get("proposal").is_some() {
             serde_json::from_value(pending.reviewed_action["expires_at"].clone())?

@@ -1299,7 +1299,7 @@ impl AutonomyRunner {
 
     // The retained gate is released before optional restart preparation reacquires it; pending work remains owner-protected throughout.
     // Only controller reentry after an acknowledged response uses entry's terminal settlement; interrupted interactions retain their exact live cursor for recovery.
-    // Use the human-response clock before and after the claim; aggregate run limits retain their own clock.
+    // Check the private target and human-response clock before claiming; the executor rechecks both under the gate.
     async fn resume_inner(
         &self,
         run_id: &str,
@@ -1418,6 +1418,11 @@ impl AutonomyRunner {
                     "retained task batch differs from acknowledged checkpoint".into(),
                 ));
             }
+            retained
+                .owner
+                .output_pauses
+                .lock()
+                .check_host(&request_id, payload.objective_revision)?;
         }
         let (whole_expiry, approval_deadline) = {
             let retained = self.paused.lock();

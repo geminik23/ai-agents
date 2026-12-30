@@ -373,6 +373,9 @@ mod tests {
             "ok boundary\nok boundary\n",
             "ok boundary\nfailed other\n",
             "ignored: reason\nok boundary\n",
+            // Free-form ignore reasons do not have an unambiguous record boundary in the text log.
+            "ignored: not selected today other\nok boundary\n",
+            "ignored: not selected today\nok boundary\nignored other\n",
         ] {
             assert_eq!(
                 named_result(report.as_bytes(), "boundary", true),
