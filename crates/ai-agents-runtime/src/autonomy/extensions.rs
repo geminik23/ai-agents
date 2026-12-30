@@ -35,6 +35,16 @@ pub trait AutonomyValidator: Send + Sync {
     fn rework(&self, _result: &super::ValidationResult) -> Option<super::ValidationRework> {
         None
     }
+    /// Select structural facts for the coordinator's next main request. The default discloses nothing.
+    /// Only return facts the host allows this recipient to see. Do not perform I/O or infer permission from a result.
+    /// The controller checks the run, target, configuration and live owner separately from execution authority.
+    fn working_context(
+        &self,
+        _config: &Value,
+        _result: &super::ValidationResult,
+    ) -> Option<super::TaskWorkingContext> {
+        None
+    }
     /// Validates the adapter's opaque configuration before binding or replacing it.
     fn validate_config(&self, config: &Value) -> Result<()>;
     /// Declares JSON pointers to filesystem operands in this adapter's configuration; other strings are opaque.

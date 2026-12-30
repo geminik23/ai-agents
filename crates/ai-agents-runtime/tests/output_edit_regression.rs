@@ -1196,3 +1196,247 @@ async fn private_page_error_cannot_retry_or_disclose_to_backup() {
     );
     assert_eq!(producer.0.load(Ordering::SeqCst), 1);
 }
+
+// The host can request the missing section of a prior result without disclosing its data to the validator.
+struct MissingSection(AdapterDescriptor);
+
+impl AutonomyValidator for MissingSection {
+    fn descriptor(&self) -> &AdapterDescriptor {
+        &self.0
+    }
+    fn validate_config(&self, _: &Value) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+    fn evaluate(&self, input: &ValidationInput<'_>) -> ai_agents_core::Result<ValidationDecision> {
+        let observed = |tool: &str| {
+            input.evidence.tools.iter().find(|o| {
+                o.complete
+                    && o.identity.eligible(input.scope, false, false)
+                    && tool_record_eligible(&o.value)
+                    && o.value.success
+                    && o.value.canonical_id == tool
+            })
+        };
+        let origin = observed("command").unwrap();
+        let args = json!({"ref":origin.value.metadata["_retained_output"]["output_ref"],
+            "stream":"stderr","start_line":5001,"limit":2});
+        // An expired lookup also returns a successful tool result. Only a page can satisfy this request.
+        let read = observed("read_output").is_some_and(|o| {
+            serde_json::from_str::<Value>(&o.value.output)
+                .is_ok_and(|body| body["output_page"].as_str().is_some_and(|s| !s.is_empty()))
+        });
+        Ok(ValidationDecision::Complete {
+            outcome: if read {
+                GateOutcome::Pass
+            } else {
+                GateOutcome::Fail
+            },
+            reason: "An approved section is required".into(),
+            metrics: json!({"producer":origin.identity.sequence,"exact":ReworkCall::new("read_output",&args)?}),
+            evidence_refs: vec![],
+        })
+    }
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        Some(ValidationRework::Evidence(BTreeSet::from([
+            serde_json::from_value(result.metrics["exact"].clone()).unwrap(),
+        ])))
+    }
+    fn working_context(&self, _: &Value, result: &ValidationResult) -> Option<TaskWorkingContext> {
+        let sequence = result.metrics["producer"].as_u64()?;
+        Some(
+            TaskWorkingContext::default()
+                .with_output_lines(sequence, "stderr", 5001, 2)
+                .with_output_lines(sequence, "stderr", 1, 4),
+        )
+    }
+}
+
+struct SectionReader {
+    model: MockLLMProvider,
+    revoke: Option<ai_agents_runtime::OutputHost>,
+    expire: Option<ai_agents_runtime::OutputHost>,
+    pending_stage: bool,
+}
+
+#[async_trait]
+impl AgentHooks for SectionReader {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_llm_start(&self, messages: &[ai_agents_core::ChatMessage]) {
+        let Some(next) = messages
+            .iter()
+            .find(|m| m.content.contains("\"working_context\""))
+        else {
+            return;
+        };
+        let controller: Value =
+            serde_json::from_str(next.content.split_once('\n').unwrap().1).unwrap();
+        let view = &controller["working_context"];
+        if self.pending_stage {
+            assert_eq!(view["unavailable_lookups"], 2, "{view}");
+            assert!(view["lookups"].as_array().unwrap().is_empty());
+            self.model.clone().set_response("missing section");
+            return;
+        }
+        assert_eq!(view["unavailable_lookups"], 1, "{view}");
+        let reads = view["lookups"].as_array().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["start_line"], 5001);
+        if let Some(host) = &self.revoke {
+            host.revoke();
+        }
+        if let Some(host) = &self.expire {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while host.used_bytes() != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("lookup should expire during preparation");
+        }
+        self.model.clone().set_responses(
+            vec![
+                json!({"id":"read","tool":"read_output","arguments":reads[0]}).to_string(),
+                "reviewed".into(),
+            ],
+            false,
+        );
+    }
+}
+
+#[tokio::test]
+async fn working_context_limits_a_lookup_to_the_original_evidence_slot() {
+    for case in ["ready", "revoked", "expired", "pending_stage"] {
+        let available = case == "ready";
+        let expire = case == "expired";
+        let pending_stage = case == "pending_stage";
+        let mut model = MockLLMProvider::new("lookup");
+        model.set_responses(
+            vec![
+                json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}})
+                    .to_string(),
+                "missing section".into(),
+            ],
+            false,
+        );
+        let mut extensions = AutonomyExtensions::builtins();
+        extensions
+            .register_validator(Arc::new(MissingSection(AdapterDescriptor {
+                id: "host.section".into(),
+                contract_version: 1,
+                ..Default::default()
+            })))
+            .unwrap();
+        let producer = Arc::new(CatalogCommand(0.into()));
+        let host = ai_agents_runtime::OutputHost::memory("default", ["command"]);
+        let yaml = if expire {
+            LOOKUP_YAML.replace(
+                "tool_output: {enabled: true}",
+                "tool_output: {enabled: true, storage: {ttl_seconds: 2}}",
+            )
+        } else {
+            LOOKUP_YAML.to_owned()
+        };
+        let agent = Arc::new(
+            AgentBuilder::from_yaml(&yaml)
+                .unwrap()
+                .llm(Arc::new(model.clone()))
+                .auto_configure_features()
+                .unwrap()
+                .autonomy_extensions(extensions)
+                .hooks(Arc::new(SectionReader {
+                    model: model.clone(),
+                    revoke: (case == "revoked").then(|| host.clone()),
+                    pending_stage,
+                    expire: expire.then(|| host.clone()),
+                }))
+                .tool_output_host(host)
+                .build()
+                .unwrap(),
+        );
+        agent.set_command_runner(producer.clone());
+        let mut config: AutonomyConfig = serde_yaml::from_str(
+            r#"
+enabled: true
+max_turns: 2
+max_llm_calls: 5
+validation:
+  checks: [{id: section, adapter: host.section}]
+completion: {validator_passed: section}
+premature_finish: {action: fail, rework: {evidence: continue}}
+"#,
+        )
+        .unwrap();
+        if pending_stage {
+            config.defaults.lifecycle=Some(serde_yaml::from_str(
+                "- id: prepare\n  required_before_tools: [read_output]\n  completion: {response_contains: prepared}\n"
+            ).unwrap());
+        }
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "section.v1".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store.clone(),
+            "section.v1".into(),
+        )
+        .unwrap();
+        let run = runner
+            .run("Show the recorded section.", None)
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(
+            run.status == TaskRunStatus::Completed,
+            available,
+            "{:?}",
+            run.stop_reason
+        );
+        assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+        let history = model.call_history();
+        let expected = match case {
+            "ready" => 4,
+            "pending_stage" => 3,
+            _ => 2,
+        };
+        assert_eq!(history.len(), expected, "{case}: {:?}", run.stop_reason);
+        if pending_stage {
+            assert!(
+                history[2]
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("\"unavailable_lookups\":2"))
+            );
+        }
+        let exposed = history
+            .iter()
+            .filter(|req| {
+                req.messages.iter().any(|m| {
+                    m.content.contains("middle-diagnostic")
+                        && m.content.contains("answer-from-range")
+                })
+            })
+            .count();
+        assert_eq!(exposed, usize::from(available));
+        assert_eq!(run.evidence.tool_calls.len(), if available { 2 } else { 1 });
+        if available {
+            assert_eq!(
+                run.evidence.tool_calls[1].record.canonical_id,
+                "read_output"
+            );
+            assert!(run.evidence.tool_calls[1].record.executed);
+        }
+        let checkpoint = store
+            .load(&run.key.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .payload
+            .to_string();
+        assert!(!checkpoint.contains("middle-diagnostic"));
+        assert!(!checkpoint.contains("answer-from-range"));
+    }
+}

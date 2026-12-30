@@ -530,7 +530,7 @@ impl Tool for RepositoryTool {
             .and_then(|p| p.check(&args, &self.state.root));
         let fresh = check.is_some_and(local::Check::ready);
         let observe = id == "command" && ai_agents::tools::output::participating(&ctx);
-        let (result, process, cargo) = if id == "command" && self.state.local.is_none() {
+        let (mut result, process, cargo) = if id == "command" && self.state.local.is_none() {
             let name = args["expected_test"].as_str().unwrap_or_default();
             let (result, verdict) =
                 command::observe_cargo(&self.state, &call, name, self.inner.execute(operands, ctx))
@@ -548,6 +548,17 @@ impl Tool for RepositoryTool {
         } else {
             (self.inner.execute(operands, ctx).await, None, None)
         };
+        if id == "file_read"
+            && result.success
+            && let Some(revision) = &version
+            && self.state.current() == version
+        {
+            // The same workspace watch must span the entire read. A later watch cannot endorse old bytes.
+            result
+                .metadata
+                .get_or_insert_with(Default::default)
+                .insert("_workspace_read".into(), json!(revision));
+        }
         if mutation && performed(&result.output) && result.success {
             let path = path.expect("guarded mutation returned a receipt without a path");
             self.state.refresh().ok();
@@ -565,10 +576,8 @@ impl Tool for RepositoryTool {
                 verdict
             } else if observe {
                 command::assess_local(process, check, fresh)
-            } else if fresh && check.is_some_and(|c| c.matches(&receipt)) {
-                Receipt::Verified
             } else {
-                Receipt::Failed
+                command::assess_receipt(&receipt, check, fresh)
             };
             let passed = verdict == Receipt::Verified;
             if !passed

@@ -196,7 +196,12 @@ mod progress;
 mod registry_tests;
 mod replanning;
 mod rework;
+mod working_context;
 pub use rework::{ReworkCall, ValidationRework};
+pub(crate) use working_context::WorkingSet;
+pub use working_context::{
+    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext,
+};
 pub(crate) mod response;
 #[cfg(test)]
 mod rg_tests;

@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Task working context: share selected verification facts and source visibility with the next primary request through a Rust validator or the Linux repository host
 - Prepared configurations: edit agent names, prompts and host bindings in Rust while retaining YAML iteration limits, image restrictions, memory settings and tool output policy
 - Tool output: opt into bounded retention, literal search and line reads from a previous execution with a Rust host or Linux repository session
 - Private lookups: resume approval and capacity waits with the live task owner and keep native replay material out of saved history
@@ -16,6 +17,8 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Tool records: preserve the executor's classification and admission details when a tool returns conflicting metadata
+- Repository evidence: distinguish incomplete command receipts and pre-existing artifacts from failed checks and recheck replaced artifacts before suggesting repairs
 - Model limits: enforce the Rust host's admission across background memory work, concurrent children and broadcasts. Keep the host scope open until queued calls have started.
 - Session restore: keep the current conversation when a snapshot is rejected and block reuse after an interrupted or unverified custom memory restore
 - Context writes: reject empty paths and report non-object parents without replacing their values. The plain CLI now reports failed nested writes instead of printing a success message.

@@ -1232,6 +1232,7 @@ impl RuntimeAgent {
                     protocol.uses_legacy_tool_prompt(),
                     state.iterations == 1,
                     instructions.as_deref(),
+                    Some((&llm, &protocol)),
                 )
                 .await?;
             if let Some(execution) = crate::autonomy::current_execution()
@@ -1259,7 +1260,7 @@ impl RuntimeAgent {
                 state.iterations == 1,
             );
             let feedback_guard = if state.iterations == 1 {
-                self.task_validation_feedback_guard()?
+                self.task_validation_feedback_guard(messages.working.as_ref())?
             } else {
                 None
             };

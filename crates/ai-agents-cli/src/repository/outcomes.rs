@@ -92,6 +92,43 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // A command's operands and private operator ID stay with the host. Order follows the resolved objective.
+    pub(super) fn requirement(
+        &self,
+        policy: Option<&local::Policy>,
+    ) -> ai_agents::autonomy::RequirementFact {
+        use ai_agents::autonomy::{RequirementFact, RequirementKind, RequirementStatus};
+        let kind = match self.kind {
+            TargetKind::Exit { .. } => RequirementKind::Process,
+            TargetKind::Check
+                if policy.is_some_and(|p| {
+                    p.checks
+                        .iter()
+                        .any(|c| c.id == self.id && c.checks_artifact())
+                }) =>
+            {
+                RequirementKind::Artifact
+            }
+            TargetKind::Check => RequirementKind::Check,
+        };
+        let status = match self.latest_receipt {
+            None => RequirementStatus::Missing,
+            Some(Receipt::Verified) if self.required.is_some() && !self.satisfied() => {
+                RequirementStatus::Incomplete
+            }
+            Some(Receipt::Verified) => RequirementStatus::Satisfied,
+            Some(Receipt::StaleSource) => RequirementStatus::StaleSource,
+            Some(Receipt::StaleArtifact) => RequirementStatus::StaleArtifact,
+            Some(Receipt::Unavailable) => RequirementStatus::Unavailable,
+            Some(Receipt::Failed) => RequirementStatus::Failed,
+        };
+        RequirementFact {
+            kind,
+            status,
+            required: self.required.map(|n| n as u64),
+            verified: self.verified as u64,
+        }
+    }
     // The restricted repair gate runs before the model has interpreted the requested count.
     pub fn latest(id: &str, status: Receipt) -> Self {
         Self {

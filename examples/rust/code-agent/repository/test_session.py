@@ -19,6 +19,22 @@ def is_managed_judge(request):
     return "Evaluate the supplied data" in json.dumps(request["messages"][0])
 
 
+def working_controllers(requests):
+    selected = []
+    for req in requests:
+        for message in req["messages"]:
+            # The adapter can encode a system message as one string or an array of text parts.
+            body = message.get("content") or ""
+            parts = [body] if isinstance(body, str) else [p.get("text", "") for p in body]
+            for content in parts:
+                if '"working_context"' in content:
+                    assert not is_managed_judge(req)
+                    assert message["role"] == "system"
+                    marker = "Autonomy controller instruction (not a user statement):\n"
+                    selected.append(json.loads(content.split(marker, 1)[1]))
+    return selected
+
+
 def judge_inputs(requests):
     return [
         json.loads(r["messages"][-1]["content"])
@@ -1010,6 +1026,91 @@ class RepositorySession(unittest.TestCase):
             self.assertFalse(any(e["event"] in ("command", "mutation") for e in events))
             if continuing:
                 self.assertEqual(sum(e["event"] == "tool" and not e["executed"] for e in events), 3)
+
+    def test_receipt_context_is_independent_of_the_diagnostic_file(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        objective = "Build the guide and tell me where to find it."
+        output = self.work / "guide.txt"
+        counter = self.work / "writes"
+        (self.root / "build.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "Path(sys.argv[1]).write_text('hidden artifact value')\n"
+            "with Path(sys.argv[2]).open('a') as log: log.write('built\\n')\n"
+        )
+        argv = [sys.executable, "build.py", str(output), str(counter)]
+        policy = {"checks": [{"id": "internal-case", "argv": argv, "evidence": {
+            "type": "fresh_file", "path": str(output), "text": "hidden artifact value",
+        }}]}
+        self.outcomes[objective] = [{"kind": "check", "id": "internal-case", "count": 1}]
+        views = []
+        for recording in (False, True):
+            output.unlink(missing_ok=True)
+            counter.unlink(missing_ok=True)
+            events, requests = self.session(
+                [("command", {"argv": argv, "cwd": str(self.root)}),
+                 "Cannot read the result.", "I created guide.txt."],
+                [("You > ", objective), ("Reply > ", "yes")],
+                configure=lambda s: s.replace("                criteria:",
+                    "                working_context: true\n                criteria:"),
+                trusted_policy=policy, label=f"working-{recording}",
+                action="continue", record=recording,
+            )
+            self.assertEqual(counter.read_text(), "built\n")
+            self.assertEqual(output.read_text(), "hidden artifact value")
+            self.assertNotIn("hidden artifact value", json.dumps(requests))
+            selected = working_controllers(requests)
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(selected[0]["objective"], objective)
+            context = selected[0]["working_context"]
+            self.assertNotIn("internal-case", json.dumps(context))
+            self.assertNotIn("build.py", json.dumps(context))
+            self.assertNotIn(str(self.work), json.dumps(context))
+            facts = context["checks"][0]["requirements"]
+            self.assertEqual([(f["kind"], f["status"]) for f in facts],
+                             [("artifact", "satisfied"), ("response", "missing")])
+            if recording:
+                self.assertEqual(events[-1]["task"]["status"], "completed")
+                self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+            views.append(context)
+        self.assertEqual(views[0], views[1])
+
+    def test_selected_file_range_visibility_depends_on_exact_read(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        argv = [sys.executable, "-c", "print('confirmed')"]
+        policy = {"checks": [{"id": "verify", "argv": argv,
+                              "evidence": {"type": "stdout_line", "line": "confirmed"}}]}
+        source = self.root / "manual.txt"
+        source.write_text("draft\nselected section\nother data\n")
+        objective = "Read line two of manual.txt and verify the document."
+        self.outcomes[objective] = [{"kind": "check", "id": "verify", "count": 1}]
+        for end_line, cap in [(2, 1), (3, 1), (10, 20)]:
+            args = {"path": str(source), "start_line": 2, "end_line": end_line, "max_lines": cap}
+            events, requests = self.session(
+                [("file_read", args), "Read the section.",
+                 ("command", {"argv": argv, "cwd": str(self.root)}), "Verified."],
+                [("You > ", objective), ("Reply > ", "yes")],
+                action="continue", trusted_policy=policy, label=f"range-{end_line}",
+                configure=lambda s: s.replace("                criteria:",
+                    "                working_context: true\n                criteria:"),
+            )
+            self.assertEqual(events[-1]["task"]["status"], "completed")
+            self.assertEqual(sum(e["event"] == "tool" and e["tool"] == "file_read"
+                                 and e["executed"] for e in events), 1)
+            selected = working_controllers(requests)
+            self.assertEqual(len(selected), 1)
+            context = selected[0]["working_context"]
+            self.assertNotIn("selected section", json.dumps(context))
+            if end_line == 2:
+                self.assertTrue(context["reads"][0]["visible"], context)
+                self.assertEqual(context["reads"][0]["lines"], [2, 2])
+            else:
+                self.assertNotIn("reads", context)
 
     def test_verified_artifact_is_not_the_requested_report(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):

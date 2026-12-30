@@ -94,6 +94,26 @@ Diagnostics checks query all severities and apply the configured severity predic
 
 The optional validation shortcuts are `required`, `commands: [string]`, `diagnostics: {enabled, fail_on_error}` and `judge: {enabled, llm, pass_threshold, criteria}`. They do not create separate executors. Prefer named checks when referring to exact IDs, schedules and dependencies.
 
+#### Working context for repository checks (development) {#repository-working-context}
+
+The Linux repository host can show the next primary model which checks still need evidence. In a development checkout, add the boolean `working_context` to the `config` of the existing required `repository.receipts` check. Keep the original criteria and all other settings. This excerpt shows the placement inside `validation.checks`.
+
+```yaml
+- id: work
+  adapter: repository.receipts
+  schedule: completion
+  config:
+    working_context: true
+    criteria:
+      - Verify the requested output and the final report against the current inputs.
+```
+
+Omission and `false` leave the extra view off. This is a setting of this adapter. Other [Rust validators](@/docs/rust-api.md#task-working-context) decide what they may disclose. Ordinary chat has no such check.
+
+To compare requests, keep the same allowed continuation policy and ask for a document and its location. If the host verifies the document but the answer omits a required report, the next controller message can show a satisfied artifact and a missing response as separate facts. With the option off, the same [rework limits](#validation-rework) still apply. The option never switches a question or stop into a continuation. A request carrying these facts stays on the primary model and has no automatic retry or fallback. This can change how a provider error ends the task.
+
+The view uses counts, status and the checked cycle. It can also indicate whether a verified file range is still visible after compaction. It does not copy the file, expected text, command arguments or diagnostic log into these facts. Normal tool results remain subject to their own visibility and retention rules. See the [repository CLI](@/docs/cli.md#repository-evidence) for the difference between an unavailable check and a failed one.
+
 #### Rework after validation {#validation-rework}
 
 `premature_finish.rework` optionally overrides `action` for work classified by a required host validator. Each field accepts `continue`, `ask_user`, `summarize_and_stop` or `fail`. Omitted fields inherit independently from the surrounding profile and then fall back to `action` (default `continue`). A validator that supplies no classification keeps the existing behavior. Do not combine a rework map with enabled `validation_feedback`.

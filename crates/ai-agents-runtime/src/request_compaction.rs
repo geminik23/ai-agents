@@ -116,6 +116,8 @@ pub(super) struct MainPrompt {
     pub(super) history: Range<usize>,
     pub(super) live: usize,
     pub(super) committed_chat: bool,
+    // Protected from history compaction. Visibility is resolved after fitting the actual primary request.
+    pub(super) working: Option<std::sync::Arc<crate::autonomy::WorkingSet>>,
     pub(super) prepared: parking_lot::Mutex<Option<PreparedCompaction>>,
 }
 

@@ -37,6 +37,8 @@ pub(crate) struct RunExecution {
     pub(crate) approval_deadlines: parking_lot::Mutex<std::collections::BTreeMap<String, Instant>>,
     pub(crate) controller: parking_lot::Mutex<Option<Box<ControllerContinuation>>>,
     pub(crate) capacity_model: parking_lot::Mutex<Option<Box<TaskLoopState>>>,
+    // Only the next coordinating model position can consume this selection. A resumed controller rebuilds it.
+    pub(crate) working_context: parking_lot::Mutex<Option<Box<WorkingSet>>>,
     pub(crate) parked_batches:
         parking_lot::Mutex<std::collections::BTreeMap<String, TaskBatchState>>,
     pub(crate) parked_executor_cursors: parking_lot::Mutex<
@@ -161,6 +163,7 @@ impl RunExecution {
             parked_batches: Default::default(),
             controller: Default::default(),
             capacity_model: Default::default(),
+            working_context: Default::default(),
             parked_executor_cursors: Default::default(),
             delegate_frames: Default::default(),
             stop: parking_lot::RwLock::new(None),
@@ -229,6 +232,15 @@ impl RunExecution {
                 && identity.stage == scope.stage
                 && identity.mutation_generation == self.mutation_generation()
         })
+    }
+
+    // A prepared disclosure belongs to one live coordinating cycle, including its exact target and validation attempts.
+    pub(crate) fn working_context_current(&self, scope: &EvaluationScope) -> bool {
+        !self.owner.is_abandoned()
+            && !self.owner.work.unsettled()
+            && !self.participants.unsettled()
+            && self.mutation_generation() == scope.mutation_generation
+            && self.scope.read().as_ref() == Some(scope)
     }
 
     /// Captures immutable profile policy for interaction bridges without exposing mutable controller authority.

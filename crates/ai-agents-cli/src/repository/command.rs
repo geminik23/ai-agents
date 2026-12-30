@@ -292,11 +292,45 @@ impl CommandRunner for CargoRunner {
 }
 
 pub(super) fn finished(receipt: &Value) -> bool {
-    receipt["exit_code"] == 0
-        && receipt["success"] == true
-        && receipt["truncated"] == false
-        && receipt["execution_state"] == "finished"
+    receipt_exit(receipt) == Some(0) && receipt["truncated"] == false
+}
+
+// Use the actual bounded command receipt when the host did not collect independent output evidence.
+pub(super) fn assess_receipt(
+    receipt: &Value,
+    check: Option<&local::Check>,
+    fresh: bool,
+) -> Receipt {
+    let Some(exit) = receipt_exit(receipt) else {
+        return Receipt::Unavailable;
+    };
+    // A complete exit is an independent observation. The legacy proof contract still requires
+    // the entire transcript to verify a successful named check or a freshly generated file.
+    if receipt["truncated"] != false {
+        return Receipt::Unavailable;
+    }
+    let stdout_line = check
+        .and_then(local::Check::stdout_target)
+        .and_then(|line| {
+            receipt["stdout"]
+                .as_str()
+                .map(|text| text.lines().any(|s| s == line))
+        });
+    assess_local(
+        Some(ai_agents::tools::output::ProcessEvidence { exit, stdout_line }),
+        check,
+        fresh,
+    )
+}
+
+// The tool can return a valid envelope even when the process did not start or its status is unknown.
+pub(super) fn receipt_exit(receipt: &Value) -> Option<i32> {
+    let exit = i32::try_from(receipt["exit_code"].as_i64()?).ok()?;
+    (receipt["execution_state"] == "finished"
         && receipt["termination"] == "exited"
+        && receipt["timed_out"] != true
+        && receipt["success"].as_bool() == Some(exit == 0))
+    .then_some(exit)
 }
 
 // A local operator check and the restricted harness use different sources of truth.
@@ -321,6 +355,57 @@ pub(super) fn assess_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_or_unavailable_receipts_do_not_establish_failure() {
+        use Receipt::*;
+        let check: local::Check = serde_json::from_value(
+            json!({"id":"report","argv":["render"],"evidence":{"type":"stdout_line","line":"published"}}),
+        ).unwrap();
+        let complete = json!({"execution_state":"finished","termination":"exited","exit_code":0,"success":true,"truncated":false,"stdout":"published"});
+        let assess = |value: &Value| assess_receipt(value, Some(&check), true);
+        assert_eq!(assess(&complete), Verified);
+        let mut other = complete.clone();
+        other["stdout"] = json!("other");
+        assert_eq!(assess(&other), Failed);
+        for (field, value) in [
+            ("truncated", json!(true)),
+            ("termination", json!("killed")),
+            ("execution_state", json!("not_started")),
+            ("stdout", Value::Null),
+            ("exit_code", json!(2)),
+        ] {
+            let mut input = complete.clone();
+            input[field] = value;
+            assert_eq!(assess(&input), Unavailable, "{field}");
+        }
+        other["exit_code"] = json!(2);
+        other["success"] = json!(false);
+        assert_eq!(assess(&other), Failed);
+        other["truncated"] = json!(true);
+        assert_eq!(assess(&other), Unavailable);
+        assert_eq!(receipt_exit(&other), Some(2));
+        assert_eq!(assess_receipt(&complete, None, true), Unavailable);
+    }
+
+    #[test]
+    fn preexisting_artifacts_and_io_errors_are_not_failed_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        let check: local::Check = serde_json::from_value(
+            json!({"id":"report","argv":["render"],"evidence":{"type":"fresh_file","path":path,"text":"ready"}}),
+        ).unwrap();
+        let receipt = json!({"execution_state":"finished","termination":"exited","exit_code":0,"success":true,"truncated":false});
+        let assess = |fresh| assess_receipt(&receipt, Some(&check), fresh);
+        let fresh = check.ready();
+        assert_eq!(assess(fresh), Receipt::Failed);
+        fs::write(&path, "ready").unwrap();
+        assert_eq!(assess(fresh), Receipt::Verified);
+        assert_eq!(assess(check.ready()), Receipt::Unavailable);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(assess(fresh), Receipt::Unavailable);
+    }
+
     #[test]
     fn incomplete_display_is_not_failure_or_authority() {
         use ai_agents::tools::output::ProcessEvidence;

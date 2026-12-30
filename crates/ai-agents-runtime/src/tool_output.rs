@@ -839,6 +839,51 @@ impl RuntimeAgent {
             && entry.source_current(self)
     }
 
+    // A validator may suggest a range only while the original source and this exact reader destination are live.
+    // This samples a reference. Obtaining the bytes still requires ordinary tool admission and the page guard.
+    pub(super) fn working_output_current(&self, args: &Value) -> bool {
+        let Some(store) = &self.output_store else {
+            return false;
+        };
+        let Ok(query) = serde_json::from_value::<pages::Query>(args.clone()) else {
+            return false;
+        };
+        let entry = store.state.lock().entries.get(&query.id).cloned();
+        query.validate(false, store.policy.retrieval)
+            && entry.is_some_and(|entry| {
+                entry.streams.contains_key(query.stream.as_str()) && self.readable(&entry)
+            })
+    }
+
+    // Never promote a reference to another provider or suggest a different call in a one-operation evidence slot.
+    pub(super) fn bind_working_outputs(
+        &self,
+        working: &mut crate::autonomy::WorkingSet,
+        recipient: Option<(&Arc<dyn LLMProvider>, &MainToolProtocol)>,
+        execution: &crate::autonomy::RunExecution,
+    ) {
+        if working.lookups.is_empty() {
+            return;
+        }
+        let reader = execution.allows_tool("read_output")
+            && recipient.is_some_and(|(llm, protocol)| {
+                self.output_store
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(llm, &s.destination))
+                    && protocol.tool_ids.iter().any(|id| id == "read_output")
+            });
+        let requested = working.lookups.len();
+        working.lookups.retain(|args| {
+            reader
+                && self.working_output_current(args)
+                && execution.rework_allows(self, "read_output", args, false)
+        });
+        if requested != working.lookups.len() {
+            working.view["unavailable_lookups"] = json!(requested - working.lookups.len());
+            working.view["lookups"] = json!(working.lookups);
+        }
+    }
+
     // A paused model has no active task-local execution. Check its actual owner before consuming the host response.
     // The eventual provider dispatch still needs the full in-scope check, including actor and child identity.
     pub(crate) fn check_output_wait(
