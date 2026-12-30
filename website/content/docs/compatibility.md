@@ -16,6 +16,14 @@ The 1.3 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sy
 
 The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML.
 
+## Turn preparation in development {#turn-preparation}
+
+The development runtime refreshes per-turn sources and checks required runtime keys before a `max_turns` transition can run exit or entry actions. Earlier versions could run the transition before reporting a missing key. Move required values supplied by transition actions into host input or a YAML default. A callback that used to read an entry action's output must now use data available before the transition.
+
+For ordinary chat, correct a missing input or a failed refresh and retry. If an exit action has already started and the transition is interrupted, the runtime blocks automatic replay in that state generation. Check any external effects before explicitly resetting or restoring the session. An error or a dropped stream cannot undo an action.
+
+With `identification.method: from_context`, provide the ID in the configured context path. An absent or invalid ID clears the prior actor, including one supplied at CLI startup with `--actor`. Use `explicit` if the startup actor should remain the default. Use separate runtimes and storage scopes when users must not share history.
+
 ## Incremental memory in development
 
 The new [pending actor input](@/docs/memory-and-identity.md#pending-actor-input) is separate from a 1.3 history snapshot. Old snapshots load without assigning prior messages to an actor. Named SQLite saves can now retain additional sensitive text until the input is settled or removed. Back up the database before upgrading, and drain pending work before downgrading or using older writers. File and Redis snapshots do not acquire actor storage. Existing custom extractors should return errors for incomplete results instead of empty successes. See [Rust extension contracts](@/docs/rust-api.md#pending-actor-memory).
