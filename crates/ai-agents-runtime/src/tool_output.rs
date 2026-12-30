@@ -1231,6 +1231,66 @@ mod tests {
         let limited = read(json!({"ref":id,"stream":"text"}), 118).unwrap();
         assert!(limited.get("limited").is_some());
     }
+    // A second writer must not win the same last space, even when both read the same initial balance.
+    #[test]
+    fn simultaneous_reservations_never_double_spend() {
+        let host = OutputHost::memory("default", ["echo"]);
+        let agent = agent(host.clone());
+        let store = agent.output_store.as_ref().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let compete = || {
+                barrier.wait();
+                Reservation::acquire(store)
+            };
+            let sibling = scope.spawn(compete);
+            let first = compete();
+            let second = sibling.join().unwrap();
+            assert_ne!(first.is_some(), second.is_some());
+            assert_eq!(host.used_bytes(), 8192);
+        });
+        assert_eq!(host.used_bytes(), 0);
+        assert_eq!(store.count.load(Ordering::SeqCst), 0);
+    }
+
+    // Exercise actual serialized page limits, not just a row-count boundary, with one immutable source.
+    #[tokio::test]
+    async fn escaped_pages_advance_only_over_delivered_rows() {
+        let agent = agent(OutputHost::memory("default", ["echo"]));
+        let store = agent.output_store.as_ref().unwrap();
+        let rows: Vec<_> = (0..80).map(|i| format!("{i} 한글\t\"\\")).collect();
+        let receipt = store
+            .save(
+                agent.output_owner().unwrap(),
+                None,
+                Capture::Text(rows.join("\r\n")),
+                Reservation::acquire(store),
+            )
+            .await;
+        let id = receipt["output_ref"].as_str().unwrap();
+        let entry = store.state.lock().entries[id].clone();
+        let mut args = json!({"ref":id,"stream":"text"});
+        let mut actual = Vec::new();
+        for _ in 0..rows.len() {
+            let query: pages::Query = serde_json::from_value(args.clone()).unwrap();
+            let body = query
+                .page(&entry, &entry.streams["text"], Retrieval::default(), 240)
+                .unwrap();
+            assert!(body.chars().count() <= 240);
+            let page: Value = serde_json::from_str(&body).unwrap();
+            for row in page["lines"].as_array().unwrap() {
+                assert_eq!(row["line"], actual.len() + 1);
+                actual.push(row["text"].as_str().unwrap().to_owned());
+            }
+            if page["complete"] == true {
+                break;
+            }
+            assert!(page["cursor"].is_string());
+            args["cursor"] = page["cursor"].clone();
+        }
+        assert_eq!(actual, rows);
+    }
+
     // Expiry and quota release are independent: an active reader holds the charge until it exits.
     #[tokio::test]
     async fn expiry_is_visible_only_to_the_original_owner() {

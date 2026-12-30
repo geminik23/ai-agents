@@ -83,6 +83,9 @@ impl Tool for Probe {
     }
     // Hold only the first body so both premature entry and a missed refill are observable.
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        if args["capture"] == true {
+            ai_agents_tools::output::capture_text(&ctx, self.0);
+        }
         let id = ctx.call_id;
         let op = if ctx.classification.concurrency_safe {
             self.0
@@ -541,6 +544,31 @@ async fn parallel_tools_fallback_grant() {
             1
         );
     }
+}
+
+// A safe retry and its authorized fallback share an ID but not retained bytes or a result reference.
+#[tokio::test]
+async fn output_attempts_do_not_overwrite_their_predecessor() {
+    let trace = Arc::new(Trace::default());
+    let model = model(&[("same", "fail", json!({"capture":true}))], false);
+    let host = ai_agents_runtime::OutputHost::memory("default", ["fail", "dependent"]);
+    let agent = builder(&trace, &model, "fail, dependent", "tool_output: {enabled: true}\nerror_recovery:\n  tools:\n    fail: {max_retries: 1, on_failure: {action: fallback, fallback_tool: dependent}}\n")
+        .tool_output_host(host.clone()).build().unwrap();
+    run(&agent, false).await;
+    assert_eq!(host.used_bytes(), 2 * "fail".len() + "dependent".len());
+    let records = trace.records.lock();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].call_id, records[1].call_id);
+    let first = records[0].metadata["_retained_output"]["output_ref"]
+        .as_str()
+        .unwrap();
+    let second = records[1].metadata["_retained_output"]["output_ref"]
+        .as_str()
+        .unwrap();
+    assert_ne!(first, second);
+    let request = model.last_call().unwrap();
+    let result = &request.messages.last().unwrap().content;
+    assert!(result.contains(second) && !result.contains(first));
 }
 
 // Compaction at both model positions must not replace the pending operation or the live objective.

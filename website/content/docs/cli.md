@@ -87,6 +87,12 @@ The Linux repository host supports [memory retention](@/docs/yaml-reference.md#r
 
 With retention enabled, an operator-registered local check can use an independently observed complete stdout line or a fresh artifact and current source despite a shortened display. An actual exit status is separate from both checks. A shortened restricted Cargo receipt alone still cannot certify a named test. Insufficient evidence is not proof of test failure or permission to edit. Output retrieval does not override a rework restriction. Protect `--results` separately; the ordinary command preview and approved arguments may be recorded.
 
+**Named Cargo checks (development):** With or without retention, the restricted host asks you to approve one Cargo invocation with a fixed libtest argument: `--logfile /libtest-results`. The host adds the harness separator when needed, preserves your target and filter (including `--exact`) and does not rerun the command. The recorded `argv` identifies the reviewed Cargo request. The host mounts a separate temporary FIFO outside the source copy and drains it alongside stdout and stderr. No test log file is kept in the workspace.
+
+A passing check needs the current source, a successful exit and one unambiguous `ok` record for the exact `expected_test` in that channel. A test printing a success line on stdout cannot supply it. A missing, ignored, ambiguous, malformed or oversized report (over 1 MiB) cannot prove success. An unsuccessful exit without a matching failure record does not establish that the case ran and failed. Inspect `unverified_execution` before deciding what to do next.
+
+Use only trusted repositories with the standard Rust test harness. This channel separates normal output from results; it does not authenticate hostile code that writes directly to the result pipe. Custom harnesses are unsupported. The Rust harness marks `--logfile` deprecated; an incompatible toolchain may reject it. The host never falls back to grading stdout or running a second command.
+
 #### Why a passing check may not finish the task
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.

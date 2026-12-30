@@ -327,7 +327,6 @@ impl ai_agents_core::autonomy::TaskFinalAdmission for ClosedTurn {
 }
 
 struct RepositoryTool {
-    output_enabled: bool,
     inner: RepositoryImplementation,
     state: Arc<State>,
 }
@@ -339,14 +338,10 @@ impl Tool for RepositoryTool {
             return None;
         };
         // Pin the runner, but keep the outer review and revision checks and never attest a generic fixed command.
-        if self.output_enabled
-            && self.id() == "command"
-            && !*self.state.awaiting_validation.lock().unwrap()
-        {
+        if self.id() == "command" && !*self.state.awaiting_validation.lock().unwrap() {
             let mut binding = inner.bind_host_operation()?;
             binding.operation = "repository.reviewed_command";
             binding.tool = Arc::new(Self {
-                output_enabled: self.output_enabled,
                 inner: RepositoryImplementation::Tool(binding.tool),
                 state: self.state.clone(),
             });
@@ -360,7 +355,6 @@ impl Tool for RepositoryTool {
         Some(ai_agents_core::HostToolBinding {
             operation: "repository.closed_turn",
             tool: Arc::new(Self {
-                output_enabled: self.output_enabled,
                 inner: RepositoryImplementation::Tool(inner.clone()),
                 state: self.state.clone(),
             }),
@@ -536,16 +530,23 @@ impl Tool for RepositoryTool {
             .and_then(|p| p.check(&args, &self.state.root));
         let fresh = check.is_some_and(local::Check::ready);
         let observe = id == "command" && ai_agents::tools::output::participating(&ctx);
-        let (result, process) = if observe {
+        let (result, process, cargo) = if id == "command" && self.state.local.is_none() {
+            let name = args["expected_test"].as_str().unwrap_or_default();
+            let (result, verdict) =
+                command::observe_cargo(&self.state, &call, name, self.inner.execute(operands, ctx))
+                    .await;
+            (result, None, Some(verdict))
+        } else if observe {
             let line = check.and_then(local::Check::stdout_target);
-            ai_agents::tools::output::observe_process(
+            let (result, proof) = ai_agents::tools::output::observe_process(
                 &ctx,
                 line,
                 self.inner.execute(operands, ctx.clone()),
             )
-            .await
+            .await;
+            (result, proof, None)
         } else {
-            (self.inner.execute(operands, ctx).await, None)
+            (self.inner.execute(operands, ctx).await, None, None)
         };
         if mutation && performed(&result.output) && result.success {
             let path = path.expect("guarded mutation returned a receipt without a path");
@@ -556,25 +557,15 @@ impl Tool for RepositoryTool {
             }
         } else if id == "command" {
             let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
-            let named_test = args["expected_test"].as_str().unwrap_or_default();
             let artifact = check.and_then(local::Check::artifact_version);
             use outcomes::Receipt;
-            let verdict = if observe {
-                command::assess(
-                    process,
-                    &receipt,
-                    named_test,
-                    self.state.local.is_some(),
-                    check,
-                    fresh,
-                )
-            } else if result.success
-                && if self.state.local.is_some() {
-                    fresh && check.is_some_and(|c| c.matches(&receipt))
-                } else {
-                    command::passed(&receipt, named_test)
-                }
-            {
+            let verdict = if !result.success {
+                Receipt::Unavailable
+            } else if let Some(verdict) = cargo {
+                verdict
+            } else if observe {
+                command::assess_local(process, check, fresh)
+            } else if fresh && check.is_some_and(|c| c.matches(&receipt)) {
                 Receipt::Verified
             } else {
                 Receipt::Failed
@@ -785,7 +776,7 @@ fn declaration(
             if let Some(policy) = local {
                 json!({"commands":{"deny":policy.deny_programs},"working_dirs":[root],"require_confirmation":true})
             } else {
-                json!({"allowed_commands":command::commands().iter().map(|a|json!({"argv":a})).collect::<Vec<_>>(),"command_templates":command::templates(),"working_dirs":[root],"deny_shell":true,"deny_interactive":true,"env_passthrough":[],"require_confirmation":true})
+                json!({"allowed_commands":command::commands().iter().map(|a|json!({"argv":a})).collect::<Vec<_>>(),"command_templates":command::templates(),"confirmation_message":command::confirmation(),"working_dirs":[root],"deny_shell":true,"deny_interactive":true,"env_passthrough":[],"require_confirmation":true})
             },
         ),
     ] {
@@ -1057,10 +1048,10 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     let cargo = (command_enabled && state.local.is_none())
         .then(installed_toolchain)
         .transpose()?;
-    let registry = workspace_tools(&state, output.enabled)?;
+    let registry = workspace_tools(&state)?;
     if state.local.is_none() {
         println!(
-            "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output."
+            "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output. The host adds --logfile /libtest-results for trusted standard Rust harnesses."
         );
     }
     let (mut io, ui) = if plain {
@@ -1126,7 +1117,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     Ok(())
 }
 
-fn workspace_tools(state: &Arc<State>, output_enabled: bool) -> Result<ToolRegistry> {
+fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
     let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
     let mut base = ToolRegistry::new();
     guard.install(&mut base)?;
@@ -1155,7 +1146,6 @@ fn workspace_tools(state: &Arc<State>, output_enabled: bool) -> Result<ToolRegis
             _ => RepositoryImplementation::Tool(base.get(id).ok_or("workspace tool missing")?),
         };
         registry.register(Arc::new(RepositoryTool {
-            output_enabled,
             inner,
             state: state.clone(),
         }))?;

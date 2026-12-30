@@ -1126,3 +1126,70 @@ async fn task_output_page_is_not_checkpoint_or_hook_payload() {
         );
     }
 }
+
+// Fail only after the read completed, not before the original command or its lookup.
+struct FailPage(ReceiptScript);
+#[async_trait]
+impl AgentHooks for FailPage {
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        self.0.on_tool_execution_record(record).await;
+        if record.canonical_id == "search_output" {
+            assert!(record.executed && record.success);
+            self.0.0.clone().set_error("page transport failed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_page_error_cannot_retry_or_disclose_to_backup() {
+    let mut main = MockLLMProvider::new("main");
+    main.set_response(
+        json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}}).to_string(),
+    );
+    let mut backup = MockLLMProvider::new("backup");
+    backup.set_response("backup reply");
+    let producer = Arc::new(CatalogCommand(0.into()));
+    let yaml = format!(
+        "{LOOKUP_YAML}error_recovery:\n  default: {{max_retries: 1}}\n  llm:\n    on_failure: {{action: fallback_llm, fallback_llm: backup}}\n"
+    );
+    let agent = AgentBuilder::from_yaml(&yaml)
+        .unwrap()
+        .llm_alias("default", Arc::new(main.clone()))
+        .llm_alias("backup", Arc::new(backup.clone()))
+        .auto_configure_features()
+        .unwrap()
+        .hooks(Arc::new(FailPage(ReceiptScript(main.clone()))))
+        .tool_output_host(ai_agents_runtime::OutputHost::memory(
+            "default",
+            ["command"],
+        ))
+        .build()
+        .unwrap();
+    agent.set_command_runner(producer.clone());
+    let error = agent.chat("inspect").await.unwrap_err();
+    assert!(error.to_string().contains("output page request failed"));
+    let history = main.call_history();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("middle-diagnostic"))
+    );
+    assert_eq!(backup.call_count(), 0);
+    // An ordinary later request still has its own recovery policy, but cannot replay the consumed page.
+    assert_eq!(
+        agent.chat("ordinary").await.unwrap().content,
+        "backup reply"
+    );
+    assert_eq!(backup.call_count(), 1);
+    assert!(
+        backup
+            .last_call()
+            .unwrap()
+            .messages
+            .iter()
+            .all(|m| !m.content.contains("middle-diagnostic"))
+    );
+    assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+}

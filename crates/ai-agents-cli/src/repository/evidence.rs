@@ -194,6 +194,18 @@ fn command_rework(
     }
 }
 
+#[test]
+fn unavailable_case_cannot_authorize_repair_or_a_repeat() {
+    let check = ReworkCall::new("command", &json!({"expected_test":"boundary"})).unwrap();
+    let disposition = |status| command_rework(std::iter::once((Some(status), Some(check.clone()))));
+    assert_eq!(disposition(Receipt::Unavailable), ValidationRework::Clarify);
+    assert_eq!(disposition(Receipt::Failed), ValidationRework::Repair);
+    assert_eq!(
+        disposition(Receipt::StaleSource),
+        ValidationRework::Evidence(BTreeSet::from([check]))
+    );
+}
+
 impl Evidence {
     fn assess(
         &self,
@@ -269,15 +281,9 @@ impl Evidence {
                     {
                         Receipt::Unavailable
                     }
-                    Some(p) if p.process.is_some() => Receipt::Verified,
-                    Some(_)
-                        if check.map_or_else(
-                            || command::passed(&receipt, name),
-                            |c| c.matches(&receipt),
-                        ) =>
-                    {
-                        Receipt::Verified
-                    }
+                    // The live runner already examined libtest's dedicated channel. Never re-grade its preview.
+                    Some(p) if local.is_none() || p.process.is_some() => Receipt::Verified,
+                    Some(_) if check.is_some_and(|c| c.matches(&receipt)) => Receipt::Verified,
                     Some(_) => Receipt::Failed,
                 };
                 let current = status == Receipt::Verified;
@@ -352,7 +358,9 @@ impl Evidence {
 
                 if current {
                     // The relevance judge receives the finished receipt used by the selected check.
-                    fact["verified_result"] = if proof.is_some_and(|p| p.process.is_some()) {
+                    fact["verified_result"] = if proof.is_some_and(|p| p.process.is_some())
+                        || tool.metadata.contains_key("_retained_output")
+                    {
                         json!({"exit_code":exit,"verified":true})
                     } else {
                         json!({"exit_code":receipt["exit_code"],"stdout":receipt["stdout"]})

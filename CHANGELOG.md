@@ -14,6 +14,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Repository checks: verify named Cargo tests through a separate libtest result pipe instead of accepting success lines printed to stdout
 - Personal memory: separate failed and completed input and avoid repeating relationship changes when retrying storage
 - Summarization: reject incomplete or empty model summaries before replacing history
 - Task recovery: avoid repeating completed compaction calls and start hooks when resuming after a capacity pause

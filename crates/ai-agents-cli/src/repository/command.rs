@@ -1,6 +1,11 @@
 // Supported commands run on a private, read-only projection of visible regular files.
+use super::outcomes::Receipt;
 use super::*;
 use ai_agents::tools::CommandExecutionState;
+use std::cell::Cell;
+use std::io::Read;
+use tokio::io::AsyncReadExt;
+use tokio::net::unix::pipe;
 
 pub(super) fn commands() -> Vec<Vec<String>> {
     ["", " --lib", " --tests"]
@@ -51,6 +56,139 @@ fn allowed(argv: &[String]) -> bool {
     }
 }
 
+// The operator reviews the fixed harness option as part of the restricted adapter, never as a model-supplied path.
+const REPORT_PATH: &str = "/libtest-results";
+const MAX_REPORT_BYTES: usize = 1024 * 1024;
+
+pub(super) fn confirmation() -> String {
+    format!(
+        "Run the proposed offline Cargo tests once in the read-only copy? The host passes --logfile {REPORT_PATH} to standard libtest for a temporary result pipe. Only approve trusted test harnesses."
+    )
+}
+
+// An adapter may only publish the result for its own reviewed dispatch. A command-shaped ToolResult is not evidence.
+struct NamedCheck {
+    state: Arc<State>,
+    call: String,
+    name: String,
+    verdict: Cell<Option<Receipt>>,
+}
+
+tokio::task_local! { static CHECK: NamedCheck; }
+
+pub(super) async fn observe_cargo(
+    state: &Arc<State>,
+    call: &str,
+    name: &str,
+    work: impl std::future::Future<Output = ToolResult>,
+) -> (ToolResult, Receipt) {
+    let check = NamedCheck {
+        state: state.clone(),
+        call: call.into(),
+        name: name.into(),
+        verdict: Cell::new(None),
+    };
+    CHECK
+        .scope(check, async {
+            let result = work.await;
+            let verdict = CHECK.with(|check| check.verdict.get().unwrap_or(Receipt::Unavailable));
+            (result, verdict)
+        })
+        .await
+}
+
+// libtest emits one completion record per case, independently of test stdout and stderr.
+// A malformed record, duplicate target, ignored case or empty selection cannot prove a pass.
+fn named_result(bytes: &[u8], name: &str, success: bool) -> Receipt {
+    if bytes.len() > MAX_REPORT_BYTES
+        || !bytes.ends_with(b"\n")
+        || name.is_empty()
+        || name.chars().any(char::is_whitespace)
+    {
+        return Receipt::Unavailable;
+    }
+    let Ok(log) = std::str::from_utf8(bytes) else {
+        return Receipt::Unavailable;
+    };
+    let mut matched = None;
+    for line in log.lines() {
+        let Some((kind, case)) = line.split_once(' ') else {
+            return Receipt::Unavailable;
+        };
+        if !matches!(kind, "ok" | "ignored" | "failed")
+            || (success && kind == "failed")
+            || case.is_empty()
+            || case.chars().any(char::is_whitespace)
+        {
+            return Receipt::Unavailable;
+        }
+        if case == name {
+            if matched.is_some() {
+                return Receipt::Unavailable;
+            }
+            matched = Some(kind);
+        }
+    }
+    match (matched, success) {
+        (Some("ok"), true) => Receipt::Verified,
+        (Some("failed"), false) => Receipt::Failed,
+        _ => Receipt::Unavailable,
+    }
+}
+
+// The projection's private parent owns the FIFO. Nothing is written to the source tree or a persistent log.
+// Keep the writer open between Cargo targets; drain independently of the command preview and output store.
+struct ReportPipe {
+    reader: pipe::Receiver,
+    keepalive: pipe::Sender,
+}
+impl ReportPipe {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+        mkfifoat(CWD, path, Mode::RUSR | Mode::WUSR)?;
+        let reader = pipe::OpenOptions::new().open_receiver(path)?;
+        let keepalive = pipe::OpenOptions::new().open_sender(path)?;
+        Ok(Self { reader, keepalive })
+    }
+
+    // No worker survives cancellation. On interruption do not wait for another writer or infer quiescence.
+    async fn collect(
+        mut self,
+        work: impl std::future::Future<Output = CommandResponse>,
+    ) -> (CommandResponse, Option<Vec<u8>>) {
+        tokio::pin!(work);
+        let mut buffer = vec![0u8; 8192];
+        let mut log = Vec::new();
+        let response = loop {
+            tokio::select! {
+                response = &mut work => break response,
+                read = self.reader.read(&mut buffer) => match read {
+                    Ok(0) | Err(_) => {
+                        drop(self);
+                        return (work.await, None);
+                    }
+                    Ok(n) => {
+                        let room = MAX_REPORT_BYTES + 1 - log.len();
+                        log.extend_from_slice(&buffer[..n.min(room)]);
+                    }
+                }
+            }
+        };
+        drop(self.keepalive);
+        // Consume bytes queued before exit even if the wait future won the last poll. WouldBlock is not EOF.
+        let complete = response.execution_state == CommandExecutionState::Finished
+            && self.reader.into_nonblocking_fd().ok().is_some_and(|fd| {
+                let left = MAX_REPORT_BYTES + 1 - log.len();
+                fs::File::from(fd)
+                    .take(left as u64)
+                    .read_to_end(&mut log)
+                    .is_ok()
+                    && log.len() <= MAX_REPORT_BYTES
+            });
+        (response, complete.then_some(log))
+    }
+}
+
 pub(super) struct CargoRunner {
     pub root: PathBuf,
     pub toolchain: PathBuf,
@@ -83,10 +221,16 @@ impl CommandRunner for CargoRunner {
             Ok(p) => p,
             Err(e) => return unavailable(e),
         };
-        let proj = projection.path();
-        if proj.starts_with(&self.root) {
+        let source = projection.path().join("source");
+        let proj = source.as_path();
+        if projection.path().starts_with(&self.root) {
             return unavailable("choose TMPDIR outside the repository for isolated test inputs");
         }
+        let path = projection.path().join("results");
+        let report = match fs::create_dir(proj).and_then(|_| ReportPipe::open(&path)) {
+            Ok(pipe) => pipe,
+            Err(_) => return unavailable("cannot prepare a private libtest result channel"),
+        };
         if let Err(err) = tree::walk(
             &self.root,
             |p| fs::create_dir_all(proj.join(p.strip_prefix(&self.root).unwrap())),
@@ -105,26 +249,46 @@ impl CommandRunner for CargoRunner {
             "--ro-bind".into(),
             proj.to_string_lossy().into_owned(),
             "/project".into(),
+            "--ro-bind".into(),
+            path.to_string_lossy().into_owned(),
+            REPORT_PATH.into(),
         ]);
         isolated.extend("--chdir /project --setenv PATH /toolchain/bin:/usr/bin --setenv HOME /tmp --setenv CARGO_TARGET_DIR /tmp/target /toolchain/bin/cargo".split_whitespace().map(str::to_owned));
         isolated.extend_from_slice(&argv[1..]);
+        if !argv.iter().any(|arg| arg == "--") {
+            isolated.push("--".into());
+        }
+        isolated.extend(["--logfile".into(), REPORT_PATH.into()]);
         req.argv = isolated;
-        let mut response = ProcessCommandRunner.run_command(req, ctx).await;
+        let call = ctx.call_id.clone();
+        let (mut response, log) = report
+            .collect(ProcessCommandRunner.run_command(req, ctx))
+            .await;
+        let _ = CHECK.try_with(|check| {
+            if !Arc::ptr_eq(&check.state, &self.state) || check.call != call {
+                return;
+            }
+            let verdict = if check.verdict.get().is_some()
+                || response.execution_state != CommandExecutionState::Finished
+                || response.termination != "exited"
+                || response.timed_out
+                || self.state.current().as_ref() != Some(&version)
+            {
+                Receipt::Unavailable
+            } else {
+                // A compiler or harness error with no case record is not a failed execution of the named case.
+                match (response.exit_code, log.as_deref()) {
+                    (Some(code), Some(bytes)) if (code == 0) == response.success => {
+                        named_result(bytes, &check.name, response.success)
+                    }
+                    _ => Receipt::Unavailable,
+                }
+            };
+            check.verdict.set(Some(verdict));
+        });
         response.argv_redacted = argv;
         response
     }
-}
-
-// Only an actual complete Cargo receipt for the test named in the reviewed operands can close the gate.
-pub(super) fn passed(receipt: &Value, name: &str) -> bool {
-    !name.is_empty()
-        && !name.chars().any(char::is_whitespace)
-        && finished(receipt)
-        && receipt["stdout"].as_str().is_some_and(|stdout| {
-            stdout
-                .lines()
-                .any(|line| line == format!("test {name} ... ok"))
-        })
 }
 
 pub(super) fn finished(receipt: &Value) -> bool {
@@ -135,33 +299,22 @@ pub(super) fn finished(receipt: &Value) -> bool {
         && receipt["termination"] == "exited"
 }
 
-// A shortened Cargo log cannot establish the origin of a matching line. Keep the strict legacy gate.
-pub(super) fn assess(
+// A local operator check and the restricted harness use different sources of truth.
+pub(super) fn assess_local(
     process: Option<ai_agents::tools::output::ProcessEvidence>,
-    receipt: &Value,
-    name: &str,
-    local: bool,
     check: Option<&local::Check>,
     fresh: bool,
-) -> outcomes::Receipt {
-    use outcomes::Receipt::*;
+) -> Receipt {
     let Some(process) = process else {
-        return Unavailable;
+        return Receipt::Unavailable;
     };
     if process.exit != 0 {
-        return Failed;
+        return Receipt::Failed;
     }
-    if let Some(check) = check {
-        return match check.verified(fresh, process.stdout_line) {
-            Some(true) => Verified,
-            Some(false) => Failed,
-            None => Unavailable,
-        };
-    }
-    if !local && passed(receipt, name) {
-        Verified
-    } else {
-        Unavailable
+    match check.and_then(|check| check.verified(fresh, process.stdout_line)) {
+        Some(true) => Receipt::Verified,
+        Some(false) => Receipt::Failed,
+        None => Receipt::Unavailable,
     }
 }
 
@@ -172,36 +325,22 @@ mod tests {
     fn incomplete_display_is_not_failure_or_authority() {
         use ai_agents::tools::output::ProcessEvidence;
         use outcomes::Receipt::*;
-        let receipt = json!({"execution_state":"finished","termination":"exited","success":true,"exit_code":0,"truncated":true,"stdout":"test boundary ... ok"});
         let proof = Some(ProcessEvidence {
             exit: 0,
             stdout_line: Some(true),
         });
-        assert_eq!(
-            assess(proof, &receipt, "boundary", false, None, true),
-            Unavailable
-        );
         let check: local::Check = serde_json::from_value(
             json!({"id":"test","argv":["check"],"evidence":{"type":"stdout_line","line":"ok"}}),
         )
         .unwrap();
+        assert_eq!(assess_local(proof, Some(&check), true), Verified);
+        assert_eq!(assess_local(None, Some(&check), true), Unavailable);
         assert_eq!(
-            assess(proof, &receipt, "", true, Some(&check), true),
-            Verified
-        );
-        assert_eq!(
-            assess(None, &receipt, "", true, Some(&check), true),
-            Unavailable
-        );
-        assert_eq!(
-            assess(
+            assess_local(
                 Some(ProcessEvidence {
                     exit: 1,
                     stdout_line: None
                 }),
-                &receipt,
-                "",
-                true,
                 Some(&check),
                 true
             ),
@@ -211,23 +350,70 @@ mod tests {
 
     #[test]
     fn named_test_requires_complete_successful_execution() {
-        let receipt = json!({
-            "execution_state": "finished", "termination": "exited", "exit_code": 0,
-            "success": true, "truncated": false, "stdout": "test boundary ... ok\n"
-        });
-        assert!(passed(&receipt, "boundary"));
-        for (key, value) in [
-            ("truncated", json!(true)),
-            ("execution_state", json!("not_started")),
-            ("termination", json!("unavailable")),
-            ("exit_code", json!(101)),
-            ("success", json!(false)),
-            ("stdout", json!("running 0 tests")),
-            ("stdout", json!("test other::boundary ... ok")),
+        assert_eq!(
+            named_result(b"ok other\nok boundary\n", "boundary", true),
+            Receipt::Verified
+        );
+        assert_eq!(
+            named_result(b"failed boundary\n", "boundary", false),
+            Receipt::Failed
+        );
+        for absent in ["", "ok boundary\nfailed other\n", "failed other\n"] {
+            assert_eq!(
+                named_result(absent.as_bytes(), "boundary", false),
+                Receipt::Unavailable
+            );
+        }
+        for report in [
+            "",
+            "test boundary ... ok\n",
+            "ok other::boundary\n",
+            "ignored boundary\n",
+            "ok boundary",
+            "ok boundary\nok boundary\n",
+            "ok boundary\nfailed other\n",
+            "ignored: reason\nok boundary\n",
         ] {
-            let mut incomplete = receipt.clone();
-            incomplete[key] = value;
-            assert!(!passed(&incomplete, "boundary"), "{key}");
+            assert_eq!(
+                named_result(report.as_bytes(), "boundary", true),
+                Receipt::Unavailable,
+                "{report:?}"
+            );
+        }
+        assert_eq!(
+            named_result(&[0xff, b'\n'], "boundary", true),
+            Receipt::Unavailable
+        );
+        assert_eq!(
+            named_result(&vec![b'\n'; MAX_REPORT_BYTES + 1], "boundary", true),
+            Receipt::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn report_limit_does_not_block_the_writer_or_accept_a_prefix() {
+        use tokio::io::AsyncWriteExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("results");
+        for size in [MAX_REPORT_BYTES, MAX_REPORT_BYTES + 1] {
+            let pipe = ReportPipe::open(&path).unwrap();
+            let writer = async {
+                let mut out = pipe::OpenOptions::new().open_sender(&path).unwrap();
+                out.write_all(&vec![b'x'; size]).await.unwrap();
+                CommandResponse {
+                    execution_state: CommandExecutionState::Finished,
+                    ..Default::default()
+                }
+            };
+            let (_, report) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), pipe.collect(writer))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                report.map(|r| r.len()),
+                (size == MAX_REPORT_BYTES).then_some(size)
+            );
+            fs::remove_file(&path).unwrap();
         }
     }
 

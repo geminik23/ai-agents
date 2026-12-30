@@ -88,7 +88,7 @@ states: {initial: work, states: {work: {}}}
         provider.add_response(response);
     }
     let agent = AgentBuilder::from_prepared_spec(declaration(yaml, root, None)?)
-        .tools(workspace_tools(&state, false)?)
+        .tools(workspace_tools(&state)?)
         .hooks(state.clone())
         .llm(Arc::new(provider.clone()))
         .auto_configure_features()?
