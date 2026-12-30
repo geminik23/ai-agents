@@ -121,7 +121,8 @@ async fn run_with_host_options(
     attachment_store: Option<String>,
     allow_session_cleanup: bool,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(&options.agent_path)?;
+    let loaded = read_prepared(&options.agent_path)?;
+    let prepared = loaded.prepared;
     let spec = prepared.spec().clone();
     let metadata = ResolvedCliMetadata::from_metadata_value(spec.metadata.as_ref())
         .merge_overrides(options.to_overrides());
@@ -187,7 +188,7 @@ async fn run_with_host_options(
                 "repository host owns its workspace context and actor"
             );
             return crate::repository::run(
-                &yaml,
+                &loaded.source,
                 &std::env::current_dir()?,
                 crate::repository::RepositoryOptions {
                     context: context_values(&options)?,
@@ -429,8 +430,8 @@ async fn validate_spec(
     trusted_workspace: Option<PathBuf>,
     explain: bool,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(path)?;
-    let spec = prepared.spec();
+    let loaded = read_prepared(path)?;
+    let spec = loaded.prepared.spec();
     let repository = repository_host(spec)?;
     anyhow::ensure!(
         repository || trusted_workspace.is_none(),
@@ -439,7 +440,7 @@ async fn validate_spec(
     if repository {
         #[cfg(target_os = "linux")]
         crate::repository::run(
-            &yaml,
+            &loaded.source,
             &std::env::current_dir()?,
             crate::repository::RepositoryOptions {
                 check_only: true,
@@ -478,10 +479,17 @@ pub fn load_spec(path: &Path) -> Result<AgentSpec> {
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
 pub(crate) fn load_prepared_spec(path: &Path) -> Result<ai_agents::spec::PreparedAgentSpec> {
-    Ok(read_prepared(path)?.1)
+    Ok(read_prepared(path)?.prepared)
 }
 
-fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentSpec)> {
+// Linux repository admission must check the original keys from the same read as the prepared declaration.
+struct LoadedDeclaration {
+    prepared: ai_agents::spec::PreparedAgentSpec,
+    #[cfg(target_os = "linux")]
+    source: String,
+}
+
+fn read_prepared(path: &Path) -> Result<LoadedDeclaration> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read agent file: {}", path.display()))?;
 
@@ -503,7 +511,11 @@ fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentS
         anyhow::Error::new(error).context(context)
     })?;
 
-    Ok((content, prepared))
+    Ok(LoadedDeclaration {
+        prepared,
+        #[cfg(target_os = "linux")]
+        source: content,
+    })
 }
 
 pub async fn build_agent(path: &Path) -> Result<RuntimeAgent> {
