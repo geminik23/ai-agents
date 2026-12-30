@@ -801,7 +801,7 @@ Spawner restrictions apply equally to YAML, spec, template, auto-spawn, and rest
 
 ## Basic Chat
 
-The simplest interaction - send a message, get a response:
+Send a message and inspect the returned response.
 
 ```rust
 use ai_agents::{Agent, AgentBuilder};
@@ -816,19 +816,23 @@ let agent = AgentBuilder::from_yaml_file("agent.yaml")?
 let response = agent.chat("Explain ownership in Rust").await?;
 println!("{}", response.content);
 
-// Check if tools were used
-if let Some(ref calls) = response.tool_calls {
-    for call in calls {
-        println!("Tool used: {} -> {}", call.name, call.result);
-    }
+// These are reported calls. Read execution results from the host's audit hook.
+if let Some(calls) = &response.tool_calls {
+    println!("Reported tool calls: {}", calls.len());
 }
 ```
 
-The `AgentResponse` struct contains:
-- `content` - the final text response
-- `tool_calls` - optional list of tool calls made during the turn
+`AgentResponse` contains the final `content`, optional `metadata` and optional `tool_calls`. Each `ToolCall` carries an ID, name and arguments. Use `AgentHooks::on_tool_execution_record` to inspect the canonical tool ID, `executed` and `success`. Check the actual receipt or stored result separately for operations that change external state.
 
 A `RuntimeAgent` runs one independent root turn at a time. Blocking `Agent::chat()`, legacy `chat_stream()`, and `chat_stream_events()` share the same per-agent turn gate, so concurrent calls on the same runtime are serialized rather than interleaving memory, state, hooks, or finalization. Internal redispatch remains part of its owning root turn. Once a stream owns the turn, it retains ownership until terminal completion or until the stream is dropped; another independent turn on that same runtime waits. A directly nested call, response hook, or framework-owned spawned call such as concurrent orchestration or registry broadcast that targets a runtime already in its current ownership chain fails before waiting, including an `A -> B -> A` cycle. Non-cyclic calls to another runtime remain allowed, and separate runtime instances remain independently concurrent.
+
+### Receiving JSON as data {#json-as-data}
+
+When the model should propose a tool call for display, select `tool_choice: none` on the primary provider for that decision. This disables tool parsing. Output processing can still change the final text. A Rust provider reports this as `Some(ToolChoice::None)` from `configured_tool_choice()`. Returning Rust `None` leaves selection unset, just like omitting the YAML field. A custom provider supplied through the builder owns this setting.
+
+Run `cargo run --bin ordinary-turns` from `examples/rust/custom-llm` without credentials. After the two serialized turns, compare the [five JSON cases](@/docs/yaml-reference.md#json-proposals). With an empty grant and the prompt protocol enabled, a tool-shaped reply can reach the executor, produce a denial and trigger another model request. With explicit `none` the sample keeps the first body and has no tool record. See [provider limits and fallback](@/docs/providers.md#tool-choice-support).
+
+Validate a single complete final body against your application's size, shape and request-version constraints. The example rejects extra or duplicate fields, trailing JSON and mismatched operands. Treat incomplete output and refusals separately. A valid proposal grants no permission to execute it. If the application later requests an action, use the normal executor with current arguments, policy, approvals and resource limits.
 
 ---
 
@@ -1072,9 +1076,13 @@ while let Some(chunk) = stream.next().await {
 
 Custom blocking providers keep their existing behavior by default. Implement `LLMProvider::validate_blocking_stream_fallback()` to reject a blocking substitution before admission. Transparent wrappers must delegate this check to the same provider that handles `complete`, alongside `supports` and `is_terminal_error`. Do not send requests or reserve costs in the check. A successful check never replaces authorization or request validation.
 
-When the selected LLM has explicit `tool_choice`, the runtime buffers that provider decision before emitting committed content or the existing `ToolCallStart`, `ToolCallEnd`, and `ToolResult` events. The same buffering applies when reflection is `enabled: true` or `auto`, or when `reasoning.mode` is `cot` or `react`: the committed response arrives as one content chunk, so provisional output cannot differ from `Final` in those modes, and the auto-reflection judge is consulted only once the response exists. v1 does not expose provider-native incremental tool-call deltas as a separate API; agents without those settings request token-level streaming from the selected backend. Tool events are delivered after the tool batch completes; `ToolCallStart` events are emitted in admission order before any `ToolResult`, so they mark when each call was admitted rather than when it finished. The configured LLM retry and `on_failure` fallback policy applies only while opening the main stream. After opening, even an error on the first poll is terminal for that stream. Rejected input finalizes the turn as an authoritative response rather than a stream error, and disambiguation clarification responses carry the same `options` and `detection` metadata in `Final` as `chat()` returns. The legacy `chat_stream()` contract remains available and still ends with `StreamChunk::Done {}`.
+An explicit `tool_choice` buffers the provider decision before content or tool events reach the consumer. Reflection with `enabled: true` or `auto`, and reasoning modes `cot` and `react`, also require buffering. The automatic reflection judge runs once the response exists. An eligible unbuffered provider can deliver token-level text. The framework exposes no separate incremental API for provider-native tool calls.
 
-Use the complete event stream when the caller needs the authoritative final content, metadata, or committed tool-call records:
+After the tool batch completes, the runtime emits `ToolCallStart` events in admission order before any `ToolResult`. Observe execution separately through the hook. Retry and fallback during ordinary stream opening stop once the provider stream has opened. Even an error on its first poll is terminal for that stream. See [provider fallback rules](@/docs/providers.md#streaming-and-fallback).
+
+An input processor can explicitly reject a request with a response. That result is a normal `Final`. A missing required runtime context key instead produces a terminal error. Clarification responses carry the same `options` and `detection` metadata in `Final` as in `chat()`. The legacy `chat_stream()` API still ends a successful turn with `StreamChunk::Done {}`.
+
+Use the event stream for the authoritative final content, metadata and reported tool calls. Check [execution records](#basic-chat) separately.
 
 ```rust
 use ai_agents::{AgentStreamEvent, StreamChunk};
@@ -1095,7 +1103,7 @@ while let Some(event) = events.next().await {
         }
         AgentStreamEvent::Final(response) => {
             terminal_seen = true;
-            // Authoritative content, metadata, and committed tool-call records.
+            // Use this response once. Do not append it to the preview as a second answer.
             println!("\nFinal: {}", response.content);
             break;
         }
@@ -1109,9 +1117,33 @@ if !terminal_seen {
 }
 ```
 
-`chat_stream_events()` emits no `Chunk(StreamChunk::Done {})`. A successful stream ends with exactly one `Final(AgentResponse)` after root-turn finalization. An explicit non-success provider text finish, provider failure, root-future or streaming-task abort, consumer drop, whole-turn timeout, and discarded speculative work do not produce a successful `Final`; consumers must treat EOF before `Final` or a terminal error as incomplete rather than promoting provisional chunks to a completed response. `RuntimeControlHandle::cancel_all()` is narrower: it stops or denies tool work, and the owning root turn may still recover and produce `Final`. Expected HITL rejection also finalizes an authoritative cancellation response such as `Operation cancelled: ...` because the turn completed normally with a rejected action.
+`chat_stream_events()` emits no `Chunk(StreamChunk::Done {})`. A successful stream ends with exactly one `Final(AgentResponse)` after root-turn finalization. An explicit non-success provider text finish, unrecovered provider failure, root-future or streaming-task abort, consumer drop, whole-turn timeout, and discarded speculative work do not produce a successful `Final`; consumers must treat EOF before `Final` or a terminal error as incomplete rather than promoting provisional chunks to a completed response. `RuntimeControlHandle::cancel_all()` is narrower: it stops or denies tool work, and the owning root turn may still recover and produce `Final`. Expected HITL rejection also finalizes an authoritative cancellation response such as `Operation cancelled: ...` because the turn completed normally with a rejected action.
 
 Content chunks are provisional. Output processing, reflection, or a committed transition can replace them before `Final.content` is built. Final processing does not retroactively sanitize content chunks that a host already displayed; hosts that must hide provisional content need an appropriate buffering policy.
+
+### When ordinary streams read context {#ordinary-stream-inputs}
+
+`chat_stream_events(input).await?` acquires the ordinary turn gate and prepares storage. The returned stream drives turn preparation when polled. The gate serializes independent turns on that runtime. A permitted `set_context` or `update_context` can still change session values after stream creation. There is no immutable snapshot of every input at that point.
+
+For a reproducible comparison, use `system_prompt: "Quote item {{ context.item }}"` with a required runtime key `item`, no tools and an ordinary recording provider. Set `item` to `first-321`, obtain the stream and make the optional change below before calling `next()`. Use a fresh runtime for each row.
+
+| Before the first poll | Provider entries so far | What the first request includes | Terminal event |
+|---|---:|---|---|
+| Leave the key alone | 0 | `first-321` | One `Final` |
+| Set it to `second-654` | 0 | `second-654` | One `Final` |
+| Remove the required key with no default | 0 | No provider request | `Chunk(Error)` without `Final` |
+
+The observation context can already exist when the stream is returned. Inspect the actual provider request to determine which value it saw. `chat_stream_events_with_actor_context` carries the supplied actor for that turn, while other host context fields can still change before polling. The example does not establish a universal read point for image inputs, later model calls or automatic Tasks.
+
+**Give one host owner the entire request.** Keep the runtime and all mutable handles private. Serialize input validation, context updates, stream creation and consumption under the same owner. Replace or clear fields that an earlier request may have left in the session. Never wait recursively on that owner from a hook. Independent users can use separate runtimes and storage scopes.
+
+Run `cargo run --bin ordinary-turns` in `examples/rust/custom-llm`. Its `Session::answer` holds an application mutex across the first poll and subsequent events. It deliberately yields after opening the stream. The offline provider checks each request against its rendered revision. Both requests finish with their own revision.
+
+| Consumer action | Effect on the ordinary turn |
+|---|---|
+| Keep an unfinished stream, even without polling it | The next independent turn on that runtime waits. Stopping display alone does not release it. |
+| Receive `Final` or a terminal `Chunk(Error)` | The runtime has released the ordinary gate, even if the stream wrapper is still held. Only `Final` supplies the dispatch response. Inspect Task status separately if automatic execution is enabled. |
+| Drop an unfinished stream | The ordinary gate is released. Host context can persist. Drop does not prove remote cancellation, cleanup, rollback or settlement. |
 
 ### StreamChunk variants
 

@@ -886,6 +886,7 @@ Custom LLM provider examples - from implementing `LLMProvider` from scratch to m
 
 | Binary | Description |
 |--------|-------------|
+| `ordinary-turns` | Offline single-writer streams and five JSON replies showing the difference between a tool proposal, rejection and execution |
 | `output-lookup` | Offline: search and read a retained catalog page, then check one producer call and release the session bytes |
 | `custom-provider` | Implement `LLMProvider` from scratch with an offline echo/rule-based provider - no API key needed |
 | `openai-compatible` | HTTP adapter for any OpenAI-compatible server (LM Studio, Ollama, vLLM, LocalAI, TGI) |
@@ -906,6 +907,7 @@ cd examples/rust/custom-llm
 
 # No API key needed - runs entirely offline
 cargo run --bin custom-provider
+cargo run --bin ordinary-turns
 cargo run --offline --bin output-lookup
 
 # Task API: offline, finite and no external effects
