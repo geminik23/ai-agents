@@ -214,6 +214,8 @@ For a contrast on the same host, change `premature_finish.rework.evidence` from 
 
 In a development checkout, an installed validator can also [share selected evidence](@/docs/rust-api.md#task-working-context) with the next primary request. The [repository adapter](@/docs/yaml-reference.md#repository-working-context) offers this as a separate opt-in. The runner still enforces the same tool restrictions and checks the result again.
 
+To limit repeated failures, [compare successive results](@/docs/yaml-reference.md#verified-attempts) under the same objective and check scope. If you enable replanning, verify which operation actually changed and whether the new result passed its check. A proposed alternative alone supplies no completion evidence.
+
 ## 6. Read results without overclaiming
 
 | Observation | What it proves | What it does not prove |

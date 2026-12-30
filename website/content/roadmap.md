@@ -34,6 +34,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Task recovery](@/docs/yaml-reference.md#verified-attempts) can compare verified attempts, explain a failed check and use the existing bounded replan policy.
+
 [Task working context](@/docs/rust-api.md#task-working-context) carries selected verification facts into the next primary request. The [Linux repository host](@/docs/cli.md#repository-evidence) can distinguish a missing report from a check that needs fresh evidence.
 
 [Turn preparation](@/docs/compatibility.md#turn-preparation) checks required inputs and selects the current actor before timeout actions. A rejected input leaves the pending transition available for a corrected request.
