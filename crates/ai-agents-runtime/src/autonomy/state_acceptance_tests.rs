@@ -774,37 +774,165 @@ async fn state_acceptance_pre_response_extractor_stages_once_and_commits_only_wi
     }
 }
 
+struct ChangeInput {
+    context: Arc<ai_agents_context::ContextManager>,
+    point: &'static str,
+    calls: AtomicUsize,
+}
+
+#[async_trait]
+impl ai_agents_hooks::AgentHooks for ChangeInput {
+    // This hook only removes a local key and cannot issue model requests.
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+
+    // Change input after the state has committed but before the normal model request.
+    async fn on_state_transition(&self, _: Option<&str>, _: &str, _: &str) {
+        if self.point == "entry" {
+            self.context.remove("document");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // The executor must enforce the live timeout binding even after this hook runs.
+    async fn on_tool_start(&self, _: &str, _: &Value) {
+        if self.point == "dispatch" {
+            self.context.remove("document");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+// A host callback cannot let an invalidated timeout proceed, even after a reviewed pause.
 #[tokio::test]
-async fn state_acceptance_state_turn_timeout_resumes_ready_context_without_repeating_transition() {
-    for entering in [false, true] {
+async fn state_acceptance_timeout_rechecks_inputs_after_callbacks() {
+    for (point, pause) in [("dispatch", false), ("entry", false), ("entry", true)] {
+        let main = super::runner_tests::RecordingProvider::new(&["unexpected"]);
+        let tool = if pause { "second" } else { "first" };
         let yaml = format!(
-            "name: TurnTimeout\nsystem_prompt: test\ntools: [first,second]\nhitl:\n  tools:\n    second:\n      require_approval: true\nstates:\n  initial: active\n  states:\n    active:\n      max_turns: 1\n      timeout_to: ready\n{}    ready:\n      regenerate_on_enter: false\n{}",
-            if entering {
-                String::new()
-            } else {
-                "      on_exit:\n        - tool: first\n        - tool: second\n".into()
-            },
-            if entering {
-                "      on_enter:\n        - tool: first\n        - tool: second\n"
-            } else {
-                ""
-            }
+            r#"name: Review
+system_prompt: review
+context:
+  document: {{type: runtime, required: true}}
+tools: [first,second]
+hitl:
+  tools:
+    second: {{require_approval: true}}
+states:
+  initial: active
+  states:
+    active: {{max_turns: 1, timeout_to: ready}}
+    ready:
+      on_enter:
+        - tool: {tool}
+"#
         );
-        let main = super::runner_tests::RecordingProvider::new(&["done"]);
-        let f = Box::pin(from_yaml(
+        let mut f = Box::pin(from_yaml(
             &yaml,
             main.clone(),
             super::runner_tests::RecordingProvider::new(&[]),
             false,
         ))
         .await;
+        drop(f.runner);
+        let hook = Arc::new(ChangeInput {
+            context: f.agent.context_manager().clone(),
+            point,
+            calls: AtomicUsize::new(0),
+        });
+        let runtime =
+            Arc::try_unwrap(f.agent).unwrap_or_else(|_| panic!("fixture retained runtime"));
+        f.agent = Arc::new(runtime.with_hooks(hook.clone()));
+        f.runner = runner(f.agent.clone(), f.store.clone());
+        f.agent.set_context("document", json!("current")).unwrap();
+        f.agent.state_machine().unwrap().increment_turn();
+        let mut result = f.runner.run("review", None).await;
+        if pause {
+            let first = result.unwrap();
+            assert_eq!(first.run.status, TaskRunStatus::Paused);
+            result = approve(&f, &first.run).await;
+        }
+        assert!(!result.is_ok_and(|r| r.run.status == TaskRunStatus::Completed));
+        assert_eq!(hook.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            f.first.load(Ordering::SeqCst),
+            usize::from(point == "entry" && !pause)
+        );
+        assert_eq!(f.second.load(Ordering::SeqCst), usize::from(pause));
+        assert_eq!(main.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+struct TurnRefresh(AtomicUsize);
+
+#[async_trait]
+impl ai_agents_context::ContextProvider for TurnRefresh {
+    // A second read at resume would change the value visible to the main model.
+    async fn get(&self, _: &str, _: &Value) -> ai_agents_core::Result<Value> {
+        Ok(json!(self.0.fetch_add(1, Ordering::SeqCst) + 1))
+    }
+}
+
+// A timeout can park on either side of the transition commit, after initialization and exactly one refresh.
+#[tokio::test]
+async fn state_acceptance_state_turn_timeout_resumes_ready_context_without_repeating_transition() {
+    for entering in [false, true] {
+        let yaml = format!(
+            "name: TurnTimeout\nsystem_prompt: 'Actor {{{{ context.interaction.actor_id }}}} revision {{{{ context.sequence }}}}'\ncontext:\n  sequence: {{type: callback, name: ticket, refresh: per_turn}}\n  document: {{type: runtime, required: true}}\ntools: [first,second]\nhitl:\n  tools:\n    second:\n      require_approval: true\nstates:\n  initial: active\n  states:\n    active:\n      max_turns: 1\n      timeout_to: ready\n{}    ready:\n      regenerate_on_enter: false\n{}",
+            if entering {
+                String::new()
+            } else {
+                "      on_exit:\n        - tool: first\n          args: {actor: '{{ context.interaction.actor_id }}', sequence: '{{ context.sequence }}'}\n        - tool: second\n".into()
+            },
+            if entering {
+                "      on_enter:\n        - tool: first\n          args: {actor: '{{ context.interaction.actor_id }}', sequence: '{{ context.sequence }}'}\n        - tool: second\n"
+            } else {
+                ""
+            }
+        );
+        let main = super::runner_tests::RecordingProvider::new(&["done"]);
+        let mut f = Box::pin(from_yaml(
+            &yaml,
+            main.clone(),
+            super::runner_tests::RecordingProvider::new(&[]),
+            false,
+        ))
+        .await;
+        let refresh = Arc::new(TurnRefresh(AtomicUsize::new(0)));
+        f.agent
+            .context_manager()
+            .register_provider("ticket", refresh.clone());
+        f.agent.set_context("document", json!("draft")).unwrap();
+        f.agent.set_actor_id("editor").unwrap();
+        f.store = Arc::new(
+            ScopedTaskRunStore::in_memory(
+                f.agent.info().id,
+                Some("editor".into()),
+                "state.v1".into(),
+            )
+            .unwrap(),
+        );
+        f.runner = runner(f.agent.clone(), f.store.clone());
         f.agent.state_machine().unwrap().increment_turn();
         let first = f.runner.run("objective", None).await.unwrap();
         assert_eq!(first.run.status, TaskRunStatus::Paused);
         assert_eq!(main.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(refresh.0.load(Ordering::SeqCst), 2);
+        assert_eq!(f.arguments.lock()[0]["actor"], "editor");
+        assert_eq!(f.arguments.lock()[0]["sequence"], "2");
+        assert!(f.agent.set_actor_id("other").is_err());
+        assert!(f.agent.remove_context("document").is_err());
         let done = approve(&f, &first.run).await.unwrap();
         assert_eq!(done.run.status, TaskRunStatus::Completed);
         assert_eq!(main.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refresh.0.load(Ordering::SeqCst), 2);
+        assert!(
+            main.captured_messages()[0]
+                .iter()
+                .any(|m| m.content.contains("Actor editor revision 2"))
+        );
+        assert_eq!(f.second.load(Ordering::SeqCst), 1);
         assert_eq!(f.agent.state_history().len(), 1);
         assert_eq!(f.first.load(Ordering::SeqCst), 1);
         assert_eq!(f.hooks.transitions.load(Ordering::SeqCst), 1);

@@ -82,7 +82,7 @@ impl RuntimeAgent {
         result
     }
 
-    /// Drives serial exit/commit/entry actions with the existing executor and captured configuration, without completed-effect replay.
+    /// Drive exit, commit and entry once, rechecking prepared input after asynchronous checkpoints and hooks.
     async fn drive_task_transition(
         &self,
         mut transition: TaskTransitionLocation,
@@ -111,9 +111,12 @@ impl RuntimeAgent {
                 user_message_committed: self.root_user_message_committed.load(Ordering::SeqCst),
                 native_exchanges: self.task_native_expectations(),
             };
-            Box::pin(self.drive_task_actions(&mut actions)).await?;
+            Box::pin(self.run_task_actions(&mut actions)).await?;
             let admission = self.disambiguation_admission.write().await;
             self.check_task_state_admission()?;
+            if matches!(return_to, TaskStateReturn::ContextRefreshed { .. }) {
+                self.context_manager.validate()?;
+            }
             if machine.current() != transition.from_state
                 || machine.generation() != transition.expected_generation
                 || self.disambiguation_epoch.load(Ordering::SeqCst) != transition.expected_epoch
@@ -161,17 +164,70 @@ impl RuntimeAgent {
             user_message_committed: self.root_user_message_committed.load(Ordering::SeqCst),
             native_exchanges: self.task_native_expectations(),
         };
-        Box::pin(self.drive_task_actions(&mut actions)).await?;
+        Box::pin(self.run_task_actions(&mut actions)).await?;
+        self.finish_task_entry(&actions).await
+    }
+
+    // Both original and resumed entry actions return through the same hook.
+    // A checkpoint or hook can invalidate the timeout binding even when the last action already completed.
+    async fn finish_task_entry(&self, state: &TaskActionsLocation) -> Result<()> {
         self.check_task_state_admission()?;
+        self.validate_prepared_timeout(state)?;
         self.hooks
-            .on_state_transition(Some(&transition.from_state), &entered, &transition.reason)
+            .on_state_transition(
+                Some(&state.transition.from_state),
+                &state.state,
+                &state.transition.reason,
+            )
             .await;
+        self.validate_prepared_timeout(state)
+    }
+
+    // Rebuild the live restriction for the saved phase, including nested skills and resumed tool calls.
+    pub(super) fn task_timeout_phase(
+        &self,
+        state: &TaskActionsLocation,
+    ) -> Option<Arc<dyn TaskFinalAdmission>> {
+        matches!(state.return_to, TaskStateReturn::ContextRefreshed { .. }).then(|| {
+            Arc::new(self.timeout_phase(
+                state.transition.expected_generation,
+                state.transition.expected_epoch,
+            )) as Arc<dyn TaskFinalAdmission>
+        })
+    }
+
+    // The last action has advanced past its cursor, but a timeout still has to match live admission.
+    fn validate_prepared_timeout(&self, state: &TaskActionsLocation) -> Result<()> {
+        if let Some(phase) = self.task_timeout_phase(state) {
+            self.check_task_state_admission()?;
+            phase.validate()?;
+        }
         Ok(())
     }
 
-    /// The saved phase binds the action definition, state generation and disambiguation epoch before response claim.
+    // Limit the proof to this phase so committing the transition cannot invalidate the following entry.
+    async fn run_task_actions(&self, state: &mut TaskActionsLocation) -> Result<()> {
+        if let Some(guard) = self.task_timeout_phase(state) {
+            Box::pin(ai_agents_llm::scope_invocation_evidence(
+                vec![guard],
+                self.drive_task_actions(state),
+            ))
+            .await
+        } else {
+            Box::pin(self.drive_task_actions(state)).await
+        }
+    }
+
+    /// Validate timeout inputs before claim and between actions without invoking a dynamic provider again.
+    /// The live state generation and confirmation epoch still guard each saved phase.
     pub(super) fn validate_task_actions(&self, state: &TaskActionsLocation) -> Result<()> {
         state.validate()?;
+        if matches!(
+            state.return_to,
+            TaskStateReturn::ContextRefreshed { .. } | TaskStateReturn::ReadyContext { .. }
+        ) {
+            self.context_manager.validate()?;
+        }
         let machine = self
             .state_machine
             .as_ref()
@@ -371,7 +427,7 @@ impl RuntimeAgent {
         result
     }
 
-    /// Completes only unfinished actions, commits a saved exit transition once and returns to the already prepared caller.
+    /// Complete only unfinished actions and recheck timeout inputs before committing a saved exit.
     async fn drive_resumed_task_actions(
         &self,
         mut state: TaskActionsLocation,
@@ -382,15 +438,9 @@ impl RuntimeAgent {
         if let TaskStateReturn::SpeculativeSelection { selection } = &state.return_to {
             self.restore_speculative_context(selection);
         }
-        Box::pin(self.drive_task_actions(&mut state)).await?;
+        Box::pin(self.run_task_actions(&mut state)).await?;
         if state.transition.entering {
-            self.hooks
-                .on_state_transition(
-                    Some(&state.transition.from_state),
-                    &state.state,
-                    &state.transition.reason,
-                )
-                .await;
+            self.finish_task_entry(&state).await?;
         } else {
             let machine = self
                 .state_machine
@@ -398,6 +448,9 @@ impl RuntimeAgent {
                 .ok_or(crate::autonomy::TaskRunStorageError::InvalidCheckpoint)?;
             let admission = self.disambiguation_admission.write().await;
             self.check_task_state_admission()?;
+            if matches!(state.return_to, TaskStateReturn::ContextRefreshed { .. }) {
+                self.context_manager.validate()?;
+            }
             if machine.current() != state.state
                 || machine.generation() != state.transition.expected_generation
                 || self.disambiguation_epoch.load(Ordering::SeqCst)
@@ -434,7 +487,8 @@ impl RuntimeAgent {
         Box::pin(self.resume_state_return_outcome(position, true)).await
     }
 
-    /// Rejection returns to the saved non-transition branch; successful actions retain their single commit/finalization path.
+    /// Return to the saved caller after rechecking the live task and any required inputs changed by timeout actions.
+    /// Only legacy checkpoints lack a completed refresh, which is upgraded before resuming the pending action.
     pub(super) async fn resume_state_return_outcome(
         &self,
         position: TaskStateReturn,
@@ -454,8 +508,11 @@ impl RuntimeAgent {
                 .await
             }
             TaskStateReturn::Prepared { data } => self.run_accepted_input(data).await,
-            TaskStateReturn::ReadyContext { input } => {
-                self.context_manager.refresh_per_turn().await?;
+            TaskStateReturn::ReadyContext { .. } => {
+                Err(crate::autonomy::TaskRunStorageError::InvalidCheckpoint.into())
+            }
+            TaskStateReturn::ContextRefreshed { input } => {
+                self.check_task_state_admission()?;
                 self.context_manager.validate()?;
                 self.clear_disambiguation_context();
                 self.run_after_ready_context(&input).await
