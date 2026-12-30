@@ -175,6 +175,7 @@ mod retained_boundary_tests;
 #[cfg(test)]
 mod retained_proof_tests;
 pub use host_evidence::{ExternalUnavailablePolicy, HostRevisionSource};
+mod attempts;
 #[cfg(test)]
 mod fallback_acceptance_tests;
 mod gate;
@@ -192,6 +193,7 @@ mod observations;
 #[cfg(test)]
 mod paused_limit_tests;
 mod progress;
+pub use attempts::VerifiedAttempt;
 #[cfg(test)]
 mod registry_tests;
 mod replanning;
@@ -200,7 +202,7 @@ mod working_context;
 pub use rework::{ReworkCall, ValidationRework};
 pub(crate) use working_context::WorkingSet;
 pub use working_context::{
-    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext,
+    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext, ValidationReason,
 };
 pub(crate) mod response;
 #[cfg(test)]

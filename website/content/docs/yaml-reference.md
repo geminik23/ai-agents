@@ -155,6 +155,31 @@ Each lifecycle stage has required `id`; optional `instruction`, `completion`, `c
 
 An enabled `persistence` section defaults `enabled: true`, `save_after_each_step: true`, `resume_on_start: false`. `enabled: false` conflicts with either other flag set to true. Step snapshots do not replace mandatory admission/effect/pause/terminal journals. Preparation/reconstruction requires a compatible host and actual bindings/clock continuity. The configured CLI supplies this host when a positive agent-wide restoration timeout and file-backed SQLite are configured; missing OS time evidence prevents restoration.
 
+#### Compare verified attempts (development) {#verified-attempts}
+
+When a failed check leaves several possible next steps, you can ask the runner to compare successive assessments of one required check. In the Linux repository recipe, keep the existing `work` check and its criteria. Add this excerpt inside the same effective autonomy profile, replacing any existing `progress` and `premature_finish` sections there.
+
+```yaml
+progress:
+  adapter: builtin.evidence
+  config: {compare_attempts: work}
+  stagnation:
+    max_cycles_without_progress: 2
+    action: replan
+    max_replans: 1
+    on_exhausted: stop
+premature_finish:
+  action: ask_user
+  on_unavailable: stop
+  rework: {response: continue, evidence: continue, repair: continue}
+```
+
+`compare_attempts` names **one required validator** active in the profile. It is optional and mutually exclusive with `signals`. The default evidence observer still tracks passing checks when you omit both. The selected host must supply [comparable measurements](@/docs/rust-api.md#verified-attempts). A missing measurement stays unknown and can count toward stagnation. Custom progress adapters retain their own config.
+
+The configuration above lets a classified failure continue within its existing limits. After two cycles without verified progress, the runner may ask the configured planner for one alternative. The planner makes a model call and can incur charges. If work still stalls after that allowance, the runner stops. An unresolved authorization, a required question, a limit or a final outcome can take precedence. To compare without a planner, change `action` inside `stagnation` to `stop` and remove `max_replans` and `on_exhausted`.
+
+For a concrete check, request two verified passes on the same source. One distinct pass advances the count. Reusing the same receipt does not. A source change alone earns no credit. A new check on that version can restore current evidence. A smaller test set or incomplete output cannot prove improvement. If the number of required checks is unresolved, the repository adapter waits for that count before establishing a comparison. Inspect the progress observation and actual tool calls separately. Turn on [working context](#repository-working-context) in the validator only if the primary model may also receive the selected facts and cause.
+
 ### Completion gate operands
 
 A gate node has exactly one operator; trees are bounded to depth 32 and 256 nodes. `all`/`any` require nonempty lists, and `not` wraps one gate. Missing, stale, partial or unavailable evidence remains Unknown under negation; it does not become a successful negative fact.

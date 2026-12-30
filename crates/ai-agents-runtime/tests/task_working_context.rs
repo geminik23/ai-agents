@@ -129,7 +129,7 @@ impl AutonomyValidator for DocumentCheck {
         if self.document.oversized {
             facts.resize(33, facts[1].clone());
         }
-        let context = TaskWorkingContext::new(facts);
+        let context = TaskWorkingContext::new(facts).with_reason(ValidationReason::MissingReport);
         Some(if self.document.claimed_read {
             context.with_read(0)
         } else {
@@ -278,6 +278,8 @@ async fn next_primary_receives_only_selected_requirements_without_repeating_a_wr
                 json!({"kind":"artifact","status":"satisfied","required":1,"verified":1})
             );
             assert_eq!(check["requirements"][1]["status"], "missing");
+            assert_eq!(check["reason"], "missing_report");
+            assert_eq!(view["rework_ceiling"], "response_only");
         } else {
             assert!(next.get("working_context").is_none());
         }
@@ -419,6 +421,8 @@ async fn turn_capacity_resume_resamples_the_document_without_restoring_old_detai
         if changed {
             assert_eq!(check["outcome"], "recheck_required");
             assert!(check.get("requirements").is_none());
+            assert!(check.get("reason").is_none());
+            assert!(next["working_context"].get("rework_ceiling").is_none());
             assert_ne!(result.run.status, TaskRunStatus::Completed);
         } else {
             assert_eq!(check["requirements"][0]["status"], "satisfied");

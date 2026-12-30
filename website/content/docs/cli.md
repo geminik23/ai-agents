@@ -85,6 +85,8 @@ The repository validator distinguishes the next safe step from the final outcome
 
 With [working context](@/docs/yaml-reference.md#repository-working-context) enabled, a task that needs another answer can show current verification counts, stale inputs, stale artifacts and missing reports to the primary model. The view works with or without `--results`. The flag still controls a separate, sensitive diagnostic record. It does not turn on model disclosure.
 
+The repository adapter can include a structured reason such as `check_failed`, `missing_evidence` or `missing_report` and the controller's combined restriction. A request for repair still requires review of each edit and command. A missing-evidence continuation can attempt only one matching operation. To compare verified results without showing those reasons to the model, configure [attempt comparison](@/docs/yaml-reference.md#verified-attempts) and leave `working_context` off.
+
 A process exit, a named check and a report are separate requirements. A complete exit may answer a question about the process even if the host lacks proof of a named check. A partial transcript without independent proof, an unreadable artifact or an artifact that already matched before the command cannot establish a failed build. A replaced artifact invalidates an earlier failure as well as a pass. The host may need clarification or a new review.
 
 For a file request with an explicit end line, the host checks that it received that line. A range can be complete even if the file continues. A lower line cap or an earlier end of file leaves the requested range incomplete. Reuse visible source only while the same version and permissions apply.

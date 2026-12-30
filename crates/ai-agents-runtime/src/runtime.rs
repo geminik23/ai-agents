@@ -357,6 +357,35 @@ impl ToolApprovalBinding {
     }
 }
 
+// The earlier executable and the host's current admission must both be valid.
+// A second live slot cannot replace the selected one or bypass a subsequently closed turn.
+#[derive(Debug)]
+struct EvidenceAdmission {
+    selected: Arc<dyn TaskFinalAdmission>,
+    current: Option<Arc<dyn TaskFinalAdmission>>,
+}
+impl EvidenceAdmission {
+    // A missing binding or changed operation cannot stand in for the selected host implementation.
+    fn current(&self) -> Result<&dyn TaskFinalAdmission> {
+        self.current
+            .as_deref()
+            .ok_or_else(|| AgentError::Config("Evidence operation unavailable".into()))
+    }
+}
+impl TaskFinalAdmission for EvidenceAdmission {
+    // Recheck both at the final invocation boundary, including after a wait for human approval.
+    fn validate(&self) -> Result<()> {
+        self.current()?.validate()?;
+        self.selected.validate()
+    }
+
+    // Respect admission-only closure for an already dispatched operation on both guards.
+    fn validate_dispatched(&self) -> Result<()> {
+        self.current()?.validate_dispatched()?;
+        self.selected.validate_dispatched()
+    }
+}
+
 // A retained approval pins the reviewed implementation and generations independently of serialized receipt data.
 #[derive(Clone)]
 struct RetainedToolReview {
@@ -1582,6 +1611,46 @@ impl RuntimeAgent {
             let binding = resolved.tool.bind_host_operation();
             Self::host_tool_unavailability(binding.as_ref(), required).is_none()
         })
+    }
+
+    // An exact operation fingerprint deliberately omits raw operands and cannot identify a live host slot.
+    // Capture model and validation backends before publication and consult only the selected one.
+    // A validator-only binding still requires its own exact host permit before execution.
+    pub(crate) fn evidence_backends(
+        &self,
+    ) -> std::collections::BTreeMap<String, ai_agents_core::HostToolBinding> {
+        let mut ids: std::collections::BTreeSet<_> = self
+            .get_top_level_tool_ids_for_scope(None)
+            .into_iter()
+            .collect();
+        ids.extend(
+            self.autonomy_extensions
+                .validation_tool_ids()
+                .map(str::to_owned),
+        );
+        ids.into_iter()
+            .filter_map(|id| {
+                let binding = self.tools.get(&id)?.bind_host_operation()?;
+                Some((id, binding))
+            })
+            .collect()
+    }
+
+    // Independent tools are already fixed in the runtime registry. A newly installed host slot is not that tool.
+    pub(crate) fn evidence_backend_current(
+        &self,
+        owner: &crate::autonomy::RunOwner,
+        id: &str,
+    ) -> bool {
+        let selected = owner.evidence_backends.read().get(id).cloned();
+        match selected {
+            Some(binding) => binding.guard.validate().is_ok(),
+            None => self
+                .tools
+                .get(id)
+                .and_then(|t| t.bind_host_operation())
+                .is_none(),
+        }
     }
 
     /// Retains mutation freshness across independent SDK driver round trips without constructing a task ledger.
@@ -7982,6 +8051,28 @@ impl RuntimeAgent {
         }
     }
 
+    // Evidence rework preserves the executable captured at the controller decision, including through approval.
+    // The ordinary tool registry and all current admission checks still govern whether that tool may run.
+    fn tool_backend(
+        &self,
+        id: &str,
+        tool: &dyn ai_agents_core::Tool,
+    ) -> Option<ai_agents_core::HostToolBinding> {
+        let current = tool.bind_host_operation();
+        let Some(mut selected) =
+            crate::autonomy::current_execution().and_then(|run| run.evidence_backend(self, id))
+        else {
+            return current;
+        };
+        selected.guard = Arc::new(EvidenceAdmission {
+            selected: selected.guard,
+            current: current
+                .filter(|b| b.operation == selected.operation)
+                .map(|b| b.guard),
+        });
+        Some(selected)
+    }
+
     // Ordinary execution depends only on the installed implementation. Fixed observations additionally need an explicit executable operation binding.
     fn host_tool_unavailability(
         binding: Option<&ai_agents_core::HostToolBinding>,
@@ -8331,7 +8422,7 @@ impl RuntimeAgent {
             self.finish_tool_record(&record).await;
             return Ok(ControlFlow::Break(record));
         }
-        let reviewed_backend = resolved.tool.bind_host_operation();
+        let reviewed_backend = self.tool_backend(&canonical_id, resolved.tool.as_ref());
         // Capture before hooks or approval localization can yield. Runtime control version also covers live policy replacement.
         let tool_review = || RetainedToolReview {
             backend: reviewed_backend
@@ -9317,7 +9408,7 @@ impl RuntimeAgent {
         let backend = if approval_binding.is_some() {
             reviewed_backend
         } else {
-            resolved.tool.bind_host_operation()
+            self.tool_backend(&canonical_id, resolved.tool.as_ref())
         };
         // Final arguments and the bound implementation may no longer match the proposal.
         // Queue before scope evaluation and resource locks so a waiting writer neither holds a sibling's lock nor spends admission twice.

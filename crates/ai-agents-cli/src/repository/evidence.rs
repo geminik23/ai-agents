@@ -93,6 +93,77 @@ fn judge_config(config: &Value) -> ai_agents::Result<JudgeGate> {
 }
 
 impl Assessment {
+    // Translate only codes selected by this host. Never parse the answer, diagnostics or command output here.
+    fn public_reason(&self) -> Option<ai_agents::autonomy::ValidationReason> {
+        use ai_agents::autonomy::ValidationReason as Cause;
+        if matches!(self.work, Some(ValidationRework::Clarify))
+            && self
+                .targets
+                .iter()
+                .any(|t| t.latest_receipt == Some(Receipt::Failed))
+            && self
+                .targets
+                .iter()
+                .any(|t| !t.satisfied() && t.latest_receipt != Some(Receipt::Failed))
+        {
+            return Some(Cause::ConflictingRequirements);
+        }
+        Some(match self.reason_code {
+            "artifact_report_missing" => Cause::MissingReport,
+            "exit_report_mismatch" => Cause::ReportMismatch,
+            "missing_execution" | "missing_check" => Cause::MissingEvidence,
+            "insufficient_attempts" => Cause::InsufficientAttempts,
+            "latest_failed" => Cause::CheckFailed,
+            "missing_edit" | "missing_edit_and_check" => Cause::MissingChange,
+            "stale_source" => Cause::StaleSource,
+            "stale_artifact" => Cause::StaleArtifact,
+            "unverified_execution" | "insufficient_relevance" => Cause::Unverified,
+            _ => return None,
+        })
+    }
+
+    // Compare complete verdicts on the same normalized obligations, independent of diagnostic recording.
+    // Incomplete receipts cannot establish a smaller number of failures.
+    fn verified_attempt(&self) -> Option<ai_agents::autonomy::VerifiedAttempt> {
+        if self.targets.is_empty()
+            || self
+                .targets
+                .iter()
+                .any(|t| t.latest_receipt == Some(Receipt::Unavailable))
+        {
+            return None;
+        }
+        let mut completed = 0u32;
+        let mut remaining = 0u32;
+        let mut stale = false;
+        for target in &self.targets {
+            // The restricted repair gate runs before requested multiplicity is resolved.
+            // A provisional failure must not fix the comparison population at one execution.
+            let required = u32::try_from(target.required?).ok()?;
+            let count = u32::try_from(target.verified).ok()?;
+            completed = completed.checked_add(count)?;
+            remaining = remaining.checked_add(required.checked_sub(count)?)?;
+            stale |= matches!(
+                target.latest_receipt,
+                Some(Receipt::StaleArtifact | Receipt::StaleSource)
+            );
+        }
+        let scope: Vec<_> = self.targets.iter().map(Target::comparison_scope).collect();
+        let causes: Vec<_> = self.targets.iter().map(|t| t.reason_code).collect();
+        let value = ai_agents::autonomy::VerifiedAttempt::new(
+            &json!(scope),
+            completed,
+            remaining,
+            &json!([causes, self.reason_code]),
+        )
+        .ok()?;
+        Some(if stale {
+            value.needs_revalidation()
+        } else {
+            value
+        })
+    }
+
     // Publish only structural facts. Diagnostic details, IDs, prompts and command operands remain private.
     fn working_context(
         &self,
@@ -128,14 +199,23 @@ impl Assessment {
         if matches!(&self.work, Some(ValidationRework::Response)) {
             missing(RequirementKind::Response);
         }
-        reads.iter().fold(
-            TaskWorkingContext::new(facts),
-            |view, &(seq, first, last)| view.with_lines(seq, first, last),
-        )
+        let mut context = TaskWorkingContext::new(facts);
+        if let Some(cause) = self.public_reason() {
+            context = context.with_reason(cause);
+        }
+        reads.iter().fold(context, |view, &(seq, first, last)| {
+            view.with_lines(seq, first, last)
+        })
     }
 }
 
 impl AutonomyValidator for Evidence {
+    fn verified_attempt(
+        &self,
+        result: &ValidationResult,
+    ) -> Option<ai_agents::autonomy::VerifiedAttempt> {
+        serde_json::from_value(result.metrics.get("verified_attempt")?.clone()).ok()
+    }
     fn working_context(
         &self,
         config: &Value,
@@ -189,6 +269,12 @@ impl AutonomyValidator for Evidence {
             work: None,
         };
         let mut decision = self.assess(i, task, &mut assessment)?;
+        if task.compares_attempts()
+            && let ValidationDecision::Complete { metrics, .. } = &mut decision
+            && let Some(progress) = assessment.verified_attempt()
+        {
+            metrics["verified_attempt"] = serde_json::to_value(progress)?;
+        }
         if i.config.get("working_context") == Some(&Value::Bool(true))
             && let ValidationDecision::Complete { metrics, .. } = &mut decision
         {
@@ -240,6 +326,23 @@ impl AutonomyValidator for Evidence {
         }
         Ok(decision)
     }
+}
+
+// A restricted failure can precede interpretation of the requested multiplicity.
+#[test]
+fn unresolved_check_count_can_explain_a_failure_but_cannot_set_the_progress_baseline() {
+    let assessment = Assessment {
+        stage: "execution",
+        reason_code: "latest_failed",
+        targets: vec![Target::latest("verify", Receipt::Failed)],
+        relevance: None,
+        work: Some(ValidationRework::Repair),
+    };
+    assert_eq!(
+        assessment.public_reason(),
+        Some(ai_agents::autonomy::ValidationReason::CheckFailed)
+    );
+    assert!(assessment.verified_attempt().is_none());
 }
 
 // A process exit can satisfy its own reporting requirement while a separate check is still missing.
@@ -939,10 +1042,16 @@ impl Evidence {
             if matches!(request, ValidationObservationRequest::Interpret { .. })
                 || (matches!(request, ValidationObservationRequest::Judge { .. })
                     && (projected.source.is_some()
+                        || task.compares_attempts()
                         || retained.is_some()
                         || i.config.get("working_context") == Some(&Value::Bool(true))))
             {
                 let mut reserved = obligation_metrics(false, false);
+                if task.compares_attempts()
+                    && let Some(progress) = assessment.verified_attempt()
+                {
+                    reserved["verified_attempt"] = serde_json::to_value(progress)?;
+                }
                 if !failed_checks.is_empty() {
                     reserved["failure_report"] = json!("not_required");
                 }

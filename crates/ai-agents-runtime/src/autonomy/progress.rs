@@ -60,6 +60,8 @@ struct Signal {
 struct SignalConfig {
     #[serde(default)]
     signals: Vec<Signal>,
+    #[serde(default)]
+    compare_attempts: Option<String>,
 }
 
 pub struct BuiltinProgress {
@@ -92,6 +94,18 @@ impl ProgressAdapter for BuiltinProgress {
     fn validate_config(&self, config: &Value) -> Result<()> {
         let parsed: SignalConfig = serde_json::from_value(config.clone())
             .map_err(|_| AgentError::Config("invalid progress signal config".into()))?;
+        if config.get("compare_attempts").is_some()
+            && (self.todo
+                || config.get("signals").is_some()
+                || parsed
+                    .compare_attempts
+                    .as_deref()
+                    .is_none_or(|id| id.trim().is_empty()))
+        {
+            return Err(AgentError::Config(
+                "attempt comparison needs one evidence validator and no additional signals".into(),
+            ));
+        }
         let mut ids = BTreeSet::new();
         if parsed.signals.len() > 64 {
             return Err(AgentError::Config("too many progress signals".into()));
@@ -120,7 +134,15 @@ impl ProgressAdapter for BuiltinProgress {
         let mut signals = BTreeMap::new();
         let mut comparisons = BTreeMap::new();
         let mut refs = vec![];
-        if parsed.signals.is_empty() {
+        if let Some(check) = &parsed.compare_attempts {
+            // Only the bound adapter can interpret this proof once the registry authenticates the reference.
+            if let Some(result) = latest_validation(&input.evidence.validations, check, input.scope)
+                && result.identity.cycle == input.scope.cycle
+                && result.outcome != GateOutcome::Unknown
+            {
+                refs.push(format!("check:{check}:{}", result.identity.sequence));
+            }
+        } else if parsed.signals.is_empty() {
             if self.todo {
                 if let Some(current) = input
                     .evidence
@@ -239,6 +261,9 @@ pub struct ProgressState {
     pub decided_sequence: Option<u64>,
     pub last_delta: ProgressDelta,
     signals: BTreeMap<String, SignalHistory>,
+    // Older checkpoints and unselected profiles have no comparison cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) attempts: Option<super::attempts::AttemptHistory>,
 }
 
 impl ProgressState {
@@ -254,6 +279,7 @@ impl ProgressState {
             decided_sequence: None,
             last_delta: ProgressDelta::Unknown,
             signals: BTreeMap::new(),
+            attempts: None,
         }
     }
     /// A revised objective loses its old progress credit without replenishing run-wide intervention counts or sequence identities.
@@ -265,6 +291,7 @@ impl ProgressState {
         self.decided_sequence = None;
         self.last_delta = ProgressDelta::Unknown;
         self.signals.clear();
+        self.attempts = None;
     }
 
     /// Commits one completed-cycle observation; repeated cycles and suspended work cannot advance counters.
@@ -272,6 +299,27 @@ impl ProgressState {
         &mut self,
         scope: &EvaluationScope,
         observation: &ProgressObservation,
+    ) -> Result<ProgressDelta> {
+        self.observe_inner(scope, observation, None)
+    }
+
+    // Commit the measurement and stagnation count together under the existing cycle and storage bounds.
+    pub(super) fn observe_attempt(
+        &mut self,
+        scope: &EvaluationScope,
+        observation: &ProgressObservation,
+        delta: ProgressDelta,
+        history: Option<super::attempts::AttemptHistory>,
+    ) -> Result<ProgressDelta> {
+        self.observe_inner(scope, observation, Some((delta, history)))
+    }
+
+    // Generic signal comparisons and certified attempts share one sequence and never advance it on resume.
+    fn observe_inner(
+        &mut self,
+        scope: &EvaluationScope,
+        observation: &ProgressObservation,
+        attempt: Option<(ProgressDelta, Option<super::attempts::AttemptHistory>)>,
     ) -> Result<ProgressDelta> {
         if scope.key != self.scope.key
             || scope.objective_revision != self.scope.objective_revision
@@ -343,7 +391,10 @@ impl ProgressState {
                 "progress fingerprint capacity exceeded".into(),
             ));
         }
-        next.last_delta = if advanced {
+        next.last_delta = if let Some((delta, history)) = attempt {
+            next.attempts = history;
+            delta
+        } else if advanced {
             ProgressDelta::Advanced
         } else if regressed {
             ProgressDelta::Regressed
@@ -352,7 +403,7 @@ impl ProgressState {
         } else {
             ProgressDelta::Unknown
         };
-        next.cycles_without_progress = if advanced {
+        next.cycles_without_progress = if next.last_delta == ProgressDelta::Advanced {
             0
         } else {
             next.cycles_without_progress
@@ -442,6 +493,10 @@ impl ProgressState {
         let state: Self = serde_json::from_value(value)?;
         if state.scope.key != scope.key
             || state.scope.objective_revision != scope.objective_revision
+            || state
+                .attempts
+                .as_ref()
+                .is_some_and(|h| !h.valid(state.sequence))
             || state.signals.len() > 64
             || state
                 .signals

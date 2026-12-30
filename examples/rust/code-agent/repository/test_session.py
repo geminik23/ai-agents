@@ -717,6 +717,137 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
         self.assertEqual(events[-1]["task"]["status"], "completed")
 
+    def test_unresolved_repair_does_not_freeze_the_number_of_required_checks(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Repair the failed check and verify the current source twice."
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": ctx["checks"][0]["id"], "count": 2}
+        ]
+
+        def compare(spec):
+            return spec.replace(
+                "        validation:\n",
+                "        progress: {adapter: builtin.evidence, config: {compare_attempts: work}, "
+                "stagnation: {max_cycles_without_progress: 2, action: stop}}\n"
+                "        validation:\n",
+            )
+
+        # Only the first passing run resolves the requested count. It must advance the new population.
+        events, _ = self.session(
+            [self.command, "Failed.", self.read, self.edit, self.command, "Once.",
+             self.command, "Verified twice."],
+            [("You > ", objective)] + [("Reply > ", "yes")] * 4,
+            action="continue", configure=compare,
+        )
+        checks = [e for e in events if e["event"] == "test"]
+        self.assertEqual([e["verified"] for e in checks], [False, True, True])
+        self.assertEqual(len({e["call"] for e in checks}), 3)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(sum(e["event"] == "review" for e in events), 4)
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+
+    def test_verified_progress_preserves_a_required_second_call_without_model_disclosure(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        argv = [sys.executable, "-c", "print('confirmed')"]
+        check = {"id": "document", "argv": argv,
+                 "evidence": {"type": "stdout_line", "line": "confirmed"}}
+        objective = "Check the document twice."
+        self.outcomes[objective] = [{"kind": "check", "id": "document", "count": 2}]
+        run = ("command", {"argv": argv, "cwd": str(self.root)})
+        retry = [run, "Verified twice."]
+        for compare in (False, True):
+            def configure(spec):
+                config = "config: {compare_attempts: work}, " if compare else ""
+                return spec.replace("        validation:\n",
+                    "        progress: {adapter: builtin.evidence, " + config +
+                    "stagnation: {max_cycles_without_progress: 1, action: stop}}\n"
+                    "        validation:\n")
+
+            events, requests = self.session(
+                [run, "Once.", *retry],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (1 + int(compare)),
+                label=f"comparison-{compare}", trusted_policy={"checks": [check]},
+                action="continue", configure=configure, unused_replies=() if compare else retry,
+            )
+            self.assertEqual(working_controllers(requests), [])
+            self.assertEqual(events[-1]["task"]["status"], "completed" if compare else "incomplete")
+            proofs = [e for e in events if e["event"] == "test"]
+            self.assertEqual(len({e["call"] for e in proofs if e["verified"]}), 1 + int(compare))
+            self.assertEqual(sum(e["event"] == "review" for e in events), 1 + int(compare))
+
+    def test_recovery_uses_the_same_obligation_with_or_without_public_reasons(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        page = self.root / "guide.txt"
+        source = self.root / "verify.py"
+        source.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "print('examined')\nsys.exit(int(Path('guide.txt').read_text() != 'ready'))\n"
+        )
+        argv = [sys.executable, "verify.py"]
+        check = {"id": "private-target", "argv": argv,
+                 "evidence": {"type": "stdout_line", "line": "examined"}}
+        objective = "Verify the guide, correct it and rerun the check."
+        self.outcomes[objective] = [{"kind": "check", "id": check["id"], "count": 1}]
+        command = ("command", {"argv": argv, "cwd": str(self.root)})
+        followup = [("file_read", {"path": str(page)}),
+                    ("file_edit", {"path": str(page), "old_text": "draft", "new_text": "ready"}),
+                    command, "Verified after repair."]
+        shared = []
+        for mode, record in [("ask", True), ("classified", True),
+                             ("reason", False), ("reason", True)]:
+            page.write_text("draft")
+            steps = [("You > ", objective), ("Reply > ", "yes")]
+            if mode == "ask":
+                steps.append(("Question: Completion is not proven", "stop"))
+            else:
+                steps.extend([("Reply > ", "yes"), ("Reply > ", "yes")])
+
+            def configure(spec):
+                if mode != "ask":
+                    spec = spec.replace("on_unavailable: stop",
+                                        "on_unavailable: stop, rework: {repair: continue}")
+                if mode == "reason":
+                    spec = spec.replace("                criteria:",
+                                        "                working_context: true\n                criteria:")
+                return spec.replace("        validation:\n",
+                                    "        progress: {adapter: builtin.evidence, config: {compare_attempts: work}}\n"
+                                    "        validation:\n")
+
+            events, requests = self.session(
+                [command, "Check failed.", *followup], steps, label=f"{mode}-{record}",
+                configure=configure, trusted_policy={"checks": [check]}, record=record,
+                unused_replies=followup if mode == "ask" else (),
+            )
+            self.assertEqual(page.read_text(), "draft" if mode == "ask" else "ready")
+            if record:
+                tests = [event for event in events if event["event"] == "test"]
+                self.assertEqual([e["verified"] for e in tests],
+                                 [False] if mode == "ask" else [False, True])
+                self.assertEqual(sum(e["event"] == "review" for e in events),
+                                 1 if mode == "ask" else 3)
+                if mode != "ask":
+                    self.assertEqual(events[-1]["task"]["status"], "completed")
+            views = working_controllers(requests)
+            if mode != "reason":
+                self.assertEqual(views, [])
+                continue
+            self.assertEqual(len(views), 1)
+            view = views[0]["working_context"]
+            self.assertEqual(view["checks"][0]["reason"], "check_failed")
+            self.assertEqual(view["rework_ceiling"], "repair")
+            self.assertNotIn("private-target", json.dumps(view))
+            self.assertNotIn("verify.py", json.dumps(view))
+            self.assertNotIn("examined", json.dumps(view))
+            shared.append(view)
+        self.assertEqual(shared[0], shared[1])
+
     def test_local_preparation_matches_startup(self):
         cli = os.environ.get("AI_AGENTS_CLI_BIN")
         if not cli:
@@ -1069,6 +1200,8 @@ class RepositorySession(unittest.TestCase):
             self.assertNotIn("build.py", json.dumps(context))
             self.assertNotIn(str(self.work), json.dumps(context))
             facts = context["checks"][0]["requirements"]
+            self.assertEqual(context["checks"][0]["reason"], "missing_report")
+            self.assertEqual(context["rework_ceiling"], "response_only")
             self.assertEqual([(f["kind"], f["status"]) for f in facts],
                              [("artifact", "satisfied"), ("response", "missing")])
             if recording:
@@ -1106,6 +1239,8 @@ class RepositorySession(unittest.TestCase):
             self.assertEqual(len(selected), 1)
             context = selected[0]["working_context"]
             self.assertNotIn("selected section", json.dumps(context))
+            self.assertEqual(context["checks"][0]["reason"], "missing_evidence")
+            self.assertEqual(context["rework_ceiling"], "one_evidence_attempt")
             if end_line == 2:
                 self.assertTrue(context["reads"][0]["visible"], context)
                 self.assertEqual(context["reads"][0]["lines"], [2, 2])

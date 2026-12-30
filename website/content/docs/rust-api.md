@@ -634,9 +634,46 @@ Across the request the runner accepts up to 32 required facts and eight optional
 
 `AutonomyValidator::rework(&ValidationResult)` defaults to `None`. An installed adapter can return `Some(ValidationRework::Stop)`, `Clarify`, `Response`, `Evidence` or `Repair` for its own failed required check. The callback is pure: classify the acknowledged result, do not run another observation, mutate state or parse a diagnostic string. A classified `Unknown` permits clarification, not automatic execution. Optional checks do not impose restrictions.
 
+In the development runtime, a missing-evidence decision retains the actual host backend across an in-process pause. Replacing a command runner under the same tool name invalidates that operation even when all arguments match. If several implementations remain available, the selected one executes only while both its original guard and current host admission allow the operation. A validator-only operation still needs its own binding and stays outside the model's tool grant. A trusted reconstruction host must still verify any staged implementations.
+
 Build the evidence set with `ReworkCall::new(canonical_tool_id, &normalized_arguments)?`. Each fingerprint covers the whole argument value; it is not a grant. Use the same normalized shape as the installed tool, including the target. The executor checks before review and after argument changes. The ledger reserves one evidence attempt per decision and the executor checks again before dispatch. The host must still validate the actual service state and own its side effects. A response-only continuation is unsuitable when validation itself requires running another tool.
 
 The Runner combines current obligations before selecting the [YAML action](@/docs/yaml-reference.md#validation-rework). Evidence precedes response editing, and conflicting repair and evidence classifications require clarification. Several evidence sets share one attempt across their combined candidates. A deferred check that already imposed a restriction cannot silently release it: the runner needs a fresh eligible result or asks for clarification or stops. A check scheduled only for a later stage does not impose a restriction in advance. A goal revision does not inherit an old decision. Pending work keeps the original accounting. For development builds using exhaustive `PrematureFinishConfig` literals, add `rework: None` or use `..Default::default()`.
+
+### Compare attempts without exposing diagnostics (development) {#verified-attempts}
+
+A validator can explain an unmet requirement to the primary model and measure progress independently. Both callbacks default to `None`. The host decides which structural facts may be disclosed. Neither callback may run another check or change the execution policy.
+
+- Return a [task working context](#task-working-context) with `with_reason(ValidationReason::MissingReport)` if the host verified the effect and separately established the missing report. The controller can show the combined `rework_ceiling` alongside the public reason. It does not copy arbitrary reason strings, command arguments or the set of allowed operation fingerprints.
+- Implement `AutonomyValidator::verified_attempt` for a [selected progress check](@/docs/yaml-reference.md#verified-attempts). Return `None` for incomplete or incomparable evidence. The validation callback can use `TaskValidationContext::compares_attempts()` to prepare bounded metrics only when requested. Account for those metrics when reserving observation checkpoints.
+
+This helper illustrates a document host that counts missing references after checking the **entire** requested set. Supply a stable description of the normalized operation, targets and coverage. Exclude timestamps and generated request IDs. Bind the live input version through the validator's host revision source.
+
+```rust
+use ai_agents::autonomy::VerifiedAttempt;
+use serde_json::json;
+
+fn document_attempt(
+    sections: &[u32],
+    missing: Option<u32>,
+) -> Option<VerifiedAttempt> {
+    if sections.is_empty() {
+        return None;
+    }
+    let coverage = json!(["check_references", sections]);
+    let remaining = missing?;
+    VerifiedAttempt::new(
+        &coverage,
+        0,
+        remaining,
+        &json!("missing_reference"),
+    ).ok()
+}
+```
+
+Use `needs_revalidation()` on a measurement whose source or artifact became stale. A higher verified milestone takes precedence over a smaller remaining count. Only compare remaining counts at the same milestone. Changing symptoms alone, shrinking the check or repeating an old best result cannot manufacture new progress. The controller tracks the latest comparable attempt and the best score within the current goal and stage. A new stage establishes its own baseline without earning progress for the transition. Returning to a stage retains its best score. The cursor tracks up to 64 stages within the progress checkpoint size limit. Further stages produce unknown comparisons and cannot evict earlier results. The optional cursor is omitted from legacy profiles. A goal revision discards comparison credit while keeping the run's consumed replan allowance.
+
+The runner calls `BoundAutonomyProfile::record_progress` once per completed observation. Hosts driving the lower-level controller should use this combined method for attempt comparison. `observe_progress` alone samples the raw signals. The comparison does not grant a tool, modify [rework restrictions](#validation-rework) or transfer private diagnostics to the planner.
 
 ### Standalone controller scheduling and profiles {#standalone-controller-scheduling-and-profiles-development-only}
 

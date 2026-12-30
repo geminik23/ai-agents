@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Task recovery: compare verified attempts and show selected failure reasons while retaining the existing repair and replanning limits
 - Task working context: share selected verification facts and source visibility with the next primary request through a Rust validator or the Linux repository host
 - Prepared configurations: edit agent names, prompts and host bindings in Rust while retaining YAML iteration limits, image restrictions, memory settings and tool output policy
 - Tool output: opt into bounded retention, literal search and line reads from a previous execution with a Rust host or Linux repository session
@@ -17,6 +18,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one
 - Tool records: preserve the executor's classification and admission details when a tool returns conflicting metadata
 - Repository evidence: distinguish incomplete command receipts and pre-existing artifacts from failed checks and recheck replaced artifacts before suggesting repairs
 - Model limits: enforce the Rust host's admission across background memory work, concurrent children and broadcasts. Keep the host scope open until queued calls have started.
