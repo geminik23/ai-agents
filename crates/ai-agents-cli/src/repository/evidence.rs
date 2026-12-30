@@ -2,8 +2,9 @@
 use super::outcomes::{Receipt, Target};
 use super::*;
 use ai_agents::autonomy::{
-    JudgeGate, ObservationResult, ReworkCall, TaskValidationContext, ValidationObservationRequest,
-    ValidationResult, ValidationRework,
+    JudgeGate, ObservationResult, RequirementFact, RequirementKind, RequirementStatus, ReworkCall,
+    TaskValidationContext, TaskWorkingContext, ValidationObservationRequest, ValidationResult,
+    ValidationRework,
 };
 use std::collections::BTreeSet;
 
@@ -79,7 +80,74 @@ struct Assessment {
     work: Option<ValidationRework>,
 }
 
+// Keep host-only options outside the judge's configuration and its managed requests.
+fn judge_config(config: &Value) -> ai_agents::Result<JudgeGate> {
+    let mut gate = config.clone();
+    if let Some(enabled) = gate
+        .as_object_mut()
+        .and_then(|m| m.remove("working_context"))
+    {
+        serde_json::from_value::<bool>(enabled)?;
+    }
+    Ok(serde_json::from_value(gate)?)
+}
+
+impl Assessment {
+    // Publish only structural facts. Diagnostic details, IDs, prompts and command operands remain private.
+    fn working_context(
+        &self,
+        state: &State,
+        metrics: &Value,
+        reads: &[(u64, u64, u64)],
+    ) -> TaskWorkingContext {
+        let mut facts: Vec<_> = self
+            .targets
+            .iter()
+            .map(|t| t.requirement(state.local.as_ref()))
+            .collect();
+        let pending_check = facts.iter().any(|fact| {
+            matches!(
+                fact.kind,
+                RequirementKind::Check | RequirementKind::Artifact
+            ) && fact.status != RequirementStatus::Satisfied
+        });
+        let mut missing = |kind| {
+            facts.push(RequirementFact {
+                kind,
+                status: RequirementStatus::Missing,
+                required: Some(1),
+                verified: 0,
+            })
+        };
+        if metrics["edit_required"] == true {
+            missing(RequirementKind::Change);
+        }
+        if metrics["test_required"] == true && !pending_check {
+            missing(RequirementKind::Check);
+        }
+        if matches!(&self.work, Some(ValidationRework::Response)) {
+            missing(RequirementKind::Response);
+        }
+        reads.iter().fold(
+            TaskWorkingContext::new(facts),
+            |view, &(seq, first, last)| view.with_lines(seq, first, last),
+        )
+    }
+}
+
 impl AutonomyValidator for Evidence {
+    fn working_context(
+        &self,
+        config: &Value,
+        result: &ValidationResult,
+    ) -> Option<TaskWorkingContext> {
+        if config.get("working_context") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        // Only this installed validator produced these typed facts. Never project general metrics or diagnostic text.
+        serde_json::from_value(result.metrics.get("working_context")?.clone()).ok()
+    }
+
     // Only this adapter decodes its own typed assessment. A lost report decision cannot reopen execution.
     fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
         if result.outcome == GateOutcome::Unknown {
@@ -94,7 +162,7 @@ impl AutonomyValidator for Evidence {
         &self.descriptor
     }
     fn validate_config(&self, config: &Value) -> ai_agents::Result<()> {
-        let gate: JudgeGate = serde_json::from_value(config.clone())?;
+        let gate = judge_config(config)?;
         ai_agents::autonomy::CompletionGate::Judge(gate)
             .validate()
             .map_err(ai_agents::AgentError::Config)?;
@@ -121,6 +189,13 @@ impl AutonomyValidator for Evidence {
             work: None,
         };
         let mut decision = self.assess(i, task, &mut assessment)?;
+        if i.config.get("working_context") == Some(&Value::Bool(true))
+            && let ValidationDecision::Complete { metrics, .. } = &mut decision
+        {
+            let reads = self.current_reads(i);
+            metrics["working_context"] =
+                serde_json::to_value(assessment.working_context(&self.state, metrics, &reads))?;
+        }
         if let ValidationDecision::Complete {
             outcome: GateOutcome::Fail,
             metrics,
@@ -165,6 +240,73 @@ impl AutonomyValidator for Evidence {
         }
         Ok(decision)
     }
+}
+
+// A process exit can satisfy its own reporting requirement while a separate check is still missing.
+#[test]
+fn working_context_keeps_missing_checks_alongside_verified_exits() {
+    let state = State {
+        root: "/".into(),
+        local: None,
+        watch: Default::default(),
+        review: Default::default(),
+        results: None,
+        tested: Default::default(),
+        awaiting_validation: Default::default(),
+    };
+    let args = json!(["report"]);
+    let root = json!("/");
+    let mut attempts = [outcomes::Attempt {
+        sequence: 1,
+        call: "opaque",
+        argv: args,
+        cwd: &root,
+        check: None,
+        status: Receipt::Unavailable,
+        exit: Some(0),
+    }];
+    let needs = outcomes::Requirements {
+        resolved: true,
+        commands: vec![outcomes::Required::Exit {
+            argv: vec!["report".into()],
+            cwd: "/".into(),
+            count: 1,
+            success: true,
+            report: false,
+        }],
+    };
+    let assessment = Assessment {
+        stage: "obligations",
+        reason_code: "missing_check",
+        targets: needs.assess(&BTreeMap::new(), &mut attempts).unwrap(),
+        relevance: None,
+        work: Some(ValidationRework::Clarify),
+    };
+    let context = serde_json::to_value(assessment.working_context(
+        &state,
+        &obligation_metrics(false, true),
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(
+        context["requirements"],
+        json!([
+            {"kind":"process","status":"satisfied","required":1,"verified":1},
+            {"kind":"check","status":"missing","required":1,"verified":0}
+        ])
+    );
+    for (option, valid) in [
+        (json!(true), true),
+        (json!(false), true),
+        (Value::Null, false),
+        (json!("yes"), false),
+    ] {
+        assert_eq!(
+            judge_config(&json!({"criteria":["validate"],"working_context":option})).is_ok(),
+            valid
+        );
+    }
+    assert!(judge_config(&json!({"criteria":["validate"],"work_context":true})).is_err());
 }
 
 // A failed current check needs repair; missing counts and obsolete receipts need only their exact checks.
@@ -297,6 +439,46 @@ fn replaced_artifacts_invalidate_prior_failures_before_rework() {
 }
 
 impl Evidence {
+    // A visible name or cached file version is not a range read. Require an exact, complete selection
+    // under one unchanged host watch, even when the file contains more lines after the requested end.
+    fn current_reads(&self, i: &ValidationInput<'_>) -> Vec<(u64, u64, u64)> {
+        let Some(revision) = self.state.current() else {
+            return Vec::new();
+        };
+        i.evidence
+            .tools
+            .iter()
+            .rev()
+            .filter_map(|obs| {
+                let rec = &obs.value;
+                if !obs.complete
+                    || !obs.identity.eligible(i.scope, false, true)
+                    || rec.canonical_id != "file_read"
+                    || !rec.success
+                    || rec.output_truncated
+                    || !ai_agents::autonomy::tool_record_eligible(rec)
+                    || rec.metadata.get("_workspace_read")?.as_str()? != revision
+                {
+                    return None;
+                }
+                let args = &rec.executed_arguments;
+                let result: Value = serde_json::from_str(&rec.output).ok()?;
+                let path = args["path"].as_str()?;
+                let first = args["start_line"].as_u64().unwrap_or(1).max(1);
+                let last = result["end_line"].as_u64()?;
+                (result["path"] == path
+                    && result["start_line"] == first
+                    && last >= first
+                    && args["end_line"]
+                        .as_u64()
+                        .map_or(result["truncated"] == false, |requested| requested == last)
+                    && !result["content"].as_str()?.is_empty())
+                .then_some((obs.identity.sequence, first, last))
+            })
+            .take(8)
+            .collect()
+    }
+
     fn assess(
         &self,
         i: &ValidationInput<'_>,
@@ -506,7 +688,7 @@ impl Evidence {
         let mut report = None;
         let mut retained = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
-            let config: JudgeGate = serde_json::from_value(i.config.clone())?;
+            let config = judge_config(i.config)?;
             let mut artifact_requested = false;
             if !failed_checks.is_empty() {
                 let mut review = config.clone();
@@ -756,7 +938,9 @@ impl Evidence {
             }
             if matches!(request, ValidationObservationRequest::Interpret { .. })
                 || (matches!(request, ValidationObservationRequest::Judge { .. })
-                    && (projected.source.is_some() || retained.is_some()))
+                    && (projected.source.is_some()
+                        || retained.is_some()
+                        || i.config.get("working_context") == Some(&Value::Bool(true))))
             {
                 let mut reserved = obligation_metrics(false, false);
                 if !failed_checks.is_empty() {
@@ -767,6 +951,15 @@ impl Evidence {
                 }
                 if let Some(needs) = &retained {
                     reserved["command_requirements"] = needs.clone();
+                }
+                if i.config.get("working_context") == Some(&Value::Bool(true)) {
+                    // Include both possible outstanding obligations even if this observation has
+                    // not yet established them. A report correction adds one fact, never both operations.
+                    let pending = obligation_metrics(true, true);
+                    reserved["working_context"] = serde_json::to_value(
+                        assessment.working_context(&self.state, &pending, &self.current_reads(i)),
+                    )?;
+                    reserved["remaining"] = serde_json::to_value(ValidationRework::Clarify)?;
                 }
                 if task
                     .validate_model_observation_checkpoint(request, checkpoint, &reserved)
