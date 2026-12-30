@@ -351,6 +351,7 @@ fn working_context_keeps_missing_checks_alongside_verified_exits() {
     let state = State {
         root: "/".into(),
         local: None,
+        selection: None,
         watch: Default::default(),
         review: Default::default(),
         results: None,

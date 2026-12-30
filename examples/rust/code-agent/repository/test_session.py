@@ -298,6 +298,7 @@ class RepositorySession(unittest.TestCase):
         trusted_policy=None,
         context_args=(),
         record=True,
+        targets=(),
     ):
         self.replies.extend(replies)
         begin = len(self.requests)
@@ -329,6 +330,8 @@ class RepositorySession(unittest.TestCase):
             cli = os.environ.get("AI_AGENTS_CLI_BIN")
             if cli:
                 cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace"]
+            for target in targets:
+                cmd.extend(["--workspace-target", target])
             if record:
                 cmd.extend(["--results", str(directory / "results")])
             if trusted_policy is not None:
@@ -480,6 +483,106 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(data[0]["next_offset"], 50)
         self.assertEqual(data[-1]["matches"][0]["text"], line + "51")
         self.assertIsNone(data[-1]["next_offset"])
+
+    def scoped_recipe(self, spec):
+        return self.repository_tools(spec, ["file_read"]).replace(
+            "  workspace_root:",
+            "  workspace_instructions: {type: instructions, name: workspace_instructions}\n"
+            "  workspace_root:",
+        )
+
+    def test_repository_instructions_follow_selected_reads_without_sibling_disclosure(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        for name in ["guides", "other", "unselected"]:
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "AGENTS.md").write_text(f"rules-{name}")
+            (folder / "entry.md").write_text("document")
+        root_rules = self.root / "AGENTS.md"
+        root_rules.write_text("rules-root")
+        current = self.root / "guides/AGENTS.md"
+
+        def revise():
+            current.write_text("rules-changed")
+            return "Summarize again."
+
+        def remove():
+            current.unlink()
+            return "Show the final summary."
+
+        def read(name):
+            return ("file_read", {"path": str(self.root / name / "entry.md")})
+
+        events, requests = self.session(
+            [read("other"), read("unselected"), "Both documents.", "Updated.", "Finished."],
+            [("You > ", "Compare these documents."), ("You > ", revise), ("You > ", remove)],
+            configure=self.scoped_recipe,
+            targets=["guides/entry.md", "guides/entry.md", "other/entry.md"],
+        )
+        primary = [json.dumps(r["messages"]) for r in requests if r.get("tools")]
+        self.assertEqual(len(primary), 5)
+        for i, text in enumerate(primary):
+            expected = ["rules-guides", "rules-other", None, "rules-changed", None][i]
+            self.assertEqual(text.count("rules-root"), int(i != 2))
+            for marker in ("rules-guides", "rules-other", "rules-unselected", "rules-changed"):
+                self.assertEqual(text.count(marker), int(marker == expected), (i, marker))
+            if expected:
+                self.assertLess(text.index("rules-root"), text.index(expected))
+        self.assertNotIn("rules-", json.dumps(judge_inputs(requests)))
+        self.assertNotIn("rules-", json.dumps(events))
+        self.assertFalse(any(e["event"] in ("mutation", "test", "review") for e in events))
+
+    def test_repository_instructions_require_explicit_visible_targets(self):
+        cli = os.environ.get("AI_AGENTS_CLI_BIN")
+        if not cli:
+            self.skipTest("requires standard CLI")
+        spec = self.work / "agent.yaml"
+        recipe = self.scoped_recipe(local_chat_recipe(self.url, native=True))
+        spec.write_text(recipe)
+        base = [cli, "validate", str(spec)]
+
+        def check(target, expected):
+            args = ["--workspace-target", target] if target else []
+            value = subprocess.run(base + args, cwd=self.root, text=True, capture_output=True)
+            self.assertEqual(value.returncode == 0, expected, (value.stdout, value.stderr))
+            self.assertNotIn("never-disclose", value.stderr + value.stdout)
+            self.assertEqual(self.requests, [])
+
+        check(None, False)
+        for name in ("../other", "/tmp/external", "target/guide", ".private/data", "src"):
+            check(name, False)
+        check("src/lib.rs", True)
+        outside = self.work / "secret"
+        outside.write_text("never-disclose")
+        rules = self.root / "src/AGENTS.md"
+        rules.symlink_to(outside)
+        check("src/lib.rs", False)
+        rules.unlink()
+        os.link(outside, rules)
+        check("src/lib.rs", False)
+        rules.unlink()
+        spec.write_text(recipe.replace("fail_closed: true", "fail_closed: true, tools: "
+                                       "{file_read: {blocked_paths: [src/AGENTS.md]}}"))
+        check("src/lib.rs", False)
+
+    def test_unavailable_instruction_never_falls_back_to_old_text_or_dispatches_a_request(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        rules = self.root / "src/AGENTS.md"
+        rules.write_text("actor-private")
+        _, requests = self.session(
+            ["No extra instructions."], [("You > ", "Describe the project.")],
+            label="omitted", configure=lambda s: self.repository_tools(s, ["file_read"]),
+        )
+        self.assertNotIn("actor-private", json.dumps(requests))
+        for label, content in [("large", b"x" * 65537), ("invalid", b"\xff")]:
+            rules.write_bytes(content)
+            _, requests = self.session(
+                [], [("You > ", "Describe the project.")], label=label,
+                configure=self.scoped_recipe, targets=["src/lib.rs"],
+            )
+            self.assertEqual(requests, [])
 
     def test_repair_completion_evidence(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):

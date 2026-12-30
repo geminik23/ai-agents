@@ -35,6 +35,7 @@ states: {initial: work, states: {work: {}}}
     let state = Arc::new(State {
         root: root.into(),
         local: None,
+        selection: None,
         watch: Default::default(),
         review: Default::default(),
         tested: Default::default(),

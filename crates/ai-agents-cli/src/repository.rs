@@ -36,6 +36,7 @@ mod evidence;
 #[path = "repository/local.rs"]
 mod local;
 mod outcomes;
+mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
 use tree::Watch;
@@ -56,6 +57,7 @@ struct CommandProof {
 }
 
 struct State {
+    selection: Option<selection::Selection>,
     local: Option<local::Policy>,
     root: PathBuf,
     watch: Mutex<Option<Watch>>,
@@ -184,6 +186,9 @@ impl CliTaskObserver for State {
 
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
         self.refresh().map_err(|e| e.to_string())?;
+        if let Some(selection) = &self.selection {
+            selection.begin();
+        }
         self.record(json!({"event":"request","input":input}));
         self.tested.lock().unwrap().clear();
         *self.awaiting_validation.lock().unwrap() = false;
@@ -563,6 +568,12 @@ impl Tool for RepositoryTool {
             && let Some(revision) = &version
             && self.state.current() == version
         {
+            if let (Some(selection), Some(path)) = (&self.state.selection, path)
+                && serde_json::from_str::<Value>(&result.output)
+                    .is_ok_and(|v| v["version"].is_object())
+            {
+                selection.read(path);
+            }
             // The same workspace watch must span the entire read. A later watch cannot endorse old bytes.
             result
                 .metadata
@@ -689,7 +700,12 @@ fn declaration(
         || security["fail_closed"] != true
         || raw["context"]["workspace_root"] != json!({"type":"runtime","required":true})
         || !raw["context"].as_object().is_some_and(|c| {
-            c.len() == 1 || local.is_some() && c.values().all(|v| v["type"] == "runtime")
+            c.iter().all(|(k, v)| {
+                k == "workspace_root"
+                    || (k == selection::SOURCE
+                        && v == &json!({"type":"instructions","name":selection::SOURCE}))
+                    || (local.is_some() && v["type"] == "runtime")
+            })
         })
     {
         return Err("repository requires host-owned paths and fail-closed tool security".into());
@@ -901,6 +917,16 @@ pub struct RepositoryOptions {
 
 /// Bind the verified local workspace once for the selected CLI frontend.
 pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Result<()> {
+    run_selected(yaml, workspace, options, Vec::new()).await
+}
+
+/// Bind separately selected files without changing the options used by existing embedded hosts.
+pub(crate) async fn run_selected(
+    yaml: &str,
+    workspace: &Path,
+    options: RepositoryOptions,
+    targets: Vec<PathBuf>,
+) -> Result<()> {
     let RepositoryOptions {
         context,
         results,
@@ -925,6 +951,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
         );
     }
     let prepared = declaration(yaml, &root, local.as_ref())?;
+    let selection = selection::Selection::prepare(prepared.spec(), &root, targets).await?;
     let output = prepared.output_policy();
     if output.enabled && !check_only {
         println!(
@@ -953,6 +980,11 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
             );
         }
     }
+    if !check_only && selection.is_some() {
+        println!(
+            "Sharing selected workspace context at {root:?}. Applicable AGENTS.md files can enter work requests. Instructions do not grant tools."
+        );
+    }
     if !check_only && !share {
         println!(
             "Share visible repository files and test output from {root:?} with the configured model? [yes/no]"
@@ -976,6 +1008,7 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
         fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
     let state = Arc::new(State {
+        selection,
         local,
         root: root.clone(),
         watch: Mutex::default(),
@@ -1063,6 +1096,11 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
             })
             .map(|t| t.name().to_owned())
             .collect();
+        if state.selection.is_some() && !tools.contains("file_read") {
+            return Err(
+                "selected workspace context requires file_read in every active profile".into(),
+            );
+        }
         command_enabled |= tools.contains("command");
         profiles.push((resolved, tools));
     }
@@ -1113,7 +1151,19 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     } else {
         security
     };
+    let context_manager = state.selection.as_ref().map(|_| {
+        let manager = Arc::new(ai_agents::context::ContextManager::new(
+            spec.context.clone(),
+            spec.name.clone(),
+            spec.version.clone(),
+        ));
+        manager.register_provider(selection::SOURCE, state.clone());
+        manager
+    });
     let mut builder = AgentBuilder::from_prepared_spec(prepared);
+    if let Some(manager) = context_manager {
+        builder = builder.context_manager(manager);
+    }
     if output.enabled {
         let target = state.clone();
         builder = builder.tool_output_host(
