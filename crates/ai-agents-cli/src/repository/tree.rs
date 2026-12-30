@@ -33,6 +33,22 @@ pub(super) fn accessible(root: &Path, path: &Path) -> bool {
     true
 }
 
+// A nested repository is another workspace, including when its Git metadata is a file or link.
+// Check every ancestor even for directly named files. Only a confirmed absence permits descent.
+pub(super) fn discoverable(root: &Path, path: &Path) -> bool {
+    if !accessible(root, path) || !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    for p in path.ancestors().take_while(|p| *p != root) {
+        if p.is_dir()
+            && !matches!(fs::symlink_metadata(p.join(".git")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 // Visit plain visible files only. Watches are installed before enumerating each directory.
 pub(super) fn walk(
     root: &Path,

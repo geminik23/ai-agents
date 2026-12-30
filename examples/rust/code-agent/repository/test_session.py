@@ -356,6 +356,131 @@ class RepositorySession(unittest.TestCase):
         ]
         return events, self.requests[begin:]
 
+    @staticmethod
+    def repository_tools(spec, names):
+        return spec.replace(
+            "tools: [file_read, file_list, file_edit, file_write, command]",
+            "tools: " + json.dumps(names),
+        )
+
+    @staticmethod
+    def structured_results(requests):
+        return [
+            json.loads(message["content"])
+            for request in requests
+            for message in request["messages"]
+            if message["role"] == "tool" and (message.get("content") or "").startswith("{")
+        ]
+
+    def test_restricted_discovery_is_explicit_bounded_and_read_only(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        directory = self.root / "guides"
+        directory.mkdir()
+        target = directory / "참조.txt"
+        target.write_text("empty\n" * 180000 + "needle 한글 " * 3 + "\n")
+        (directory / "notes.txt").write_text("needle " * 500 + "\n")
+        for hidden in [".private", "target", "nested"]:
+            folder = directory / hidden
+            folder.mkdir()
+            (folder / "forbidden.txt").write_text("needle secret-result\n")
+        (directory / "nested/.git").write_text("gitdir: unselected\n")
+        other = self.work / "outside.txt"
+        other.write_text("needle secret-result\n")
+        (directory / "link.txt").symlink_to(other)
+        os.link(other, directory / "hardlink.txt")
+        scan = {"path": str(directory), "pattern": "needle", "output_mode": "content"}
+        for names, sequence in [
+            (["file_read"], []),
+            (["grep"], [("grep", scan)]),
+            (["glob", "grep"], [
+                ("glob", {"path": str(directory), "pattern": "**.txt"}),
+                ("grep", scan),
+            ]),
+        ]:
+            def configure(spec):
+                recipe = self.repository_tools(spec, names)
+                if "grep" in names:
+                    recipe = recipe.replace(
+                        "tool_security: {enabled: true, fail_closed: true}",
+                        "tool_security: {enabled: true, fail_closed: true, tools: {grep: {max_file_size_bytes: 2097152}}}",
+                    )
+                return recipe
+
+            events, requests = self.session(
+                [*sequence, "Finished."], [("You > ", "Find the matching passages.")],
+                label="tools-" + "-".join(names),
+                configure=configure,
+            )
+            exposed = {t["function"]["name"]: t["function"] for t in requests[0]["tools"]}
+            self.assertEqual(set(exposed), set(names))
+            self.assertEqual([e["tool"] for e in events if e["event"] == "tool"
+                              and e["executed"] and e["success"]], [s[0] for s in sequence])
+            self.assertFalse(any(e["event"] in ("review", "mutation", "test") for e in events))
+            if not sequence:
+                continue
+            self.assertIn("path", exposed["grep"]["parameters"]["required"])
+            observations = self.structured_results(requests)
+            self.assertNotIn("secret-result", json.dumps(requests))
+            self.assertNotIn("forbidden.txt", json.dumps(observations))
+            matches = next(r for r in observations if "matches" in r)
+            self.assertEqual(matches["count"], 2)
+            self.assertEqual(matches["matches"][1]["line"], 180001)
+            self.assertIn("한글", matches["matches"][1]["text"])
+            if "glob" in names:
+                self.assertEqual(next(r["paths"] for r in observations if "paths" in r),
+                                 ["notes.txt", "참조.txt"])
+
+    def test_discovery_respects_explicit_path_and_size_restrictions(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        blocked = self.root / "secret.txt"
+        blocked.write_text("label not-disclosed")
+        visible = self.root / "guide.txt"
+        visible.write_text("label " * 100)
+        other = self.work / "other.txt"
+        other.write_text("label not-disclosed")
+
+        def configure(spec):
+            return self.repository_tools(spec, ["file_read", "grep", "glob"]).replace(
+                "tool_security: {enabled: true, fail_closed: true}",
+                "tool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n"
+                "    file_read: {blocked_paths: [secret.txt]}\n"
+                "    grep: {max_file_size_bytes: 512}\n",
+            )
+
+        calls = [("grep", {"path": str(path), "pattern": "label", "output_mode": "content"})
+                 for path in (self.root, blocked, other, visible)]
+        events, requests = self.session(
+            [("glob", {"path": str(self.root), "pattern": "*"}), *calls, "Stopped."],
+            [("You > ", "Check the permitted files.")], configure=configure,
+        )
+        self.assertNotIn("not-disclosed", json.dumps(requests))
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [False, False, False, False, True])
+        last = self.structured_results(requests)[-1]
+        self.assertEqual(last["skipped_large"], 1)
+        self.assertFalse(last["scan_complete"])
+        self.assertIsNone(last["total_count"])
+
+    def test_search_next_page_reaches_the_model_as_intact_json(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        file = self.root / "guide.txt"
+        line = "label " + '한글 "quoted" \\ '.strip() * 4
+        file.write_text("".join(f"{line}{n}\n" for n in range(1, 52)))
+        args = {"path": str(file), "pattern": "label", "output_mode": "content"}
+        _, requests = self.session(
+            [("grep", dict(args, max_results=50)),
+             ("grep", dict(args, offset=50, max_output_chars=610)), "Last line."],
+            [("You > ", "Report the last matching line.")],
+            configure=lambda spec: self.repository_tools(spec, ["grep"]),
+        )
+        data = [item for item in self.structured_results(requests) if "matches" in item]
+        self.assertEqual(data[0]["next_offset"], 50)
+        self.assertEqual(data[-1]["matches"][0]["text"], line + "51")
+        self.assertIsNone(data[-1]["next_offset"])
+
     def test_repair_completion_evidence(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
             self.skipTest("requires standard CLI")

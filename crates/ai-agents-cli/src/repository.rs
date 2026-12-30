@@ -386,6 +386,16 @@ impl Tool for RepositoryTool {
     }
     fn input_schema(&self) -> Value {
         let mut schema = self.inner.input_schema();
+        if matches!(self.id(), "grep" | "glob") {
+            schema["required"] = json!(["path", "pattern"]);
+            schema["properties"]["path"]["description"] =
+                json!("Absolute path inside the visible repository.");
+            if self.id() == "grep" {
+                schema["properties"]["max_file_size_bytes"]["description"] = json!(
+                    "Per-file input limit. Defaults to 1 MiB unless the host specifies a different limit up to 8 MiB."
+                );
+            }
+        }
         if self.id() == "file_list" {
             // The host never traverses links or lists hidden trees on behalf of the model.
             if let Some(properties) = schema["properties"].as_object_mut() {
@@ -476,7 +486,7 @@ impl Tool for RepositoryTool {
             {
                 return ToolResult::error("use explicit file paths when subpaths are blocked");
             }
-            let visible = |p: &Path| tree::accessible(&self.state.root, p);
+            let visible = |p: &Path| tree::discoverable(&self.state.root, p);
             let result = match &self.inner {
                 RepositoryImplementation::Glob(tool) => {
                     tool.execute_with_path_filter(args, ctx, &visible).await
@@ -638,6 +648,8 @@ fn declaration(
             tool.as_str(),
             Some(
                 "file_read"
+                    | "grep"
+                    | "glob"
                     | "file_edit"
                     | "file_write"
                     | "file_list"
@@ -645,8 +657,7 @@ fn declaration(
                     | "read_output"
                     | "search_output"
             )
-        ) && !(local.is_some() && matches!(tool.as_str(), Some("grep" | "glob")))
-        {
+        ) {
             return Err("unsupported repository tool".into());
         }
     }
@@ -700,16 +711,19 @@ fn declaration(
                 || policy.as_object().is_none_or(|p| {
                     p.keys().any(|k| {
                         k != "blocked_paths"
+                            && !(matches!(tool.as_str(), "grep" | "glob")
+                                && matches!(
+                                    k.as_str(),
+                                    "max_results" | "max_output_chars" | "timeout_ms"
+                                ))
+                            && !(tool == "grep" && k == "max_file_size_bytes")
                             && !(local.is_some()
                                 && tool == "command"
                                 && matches!(k.as_str(), "allowed_commands" | "command_templates"))
                     })
                 })
             {
-                return Err(
-                    "repository tool policies support additional blocked paths on granted tools"
-                        .into(),
-                );
+                return Err("unsupported repository tool policy or missing tool grant".into());
             }
         }
     }
@@ -755,6 +769,13 @@ fn declaration(
         return Err("missing root context".into());
     };
     *default = Some(json!(root));
+    // A narrower file-read grant cannot be bypassed by searching for its contents or listing a match.
+    let read_blocks: Vec<_> = ["file_read", "file_list"]
+        .into_iter()
+        .filter_map(|id| spec.tool_security.tools.get(id))
+        .flat_map(|policy| policy.blocked_paths.iter())
+        .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
+        .collect();
     for (id, config) in [
         (
             "grep",
@@ -795,6 +816,16 @@ fn declaration(
         let mut effective: ai_agents::tool_security::ToolPolicyConfig =
             serde_json::from_value(config)?;
         if let Some(extra) = spec.tool_security.tools.remove(id) {
+            if matches!(id, "grep" | "glob") {
+                effective.max_results = extra.max_results;
+                effective.max_output_chars = extra.max_output_chars;
+                effective.timeout_ms = extra
+                    .timeout_ms
+                    .map(|ms| ms.min(spec.tool_security.default_timeout_ms));
+                if let Some(cap) = extra.max_file_size_bytes {
+                    effective.max_file_size_bytes = Some(cap.min(8 * 1024 * 1024));
+                }
+            }
             if local.is_some() && id == "command" {
                 effective.allowed_commands = extra.allowed_commands;
                 effective.command_templates = extra.command_templates;
@@ -804,6 +835,9 @@ fn declaration(
                 .into_iter()
                 .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
                 .collect();
+        }
+        if matches!(id, "grep" | "glob") {
+            effective.blocked_paths.extend(read_blocks.iter().cloned());
         }
         spec.tool_security.tools.insert(id.into(), effective);
     }
@@ -1053,7 +1087,13 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     let cargo = (command_enabled && state.local.is_none())
         .then(installed_toolchain)
         .transpose()?;
-    let registry = workspace_tools(&state)?;
+    let grants = spec
+        .tools
+        .iter()
+        .flatten()
+        .map(|tool| tool.name())
+        .collect();
+    let registry = workspace_tools(&state, &grants)?;
     if state.local.is_none() {
         println!(
             "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output. The host adds --logfile /libtest-results for trusted standard Rust harnesses."
@@ -1122,7 +1162,10 @@ pub async fn run(yaml: &str, workspace: &Path, options: RepositoryOptions) -> Re
     Ok(())
 }
 
-fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
+fn workspace_tools(
+    state: &Arc<State>,
+    grants: &std::collections::BTreeSet<&str>,
+) -> Result<ToolRegistry> {
     let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
     let mut base = ToolRegistry::new();
     guard.install(&mut base)?;
@@ -1138,10 +1181,10 @@ fn workspace_tools(state: &Arc<State>) -> Result<ToolRegistry> {
         "command",
     ] {
         let inner = match id {
-            "grep" if state.local.is_some() => {
+            "grep" if grants.contains(id) => {
                 RepositoryImplementation::Grep(ai_agents::tools::GrepTool::new())
             }
-            "glob" if state.local.is_some() => {
+            "glob" if grants.contains(id) => {
                 RepositoryImplementation::Glob(ai_agents::tools::GlobTool::new())
             }
             "grep" | "glob" => continue,
