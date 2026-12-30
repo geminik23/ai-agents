@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Prepared configurations: edit agent names, prompts and host bindings in Rust while retaining YAML iteration limits, image restrictions, memory settings and tool output policy
 - Tool output: opt into bounded retention, literal search and line reads from a previous execution with a Rust host or Linux repository session
 - Private lookups: resume approval and capacity waits with the live task owner and keep native replay material out of saved history
 - Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions

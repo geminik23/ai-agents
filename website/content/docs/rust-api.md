@@ -238,6 +238,37 @@ The raw count/time fields of `AutonomyProfile` use `Option<AutonomyLimit<T>>`: `
 
 New runtime task payloads use version 2; legacy version 1 numeric count/time values decode as finite and are never replaced by new defaults. An authenticated revision can intentionally change a saved limit only within current host authority and without resetting accounting. Prepared reconstruction captures `TaskRestoreNode.task_iteration_policy`; version 1 manifests lacking it remain conservative. A restore host must construct actual matching runtime policies and pass current binding/review checks; serialized policy is recovery data, not authority. Child session declarations retain a versioned policy header without changing the YAML agent body, while older headerless child snapshots retain legacy typed semantics. Restoring a headerless legacy session into an already-live child whose task-loop policy differs is rejected before changing the session; reconstruct a matching configured child rather than silently widening it. Parent invocation deadlines are separately retained through pauses, restoration and host limit revisions even when the task has no aggregate time budget. Before consuming an execution response, the actual runtime checks the retained model-loop policy, including parent message frames and state-review returns; cancellation-only reconstruction retains its separate binding and cleanup checks without granting model execution.
 
+### Editing a prepared declaration {#editing-a-prepared-declaration}
+
+**Development checkout.** To rename an agent or bind paths, keep the `PreparedAgentSpec` returned by `from_yaml_strict` or `TemplateLoader::load_and_prepare`. Edit a clone of `spec()` and call `with_edited_spec` on the original. The method validates the changed configuration against the retained policies and returns a new prepared declaration. The original stays available if validation fails.
+
+```rust
+use ai_agents::{AgentBuilder, PreparedAgentSpec, Result};
+use std::path::Path;
+
+fn rename(source: &PreparedAgentSpec, directory: &Path) -> Result<AgentBuilder> {
+    let mut spec = source.spec().clone();
+    spec.name = "Intake".into();
+    let edited = source.with_edited_spec(spec)?;
+    Ok(AgentBuilder::from_prepared_spec_with_base_dir(edited, directory))
+}
+```
+
+The caller selects the actual directory for relative skills and child files. To spawn a child, use `spawner.spawn_from_prepared_spec(edited, Some(directory)).await?`. Passing `None` uses inline YAML defaults. The spawner checks the shared model aliases, tool allowlist and available capacity as usual. When binding a Task namespace, compute `TaskHostScope::from_prepared_spec` using the edited declaration and that same directory. Changing the name or loading a different skill can change the namespace. Supply live providers, tools and grants through the host. Keeping an image or output policy does not authorize access.
+
+A numeric assignment of the same value preserves the previous source intent. Edits that change a loop limit, reasoning mode or the path of a state reasoning override require fresh source or an explicit typed policy. The edit method refuses to infer how a renamed, added or removed override should inherit its limit. The builder still applies its own checks for the selected resources, bindings and permissions.
+
+| Conversion | Information retained |
+|---|---|
+| `with_edited_spec(spec)` | The validated edits and the original iteration, image, compaction, fact interval and tool output policies. |
+| `into_parts()` | The typed schema and iteration policy only. |
+| `into_complete_parts()` | The same pair plus the image policy. This legacy triple omits compaction, the fact interval and tool output. |
+| `try_into_spec()` | The typed schema only. Image declarations, non-default compaction, a fact interval other than one and enabled output retention return errors. Even a successful projection loses iteration source presence. |
+
+Run `cargo run --bin prepared-edits` in `examples/rust/basic-api`. It needs no credentials. The first comparison materializes `10` for both ordinary chats. The omitted limit leaves the Task root uncapped by this field, while explicit `max_iterations: 10` limits it to ten. Both legacy typed rebuilds treat ten as configured. In the second comparison the edited agent keeps an interval of three turns. Rebuilding from the triple alone gives one, while `try_into_spec()` refuses the projection.
+
+The legacy template `load_and_parse` and CLI library `load_spec` functions also return the typed schema. The standard CLI reads the prepared declaration. The repository host keeps its existing allowlist and still rejects a `memory` block.
+
 ### Configured restart host {#configured-restart-host-development-only}
 
 `ai-agents::autonomy::{ConfiguredTaskRestoreHost, TaskRestoreComponents, TaskRestoreComponentState, TaskUtcEvidence, SystemTaskClock}` provides the declarative implementation of the existing restoration protocol. Select this host before building the original runtime; installing it after a pause cannot manufacture construction receipts for existing objects.
@@ -1456,7 +1487,7 @@ fn with_compaction(source: PreparedAgentSpec) -> ai_agents::Result<AgentBuilder>
 }
 ```
 
-Pass the prepared declaration through to the builder and `TaskHostScope::from_prepared_spec`. The legacy two- and three-part projections do not include this policy. When rebuilding a declaration, retain `compaction_policy()` separately and reapply it. `try_into_spec()` rejects a lossy conversion. The old storage factories still take their original typed settings; `CompactionPolicy::storage_config` resolves the storage fields only. Request compaction requires runtime assembly and cannot be enabled by constructing a standalone memory store. Supplying a custom memory override together with either new declaration is rejected.
+Pass the prepared declaration through to the builder and `TaskHostScope::from_prepared_spec`. Use [validated edits](#editing-a-prepared-declaration) to retain compaction. Both legacy tuples omit it. `try_into_spec()` rejects non-default compaction. The old storage factories still take their original typed settings; `CompactionPolicy::storage_config` resolves the storage fields only. Request compaction requires runtime assembly and cannot be enabled by constructing a standalone memory store. Supplying a custom memory override together with either new declaration is rejected.
 
 A provider can implement `LLMProvider::input_token_limit()` to return the usable input allowance after reserving output space once for a shared window. The default is `None`. Forward this value through wrappers. The main request and each auxiliary binding can have different limits. Estimates are not token usage receipts.
 
@@ -1862,7 +1893,7 @@ When `auto_extract: true` (the default), automatic extraction normally runs afte
 
 ### Pending actor memory in development {#pending-actor-memory}
 
-`PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_yaml` understand [the facts interval](@/docs/yaml-reference.md#incremental-actor-memory). A typed host can call `prepared.with_fact_interval(5)?`. Preserve `fact_interval()` separately if converting through the legacy parts API. `try_into_spec()` rejects a non-default interval. No additional field is required in `FactsConfig` or `AgentSnapshot` literals.
+`PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_yaml` understand [the facts interval](@/docs/yaml-reference.md#incremental-actor-memory). A typed host can call `prepared.with_fact_interval(5)?`. Use [validated edits](#editing-a-prepared-declaration) to retain the interval. Both legacy tuples omit it. `try_into_spec()` rejects a non-default interval. No additional field is required in `FactsConfig` or `AgentSnapshot` literals.
 
 For an idle ordinary runtime with an identified actor, await `agent.flush_background_tasks().await?` to settle scheduled work, then `agent.flush_pending_memory().await?` to process any remaining automatic batch. The second call can transmit eligible text to configured models and write storage. It does not re-run the main turn. `extract_facts(n)` is a separate manual request and does not change the automatic cursor. Do not invoke these host operations inside an active managed task. An unfinished write may require retrying publication, not another main request. Relationship changes can already be visible in memory during that retry; hooks follow successful settlement.
 

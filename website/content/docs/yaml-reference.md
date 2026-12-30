@@ -329,7 +329,7 @@ Maximum LLM call + tool iterations per ordinary chat turn. Source-aware autonomo
 | **Type** | `u32` |
 | **Default** | `10` for ordinary chat; source-aware task omission has no root loop cap |
 
-When active reasoning has an explicitly declared `reasoning.max_iterations`, its finite task limit also applies. A typed `AgentSpec` has already materialized defaults; `AgentBuilder::from_spec` conservatively retains those numeric limits unless the host supplies an explicit task iteration policy. YAML source-aware construction keeps omission distinct from an explicit `10` or `5`.
+When active reasoning has an explicitly declared `reasoning.max_iterations`, its finite task limit also applies. A typed `AgentSpec` has already materialized defaults; `AgentBuilder::from_spec` conservatively retains those numeric limits unless the host supplies an explicit task iteration policy. YAML source-aware construction keeps omission distinct from an explicit `10` or `5`. In the development checkout, use [validated Rust edits](@/docs/rust-api.md#editing-a-prepared-declaration) to keep that distinction when changing names or binding paths.
 
 ```yaml
 max_iterations: 20
