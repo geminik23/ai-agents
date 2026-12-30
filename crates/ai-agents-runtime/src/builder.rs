@@ -32,7 +32,7 @@ use ai_agents_tools::{ToolRegistry, ToolSecurityEngine, create_builtin_registry}
 use super::AgentInfo;
 use super::StreamingConfig;
 use super::runtime::{RuntimeAgent, ToolResourceLocks};
-use crate::spec::{AgentSpec, StorageConfig};
+use crate::spec::{AgentSpec, PreparedAgentSpec, PreparedPolicies, StorageConfig};
 
 fn feature_overrides_from_config(config: &crate::spec::LLMConfig) -> HashMap<LLMFeature, bool> {
     let mut overrides = HashMap::new();
@@ -109,11 +109,7 @@ pub struct AgentBuilder {
     tools_prompt: Option<String>,
     auto_tools_prompt: bool,
     max_iterations: Option<u32>,
-    task_iteration_policy: crate::spec::TaskIterationPolicy,
-    image_policy: Option<crate::ImagePolicy>,
-    compaction: crate::spec::CompactionPolicy,
-    fact_interval: usize,
-    output: crate::ToolOutputPolicy,
+    policies: PreparedPolicies,
     output_host: Option<Box<crate::OutputHost>>,
     image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
@@ -153,7 +149,7 @@ pub struct AgentBuilder {
 }
 
 impl AgentBuilder {
-    // Component installers may extend behavior but cannot silently replace the configured host's namespace, ceilings or storage authority.
+    // Component installers must preserve every prepared policy as well as the host namespace, ceilings and storage authority.
     pub(crate) fn verify_configured_host(
         &self,
         options: &crate::autonomy::AutomaticTaskOptions,
@@ -172,10 +168,7 @@ impl AgentBuilder {
             .map(serde_json::to_value)
             .transpose()?;
         if !same_host
-            || self.image_policy != prepared.image_policy()
-            || self.output != prepared.output_policy()
-            || self.fact_interval != prepared.fact_interval()
-            || self.compaction != prepared.compaction_policy()
+            || &self.policies != prepared.policies()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
             || self.automatic_options.config_identity != options.config_identity
@@ -195,7 +188,7 @@ impl AgentBuilder {
         }
         Ok(())
     }
-    /// Starts ordinary construction without installing a restoration factory or changing task defaults.
+    /// A fresh builder retains unbounded task loops until the host supplies an explicit limit.
     pub fn new() -> Self {
         Self {
             autonomy_extensions: None,
@@ -221,11 +214,7 @@ impl AgentBuilder {
             tools_prompt: None,
             auto_tools_prompt: true,
             max_iterations: None,
-            task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
-            image_policy: None,
-            compaction: Default::default(),
-            fact_interval: 1,
-            output: Default::default(),
+            policies: PreparedPolicies::new(crate::spec::TaskIterationPolicy::unbounded()),
             output_host: None,
             image_binding: None,
             max_context_tokens: None,
@@ -327,9 +316,17 @@ impl AgentBuilder {
         self
     }
 
-    /// Keeps typed source configuration while leaving restoration authority to explicit host construction.
-    /// Owns the parsed specification across all subsequent builder and transport stages.
+    /// Typed declarations have no source-presence information. Their numeric limits remain configured.
     pub fn from_spec(spec: AgentSpec) -> Self {
+        Self::from_prepared_spec(PreparedAgentSpec::new(
+            spec,
+            crate::spec::TaskIterationPolicy::configured(),
+        ))
+    }
+
+    /// Consume the complete policy set alongside the stable schema, without a legacy round trip.
+    pub fn from_prepared_spec(prepared: PreparedAgentSpec) -> Self {
+        let (spec, policies) = prepared.into_builder_parts();
         let system_prompt = spec.system_prompt.clone();
         let max_iterations = Some(spec.max_iterations);
         let max_context_tokens = Some(spec.max_context_tokens);
@@ -358,11 +355,7 @@ impl AgentBuilder {
             tools_prompt: None,
             auto_tools_prompt: true,
             max_iterations,
-            task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
-            image_policy: None,
-            compaction: Default::default(),
-            fact_interval: 1,
-            output: Default::default(),
+            policies,
             output_host: None,
             image_binding: None,
             max_context_tokens,
@@ -407,21 +400,6 @@ impl AgentBuilder {
         self
     }
 
-    /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
-    pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
-        let output = prepared.output_policy();
-        let fact_interval = prepared.fact_interval();
-        let compaction = prepared.compaction_policy();
-        let (spec, policy, images) = prepared.into_complete_parts();
-        let mut builder = Self::from_spec(spec);
-        builder.output = output;
-        builder.fact_interval = fact_interval;
-        builder.compaction = compaction;
-        builder.image_policy = images;
-        builder.task_iteration_policy = policy;
-        builder
-    }
-
     /// Resolves relative resources while retaining the source-aware task loop policy.
     pub fn from_prepared_spec_with_base_dir(
         prepared: crate::spec::PreparedAgentSpec,
@@ -464,7 +442,7 @@ impl AgentBuilder {
 
     /// Explicitly sets task-loop semantics for typed callers; numeric chat settings and host resource ceilings are unchanged.
     pub fn task_iteration_policy(mut self, policy: crate::spec::TaskIterationPolicy) -> Self {
-        self.task_iteration_policy = policy;
+        self.policies.iterations = policy;
         self
     }
 
@@ -916,8 +894,9 @@ impl AgentBuilder {
         self
     }
 
+    /// A numeric host override explicitly limits both ordinary chat and the task root loop.
     pub fn max_iterations(mut self, max: u32) -> Self {
-        self.task_iteration_policy = self.task_iteration_policy.with_root_limit(true);
+        self.policies.iterations = self.policies.iterations.with_root_limit(true);
         self.max_iterations = Some(max);
         self
     }
@@ -964,12 +943,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Updates configured local routing inputs before the hierarchy consuming gate freezes them.
+    /// Replacing the machine invalidates source limits keyed by the previous state paths.
     pub fn state_machine(mut self, machine: Arc<StateMachine>) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.task_iteration_policy.forget_state_sources();
+        self.policies.iterations.forget_state_sources();
         self.state_machine = Some(machine);
         self
     }
@@ -1012,12 +991,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Updates configured local routing inputs before the hierarchy consuming gate freezes them.
+    /// A typed replacement explicitly configures the reasoning limit, including its numeric default.
     pub fn reasoning(mut self, config: ReasoningConfig) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.task_iteration_policy = self.task_iteration_policy.with_reasoning_limit(true);
+        self.policies.iterations = self.policies.iterations.with_reasoning_limit(true);
         self.reasoning = Some(config);
         self
     }
@@ -1513,7 +1492,8 @@ impl AgentBuilder {
     }
 
     /// Binds an authorized declarative namespace to the definitions actually prepared by this builder, without constructing providers or starting work.
-    /// Definitions are loaded once and retained for final construction; this is not opaque implementation binding, caller authentication or restart authority.
+    /// Check the complete policy set and load definitions once from the selected base directory.
+    /// A matching scope does not authenticate a caller or authorize a restart.
     pub fn task_host_scope(mut self, scope: crate::autonomy::TaskHostScope) -> Result<Self> {
         if !self.skills_prepared {
             if let Some(spec) = &self.spec {
@@ -1528,15 +1508,8 @@ impl AgentBuilder {
         let spec = self.spec.as_ref().ok_or_else(|| {
             AgentError::Config("declarative task scope requires an agent spec".into())
         })?;
-        self.automatic_options.config_identity = Some(scope.validate_prepared(
-            spec,
-            &self.skills,
-            &self.task_iteration_policy,
-            self.image_policy,
-            self.compaction,
-            self.fact_interval,
-            self.output,
-        )?);
+        self.automatic_options.config_identity =
+            Some(scope.validate_prepared(spec, &self.skills, &self.policies)?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
         Ok(self)
@@ -1567,7 +1540,7 @@ impl AgentBuilder {
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
-    // Once consumers capture these providers, runtime construction must preserve their exact handles.
+    // Recheck the policies bound to the task scope before installing them alongside the captured provider handles.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -1593,15 +1566,7 @@ impl AgentBuilder {
             let spec = self.spec.as_ref().ok_or_else(|| {
                 AgentError::Config("declarative task scope requires an agent spec".into())
             })?;
-            scope.validate_prepared(
-                spec,
-                &self.skills,
-                &self.task_iteration_policy,
-                self.image_policy,
-                self.compaction,
-                self.fact_interval,
-                self.output,
-            )?;
+            scope.validate_prepared(spec, &self.skills, &self.policies)?;
             let reasoning_matches = self
                 .reasoning
                 .as_ref()
@@ -1654,7 +1619,7 @@ impl AgentBuilder {
             .ok_or_else(|| AgentError::Config("System prompt is required".into()))?;
 
         let mut tools = self.tools.unwrap_or_default();
-        if self.output.enabled {
+        if self.policies.output.enabled {
             for id in crate::runtime::tool_output::READERS {
                 tools
                     .register(Arc::new(crate::runtime::tool_output::Reader(id)))
@@ -1770,7 +1735,7 @@ impl AgentBuilder {
         // Bind the same managed summary and merge roles for storage and request-local compaction.
         // A custom backend must not silently ignore the declaration or acquire new model calls.
         let mut request_compaction = None;
-        if self.compaction != Default::default() && self.memory.is_some() {
+        if self.policies.compaction != Default::default() && self.memory.is_some() {
             return Err(AgentError::Config(
                 "memory compaction settings require built-in compacting memory".into(),
             ));
@@ -1788,14 +1753,15 @@ impl AgentBuilder {
                         .or_else(|| llm_registry.default().ok())
                 });
 
-                let config = self.compaction.storage_config(&spec.memory)?;
+                let config = self.policies.compaction.storage_config(&spec.memory)?;
                 let summarizer: Arc<dyn Summarizer> = match summarizer_llm {
                     Some(llm) => {
                         let mut summarizer = LLMSummarizer::new(llm);
                         if let Some(merge) = role_merge {
                             summarizer = summarizer.with_merge_llm(merge);
                         }
-                        if let Some(percent) = self.compaction.compress_at_context_percent {
+                        if let Some(percent) = self.policies.compaction.compress_at_context_percent
+                        {
                             let limit = self.max_context_tokens.unwrap_or(spec.max_context_tokens);
                             if limit == 0
                                 || memory_local.is_some_and(|alias| !llm_registry.has(alias))
@@ -1814,7 +1780,12 @@ impl AgentBuilder {
                             Arc::new(summarizer)
                         }
                     }
-                    None if self.compaction.compress_at_context_percent.is_some() => {
+                    None if self
+                        .policies
+                        .compaction
+                        .compress_at_context_percent
+                        .is_some() =>
+                    {
                         return Err(AgentError::Config(
                             "request compaction requires a summary model".into(),
                         ));
@@ -2046,11 +2017,11 @@ impl AgentBuilder {
 
         crate::runtime::tool_output::Store::install(
             &mut agent,
-            self.output,
+            self.policies.output,
             self.output_host.map(|v| *v),
         )?;
-        agent.set_fact_interval(self.fact_interval);
-        agent.set_compaction(self.compaction, request_compaction);
+        agent.set_fact_interval(self.policies.fact_interval);
+        agent.set_compaction(self.policies.compaction, request_compaction);
         if let Some(tokens) = self.max_context_tokens {
             agent = agent.with_max_context_tokens(tokens);
         }
@@ -2250,9 +2221,9 @@ impl AgentBuilder {
         }
 
         // Install the source policy after typed component setters, which conservatively mark their numeric inputs explicit.
-        agent = agent.with_task_iteration_policy(self.task_iteration_policy);
+        agent = agent.with_task_iteration_policy(self.policies.iterations);
         agent = agent.with_image_binding(
-            self.image_policy,
+            self.policies.images,
             self.image_binding.map(|grant| (grant.alias, grant.limits)),
         )?;
         if let Some(source) = self.configured_task_source {

@@ -19,6 +19,7 @@ pub use spawner::{
     SpawnerToolGrantConfig, TemplateSource,
 };
 pub use storage::{FileStorageConfig, RedisStorageConfig, SqliteStorageConfig, StorageConfig};
+pub(crate) use task_iteration::PreparedPolicies;
 pub use task_iteration::{PreparedAgentSpec, TaskIterationPolicy};
 pub use tool::{StructuredToolEntry, ToolConfig, ToolEntry};
 

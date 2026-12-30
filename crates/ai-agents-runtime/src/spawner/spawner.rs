@@ -73,14 +73,10 @@ impl Drop for CapacityReservation {
     }
 }
 
+// Keep the declaration validated for this child intact until construction.
 struct AdmittedChild {
     id: String,
-    spec: AgentSpec,
-    task_iteration_policy: crate::spec::TaskIterationPolicy,
-    image_policy: Option<crate::ImagePolicy>,
-    compaction: crate::spec::CompactionPolicy,
-    fact_interval: usize,
-    output: crate::ToolOutputPolicy,
+    prepared: crate::spec::PreparedAgentSpec,
     base_dir: Option<PathBuf>,
 }
 
@@ -398,10 +394,22 @@ impl AgentSpawner {
         self
     }
 
-    /// Spawn an agent from a YAML string.
+    /// Parse YAML once and admit the complete declaration through the normal child lifecycle.
     pub async fn spawn_from_yaml(&self, yaml: &str) -> Result<SpawnedAgent> {
         let prepared = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml)?;
-        self.spawn_admitted(None, prepared, None).await
+        self.spawn_from_prepared_spec(prepared, None).await
+    }
+
+    /// Spawn a rendered or edited declaration without losing its source-aware policies.
+    /// Supply the agent directory for relative resources. None uses the same defaults as inline YAML.
+    /// Normal tool, shared provider, storage and capacity checks still apply.
+    pub async fn spawn_from_prepared_spec(
+        &self,
+        prepared: crate::spec::PreparedAgentSpec,
+        base_dir: Option<&Path>,
+    ) -> Result<SpawnedAgent> {
+        self.spawn_admitted(None, prepared, base_dir.map(Path::to_path_buf))
+            .await
     }
 
     /// Spawn an agent from a pre-built AgentSpec.
@@ -468,27 +476,18 @@ impl AgentSpawner {
         self.spawn_inner(admitted, reservation).await
     }
 
-    // Preserve the parsed restrictions through admission without granting a child its parent's originals.
+    // Retain the whole prepared input without copying the parent host grants.
     fn admit_spec(
         &self,
         explicit_id: Option<String>,
         prepared: crate::spec::PreparedAgentSpec,
         base_dir: Option<PathBuf>,
     ) -> Result<AdmittedChild> {
-        let output = prepared.output_policy();
-        let fact_interval = prepared.fact_interval();
-        let compaction = prepared.compaction_policy();
-        let (spec, task_iteration_policy, image_policy) = prepared.into_complete_parts();
-        let id = explicit_id.unwrap_or_else(|| self.generate_id(&spec.name));
-        self.validate_admission(&id, &spec)?;
+        let id = explicit_id.unwrap_or_else(|| self.generate_id(&prepared.spec().name));
+        self.validate_admission(&id, prepared.spec())?;
         Ok(AdmittedChild {
             id,
-            spec,
-            task_iteration_policy,
-            image_policy,
-            compaction,
-            fact_interval,
-            output,
+            prepared,
             base_dir,
         })
     }
@@ -512,7 +511,7 @@ impl AgentSpawner {
         self.validate_shared_llm_aliases(spec)
     }
 
-    /// Internal spawn after all child admission checks have passed.
+    /// Retain the introspection schema and pass the complete admitted declaration to the builder.
     async fn spawn_inner(
         &self,
         admitted: AdmittedChild,
@@ -520,20 +519,10 @@ impl AgentSpawner {
     ) -> Result<SpawnedAgent> {
         let AdmittedChild {
             id,
-            spec,
-            task_iteration_policy,
-            image_policy,
-            compaction,
-            fact_interval,
-            output,
+            prepared,
             base_dir,
         } = admitted;
-
-        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy)
-            .with_image_policy(image_policy)
-            .with_output_policy(output)?
-            .with_fact_interval(fact_interval)?
-            .with_compaction_policy(compaction)?;
+        let spec = prepared.spec().clone();
         let agent = self.construct_child(&id, prepared, base_dir, None).await?;
         info!(agent_id = %id, name = %spec.name, "Agent spawned");
         Ok(SpawnedAgent::tracked(id, agent, spec, reservation))

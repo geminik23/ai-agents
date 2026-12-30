@@ -213,7 +213,24 @@ states: {initial: work, states: {work: {tools: [read_output]}}}
     let policy = local::Policy::default();
     for local in [None, Some(&policy)] {
         let prepared = declaration(yaml, root, local)?;
+        let original = PreparedAgentSpec::from_yaml_strict(yaml)?;
+        assert_eq!(
+            prepared.task_iteration_policy(),
+            original.task_iteration_policy()
+        );
+        assert_eq!(prepared.output_policy(), original.output_policy());
         assert_eq!(prepared.output_policy().storage.ttl_seconds, Some(15));
+        let unsupported = format!(
+            "{yaml}memory: {{facts: {{enabled: true, extraction: {{interval_turns: 3}}}}}}\n"
+        );
+        assert!(PreparedAgentSpec::from_yaml_strict(&unsupported).is_ok());
+        let error = declaration(&unsupported, root, local).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported repository host setting"),
+            "{error}"
+        );
         for id in ["read_output", "search_output"] {
             assert!(prepared.spec().tool_security.tools.contains_key(id));
         }

@@ -21132,6 +21132,73 @@ states:
         assert_ne!(parent.session_info().id, parent_info.id);
     }
 
+    // A restored child must install the original declared policies without gaining image access or a different budget.
+    #[tokio::test]
+    async fn prepared_edit_preserves_child_policies_across_full_restore() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::SessionMetadata,
+        ]));
+        let (spawner, registry) = restore_spawner(storage.clone(), 2);
+        let parent = runtime_storage_agent()
+            .with_storage(storage.clone())
+            .with_spawner_handles(spawner.clone(), registry.clone());
+        let yaml = r#"
+name: Review
+system_prompt: Check
+memory:
+  type: compacting
+  max_summary_length: 3200
+  summarizer_llm: default
+  facts: {enabled: false, extraction: {interval_turns: 3}}
+attachments: {images: {max_images: 2}}
+states:
+  initial: work
+  states:
+    work:
+      initial: check
+      states:
+        check: {reasoning: {mode: cot}}
+"#;
+        let source = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml).unwrap();
+        let mut updated = source.spec().clone();
+        updated.name = "Edited".into();
+        let edited = source.with_edited_spec(updated).unwrap();
+        let reservation = spawner
+            .reserve_restore_capacity(1, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let spawned = spawner
+            .spawn_with_reserved_capacity("stable-id".into(), edited.clone(), reservation)
+            .await
+            .unwrap();
+        spawned.agent.save_session("saved").await.unwrap();
+        registry.register(spawned).await.unwrap();
+        parent.save_parent_with_manifest("saved").await.unwrap();
+        registry.remove("stable-id").await.unwrap();
+        assert_eq!(parent.restore_session_full("saved").await.unwrap(), 1);
+        let child = registry.get("stable-id").unwrap();
+        assert_eq!(child.info().name, "Edited");
+        assert_eq!(
+            child.task_iteration_policy(),
+            source.task_iteration_policy()
+        );
+        assert_eq!(child.fact_interval(), 3);
+        assert_eq!(child.image_policy(), source.image_policy());
+        assert_eq!(child.compaction_policy(), source.compaction_policy());
+        assert!(child.image_destination().is_none());
+
+        // A borrower of the shared model registry still needs a separate output host.
+        let err = spawner
+            .spawn_from_yaml(&format!("{yaml}tool_output: {{enabled: true}}\n"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("requires a host grant"), "{err}");
+        assert_eq!(registry.count(), 1);
+        assert_eq!(spawner.spawned_count(), 1);
+    }
+
     // A headerless legacy child cannot silently reuse a live source-aware runtime with a looser task-loop policy.
     #[tokio::test]
     async fn complete_restore_rejects_legacy_child_policy_mismatch_without_mutation() {

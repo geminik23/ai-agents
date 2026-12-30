@@ -121,7 +121,8 @@ async fn run_with_host_options(
     attachment_store: Option<String>,
     allow_session_cleanup: bool,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(&options.agent_path)?;
+    let loaded = read_prepared(&options.agent_path)?;
+    let prepared = loaded.prepared;
     let spec = prepared.spec().clone();
     let metadata = ResolvedCliMetadata::from_metadata_value(spec.metadata.as_ref())
         .merge_overrides(options.to_overrides());
@@ -187,7 +188,7 @@ async fn run_with_host_options(
                 "repository host owns its workspace context and actor"
             );
             return crate::repository::run(
-                &yaml,
+                &loaded.source,
                 &std::env::current_dir()?,
                 crate::repository::RepositoryOptions {
                     context: context_values(&options)?,
@@ -429,8 +430,8 @@ async fn validate_spec(
     trusted_workspace: Option<PathBuf>,
     explain: bool,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(path)?;
-    let spec = prepared.spec();
+    let loaded = read_prepared(path)?;
+    let spec = loaded.prepared.spec();
     let repository = repository_host(spec)?;
     anyhow::ensure!(
         repository || trusted_workspace.is_none(),
@@ -439,7 +440,7 @@ async fn validate_spec(
     if repository {
         #[cfg(target_os = "linux")]
         crate::repository::run(
-            &yaml,
+            &loaded.source,
             &std::env::current_dir()?,
             crate::repository::RepositoryOptions {
                 check_only: true,
@@ -470,16 +471,25 @@ async fn validate_spec(
     Ok(())
 }
 
+/// Legacy typed projection. A typed rebuild loses omitted iteration limits.
+/// Keep the prepared file input and its parent directory when constructing a runtime.
 pub fn load_spec(path: &Path) -> Result<AgentSpec> {
     Ok(load_prepared_spec(path)?.try_into_spec()?)
 }
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
 pub(crate) fn load_prepared_spec(path: &Path) -> Result<ai_agents::spec::PreparedAgentSpec> {
-    Ok(read_prepared(path)?.1)
+    Ok(read_prepared(path)?.prepared)
 }
 
-fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentSpec)> {
+// Linux repository admission must check the original keys from the same read as the prepared declaration.
+struct LoadedDeclaration {
+    prepared: ai_agents::spec::PreparedAgentSpec,
+    #[cfg(target_os = "linux")]
+    source: String,
+}
+
+fn read_prepared(path: &Path) -> Result<LoadedDeclaration> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read agent file: {}", path.display()))?;
 
@@ -501,7 +511,11 @@ fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentS
         anyhow::Error::new(error).context(context)
     })?;
 
-    Ok((content, prepared))
+    Ok(LoadedDeclaration {
+        prepared,
+        #[cfg(target_os = "linux")]
+        source: content,
+    })
 }
 
 pub async fn build_agent(path: &Path) -> Result<RuntimeAgent> {
@@ -753,6 +767,23 @@ mod tests {
             error.contains("attachments.images") && error.contains("max_iamges"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn prepared_edit_cli_source_retains_the_full_policy_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.yaml");
+        fs::write(&path, "name: Source\nsystem_prompt: Test\nmax_iterations: 10\nattachments: {images: {max_images: 2}}\nmemory: {type: compacting, max_summary_length: 3000, facts: {enabled: true, extraction: {interval_turns: 3}}}\ntool_output: {enabled: true}\n").unwrap();
+        let prepared = load_prepared_spec(&path).unwrap();
+        assert_eq!(prepared.fact_interval(), 3);
+        assert_eq!(prepared.image_policy().unwrap().max_images, 2);
+        assert_eq!(prepared.compaction_policy().max_summary_length, Some(3000));
+        assert!(prepared.output_policy().enabled);
+        assert_eq!(
+            serde_json::to_value(prepared.task_iteration_policy()).unwrap()["root_configured"],
+            true
+        );
+        assert!(load_spec(&path).is_err());
     }
 
     #[test]
