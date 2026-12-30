@@ -222,6 +222,89 @@ async fn autonomy_reservation_blocks_direct_host_operations() {
     agent.release_autonomy_run(&owner).await.unwrap();
 }
 
+// Direct setters share path validation, but a foreign task reservation must reject before touching the manager.
+#[tokio::test]
+async fn context_write_respects_ownership_and_allows_retry_after_repair() {
+    let agent = boundary_agent();
+    agent.set_context("item", Value::from("existing")).unwrap();
+    let before = agent.context_manager().revision();
+    let owner = agent.reserve_autonomy_run("run".into()).await.unwrap();
+    let error = agent
+        .update_context("item.total", Value::from(7))
+        .unwrap_err();
+    assert!(error.to_string().contains("reserved"));
+    assert_eq!(agent.context_manager().revision(), before);
+    agent.release_autonomy_run(&owner).await.unwrap();
+
+    for result in [
+        agent.set_context("item.total", Value::from(7)),
+        agent.update_context("item.total", Value::from(8)),
+    ] {
+        assert!(matches!(result, Err(AgentError::InvalidSpec(_))));
+    }
+    assert_eq!(agent.get_context()["item"], "existing");
+    assert_eq!(agent.context_manager().revision(), before + 2);
+
+    agent
+        .set_context("item", serde_json::json!({"currency":"USD"}))
+        .unwrap();
+    agent.update_context("item.total", Value::from(7)).unwrap();
+    assert_eq!(
+        agent.context_manager().get_path("item.total"),
+        Some(Value::from(7))
+    );
+    assert_eq!(agent.remove_context("item.total").unwrap(), None);
+    assert_eq!(
+        agent.get_context()["item"],
+        serde_json::json!({"currency":"USD","total":7})
+    );
+}
+
+// A committed transition keeps its state and literal action keys even if a staged extractor path is blocked.
+#[tokio::test]
+async fn context_write_staged_collision_does_not_claim_a_nested_result() {
+    let agent = crate::AgentBuilder::from_yaml(
+        r#"name: Review
+system_prompt: Review settings
+states:
+  initial: editing
+  states:
+    editing: {}
+    approved:
+      on_enter:
+        - set_context: {preferences.color: blue}
+"#,
+    )
+    .unwrap()
+    .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new(
+        "review",
+    )))
+    .build()
+    .unwrap();
+    agent.set_context("preferences", Value::Null).unwrap();
+    let staged = HashMap::from([
+        ("preferences.color".into(), Value::from("red")),
+        ("review.accepted".into(), Value::from(true)),
+    ]);
+    assert!(
+        agent
+            .apply_transition_target("editing", "approved", "test", Some(&staged))
+            .await
+            .unwrap()
+    );
+    assert_eq!(agent.current_state().as_deref(), Some("approved"));
+    assert_eq!(agent.context_manager().get_path("preferences.color"), None);
+    assert_eq!(agent.get_context()["preferences"], Value::Null);
+    assert_eq!(
+        agent.context_manager().get_path("review.accepted"),
+        Some(Value::from(true))
+    );
+    assert_eq!(
+        agent.remove_context("preferences.color").unwrap(),
+        Some(Value::from("blue"))
+    );
+}
+
 // The prepared pause carries the admitted operator, not authority to replay input under a new binding.
 #[tokio::test]
 async fn incremental_reconstruction_requires_the_original_actor_and_run() {

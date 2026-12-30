@@ -454,8 +454,8 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/info`              | Show agent name, version, skills, spawned agents                     |
 | `/memory`, `/mem`    | Show retained conversation estimates and the optional memory budget, not provider usage. Actor facts and relationships are separate estimates. |
 | `/context`           | Show all current context values                                      |
-| `/context set <key> <value>` | Set a runtime context value                                  |
-| `/context unset <key>` | Remove a context value                                             |
+| `/context set <key> <value>` | [Set a dotted path](#context-writes) in the plain REPL |
+| `/context unset <key>` | Remove a literal top-level key in the plain REPL |
 | `/save [name]`       | Save session (parent + all spawned agents). Default name: `default`  |
 | `/save self [name]`  | Save parent session only                                             |
 | `/save agent <id>`   | Save one spawned agent's session                                     |
@@ -481,6 +481,24 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | `/quit`, `/exit`     | Exit the REPL                                                        |
 
 `/quit` and `/exit` always work, even when builtins are disabled.
+
+### Set and remove context values {#context-writes}
+
+**Development checkout.** In a disposable plain session with builtins enabled, try these commands. Use synthetic values because `/context` prints the current context.
+
+```text
+/context set preferences null
+/context set preferences.color 7
+/context
+/context set preferences {}
+/context set preferences.color 9
+/context unset preferences.color
+/context
+```
+
+The first nested write reports an error and leaves `preferences` null. Replacing the parent with `{}` explicitly discards its old value. The next write prints `Set: preferences.color`. The unset command looks for the literal top-level key `preferences.color`, so the nested color remains 9. To remove the whole object, use `/context unset preferences`.
+
+At startup, the CLI applies `--context-file` entries before `--context` arguments. If the file sets `item` to a string, `--context item.total=42` fails before chat. Supply an object or omit the parent to let the runtime create it. See [Rust context writes](@/docs/rust-api.md#context-writes).
 
 ### Start a new conversation {#new-conversation}
 

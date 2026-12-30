@@ -1667,6 +1667,14 @@ In the development checkout, the [turn preparation checks](@/docs/compatibility.
 
 Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore. Use `refresh_context()` for a specific source.
 
+### Dotted context writes {#context-writes}
+
+**Development checkout.** Both `set_context` and `update_context` create missing objects along a dotted path. A string, number, boolean, array or null at any parent now returns an error and leaves the original data intact. For example, if `item` is null, `agent.update_context("item.total", json!(7))` fails. Replace `item` with an object only if you intend to discard its prior value. Check the returned result and read `agent.get_context()["item"]["total"]` after a successful retry.
+
+The empty path is invalid. Empty segments in a nonempty path still refer to empty field names. `remove_context("item.total")` removes a literal top-level key, leaving nested fields untouched. The underlying manager's `set` also takes a literal key. Its revision can advance on a failed update or a repeated value, so a revision change alone cannot prove that a value was stored.
+
+Apply dependent writes individually and check each result. A failed staged extraction can produce a warning after a state transition has committed. The transition and other successful writes remain in effect.
+
 ### Start a new conversation {#new-conversation}
 
 **Development checkout only.** `agent.session_info()` reads local identity, generation, storage binding and retained message count without contacting a model or storage. The opaque ID is not the builtin context UUID, actor ID, a storage name, or an access grant. A named save leaves this ID intact. Reset advances the generation without replacing the ID. Restoring a snapshot replaces the live identity. `storage_bound` records a named save or load, not whether the latest edits have been saved or the record still exists.
