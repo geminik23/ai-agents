@@ -92,6 +92,10 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // The operator binding fixes the check implementation. Distinct counts and exit/report requirements change coverage.
+    pub(super) fn comparison_scope(&self) -> Value {
+        json!([self.kind, self.id, self.required])
+    }
     // A command's operands and private operator ID stay with the host. Order follows the resolved objective.
     pub(super) fn requirement(
         &self,
