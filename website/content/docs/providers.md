@@ -763,6 +763,8 @@ Use `error_recovery` for main-response failures. The retry policy can retry tran
 
 ### Request checks {#request-checks}
 
+**Development checkout.** [Rust host admission](@/docs/rust-api.md#host-call-limits) follows ordinary framework workers and the actual provider selected for each attempt. A priced request needs a valid bound from that implementation. A route name, a previous attempt's quote or an estimated cost in a usage report cannot supply one. Keep transport retries within the provider's declared bound.
+
 The main response path checks the selected binding with the actual prompt or native definitions, including buffered decisions. A local rejection stops before retry or a static fallback can hide it. After a recoverable failure the backup must accept the active tool protocol and the same required input. Normal admission and cost checks still apply to every dispatch. Opening a stream ends recovery, even if its first event fails.
 
 The Chat and Responses adapters use their existing request encoders for the local check. A successful check is not proof of account access. An unverified implementation can still handle existing text calls. `vision: true` does not install a codec or grant access to an image. The [text preflight](@/docs/rust-api.md#generation-preflight) still rejects required images.
