@@ -1503,6 +1503,8 @@ Non-runtime sources are resolved when the runtime first initializes. `per_turn` 
 
 Data provided by the Rust host (or CLI defaults). Best for per-user data. `required` defaults to `false`. When `required: true`, each blocking or streaming turn checks that the top-level context key is present after initialization and per-turn refresh, before disambiguation or model work. Missing keys fail blocking chat with `Required context '<key>' not provided`; streaming turns emit a terminal error chunk without a final response. Supply the value before starting the turn.
 
+**Development checkout.** The refresh and required-key check also precede a pending `max_turns` transition. If either fails, no exit or entry action runs and the previous state and pending confirmation remain in place. Supply a missing key and retry on the same agent. If an entry action used to create that key, move its initial value to the host or a default. See [transition compatibility](@/docs/compatibility.md#turn-preparation).
+
 A configured `default` populates the key during initialization and satisfies `required`, so omit `default` if a missing host-supplied value must fail. Context persists across turns and session restore; `required` does not prove a fresh host value was supplied for each turn. It checks only top-level key presence, not `null`, nested fields, `schema` types, or value provenance. Hosts needing stronger guarantees must validate those values before calling the agent.
 
 ```yaml
@@ -1741,6 +1743,10 @@ memory:
 ```
 
 ### `actor_memory` (Cross-Session Actor Memory)
+
+**Development checkout.** After input validation, an admitted task keeps its actor. An explicit turn uses its origin actor or, if absent, the immediate sender. Otherwise `from_context` selects the actor before the first timeout action. A nested path takes precedence over a literal key with the same dotted name. Only an absent path falls back to the literal key. A missing, blank or non-string ID clears the previous binding. With `explicit`, an ordinary turn keeps the session default.
+
+A change to the identity path inside a state action takes effect on the next ordinary turn. Runtime identity fields under `context.interaction` come from the turn itself. Supply application data under other keys. Selecting an actor does not authenticate the user or erase shared history.
 
 Track facts about each actor (user, player, other agent) across sessions. When enabled, runtime initialization requires storage with the `ActorFacts` capability, currently SQLite among the built-in backends. When the same actor returns, previously extracted facts are loaded and injected into the system prompt via `{{ actor_facts }}`.
 

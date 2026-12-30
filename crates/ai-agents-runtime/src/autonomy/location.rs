@@ -143,7 +143,12 @@ pub(crate) enum TaskStateReturn {
     PlanFinish {
         response: ai_agents_core::AgentResponse,
     },
+    // Older checkpoints suspended during a timeout before running the per-turn refresh.
     ReadyContext {
+        input: String,
+    },
+    // Resume after the transition without repeating provider callbacks or selecting another actor.
+    ContextRefreshed {
         input: String,
     },
 }

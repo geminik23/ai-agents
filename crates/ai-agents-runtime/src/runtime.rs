@@ -727,6 +727,42 @@ struct AppliedPostLoop {
     regenerated: bool,
 }
 
+// A timeout can lose its state, confirmation or session binding during a host callback.
+// The guarded phase travels to final dispatch, but it never grants a tool or provider permission.
+#[derive(Clone)]
+struct TimeoutPhase {
+    runtime: WeakRuntimeAgent,
+    generation: u64,
+    epoch: u64,
+    session_actor: Option<String>,
+}
+
+impl std::fmt::Debug for TimeoutPhase {
+    // Keep actor IDs and host context out of diagnostics.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimeoutPhase")
+    }
+}
+
+impl TaskFinalAdmission for TimeoutPhase {
+    // Compare the owning runtime rather than a nested child's ambient turn context.
+    fn validate(&self) -> Result<()> {
+        let runtime = self
+            .runtime
+            .0
+            .upgrade()
+            .ok_or_else(|| AgentError::Other("timeout owner dropped".into()))?;
+        runtime.context_manager.validate()?;
+        if runtime.state_machine.as_ref().map(|m| m.generation()) != Some(self.generation)
+            || runtime.disambiguation_epoch.load(Ordering::SeqCst) != self.epoch
+            || *runtime.actor_id.read() != self.session_actor
+        {
+            return Err(AgentError::Other("timeout action binding changed".into()));
+        }
+        Ok(())
+    }
+}
+
 struct StateTransitionReservation<'a> {
     reserved: &'a AtomicBool,
 }
@@ -1032,6 +1068,8 @@ pub struct RuntimeAgentState {
     disambiguation_admission: tokio::sync::RwLock<()>,
     /// Reserves one runtime-owned transition before its exit actions can produce side effects.
     state_transition_reserved: AtomicBool,
+    // An ordinary timeout has no resumable action cursor. A dropped exit must not replay on the next root.
+    unfinished_timeout_exit: RwLock<Option<u64>>,
     /// Structured persona manager for identity, evolution, and secrets.
     persona_manager: Option<Arc<ai_agents_persona::PersonaManager>>,
     initial_persona: Option<Box<ai_agents_persona::PersonaSnapshot>>,
@@ -1376,6 +1414,7 @@ impl RuntimeAgent {
                 disambiguation_epoch: AtomicU64::new(0),
                 disambiguation_admission: tokio::sync::RwLock::new(()),
                 state_transition_reserved: AtomicBool::new(false),
+                unfinished_timeout_exit: RwLock::new(None),
                 persona_manager: None,
                 initial_persona: None,
                 pending_skill_id: RwLock::new(None),
@@ -1658,29 +1697,22 @@ impl RuntimeAgent {
             .or_else(|| self.actor_id.read().clone())
     }
 
-    fn effective_origin_actor_id(&self) -> Option<String> {
-        self.current_turn_actor_context()
-            .and_then(|ctx| ctx.origin_actor_id.clone())
-            .or_else(|| self.actor_id.read().clone())
-    }
-
+    // A turn override adds a participant but must not replace the default restored by a later session load.
     fn record_session_actor_if_needed(&self) {
-        if let Some(actor_id) = self.effective_origin_actor_id() {
+        if let Some(actor_id) = self.effective_actor_id() {
             let mut meta = self.session_metadata.write();
-            meta.actor_id = Some(actor_id.clone());
-            if !meta.actors.iter().any(|a| a == &actor_id) {
+            if !meta.actors.contains(&actor_id) {
                 meta.actors.push(actor_id);
             }
         }
     }
 
+    // Carry the actual initiating actor across a hop, even for sender-only turns and admitted tasks.
     fn outbound_actor_context(&self) -> crate::TurnActorContext {
-        let mut context = self.current_turn_actor_context().unwrap_or_default();
-        if context.origin_actor_id.is_none() {
-            context.origin_actor_id = self.effective_origin_actor_id();
+        crate::TurnActorContext {
+            origin_actor_id: self.effective_actor_id(),
+            sender_agent_id: Some(self.info.id.clone()),
         }
-        context.sender_agent_id = Some(self.info.id.clone());
-        context
     }
 
     /// Returns the current session ID or creates one for unsaved observed turns.
@@ -1692,7 +1724,8 @@ impl RuntimeAgent {
         current.clone()
     }
 
-    /// Builds the root or child observation context for a chat entry point.
+    /// Root observation starts before input refresh, so an implicit context actor is still unknown.
+    /// Operation spans obtain the validated actor at dispatch, including the first timeout action.
     fn build_observation_context(&self, actor_id: Option<String>) -> Option<SpanContext> {
         let manager = self.observability_manager.as_ref()?;
         let context = self.build_context_with_overlays();
@@ -1702,7 +1735,17 @@ impl RuntimeAgent {
             .unwrap_or_else(|| SpanContext::new_root(self.info.id.clone()));
         Some(
             context
-                .with_actor(actor_id.or_else(|| self.effective_actor_id()))
+                .with_actor(actor_id.or_else(|| {
+                    if self.actor_memory_config.as_ref().is_some_and(|config| {
+                        config.identification.method
+                            == ai_agents_facts::IdentificationMethod::FromContext
+                    }) && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+                    {
+                        None
+                    } else {
+                        self.effective_actor_id()
+                    }
+                }))
                 .with_session(self.observation_session_id())
                 .with_state(self.current_state())
                 .with_language(Some(language)),
@@ -2709,13 +2752,12 @@ impl RuntimeAgent {
         }
     }
 
-    /// Rotate personal maintenance at the effective turn boundary, including temporary actor overrides.
-    /// Keep the shared transcript intact and load owned facts before the main request.
+    /// Start personal accounting and load owned facts only when the prepared turn reaches the main pipeline.
+    /// Timeout actions may change the identity source for the next turn, so never resolve it again here.
     async fn pre_turn_session_lifecycle(&self) -> Result<()> {
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
-        self.resolve_actor_id_from_context();
         if self.facts_config.is_some()
             || self.fact_extractor.read().is_some()
             || self.relationship_manager.is_some()
@@ -3352,8 +3394,8 @@ impl RuntimeAgent {
         Ok(facts)
     }
 
-    // A missing or unusable context identity must not reuse a previous user's private memory.
-    // Turn-local and admitted task identities remain authoritative independently of session defaults.
+    // Resolve an ordinary turn once before its first state action, without starting personal maintenance.
+    // Missing or unusable identities clear the previous binding, while explicit turns and admitted tasks keep their own scope.
     fn resolve_actor_id_from_context(&self) {
         if self
             .current_turn_actor_context()
@@ -3366,6 +3408,8 @@ impl RuntimeAgent {
         if let Some(ref am_config) = self.actor_memory_config
             && am_config.identification.method == ai_agents_facts::IdentificationMethod::FromContext
             && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+            && !crate::autonomy::current_execution()
+                .is_some_and(|run| Arc::ptr_eq(&run.owner.gate, &self.root_turn_gate))
         {
             let value = am_config
                 .identification
@@ -3472,71 +3516,72 @@ impl RuntimeAgent {
         }
     }
 
+    // Apply staged writes to the preview before attaching the current turn's structural identity.
     fn build_context_with_staged(&self, staged: &HashMap<String, Value>) -> HashMap<String, Value> {
-        let context = self.build_context_with_overlays();
-        let mut root = Value::Object(context.into_iter().collect());
+        let mut root = Value::Object(self.build_context_with_overlays().into_iter().collect());
         for (path, value) in staged {
             if let Ok(updated) = ai_agents_core::set_dot_path(root.clone(), path, value.clone()) {
                 root = updated;
             }
         }
         match root {
-            Value::Object(obj) => obj.into_iter().collect(),
+            Value::Object(obj) => {
+                let mut context = obj.into_iter().collect();
+                self.overlay_turn_identity(&mut context);
+                context
+            }
             _ => HashMap::new(),
         }
     }
 
+    // Reserved interaction fields come from the live turn, including absence after an invalid context ID.
+    // Preserve unrelated host fields without letting a supplied value impersonate a previous actor.
+    fn overlay_turn_identity(&self, context: &mut HashMap<String, Value>) {
+        let turn = self.current_turn_actor_context().unwrap_or_default();
+        let actor = self.effective_actor_id();
+        if actor.is_none() && turn.is_empty() && !context.contains_key("interaction") {
+            return;
+        }
+        let interaction = context.entry("interaction".into()).or_default();
+        if !interaction.is_object() {
+            if actor.is_none() && turn.is_empty() {
+                return;
+            }
+            *interaction = Value::Object(Default::default());
+        }
+        if let Some(fields) = interaction.as_object_mut() {
+            for (key, value) in [
+                ("origin_actor_id", turn.origin_actor_id),
+                ("sender_agent_id", turn.sender_agent_id),
+                ("actor_id", actor),
+            ] {
+                match value {
+                    Some(id) => {
+                        fields.insert(key.into(), Value::String(id));
+                    }
+                    None => {
+                        fields.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Look up only the current actor's relationship before adding authoritative identity fields.
     fn build_context_with_overlays(&self) -> HashMap<String, Value> {
         let mut context = self.context_manager.get_all();
-        let mut root = Value::Object(context.clone().into_iter().collect());
-
-        if let Some(turn_ctx) = self.current_turn_actor_context() {
-            if let Some(ref origin_actor_id) = turn_ctx.origin_actor_id
-                && let Ok(updated) = ai_agents_core::set_dot_path(
-                    root.clone(),
-                    "interaction.origin_actor_id",
-                    serde_json::json!(origin_actor_id),
-                )
-            {
-                root = updated;
-            }
-            if let Some(ref sender_agent_id) = turn_ctx.sender_agent_id
-                && let Ok(updated) = ai_agents_core::set_dot_path(
-                    root.clone(),
-                    "interaction.sender_agent_id",
-                    serde_json::json!(sender_agent_id),
-                )
-            {
-                root = updated;
-            }
-        }
-
-        if let Some(ref actor_id) = self.effective_actor_id()
-            && let Ok(updated) = ai_agents_core::set_dot_path(
-                root.clone(),
-                "interaction.actor_id",
-                serde_json::json!(actor_id),
-            )
-        {
-            root = updated;
-        }
-
         if let Some(manager) = self.relationship_manager.as_ref()
             && let Some(actor_id) = self.effective_actor_id()
             && let Some(value) = manager.to_context_value(&actor_id)
-            && let Ok(updated) = ai_agents_core::set_dot_path(
-                root.clone(),
+            && let Ok(Value::Object(obj)) = ai_agents_core::set_dot_path(
+                Value::Object(context.clone().into_iter().collect()),
                 &manager.config().injection.context_path,
                 value,
             )
         {
-            root = updated;
-        }
-
-        if let Value::Object(obj) = root {
             context = obj.into_iter().collect();
         }
-
+        self.overlay_turn_identity(&mut context);
         context
     }
 
@@ -4215,7 +4260,7 @@ impl RuntimeAgent {
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(&from_state).await?;
+        self.execute_state_exit_actions(&from_state, None).await?;
 
         let admission = self.disambiguation_admission.write().await;
         if sm.current() != from_state
@@ -4233,7 +4278,7 @@ impl RuntimeAgent {
         let is_reentry = Self::state_was_previously_entered(&entered, &from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
+        self.execute_state_enter_actions(&entered, is_reentry, None)
             .await?;
         drop(reservation);
         info!(to = %entered, "Manual state transition");
@@ -9746,10 +9791,7 @@ impl RuntimeAgent {
 
         let turn_actor = current_turn_actor_context();
         let actor = ToolActorContext {
-            actor_id: turn_actor
-                .as_ref()
-                .and_then(|context| context.effective_actor_id().map(str::to_string))
-                .or_else(|| self.effective_actor_id()),
+            actor_id: self.effective_actor_id(),
             origin_actor_id: turn_actor
                 .as_ref()
                 .and_then(|context| context.origin_actor_id.clone()),
@@ -10685,7 +10727,8 @@ OVERALL: PASS/FAIL"#,
         Some(processor)
     }
 
-    // Timeout transitions reserve exit actions before committing ownership changes under the short write lock.
+    // Timeout actions run outside the commit lock and may await host code.
+    // Recheck the live phase before committing or issuing another effect without replaying completed exit actions.
     async fn check_turn_timeout(&self) -> Result<()> {
         let Some(ref sm) = self.state_machine else {
             return Ok(());
@@ -10693,6 +10736,12 @@ OVERALL: PASS/FAIL"#,
         let Some(timeout_state) = sm.check_timeout() else {
             return Ok(());
         };
+        if *self.unfinished_timeout_exit.read() == Some(sm.generation()) {
+            return Err(AgentError::Other(
+                "timeout exit interrupted; reconcile effects and reset or restore before retrying"
+                    .into(),
+            ));
+        }
         if crate::autonomy::current_turn_input(&self.root_turn_gate).is_some()
             && crate::autonomy::location::current_state_return().is_some()
         {
@@ -10713,32 +10762,62 @@ OVERALL: PASS/FAIL"#,
             return Ok(());
         };
         let from_state = sm.current();
-        let expected_state_generation = sm.generation();
-        let expected_disambiguation_epoch = self.disambiguation_epoch.load(Ordering::SeqCst);
+        let mut phase = self.timeout_phase(
+            sm.generation(),
+            self.disambiguation_epoch.load(Ordering::SeqCst),
+        );
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(&from_state).await?;
+        phase.validate()?;
+        // Arm before the first possible exit effect, so dropping a future cannot silently restart the list.
+        if sm
+            .get_definition(&from_state)
+            .is_some_and(|def| !def.on_exit.is_empty())
+        {
+            *self.unfinished_timeout_exit.write() = Some(phase.generation);
+        }
+        Box::pin(ai_agents_llm::scope_invocation_evidence(
+            vec![Arc::new(phase.clone())],
+            self.execute_state_exit_actions(&from_state, Some(&phase)),
+        ))
+        .await?;
 
         let admission = self.disambiguation_admission.write().await;
+        phase.validate()?;
         if sm.current() != from_state
-            || sm.generation() != expected_state_generation
-            || self.disambiguation_epoch.load(Ordering::SeqCst) != expected_disambiguation_epoch
             || sm.check_timeout().as_deref() != Some(timeout_state.as_str())
         {
             return Ok(());
         }
         sm.transition_to(&timeout_state, "max_turns exceeded")?;
+        self.unfinished_timeout_exit.write().take();
         self.invalidate_pending_confirmation("state_timeout").await;
+        phase.generation = sm.generation();
+        phase.epoch = self.disambiguation_epoch.load(Ordering::SeqCst);
         let entered = sm.current();
         let is_reentry = Self::state_was_previously_entered(&entered, &from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
-            .await?;
+        Box::pin(ai_agents_llm::scope_invocation_evidence(
+            vec![Arc::new(phase.clone())],
+            self.execute_state_enter_actions(&entered, is_reentry, Some(&phase)),
+        ))
+        .await?;
+        phase.validate()?;
         drop(reservation);
         info!(to = %entered, "Timeout transition");
         Ok(())
+    }
+
+    // Create a restriction for the exact phase and current session default without changing turn ownership.
+    fn timeout_phase(&self, generation: u64, epoch: u64) -> TimeoutPhase {
+        TimeoutPhase {
+            runtime: self.weak_task_handle(),
+            generation,
+            epoch,
+            session_actor: self.actor_id(),
+        }
     }
 
     fn increment_turn(&self) {
@@ -10963,7 +11042,7 @@ OVERALL: PASS/FAIL"#,
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(from_state).await?;
+        self.execute_state_exit_actions(from_state, None).await?;
 
         let admission = self.disambiguation_admission.write().await;
         if sm.current() != from_state
@@ -10983,7 +11062,7 @@ OVERALL: PASS/FAIL"#,
         let is_reentry = Self::state_was_previously_entered(&entered, from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
+        self.execute_state_enter_actions(&entered, is_reentry, None)
             .await?;
         drop(reservation);
         if let Some(execution) = crate::autonomy::current_execution() {
@@ -12425,14 +12504,18 @@ OVERALL: PASS/FAIL"#,
         Ok(())
     }
 
-    /// Runs exit actions and propagates unavailable required instructions before state commitment.
-    async fn execute_state_exit_actions(&self, state_path: &str) -> Result<()> {
+    /// Run exit actions before commitment and preserve the prepared timeout binding across callbacks.
+    async fn execute_state_exit_actions(
+        &self,
+        state_path: &str,
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         if let Some(ref sm) = self.state_machine
             && let Some(def) = sm.get_definition(state_path)
             && !def.on_exit.is_empty()
         {
             debug!(state = %state_path, count = def.on_exit.len(), "Executing on_exit actions");
-            self.execute_state_actions(&def.on_exit).await?;
+            self.execute_state_actions(&def.on_exit, timeout).await?;
         }
         Ok(())
     }
@@ -12449,17 +12532,22 @@ OVERALL: PASS/FAIL"#,
                 .any(|event| event.from == state_path || event.to == state_path)
     }
 
-    /// Runs entry actions and reports unavailable instructions without rolling back an already committed transition.
-    async fn execute_state_enter_actions(&self, state_path: &str, is_reentry: bool) -> Result<()> {
+    /// Entry and reentry use the committed timeout generation and never roll back earlier actions on failure.
+    async fn execute_state_enter_actions(
+        &self,
+        state_path: &str,
+        is_reentry: bool,
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         if let Some(ref sm) = self.state_machine
             && let Some(def) = sm.get_definition(state_path)
         {
             if is_reentry && !def.on_reenter.is_empty() {
                 debug!(state = %state_path, count = def.on_reenter.len(), "Executing on_reenter actions");
-                self.execute_state_actions(&def.on_reenter).await?;
+                self.execute_state_actions(&def.on_reenter, timeout).await?;
             } else if !def.on_enter.is_empty() {
                 debug!(state = %state_path, count = def.on_enter.len(), "Executing on_enter actions");
-                self.execute_state_actions(&def.on_enter).await?;
+                self.execute_state_actions(&def.on_enter, timeout).await?;
             }
         }
         Ok(())
@@ -12468,8 +12556,16 @@ OVERALL: PASS/FAIL"#,
     /// Execute a list of state actions (tool calls, skill invocations, context updates, LLM prompts).
     /// Tool and skill failures may carry authorized file text and must not expose it in action logs.
     /// Required instruction failures stop further actions while ordinary action failures retain their existing policy.
-    async fn execute_state_actions(&self, actions: &[StateAction]) -> Result<()> {
+    /// Only a turn timeout carries a prepared input contract; manual transitions can still initialize context.
+    async fn execute_state_actions(
+        &self,
+        actions: &[StateAction],
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         for (action_index, action) in actions.iter().enumerate() {
+            if let Some(phase) = timeout {
+                phase.validate()?;
+            }
             match action {
                 StateAction::Tool { tool, args } => {
                     let raw_args = args.clone().unwrap_or(Value::Object(Default::default()));
@@ -12484,7 +12580,11 @@ OVERALL: PASS/FAIL"#,
                             action_index,
                         },
                     );
-                    match self.execute_tool_record(request).await {
+                    let result = self.execute_tool_record(request).await;
+                    if let Some(phase) = timeout {
+                        phase.validate()?;
+                    }
+                    match result {
                         Ok(record) if record.success => {
                             debug!(tool = %record.canonical_id, "State action: tool executed");
                             let _ = self.context_manager.set(
@@ -12558,6 +12658,9 @@ OVERALL: PASS/FAIL"#,
                             let mut messages: Vec<ChatMessage> = recent;
                             messages.push(ChatMessage::user(&rendered_prompt));
                             let messages = self.prepare_instruction_messages(messages).await?;
+                            if let Some(phase) = timeout {
+                                phase.validate()?;
+                            }
                             match self
                                 .observe_purpose(
                                     ObservationPurpose::StateAction,
@@ -12566,6 +12669,9 @@ OVERALL: PASS/FAIL"#,
                                 .await
                             {
                                 Ok(response) => {
+                                    if let Some(phase) = timeout {
+                                        phase.validate()?;
+                                    }
                                     if let Some(key) = store_as {
                                         let _ = self
                                             .context_manager
@@ -13789,9 +13895,8 @@ Respond in JSON format:
         }
     }
 
-    //
-    // Initializes context once, then checks required runtime keys after each turn's refresh and before model work.
-    // The root-turn gate serializes this sequence; a failed initialization must be retried rather than marked complete.
+    // Initialize once under the root gate and retry failed initialization on the next turn.
+    // A rejected refresh or missing key must leave the prior actor, confirmation and timeout actions untouched.
     async fn prepare_turn_context(&self) -> Result<()> {
         if !self.context_initialized.load(Ordering::SeqCst) {
             self.context_manager.initialize().await?;
@@ -13799,9 +13904,10 @@ Respond in JSON format:
             debug!("Context manager initialized (defaults, env, builtins)");
         }
 
-        self.check_turn_timeout().await?;
         self.context_manager.refresh_per_turn().await?;
-        self.context_manager.validate()
+        self.context_manager.validate()?;
+        self.resolve_actor_id_from_context();
+        self.check_turn_timeout().await
     }
 
     // Blocking root turn: readiness, lifecycle hooks, the shared disambiguation gate, then the internal loop.
@@ -13822,7 +13928,7 @@ Respond in JSON format:
         }
 
         crate::autonomy::location::scope_state_return(
-            crate::autonomy::location::TaskStateReturn::ReadyContext {
+            crate::autonomy::location::TaskStateReturn::ContextRefreshed {
                 input: input.into(),
             },
             self.prepare_turn_context(),
@@ -19163,6 +19269,80 @@ mod tests {
                 future.await
             })
         }
+    }
+
+    // Missing required input must not consume a pending confirmation through a due timeout.
+    #[tokio::test]
+    async fn timeout_rejection_preserves_live_confirmation_and_history() {
+        let (agent, observed) = state_disambiguation_agent(
+            vec![
+                r#"{"is_ambiguous":true,"confidence":0.2,"ambiguity_type":"missing_target","reasoning":"target missing","what_is_unclear":["target"],"detected_language":"en"}"#,
+                r#"{"question":"What should I send?","options":null}"#,
+                r#"{"status":"answered","selected_option":null,"enriched_input":"Send the report to Ada","resolved":{"intent":"send_report"}}"#,
+                r#"{"question":"Should I send the report to Ada?"}"#,
+                r#"{"status":"confirmed"}"#,
+                "Request executed.",
+            ],
+            true,
+            None,
+            true,
+        );
+
+        let mut states = agent.state_machine().unwrap().config().clone();
+        let active = states.states.get_mut("active").unwrap();
+        active.max_turns = Some(10);
+        active.timeout_to = Some("review".into());
+        let evaluator = agent.transition_evaluator.clone().unwrap();
+        let manager = ContextManager::new(
+            HashMap::from([(
+                "destination".into(),
+                ai_agents_context::ContextSource::Runtime {
+                    required: true,
+                    schema: None,
+                    default: Some(serde_json::json!("queue")),
+                },
+            )]),
+            "sender".into(),
+            "1".into(),
+        );
+        let agent = agent
+            .with_state_machine(Arc::new(StateMachine::new(states).unwrap()), evaluator)
+            .with_context_manager(Arc::new(manager));
+        let clarification = agent.chat("Send it").await.unwrap();
+        assert_eq!(clarification.content, "What should I send?");
+        assert_eq!(observed.call_count(), 2);
+
+        let confirmation = agent.chat("The report to Ada").await.unwrap();
+        assert_eq!(confirmation.content, "Should I send the report to Ada?");
+        assert_eq!(
+            confirmation
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("disambiguation"))
+                .and_then(|metadata| metadata.get("status"))
+                .and_then(Value::as_str),
+            Some("awaiting_confirmation")
+        );
+        assert_eq!(observed.call_count(), 4);
+
+        let sm = agent.state_machine().unwrap();
+        for _ in 0..10 {
+            sm.increment_turn();
+        }
+        assert_eq!(sm.check_timeout().as_deref(), Some("review"));
+        let manager = agent.disambiguation_manager().unwrap();
+        let pending = manager.pending_checkpoint().await.unwrap().unwrap();
+        let before = agent.session_info();
+        let generation = sm.generation();
+        let epoch = agent.disambiguation_epoch.load(Ordering::SeqCst);
+        agent.remove_context("destination").unwrap();
+        let error = agent.chat("Yes").await.unwrap_err();
+        assert!(error.to_string().contains("Required context 'destination'"));
+        assert!(manager.matches_pending_checkpoint(&pending).unwrap());
+        assert_eq!(sm.generation(), generation);
+        assert_eq!(agent.disambiguation_epoch.load(Ordering::SeqCst), epoch);
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(observed.call_count(), 4);
     }
 
     #[tokio::test]

@@ -7,7 +7,9 @@ description: "NPC guard that tracks facts about multiple actors independently us
 # Each actor gets a separate fact store.
 # The agent remembers that player_1 is a merchant and player_2 is suspicious - without mixing up the two.
 #
-# Actor identity is resolved from context, not the --actor flag.
+# The CLI's --actor sets a startup default. This recipe selects player.id for ordinary chat.
+# In the development checkout, set player.id before the turn, including when a state timeout is due.
+# A change during a state action selects the new player on the next ordinary turn.
 # The hosting application sets player.id before each turn (or the --context flag sets it at CLI startup).
 # When the context value changes between turns, the runtime automatically switches to the new actor's fact store.
 #
@@ -107,14 +109,12 @@ memory:
       recent_messages: 1200         # 1200 tokens for recent messages (40% of 3000)
       facts: 900                    # 900 tokens reserved for injected actor facts (30% of 3000)
 
-  # Actor identity is read from context, not the --actor flag.
-  # When player.id changes between turns, the runtime clears the cached facts
-  # and reloads the new actor's memories before the next LLM call.
-  # This lets a game engine switch actors by updating the context value.
+  # A game host can change player.id between turns to select another player's facts.
+  # A missing ID does not fall back to the previous player. Shared history remains visible.
   actor_memory:
     enabled: true
     identification:
-      method: from_context          # read actor_id from a context path on every turn
+      method: from_context          # read the context path on ordinary turns without an explicit actor
       context_path: player.id       # dot path into context: player -> id
                                     # top-level keys also work: e.g. "actor_id"
     injection:

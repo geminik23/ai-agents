@@ -363,7 +363,7 @@ Implementation notes:
 | `--hint <text>`           | Add a startup hint (can be repeated)                         |
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
-| `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--actor <ID>`            | Set the startup actor for cross-session memory. With `from_context`, [ordinary chat resolves the current ID](@/docs/compatibility.md#turn-preparation) from context. This flag grants no cleanup permission. |
 | `--attachment-store NAME=DIR` | CLI binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
 | `--allow-session-cleanup` | CLI binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |

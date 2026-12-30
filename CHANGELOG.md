@@ -15,6 +15,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- State transitions: check required inputs and select the current actor before timeout actions. Supply required keys before entry and move any initial values to host input or defaults.
 - Private lookups: reject expired reviews and model waits before consuming the pause so the host can still cancel it
 - Repository checks: verify named Cargo tests through a separate libtest result pipe instead of accepting success lines printed to stdout
 - Personal memory: separate failed and completed input and avoid repeating relationship changes when retrying storage
