@@ -453,51 +453,28 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Serializes hierarchy children from prepared runtime definitions without modifying their retained specs.
+    /// Persist the child's effective restrictions without serializing any of its live grants.
+    /// Hierarchy declarations still require an exact routing projection and successful serialization.
     pub(crate) fn persistence_entries(
         &self,
     ) -> ai_agents_core::Result<Vec<ai_agents_core::SpawnedAgentEntry>> {
         let agents = self.agents.read();
         let mut entries = Vec::with_capacity(agents.len());
         for child in agents.values() {
-            if child.spec.llm.router_roles().is_none()
-                && child.agent.llm_registry().router_roles().is_none()
-            {
-                match crate::spec::PreparedAgentSpec::new(
-                    child.spec.clone(),
-                    child.agent.task_iteration_policy().clone(),
-                )
-                .with_image_policy(child.agent.image_policy())
-                .with_output_policy(child.agent.tool_output_policy())?
-                .with_fact_interval(child.agent.fact_interval())?
-                .with_compaction_policy(child.agent.compaction_policy())?
-                .to_persistence_yaml()
-                {
-                    Ok(spec_yaml) => entries.push(ai_agents_core::SpawnedAgentEntry {
-                        id: child.id.clone(),
-                        name: child.spec.name.clone(),
-                        spec_yaml,
-                    }),
-                    Err(error) => {
-                        warn!(agent_id = %child.id, error = %error, "Failed to serialize agent spec")
-                    }
-                }
-            } else {
-                let spec = child.agent.prepared_persistence_spec(&child.spec)?;
-                let spec_yaml = crate::spec::PreparedAgentSpec::new(
-                    spec,
-                    child.agent.task_iteration_policy().clone(),
-                )
-                .with_image_policy(child.agent.image_policy())
-                .with_output_policy(child.agent.tool_output_policy())?
-                .with_fact_interval(child.agent.fact_interval())?
-                .with_compaction_policy(child.agent.compaction_policy())?
-                .to_persistence_yaml()?;
-                entries.push(ai_agents_core::SpawnedAgentEntry {
+            let hierarchy = child.spec.llm.router_roles().is_some()
+                || child.agent.llm_registry().router_roles().is_some();
+            let spec = child.agent.prepared_persistence_spec(&child.spec)?;
+            let prepared = crate::spec::PreparedAgentSpec::for_persistence(spec, &child.agent)?;
+            match prepared.to_persistence_yaml() {
+                Ok(spec_yaml) => entries.push(ai_agents_core::SpawnedAgentEntry {
                     id: child.id.clone(),
                     name: child.spec.name.clone(),
                     spec_yaml,
-                });
+                }),
+                Err(error) if hierarchy => return Err(error),
+                Err(error) => {
+                    warn!(agent_id = %child.id, error = %error, "Failed to serialize agent spec")
+                }
             }
         }
         Ok(entries)

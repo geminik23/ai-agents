@@ -237,14 +237,18 @@ impl LLMConfig {
 }
 
 impl super::AgentSpec {
-    // Include only declared restrictions in the identity, keeping prior hashes unchanged for plain agents.
+    // Keep the historical identity fields and defaults. Task iterations are encoded separately by the owner.
     pub(crate) fn identity_with_policies(
         &self,
-        images: Option<crate::ImagePolicy>,
-        compaction: super::CompactionPolicy,
-        fact_interval: usize,
-        output: crate::ToolOutputPolicy,
+        policies: &super::PreparedPolicies,
     ) -> ai_agents_core::Result<serde_json::Value> {
+        let &super::PreparedPolicies {
+            images,
+            compaction,
+            fact_interval,
+            output,
+            iterations: _,
+        } = policies;
         let mut value = self.identity_value()?;
         if output.enabled {
             value["tool_output"] = serde_json::to_value(output)?;
