@@ -4161,7 +4161,9 @@ impl RuntimeAgent {
         self.message_filters.write().insert(name.into(), filter);
     }
 
-    /// Updates host context only under compatible run ownership; raw host handles remain trusted integrations.
+    /// Update session context under compatible run ownership.
+    /// The ordinary turn gate does not exclude host writes.
+    /// Coordinate all writers, including raw manager handles, through stream consumption.
     pub fn set_context(&self, key: &str, value: Value) -> Result<()> {
         let _mutations = self
             .autonomy_mutations
@@ -18100,8 +18102,14 @@ Respond in JSON format:
 
     /// Streams one serialized root dispatch under ordinary ownership or a promoted controller's acknowledged operation custody.
     ///
-    /// Ordinary event delivery shares and drains the legacy execution stream before gate release, preserving cleanup and nested-call detection.
-    /// Automatic delivery additionally projects bounded task events; dispatch Final carries truthful task status and does not imply completion of a paused objective.
+    /// Ordinary setup acquires the root gate and initializes storage.
+    /// Turn preparation runs as the consumer polls the stream.
+    /// A context update before the first poll can therefore change the provider input.
+    /// The ordinary stream drains its inner work and releases the gate before yielding Final or a terminal error.
+    /// Holding an unfinished stream can block the next turn.
+    /// Dropping it releases the gate without proving external cleanup.
+    /// Automatic delivery can include task events.
+    /// Inspect task status separately from dispatch Final.
     pub async fn chat_stream_events<'a>(
         &'a self,
         input: &'a str,
