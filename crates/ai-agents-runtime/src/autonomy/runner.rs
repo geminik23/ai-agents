@@ -2266,6 +2266,24 @@ impl AutonomyRunner {
 
                     bound.capture_targets(&mut scope)?;
                     execution.set_scope(&scope);
+                    // Rebuild only for the first work request.
+                    // A resumed tool batch or a later model iteration has already consumed its preceding validation.
+                    let working = if resumed_response.is_none()
+                        && pending_skill.is_none()
+                        && pending_model
+                            .as_ref()
+                            .is_none_or(|model| model.iterations == 0)
+                    {
+                        bound.working_context(
+                            &scope,
+                            &evidence,
+                            &payload,
+                            self.agent.task_observation_mutation_epoch(),
+                        )?
+                    } else {
+                        None
+                    };
+                    *execution.working_context.lock() = working.map(Box::new);
                     let starting_stage =
                         payload.stage != scope.stage || payload.counters.turns == 0;
                     // This is an advisory view; live admission remains authoritative if time passes before dispatch.
@@ -2279,7 +2297,10 @@ impl AutonomyRunner {
                 "remaining_wall_seconds":remaining_wall(payload.clocks.expires_at, chrono::Utc::now()),
                 "remaining_micro_usd":payload.limits.max_micro_usd.map(|limit| limit.saturating_sub(payload.counters.charged_micro_usd).saturating_sub(payload.reservations.iter().filter(|reservation| matches!(reservation.state, TaskEffectState::Reserved | TaskEffectState::Dispatched | TaskEffectState::Suspended | TaskEffectState::Uncertain)).map(|reservation| reservation.reserved_micro_usd.saturating_sub(reservation.charged_micro_usd)).sum::<u64>())),
                 "remaining_declared_write_paths":payload.limits.max_declared_write_paths.map(|limit| (limit as usize).saturating_sub(payload.declared_write_targets.len())),
-                                "failed_gates":payload.evidence.records.last().and_then(|record| record.data.get("completion")).cloned(),
+                                "failed_gates":payload.evidence.records.last().filter(|record| {
+                                    record.origin == "controller" && record.stage == scope.stage
+                                    && record.data["scope"]["objective_revision"] == scope.objective_revision
+                                }).and_then(|record| record.data.get("completion")).cloned(),
                                 "untrusted_validation_feedback":payload.controller_state.get("untrusted_validation_feedback").cloned(),
                 "skill_results":super::automatic::skill_results(&payload),
                 "progress_instruction":profile.settings.progress.as_ref().and_then(|progress| progress.auto_create_todo_prompt.clone()).unwrap_or_else(|| "Before progress-gated work, maintain the run todo list and select exactly one active item when required.".into()),

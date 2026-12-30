@@ -928,11 +928,21 @@ impl AutonomyRunner {
             self.agent
                 .check_output_wait(&owner, payload.objective_revision)?;
             self.agent.checked_task_loop_policy(model)?;
+            // A saved hook can also belong to a structured disclosure.
+            // Re-select from acknowledged evidence now and check live targets again before dispatch.
             if model.feedback_hook_completed
                 && payload
                     .controller_state
                     .get("untrusted_validation_feedback")
                     .is_none_or(|value| value.is_null())
+                && bound
+                    .working_context(
+                        &state.scope,
+                        &state.evidence,
+                        &payload,
+                        self.agent.task_observation_mutation_epoch(),
+                    )?
+                    .is_none()
             {
                 return Err(TaskRunStorageError::InvalidCheckpoint.into());
             }

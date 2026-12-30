@@ -818,10 +818,16 @@ impl Drop for TaskBranchObservations {
     }
 }
 
+// A raw failed command uses its original proof. A structural view can span multiple validators.
+enum ValidationSource {
+    Command(Box<crate::autonomy::EvidenceIdentity>),
+    Working(Arc<crate::autonomy::WorkingSet>, WeakRuntimeAgent),
+}
+
 // The owner, mutation clock and actual host target must all remain current while feedback reaches the provider.
 struct ValidationFeedbackAdmission {
     execution: std::sync::Weak<crate::autonomy::RunExecution>,
-    identity: crate::autonomy::EvidenceIdentity,
+    source: ValidationSource,
     mutation_clock: Arc<AtomicU64>,
     expected_epoch: u64,
     target_admission: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>,
@@ -840,8 +846,17 @@ impl ai_agents_core::autonomy::TaskFinalAdmission for ValidationFeedbackAdmissio
             .execution
             .upgrade()
             .ok_or_else(|| AgentError::Config("validation feedback owner disappeared".into()))?;
+        let current = match &self.source {
+            ValidationSource::Command(identity) => execution.validation_feedback_current(identity),
+            ValidationSource::Working(context, agent) => {
+                execution.working_context_current(&context.scope)
+                    && agent
+                        .upgrade()
+                        .is_some_and(|agent| agent.working_reads_current(context))
+            }
+        };
         if self.expected_epoch == u64::MAX
-            || !execution.validation_feedback_current(&self.identity)
+            || !current
             || self.mutation_clock.load(Ordering::Acquire) != self.expected_epoch
         {
             return Err(AgentError::Config(
@@ -5884,10 +5899,49 @@ impl RuntimeAgent {
         self.observation_mutations.load(Ordering::Acquire)
     }
 
+    // A read hint is advisory but still depends on the original policy, registry and state generation.
+    // Rechecking after start hooks also catches a scope narrowed and restored before the provider poll.
+    fn working_reads_current(&self, context: &crate::autonomy::WorkingSet) -> bool {
+        if context
+            .lookups
+            .iter()
+            .any(|args| !self.working_output_current(args))
+        {
+            return false;
+        }
+        if context.reads.is_empty() {
+            return true;
+        }
+        let safety = self.runtime_safety_snapshot();
+        let state = self.state_machine.as_ref().map(|s| s.generation());
+        !safety.emergency_deny
+            && context.reads.iter().all(|r| {
+                r.policy == safety.tool_security.policy_version()
+                    && r.registry == self.tools.version()
+                    && r.control == safety.version
+                    && r.state == state
+            })
+    }
+
     // Rebinds feedback to the live owner, mutation clock and actual selected host source before provider dispatch.
     fn task_validation_feedback_guard(
         &self,
+        working: Option<&Arc<crate::autonomy::WorkingSet>>,
     ) -> Result<Option<Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>> {
+        if let Some(context) = working {
+            let execution = crate::autonomy::current_execution()
+                .ok_or_else(|| AgentError::Config("task context has no live owner".into()))?;
+            let guard: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission> =
+                Arc::new(ValidationFeedbackAdmission {
+                    execution: Arc::downgrade(&execution),
+                    source: ValidationSource::Working(context.clone(), self.weak_task_handle()),
+                    mutation_clock: self.observation_mutations.clone(),
+                    expected_epoch: context.epoch,
+                    target_admission: context.targets.clone(),
+                });
+            guard.validate()?;
+            return Ok(Some(guard));
+        }
         let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate) else {
             return Ok(None);
         };
@@ -5927,7 +5981,7 @@ impl RuntimeAgent {
         let guard: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission> =
             Arc::new(ValidationFeedbackAdmission {
                 execution: Arc::downgrade(&execution),
-                identity,
+                source: ValidationSource::Command(Box::new(identity)),
                 mutation_clock: self.observation_mutations.clone(),
                 expected_epoch: epoch,
                 target_admission,
@@ -5951,6 +6005,7 @@ impl RuntimeAgent {
             include_tool_prompt,
             include_validation_feedback,
             instructions.as_deref(),
+            None,
         )
         .await
     }
@@ -5967,6 +6022,7 @@ impl RuntimeAgent {
         include_tool_prompt: bool,
         include_validation_feedback: bool,
         instructions: Option<&str>,
+        recipient: Option<(&Arc<dyn LLMProvider>, &MainToolProtocol)>,
     ) -> Result<MainPrompt> {
         let mut system_prompt = self
             .get_effective_system_prompt_with_persona_hooks(fire_persona_hooks, include_tool_prompt)
@@ -6052,6 +6108,7 @@ impl RuntimeAgent {
             messages.push(ChatMessage::user(user_message));
         }
         let mut untrusted_feedback = None;
+        let mut working = None;
         let mut has_controller = false;
         if let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate)
             && !input.controller_message.is_empty()
@@ -6064,6 +6121,20 @@ impl RuntimeAgent {
                 feedback = fields
                     .remove("untrusted_validation_feedback")
                     .filter(|value| !value.is_null());
+                // Only the root's first primary request receives a selected view.
+                // Both overflow paths keep it in the protected controller, outside history and judge input.
+                if include_validation_feedback
+                    && feedback.is_none()
+                    && let Some(execution) = crate::autonomy::current_execution()
+                    && Arc::ptr_eq(&execution.owner, &input.owner)
+                    && execution.is_coordinator(&self.info.id)
+                    && crate::autonomy::current_child_operation().is_none()
+                    && let Some(mut view) = { execution.working_context.lock().take() }
+                {
+                    self.bind_working_outputs(&mut view, recipient, &execution);
+                    fields.insert("working_context".into(), view.view.clone());
+                    working = Some(Arc::from(view));
+                }
                 controller = serde_json::to_string(&value)?;
             }
             messages.push(ChatMessage::system(format!(
@@ -6180,6 +6251,7 @@ impl RuntimeAgent {
         self.validate_active_native_history(&messages, true)?;
         Ok(MainPrompt {
             messages,
+            working,
             history: history_range,
             live: live_count + usize::from(ephemeral_user_message.is_some()),
             committed_chat: self.request_compaction.is_some()
@@ -6650,24 +6722,73 @@ impl RuntimeAgent {
         Ok((response, compliant))
     }
 
-    // Feedback is disclosed once; a resulting private exchange must originate with the pinned provider.
+    // Resolve visibility only in the final request after compaction.
+    // A match replaces false with true, so it cannot exceed the reserved controller size.
+    fn finish_working_context(
+        prompt: &MainPrompt,
+        messages: &mut std::borrow::Cow<'_, [ChatMessage]>,
+        protocol: &MainToolProtocol,
+        appended_pages: usize,
+    ) -> Result<()> {
+        let Some(view) = prompt.working.as_ref().filter(|v| !v.reads.is_empty()) else {
+            return Ok(());
+        };
+        let invalid = || AgentError::Config("task context lost its protected controller".into());
+        let position = messages
+            .len()
+            .checked_sub(appended_pages + 1)
+            .ok_or_else(invalid)?;
+        let controller = messages
+            .get(position)
+            .filter(|m| {
+                m.role == ai_agents_core::Role::System
+                    && prompt.last().is_some_and(|p| p.content == m.content)
+            })
+            .ok_or_else(invalid)?;
+        let (header, data) = controller.content.split_once('\n').ok_or_else(invalid)?;
+        let mut fields: Value = serde_json::from_str(data)?;
+        for (i, read) in view.reads.iter().enumerate() {
+            if protocol.tool_ids.contains(&read.canonical)
+                && read.visible(messages, &view.scope.key.run_id)
+            {
+                fields["working_context"]["reads"][i]["visible"] = Value::Bool(true);
+            }
+        }
+        let content = format!("{header}\n{fields}");
+        if content.len() > controller.content.len() {
+            return Err(invalid());
+        }
+        messages.to_mut()[position].content = content;
+        Ok(())
+    }
+
+    // Disclose the selected validation once to the primary provider, with no automatic retry or fallback.
     async fn complete_main_llm_once(
         &self,
         llm: Arc<dyn LLMProvider>,
         prompt: &MainPrompt,
         protocol: &MainToolProtocol,
     ) -> Result<LLMResponse> {
-        let (rendered, tools) =
+        let (mut rendered, tools) =
             self.prepare_main_generation(llm.as_ref(), prompt, protocol, false)?;
-        let messages =
+        // An earlier native read can require signed replay in the next turn.
+        // Use the same disposable disclosure and live source guards as ordinary primary calls.
+        let initial = rendered.len();
+        let disclosure = self.disclose_pages(&llm, &mut rendered, tools.as_ref())?;
+        let appended_pages = rendered.len() - initial;
+        let mut messages =
             Box::pin(self.fit_main_request(llm.as_ref(), prompt, rendered, tools.as_ref())).await?;
+        Self::finish_working_context(prompt, &mut messages, protocol, appended_pages)?;
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
         Self::check_generation(llm.as_ref(), &request)?;
-        let response = self
-            .invoke_main_provider(llm.as_ref(), &request)
-            .await
-            .map_err(|error| AgentError::LLM(error.to_string()))?;
+        let send = self.invoke_main_provider(llm.as_ref(), &request);
+        let response = if let Some(guard) = disclosure {
+            Box::pin(self.send_page(guard, send)).await?
+        } else {
+            send.await
+                .map_err(|error| AgentError::LLM(error.to_string()))?
+        };
         let response = self.check_output_origin(&llm, response)?;
         let (response, compliant) = self.normalize_main_provider_response(response, protocol)?;
         if !compliant {
@@ -9711,8 +9832,12 @@ impl RuntimeAgent {
 
         let (output, output_truncated) =
             Self::truncate_tool_output(result.output.clone(), output_cap);
+        // The executor owns the final classification and the policy, lock and state snapshots.
+        // Let tools add domain receipts without replacing the facts used for freshness and mutation accounting.
         if let Some(result_metadata) = result.metadata {
-            metadata.extend(result_metadata);
+            for (key, value) in result_metadata {
+                metadata.entry(key).or_insert(value);
+            }
         }
         let mut record = self.record_from_parts_at(
             &request,
