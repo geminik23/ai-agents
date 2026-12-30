@@ -221,3 +221,41 @@ async fn discovery_never_relabels_backslashes_or_newlines_as_directories() {
     );
     assert_eq!(paths["paths"], json!([name]));
 }
+
+#[tokio::test]
+async fn directory_discovery_never_loses_json_at_the_executor_limit() {
+    let dir = tempdir().unwrap();
+    for i in 0..20 {
+        fs::write(
+            dir.path().join(format!("{i:02}-{}", "entry".repeat(10))),
+            "",
+        )
+        .unwrap();
+    }
+    let mut ctx = context();
+    ctx.limits.max_output_chars = Some(900);
+    let mut offset = 0;
+    loop {
+        let page = FileListTool::new()
+            .execute(json!({"path":dir.path(),"offset":offset}), ctx.clone())
+            .await;
+        assert!(page.output.chars().count() <= 900);
+        let value = result(page);
+        assert_eq!(value["total_count"], 20);
+        for row in value["entries"].as_array().unwrap() {
+            assert!(
+                row["path"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("{offset:02}-"))
+            );
+            offset += 1;
+        }
+        if value["next_offset"].is_null() {
+            break;
+        }
+        assert_eq!(value["next_offset"], offset);
+        assert!(value["count"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(offset, 20);
+}

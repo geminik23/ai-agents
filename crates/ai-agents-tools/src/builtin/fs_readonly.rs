@@ -283,17 +283,6 @@ struct FileListInput {
     sort: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct FileListOutput {
-    path: String,
-    entries: Vec<FileListEntry>,
-    count: usize,
-    total_count: usize,
-    offset: usize,
-    truncated: bool,
-    policy_notes: Vec<String>,
-}
-
 #[derive(Debug, Serialize, Clone)]
 struct FileListEntry {
     path: String,
@@ -659,6 +648,18 @@ impl Tool for FileListTool {
     }
 
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        self.execute_with_path_filter(args, ctx, &|_| true).await
+    }
+}
+
+impl FileListTool {
+    /// Apply the host's entry filter before exposing names, policy notes, counts or descendants.
+    pub async fn execute_with_path_filter(
+        &self,
+        args: Value,
+        ctx: ToolExecutionContext,
+        allow_path: &(dyn Fn(&Path) -> bool + Sync),
+    ) -> ToolResult {
         let input: FileListInput = match serde_json::from_value(args) {
             Ok(input) => input,
             Err(error) => return ToolResult::error(format!("Invalid input: {}", error)),
@@ -667,6 +668,9 @@ impl Tool for FileListTool {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
         let root = PathBuf::from(&input.path);
+        if !allow_path(&root) {
+            return ToolResult::error("disallowed list root");
+        }
         if let Err(reason) = ensure_safe_path(&root) {
             return ToolResult::error(reason);
         }
@@ -685,19 +689,35 @@ impl Tool for FileListTool {
         let mut stack = vec![root.clone()];
         let mut entries = Vec::new();
         let mut notes = Vec::new();
-        let mut visited = 0usize;
+        let mut scan = discovery::Scan::new(&ctx);
 
         while let Some(dir) = stack.pop() {
-            let read_dir = match fs::read_dir(&dir) {
-                Ok(read_dir) => read_dir,
-                Err(_) => continue,
+            if !allow_path(&dir) {
+                continue;
+            }
+            let Ok(read_dir) = fs::read_dir(&dir) else {
+                scan.unreadable += 1;
+                continue;
             };
-            for entry in read_dir.flatten() {
-                visited += 1;
-                if visited.is_multiple_of(128) {
-                    tokio::task::yield_now().await;
+            for entry in read_dir {
+                if let Err(reason) = scan.visit_entry().await {
+                    return ToolResult::error(reason);
                 }
+                let Ok(entry) = entry else {
+                    scan.unreadable += 1;
+                    continue;
+                };
                 let path = entry.path();
+                if !allow_path(&path) {
+                    continue;
+                }
+                if let Err(reason) = scan.visit_path(&path) {
+                    return ToolResult::error(reason);
+                }
+                if path.to_str().is_none() {
+                    scan.unreadable += 1;
+                    continue;
+                }
                 let file_name = entry.file_name().to_string_lossy().to_string();
                 if file_name == ".git" || !input.include_hidden && file_name.starts_with('.') {
                     if file_name == ".git" {
@@ -705,9 +725,9 @@ impl Tool for FileListTool {
                     }
                     continue;
                 }
-                let metadata = match fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(_) => continue,
+                let Ok(metadata) = fs::symlink_metadata(&path) else {
+                    scan.unreadable += 1;
+                    continue;
                 };
                 if metadata.is_dir() && is_default_ignored_dir(&file_name) {
                     notes.push(format!("ignored default directory: {}", file_name));
@@ -778,16 +798,21 @@ impl Tool for FileListTool {
             entries.into_iter().skip(offset).take(max_results).collect();
         notes.sort();
         notes.dedup();
-        let output = FileListOutput {
-            path: input.path,
-            count: entries.len(),
-            total_count,
-            offset,
-            truncated: offset.saturating_add(entries.len()) < total_count,
-            entries,
-            policy_notes: notes,
-        };
-        json_result(&output, output.truncated)
+        scan.page(None, entries.len(), |count| {
+            let next = offset.saturating_add(count);
+            serde_json::json!({
+                "path":input.path,
+                "entries": &entries[..count],
+                "count": count,
+                "total_count": scan.complete().then_some(total_count),
+                "scan_complete":scan.complete(),
+                "unreadable":scan.unreadable,
+                "offset":offset,
+                "next_offset":(next < total_count).then_some(next),
+                "truncated":!scan.complete() || next<total_count,
+                "policy_notes":notes,
+            })
+        })
     }
 }
 
@@ -1046,7 +1071,9 @@ fn relative_path(root: &Path, path: &Path) -> String {
 }
 
 fn normalize_slashes(path: String) -> String {
-    path.replace('\\', "/")
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    path
 }
 
 fn sort_paths(entries: &mut [SortablePath], sort: &str) {

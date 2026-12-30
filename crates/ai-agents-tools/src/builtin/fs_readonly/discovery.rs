@@ -13,11 +13,13 @@ const MAX_LINE_CHARS: usize = 1_000;
 
 type Filter<'a> = dyn Fn(&Path) -> bool + Sync + 'a;
 
-struct Scan<'a> {
+pub(super) struct Scan<'a> {
+    visited: usize,
+    path_bytes: usize,
     ctx: &'a ToolExecutionContext,
     start: Instant,
     limit: Duration,
-    unreadable: usize,
+    pub(super) unreadable: usize,
     skipped_binary: usize,
     skipped_large: usize,
     bytes_left: u64,
@@ -25,7 +27,7 @@ struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
-    fn new(ctx: &'a ToolExecutionContext) -> Self {
+    pub(super) fn new(ctx: &'a ToolExecutionContext) -> Self {
         Self {
             ctx,
             start: Instant::now(),
@@ -33,6 +35,8 @@ impl<'a> Scan<'a> {
                 ctx.limits.timeout_ms.unwrap_or(MAX_MILLIS).min(MAX_MILLIS),
             ),
             unreadable: 0,
+            visited: 0,
+            path_bytes: 0,
             skipped_binary: 0,
             skipped_large: 0,
             bytes_left: MAX_SCAN_BYTES,
@@ -50,11 +54,31 @@ impl<'a> Scan<'a> {
         Ok(())
     }
 
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.unreadable == 0
             && self.skipped_binary == 0
             && self.skipped_large == 0
             && !self.exhausted
+    }
+
+    pub(super) async fn visit_entry(&mut self) -> Result<(), &'static str> {
+        self.visited += 1;
+        if self.visited > MAX_ENTRIES {
+            return Err("Discovery entry limit reached. Narrow the search");
+        }
+        if self.visited.is_multiple_of(128) {
+            tokio::task::yield_now().await;
+            self.check()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn visit_path(&mut self, path: &Path) -> Result<(), &'static str> {
+        self.path_bytes = self.path_bytes.saturating_add(path.as_os_str().len());
+        if self.path_bytes > MAX_PATH_BYTES {
+            return Err("Discovery path limit reached. Narrow the search");
+        }
+        Ok(())
     }
 
     // Do not paginate an arbitrary traversal prefix. Bound the inventory before sorting it.
@@ -65,8 +89,6 @@ impl<'a> Scan<'a> {
         mut visit: impl FnMut(PathBuf, String, fs::Metadata),
     ) -> Result<(), &'static str> {
         self.check()?;
-        let mut visited = 0usize;
-        let mut paths = 0usize;
         let mut dirs = vec![root.to_owned()];
         while let Some(dir) = dirs.pop() {
             self.check()?;
@@ -78,14 +100,7 @@ impl<'a> Scan<'a> {
                 continue;
             };
             for entry in entries {
-                visited += 1;
-                if visited > MAX_ENTRIES {
-                    return Err("Discovery entry limit reached. Narrow the search");
-                }
-                if visited.is_multiple_of(128) {
-                    tokio::task::yield_now().await;
-                    self.check()?;
-                }
+                self.visit_entry().await?;
                 let Ok(entry) = entry else {
                     self.unreadable += 1;
                     continue;
@@ -108,10 +123,7 @@ impl<'a> Scan<'a> {
                 if meta.is_dir() && is_default_ignored_dir(&entry.file_name().to_string_lossy()) {
                     continue;
                 }
-                paths = paths.saturating_add(path.as_os_str().len());
-                if paths > MAX_PATH_BYTES {
-                    return Err("Discovery path limit reached. Narrow the search");
-                }
+                self.visit_path(&path)?;
                 if meta.is_dir() {
                     dirs.push(path.clone());
                 }
@@ -124,7 +136,7 @@ impl<'a> Scan<'a> {
 
     // Measure the serialized envelope, including escaped text and repeated filenames.
     // Refuse a nonempty page that cannot fit even one row, so an offset always makes progress.
-    fn page(
+    pub(super) fn page(
         &self,
         requested: Option<usize>,
         available: usize,
