@@ -2628,8 +2628,7 @@ impl AutonomyRunner {
                 )?;
                 bound.extensions.ensure_targets_current(&scope)?;
                 if reviewed_stage.is_none() {
-                    let observation = bound.observe_progress(&scope, &evidence)?;
-                    progress.observe(&scope, &observation)?;
+                    let observation = bound.record_progress(&scope, &evidence, &mut progress)?;
                     evidence.progress = Some(observation.scoped(Self::identity(
                         &scope,
                         scope.cycle,

@@ -109,6 +109,7 @@ impl CompletedObservation {
 /// Read-only task data from the same owned checkpoint as the validation attempt.
 pub struct TaskValidationContext<'a> {
     pub objective: &'a str,
+    compare_attempts: bool,
     run_id: &'a str,
     messages: &'a [ai_agents_core::ChatMessage],
     policy: Option<TaskConversationContext>,
@@ -118,6 +119,11 @@ pub struct TaskValidationContext<'a> {
 }
 
 impl TaskValidationContext<'_> {
+    /// True only for the check selected by the effective evidence progress policy.
+    /// Observing progress does not grant disclosure to a work model.
+    pub fn compares_attempts(&self) -> bool {
+        self.compare_attempts
+    }
     /// Project a single scalar judge request, its in-flight marker and its acknowledged receipt onto the current journal.
     /// The caller supplies the next adapter checkpoint and a bound on metrics that must survive terminal publication.
     pub fn validate_judge_checkpoint(
@@ -1529,6 +1535,15 @@ impl ValidationDriverState {
                         &input,
                         &TaskValidationContext {
                             objective: &task.objective,
+                            compare_attempts: task.settings.progress.as_ref().is_some_and(|p| {
+                                p.adapter.as_deref().unwrap_or("builtin.evidence")
+                                    == "builtin.evidence"
+                                    && p.config
+                                        .as_ref()
+                                        .and_then(|v| v.get("compare_attempts"))
+                                        .and_then(Value::as_str)
+                                        == Some(self.check_id.as_str())
+                            }),
                             run_id: &self.identity.key.run_id,
                             messages: &task.runtime.snapshot.memory.messages,
                             policy: task.settings.conversation_context,

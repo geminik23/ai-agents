@@ -61,12 +61,41 @@ pub struct RequirementFact {
     pub verified: u64,
 }
 
+/// A validator-approved public explanation, independent of the permission to act on it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ValidationReason {
+    /// A required operation has no verified result yet.
+    MissingEvidence,
+    /// Some of the requested repetitions are still missing.
+    InsufficientAttempts,
+    /// The last required check definitively failed on the current target.
+    CheckFailed,
+    /// A requested change is not yet present.
+    MissingChange,
+    /// The source has changed since an earlier observation.
+    StaleSource,
+    /// The checked artifact has been replaced.
+    StaleArtifact,
+    /// The verified effect still needs to be reported.
+    MissingReport,
+    /// A reported value disagrees with a confirmed result.
+    ReportMismatch,
+    /// Verification is inconclusive or a required observation is unavailable.
+    Unverified,
+    /// The task has multiple incompatible requirements for the next action.
+    ConflictingRequirements,
+}
+
 /// Explicit disclosure by an installed validator to the next primary request only.
 /// Builders can select confirmed read observations without copying their arguments or output.
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskWorkingContext {
     requirements: Vec<RequirementFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<ValidationReason>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reads: Vec<ReadSelection>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -99,6 +128,12 @@ impl TaskWorkingContext {
             requirements,
             ..Default::default()
         }
+    }
+
+    /// Include a public cause with current evidence. This never sets or widens the rework ceiling.
+    pub fn with_reason(mut self, reason: ValidationReason) -> Self {
+        self.reason = Some(reason);
+        self
     }
 
     /// Request an advisory line lookup for an earlier producer, without reading or repeating it.
@@ -194,6 +229,7 @@ impl BoundAutonomyProfile {
             return Ok(None);
         }
         let mut checks = Vec::new();
+        let mut explain = false;
         let mut reads = Vec::new();
         let mut omitted = 0usize;
         let mut lookups = Vec::new();
@@ -290,6 +326,25 @@ impl BoundAutonomyProfile {
                 }
                 entry["outcome"] = json!(result.outcome);
                 entry["requirements"] = json!(context.requirements);
+                if result.outcome == GateOutcome::Fail
+                    && let Some(reason) = context.reason
+                {
+                    entry["reason"] = json!(reason);
+                    // A verified comparison belongs only to this check and this exact acknowledged result.
+                    if self.attempt_check() == Some(id.as_str())
+                        && let Some(observation) = evidence.progress.as_ref()
+                        && observation.complete
+                        && observation.identity.eligible(scope, false, true)
+                        && observation.identity.cycle == identity.cycle
+                        && observation.identity.validation_dependencies.get(id)
+                            == Some(&result.proof_identity()?)
+                        && let Some(summary) =
+                            super::attempts::public_comparison(&observation.value)
+                    {
+                        entry["attempt"] = summary;
+                    }
+                    explain = true;
+                }
                 for selection in context.reads {
                     if reads.len() + lookups.len() >= 8 || identity.target_revision.is_none() {
                         omitted += 1;
@@ -324,6 +379,23 @@ impl BoundAutonomyProfile {
             "generation":scope.mutation_generation,
             "checks":checks
         });
+        // The combined controller decision can be narrower than any one adapter's suggestion.
+        // Never turn an individual diagnosis into an operation, or reveal the set of candidate fingerprints.
+        if explain && let Some(data) = record.data.get("rework") {
+            let class = match serde_json::from_value::<ValidationRework>(data["work"].clone())? {
+                ValidationRework::Response => "response_only",
+                ValidationRework::Evidence(_)
+                    if data["attempts"] == prior.counters.tool_attempts =>
+                {
+                    "one_evidence_attempt"
+                }
+                ValidationRework::Evidence(_) => "evidence_attempt_used",
+                ValidationRework::Repair => "repair",
+                ValidationRework::Clarify => "clarify",
+                ValidationRework::Stop => "stop",
+            };
+            view["rework_ceiling"] = json!(class);
+        }
         if omitted != 0 {
             view["omitted_reads"] = json!(omitted);
         }
