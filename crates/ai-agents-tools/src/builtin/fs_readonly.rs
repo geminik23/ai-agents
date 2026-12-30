@@ -3,11 +3,12 @@ use regex::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+
+mod discovery;
 
 use ai_agents_core::{
     PathPolicyBinding, ResultLimitBinding, ResultLimitKind, Tool, ToolExecutionContext,
@@ -136,22 +137,15 @@ struct GlobInput {
     /// Result offset for pagination. Defaults to 0.
     #[serde(default)]
     offset: Option<usize>,
+    /// Maximum characters in the serialized page, including path escapes. Defaults to 20000.
+    #[serde(default)]
+    max_output_chars: Option<usize>,
     /// Include directory matches. Defaults to false.
     #[serde(default)]
     include_dirs: bool,
     /// Sort order: path, modified, or size. Defaults to path.
     #[serde(default)]
     sort: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct GlobOutput {
-    paths: Vec<String>,
-    count: usize,
-    total_count: usize,
-    offset: usize,
-    truncated: bool,
-    duration_ms: u64,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -206,22 +200,9 @@ struct GrepInput {
     /// Maximum file bytes to inspect. Defaults to 1 MiB.
     #[serde(default)]
     max_file_size_bytes: Option<u64>,
-    /// Soft cap for collected text. Defaults to 20000 characters.
+    /// Maximum characters in the serialized page, including JSON structure. Defaults to 20000.
     #[serde(default)]
     max_output_chars: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-struct GrepOutput {
-    mode: String,
-    matches: Vec<GrepMatch>,
-    files: Vec<String>,
-    count: usize,
-    total_count: usize,
-    offset: usize,
-    truncated: bool,
-    skipped_binary: usize,
-    skipped_large: usize,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -231,6 +212,8 @@ struct GrepMatch {
     line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     count: Option<usize>,
 }
@@ -388,10 +371,10 @@ impl Tool for GlobTool {
     fn policy_bindings(&self) -> ToolPolicyBindings {
         ToolPolicyBindings {
             path_fields: vec![PathPolicyBinding::read("path").with_default_path(".")],
-            result_limit_fields: vec![ResultLimitBinding::new(
-                "max_results",
-                ResultLimitKind::MaxResults,
-            )],
+            result_limit_fields: vec![
+                ResultLimitBinding::new("max_results", ResultLimitKind::MaxResults),
+                ResultLimitBinding::new("max_output_chars", ResultLimitKind::MaxOutputChars),
+            ],
             ..Default::default()
         }
     }
@@ -409,7 +392,6 @@ impl GlobTool {
         ctx: ToolExecutionContext,
         allow_path: &(dyn Fn(&Path) -> bool + Sync),
     ) -> ToolResult {
-        let started = Instant::now();
         let input: GlobInput = match serde_json::from_value(args) {
             Ok(input) => input,
             Err(error) => return ToolResult::error(format!("Invalid input: {}", error)),
@@ -417,7 +399,7 @@ impl GlobTool {
         if let Err(error) = crate::validate_positive_max_results(ctx.limits.max_results) {
             return ToolResult::error(format!("Invalid result limit: {error}"));
         }
-        let root = PathBuf::from(input.path.unwrap_or_else(|| ".".to_string()));
+        let root = PathBuf::from(input.path.as_deref().unwrap_or("."));
         if !allow_path(&root) {
             return ToolResult::error("disallowed discovery root");
         }
@@ -429,73 +411,7 @@ impl GlobTool {
             Err(error) => return ToolResult::error(format!("Invalid glob pattern: {}", error)),
         };
 
-        let mut entries = Vec::new();
-        let mut stack = vec![root.clone()];
-        let mut visited = 0usize;
-        while let Some(dir) = stack.pop() {
-            let read_dir = match fs::read_dir(&dir) {
-                Ok(read_dir) => read_dir,
-                Err(_) => continue,
-            };
-            for entry in read_dir.flatten() {
-                visited += 1;
-                if visited.is_multiple_of(128) {
-                    tokio::task::yield_now().await;
-                }
-                let path = entry.path();
-                if !allow_path(&path) {
-                    continue;
-                }
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                let metadata = match fs::symlink_metadata(&path) {
-                    Ok(metadata) => metadata,
-                    Err(_) => continue,
-                };
-                let is_dir = metadata.is_dir();
-                if file_name == ".git" || is_dir && is_default_ignored_dir(&file_name) {
-                    continue;
-                }
-                if is_dir {
-                    stack.push(path.clone());
-                }
-                if is_dir && !input.include_dirs {
-                    continue;
-                }
-                let relative = relative_path(&root, &path);
-                if matcher.matches(&relative) {
-                    entries.push(SortablePath {
-                        path: normalize_slashes(relative),
-                        modified: metadata.modified().ok(),
-                        size: metadata.len(),
-                        kind: if is_dir { "dir" } else { "file" }.to_string(),
-                    });
-                }
-            }
-        }
-
-        sort_paths(&mut entries, input.sort.as_deref().unwrap_or("path"));
-        let total_count = entries.len();
-        let offset = input.offset.unwrap_or(0);
-        let max_results = input
-            .max_results
-            .unwrap_or(100)
-            .min(DEFAULT_MAX_RESULTS)
-            .min(ctx.limits.max_results.unwrap_or(DEFAULT_MAX_RESULTS));
-        let paths: Vec<String> = entries
-            .into_iter()
-            .skip(offset)
-            .take(max_results)
-            .map(|entry| entry.path)
-            .collect();
-        let output = GlobOutput {
-            count: paths.len(),
-            total_count,
-            offset,
-            truncated: offset.saturating_add(paths.len()) < total_count,
-            duration_ms: started.elapsed().as_millis() as u64,
-            paths,
-        };
-        json_result_with_caps(&output, false, None)
+        discovery::glob(input, &ctx, &root, allow_path, matcher).await
     }
 }
 
@@ -578,131 +494,7 @@ impl GrepTool {
             Ok(regex) => regex,
             Err(error) => return ToolResult::error(format!("Invalid search pattern: {}", error)),
         };
-        let max_results = input
-            .max_results
-            .unwrap_or(250)
-            .min(DEFAULT_MAX_RESULTS * 2)
-            .min(ctx.limits.max_results.unwrap_or(DEFAULT_MAX_RESULTS * 2));
-        let offset = input.offset.unwrap_or(0);
-        let max_file_size = input
-            .max_file_size_bytes
-            .unwrap_or(DEFAULT_MAX_FILE_BYTES)
-            .min(
-                ctx.limits
-                    .max_file_size_bytes
-                    .unwrap_or(DEFAULT_MAX_FILE_BYTES),
-            );
-        let max_output_chars = input
-            .max_output_chars
-            .unwrap_or(DEFAULT_MAX_OUTPUT_CHARS)
-            .min(
-                ctx.limits
-                    .max_output_chars
-                    .unwrap_or(DEFAULT_MAX_OUTPUT_CHARS),
-            );
-        let context = input.context.unwrap_or(0).min(20);
-
-        let files = collect_files(&root, include.as_ref(), allow_path).await;
-        let mut matches = Vec::new();
-        let mut files_with_matches = BTreeSet::new();
-        let mut skipped_binary = 0usize;
-        let mut skipped_large = 0usize;
-        let mut collected_chars = 0usize;
-        let mut truncated = false;
-
-        for file in files {
-            if !allow_path(&file) {
-                continue;
-            }
-            let metadata = match fs::metadata(&file) {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if metadata.len() > max_file_size {
-                skipped_large += 1;
-                continue;
-            }
-            let bytes = match fs::read(&file) {
-                Ok(bytes) => bytes,
-                Err(_) => continue,
-            };
-            if looks_binary(&bytes) {
-                skipped_binary += 1;
-                continue;
-            }
-            let text = match String::from_utf8(bytes) {
-                Ok(text) => text,
-                Err(_) => {
-                    skipped_binary += 1;
-                    continue;
-                }
-            };
-            let relative = normalize_slashes(relative_path(&root, &file));
-            let line_hits = line_matches(&text, &regex, context);
-            if line_hits.is_empty() {
-                continue;
-            }
-            files_with_matches.insert(relative.clone());
-            match input.output_mode {
-                GrepOutputMode::FilesWithMatches => {
-                    matches.push(GrepMatch {
-                        path: relative,
-                        line: None,
-                        text: None,
-                        count: None,
-                    });
-                }
-                GrepOutputMode::Count => {
-                    matches.push(GrepMatch {
-                        path: relative,
-                        line: None,
-                        text: None,
-                        count: Some(line_hits.iter().filter(|hit| hit.is_match).count()),
-                    });
-                }
-                GrepOutputMode::Content => {
-                    for hit in line_hits {
-                        let mut text = hit.text;
-                        let (bounded, was_truncated) = truncate_chars(text, 1_000);
-                        text = bounded;
-                        truncated |= was_truncated;
-                        collected_chars = collected_chars.saturating_add(text.chars().count());
-                        if collected_chars > max_output_chars {
-                            truncated = true;
-                            break;
-                        }
-                        matches.push(GrepMatch {
-                            path: relative.clone(),
-                            line: Some(hit.line),
-                            text: Some(text),
-                            count: None,
-                        });
-                    }
-                }
-            }
-            if matches.len() >= offset.saturating_add(max_results) || truncated {
-                if matches.len() >= offset.saturating_add(max_results) {
-                    truncated = true;
-                }
-                break;
-            }
-        }
-
-        let total_count = matches.len();
-        let matches: Vec<GrepMatch> = matches.into_iter().skip(offset).take(max_results).collect();
-        let files: Vec<String> = files_with_matches.into_iter().collect();
-        let output = GrepOutput {
-            mode: output_mode_name(&input.output_mode).to_string(),
-            count: matches.len(),
-            total_count,
-            offset,
-            truncated: truncated || offset.saturating_add(matches.len()) < total_count,
-            skipped_binary,
-            skipped_large,
-            matches,
-            files,
-        };
-        json_result_with_caps(&output, output.truncated, Some(max_output_chars))
+        discovery::grep(input, &ctx, &root, allow_path, include, regex).await
     }
 }
 
@@ -798,7 +590,7 @@ impl Tool for FileReadTool {
                 encoding: "utf-8".to_string(),
                 version: None,
             };
-            return json_result_with_caps(&output, true, None);
+            return json_result(&output, true);
         }
         let sample = match read_prefix(&path, 8_192) {
             Ok(sample) => sample,
@@ -816,7 +608,7 @@ impl Tool for FileReadTool {
                     self.versions.record(version.clone());
                     output.version = Some(version);
                 }
-                json_result_with_caps(&output, output.truncated, None)
+                json_result(&output, output.truncated)
             }
             Err(error) => ToolResult::error(error),
         }
@@ -995,7 +787,7 @@ impl Tool for FileListTool {
             entries,
             policy_notes: notes,
         };
-        json_result_with_caps(&output, output.truncated, None)
+        json_result(&output, output.truncated)
     }
 }
 
@@ -1063,7 +855,7 @@ impl Tool for FileInfoTool {
                     mime_hint: None,
                     policy_classification: "allowed".to_string(),
                 };
-                return json_result_with_caps(&output, false, None);
+                return json_result(&output, false);
             }
             Err(error) => return ToolResult::error(format!("Metadata error: {}", error)),
         };
@@ -1111,7 +903,7 @@ impl Tool for FileInfoTool {
             mime_hint: mime_hint(&path),
             policy_classification: policy,
         };
-        json_result_with_caps(&output, false, None)
+        json_result(&output, false)
     }
 }
 
@@ -1130,19 +922,15 @@ struct GlobMatcher {
 
 impl GlobMatcher {
     fn new(pattern: &str) -> Result<Self, regex::Error> {
-        Regex::new(&glob_to_regex(pattern)).map(|regex| Self { regex })
+        RegexBuilder::new(&glob_to_regex(pattern))
+            .dot_matches_new_line(true)
+            .build()
+            .map(|regex| Self { regex })
     }
 
     fn matches(&self, path: &str) -> bool {
         self.regex.is_match(&normalize_slashes(path.to_string()))
     }
-}
-
-#[derive(Debug)]
-struct LineHit {
-    line: usize,
-    text: String,
-    is_match: bool,
 }
 
 fn read_tool_metadata(operation: ToolOperationKind) -> ToolSafetyMetadata {
@@ -1287,57 +1075,6 @@ fn sort_list_entries(entries: &mut [FileListEntry], sort: &str) {
     }
 }
 
-async fn collect_files(
-    root: &Path,
-    include: Option<&GlobMatcher>,
-    allow_path: &(dyn Fn(&Path) -> bool + Sync),
-) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if root.is_file() {
-        files.push(root.to_path_buf());
-        return files;
-    }
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let read_dir = match fs::read_dir(&dir) {
-            Ok(read_dir) => read_dir,
-            Err(_) => continue,
-        };
-        for entry in read_dir.flatten() {
-            visited += 1;
-            if visited.is_multiple_of(128) {
-                tokio::task::yield_now().await;
-            }
-            let path = entry.path();
-            if !allow_path(&path) {
-                continue;
-            }
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            if file_name == ".git" {
-                continue;
-            }
-            let metadata = match entry.file_type() {
-                Ok(metadata) => metadata,
-                Err(_) => continue,
-            };
-            if metadata.is_dir() {
-                if is_default_ignored_dir(&file_name) {
-                    continue;
-                }
-                stack.push(path);
-            } else if metadata.is_file() {
-                let relative = normalize_slashes(relative_path(root, &path));
-                if include.is_none_or(|matcher| matcher.matches(&relative)) {
-                    files.push(path);
-                }
-            }
-        }
-    }
-    files.sort();
-    files
-}
-
 fn build_search_regex(
     pattern: &str,
     mode: &GrepMode,
@@ -1350,32 +1087,6 @@ fn build_search_regex(
     RegexBuilder::new(&source)
         .case_insensitive(!case_sensitive)
         .build()
-}
-
-fn line_matches(text: &str, regex: &Regex, context: usize) -> Vec<LineHit> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut included = BTreeSet::new();
-    let mut matching = BTreeSet::new();
-    for (index, line) in lines.iter().enumerate() {
-        if regex.is_match(line) {
-            matching.insert(index + 1);
-            let start = index.saturating_sub(context);
-            let end = (index + context).min(lines.len().saturating_sub(1));
-            for ctx in start..=end {
-                included.insert(ctx + 1);
-            }
-        }
-    }
-    included
-        .into_iter()
-        .filter_map(|line_number| {
-            lines.get(line_number - 1).map(|line| LineHit {
-                line: line_number,
-                text: (*line).to_string(),
-                is_match: matching.contains(&line_number),
-            })
-        })
-        .collect()
 }
 
 fn output_mode_name(mode: &GrepOutputMode) -> &'static str {
@@ -1498,40 +1209,18 @@ fn mime_hint(path: &Path) -> Option<String> {
     Some(mime.to_string())
 }
 
-fn truncate_chars(text: String, max_chars: usize) -> (String, bool) {
-    let mut chars = text.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        (truncated, true)
-    } else {
-        (text, false)
+fn json_result<T: Serialize>(output: &T, truncated: bool) -> ToolResult {
+    match serde_json::to_string(output) {
+        Ok(encoded) => ToolResult::ok_with_metadata(
+            encoded,
+            HashMap::from([("truncated".into(), Value::Bool(truncated))]),
+        ),
+        Err(error) => ToolResult::error(format!("Serialization error: {error}")),
     }
 }
 
-fn json_result_with_caps<T: Serialize>(
-    output: &T,
-    truncated: bool,
-    max_output_chars: Option<usize>,
-) -> ToolResult {
-    let json = match serde_json::to_string(output) {
-        Ok(json) => json,
-        Err(error) => return ToolResult::error(format!("Serialization error: {}", error)),
-    };
-    let (bounded, output_truncated) = if let Some(max) = max_output_chars {
-        truncate_chars(json, max)
-    } else {
-        (json, false)
-    };
-    let mut metadata = HashMap::new();
-    metadata.insert(
-        "truncated".to_string(),
-        Value::Bool(truncated || output_truncated),
-    );
-    if let Some(max) = max_output_chars {
-        metadata.insert("max_output_chars".to_string(), Value::from(max));
-    }
-    ToolResult::ok_with_metadata(bounded, metadata)
-}
+#[cfg(test)]
+mod discovery_tests;
 
 #[cfg(test)]
 mod tests {
