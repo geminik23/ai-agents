@@ -169,18 +169,6 @@ impl Check {
             _ => None,
         }
     }
-
-    pub fn matches(&self, receipt: &Value) -> bool {
-        if !command::finished(receipt) {
-            return false;
-        }
-        match &self.evidence {
-            Proof::StdoutLine { line } => receipt["stdout"]
-                .as_str()
-                .is_some_and(|s| s.lines().any(|l| l == line)),
-            Proof::FreshFile { path, text } => artifact_matches(path, text).unwrap_or(false),
-        }
-    }
 }
 
 fn artifact_matches(path: &Path, expected: &str) -> std::io::Result<bool> {

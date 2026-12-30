@@ -565,10 +565,8 @@ impl Tool for RepositoryTool {
                 verdict
             } else if observe {
                 command::assess_local(process, check, fresh)
-            } else if fresh && check.is_some_and(|c| c.matches(&receipt)) {
-                Receipt::Verified
             } else {
-                Receipt::Failed
+                command::assess_receipt(&receipt, check, fresh)
             };
             let passed = verdict == Receipt::Verified;
             if !passed
