@@ -53,38 +53,36 @@ impl ContextManager {
         Ok(())
     }
 
+    /// Write a dotted path, creating missing parents but never replacing an existing non-object parent.
+    /// Every attempt invalidates prepared readers, including a rejected write or a repeated value.
     pub fn update(&self, path: &str, value: Value) -> Result<()> {
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.is_empty() {
-            return Err(AgentError::InvalidSpec("Empty path".into()));
-        }
-
         let mut values = self.values.write();
         self.revision.fetch_add(1, Ordering::Release);
-        let root_key = parts[0];
-
-        if parts.len() == 1 {
-            values.insert(root_key.to_string(), value);
+        if path.is_empty() {
+            return Err(AgentError::InvalidSpec("Empty path".into()));
+        }
+        let Some((root_key, tail)) = path.split_once('.') else {
+            values.insert(path.to_owned(), value);
             return Ok(());
-        }
+        };
 
-        let root = values
-            .entry(root_key.to_string())
+        // Once a parent is missing, its entire suffix is new and cannot collide with existing data.
+        // Keep the same lock through insertion so a failed traversal never leaves partial changes.
+        let mut current = values
+            .entry(root_key.to_owned())
             .or_insert_with(|| json!({}));
-
-        let mut current = root;
-        for part in &parts[1..parts.len() - 1] {
-            current = current
-                .as_object_mut()
-                .ok_or_else(|| AgentError::InvalidSpec(format!("Path {} is not an object", path)))?
-                .entry(*part)
-                .or_insert_with(|| json!({}));
+        let mut prefix_len = root_key.len();
+        for field in tail.split('.') {
+            let parent = current.as_object_mut().ok_or_else(|| {
+                AgentError::InvalidSpec(format!(
+                    "Cannot set context path '{path}': '{}' is not an object",
+                    &path[..prefix_len]
+                ))
+            })?;
+            current = parent.entry(field).or_insert_with(|| json!({}));
+            prefix_len += 1 + field.len();
         }
-
-        if let Some(obj) = current.as_object_mut() {
-            obj.insert(parts[parts.len() - 1].to_string(), value);
-        }
-
+        *current = value;
         Ok(())
     }
 
@@ -603,6 +601,92 @@ mod tests {
         let user = manager.get("user").unwrap();
         assert_eq!(user.get("tier").unwrap(), "premium");
         assert_eq!(user.get("name").unwrap(), "Alice");
+    }
+
+    #[test]
+    fn dotted_updates_reject_every_non_object_parent_without_mutation() {
+        for parent in [
+            json!("private-old-value"),
+            json!(7),
+            json!(false),
+            json!([]),
+            Value::Null,
+        ] {
+            for prefix in ["item", "item.price", "item.price.usd"] {
+                let manager = ContextManager::new(HashMap::new(), "Quote".into(), "1".into());
+                manager.update(prefix, parent.clone()).unwrap();
+                let before = manager.snapshot();
+                let revision = manager.revision();
+                for suffix in ["total", "line.total"] {
+                    let path = format!("{prefix}.{suffix}");
+                    let error = manager
+                        .update(&path, json!("private-new-value"))
+                        .unwrap_err();
+                    assert!(matches!(error, AgentError::InvalidSpec(_)));
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(&path) && message.contains(&format!("'{prefix}'")),
+                        "{message}"
+                    );
+                    assert!(!message.contains("private-"));
+                    assert_eq!(manager.snapshot(), before);
+                    assert_eq!(manager.get_path(&path), None);
+                }
+                assert_eq!(manager.revision(), revision + 2);
+                manager.update(prefix, json!({"currency":"won"})).unwrap();
+                let path = format!("{prefix}.total");
+                for _ in 0..2 {
+                    manager.update(&path, json!(12)).unwrap();
+                    assert_eq!(manager.get_path(&path), Some(json!(12)));
+                    assert_eq!(
+                        manager.get_path(prefix),
+                        Some(json!({"currency":"won","total":12}))
+                    );
+                }
+                assert_eq!(manager.revision(), revision + 5);
+            }
+        }
+    }
+
+    #[test]
+    fn dotted_updates_preserve_literal_keys_and_readable_empty_segments() {
+        let manager = ContextManager::new(HashMap::new(), "Example".into(), "1".into());
+        manager.set("item.total", json!(8)).unwrap();
+        manager.update("item.total", json!(7)).unwrap();
+        assert_eq!(manager.remove("item.total"), Some(json!(8)));
+        assert_eq!(manager.remove("item.total"), None);
+        assert_eq!(manager.get_path("item.total"), Some(json!(7)));
+        for path in [".leading", "inner..leaf", "trailing."] {
+            manager.update(path, json!("ok")).unwrap();
+            assert_eq!(manager.get_path(path), Some(json!("ok")));
+        }
+        manager.set("", json!("literal")).unwrap();
+        let revision = manager.revision();
+        assert!(manager.update("", json!(0)).is_err());
+        assert_eq!(manager.get(""), Some(json!("literal")));
+        assert_eq!(manager.revision(), revision + 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_dotted_update_preserves_once_source_for_the_next_session() {
+        let schema = HashMap::from([(
+            "session".into(),
+            ContextSource::Builtin {
+                source: BuiltinSource::Session,
+                refresh: RefreshPolicy::Once,
+            },
+        )]);
+        let manager = ContextManager::new(schema, "Example".into(), "1".into());
+        manager.initialize().await.unwrap();
+        let original = manager.get("session").unwrap();
+        manager.set("session", json!(null)).unwrap();
+        assert!(manager.update("session.color", json!("blue")).is_err());
+        assert_eq!(manager.get("session"), Some(Value::Null));
+        manager
+            .prepare_new_session(true, HashMap::new())
+            .await
+            .unwrap()();
+        assert_eq!(manager.get("session"), Some(original));
     }
 
     #[test]
