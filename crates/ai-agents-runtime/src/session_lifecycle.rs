@@ -36,7 +36,12 @@ impl Conversation {
 
 impl RuntimeAgent {
     /// Read local session status without creating a trace, opening storage or running a provider.
+    /// During restore or unverified recovery this describes the last committed session, never partial memory.
     pub fn session_info(&self) -> ConversationInfo {
+        let restoring = self.restoring.read();
+        if let Some(committed) = *restoring {
+            return committed;
+        }
         let conversation = self.conversation.read();
         ConversationInfo {
             id: conversation.id,

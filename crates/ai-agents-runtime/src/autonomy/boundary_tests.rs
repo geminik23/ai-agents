@@ -27,7 +27,7 @@ async fn autonomy_resource_guards_retain_uncertain_locks_without_an_owner_cycle(
     assert!(lock.try_lock().is_ok());
 }
 
-// Composite restoration protects both state and actor/session identity before the next run reserves them.
+// Reserve against the published session and reject direct replacement for the entire active run.
 #[tokio::test]
 async fn autonomy_reservation_observes_complete_restored_session_identity() {
     let agent = boundary_agent();
@@ -40,9 +40,11 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
         actor_id: Some("restored-actor".into()),
         ..Default::default()
     };
-    agent
-        .apply_session_restore(
-            "restored-session",
+    let prepared = agent
+        .reserve_session_restore()
+        .unwrap()
+        .prepare(
+            Some("restored-session"),
             StoredSessionRestore {
                 pending: Default::default(),
                 images: None,
@@ -50,10 +52,14 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
                 metadata: Some(metadata),
             },
         )
+        .unwrap();
+    session_restore::Prepared::apply(vec![prepared], None)
         .await
         .unwrap();
     let owner = agent.reserve_autonomy_run("run".into()).await.unwrap();
     let protected = agent.session_info();
+    let attempted = agent.save_state().await.unwrap();
+    assert!(agent.restore_state(attempted).await.is_err());
     assert!(protected.storage_bound);
     assert!(agent.start_new_session().await.is_err());
     assert_eq!(agent.session_info(), protected);
@@ -107,7 +113,7 @@ fn autonomy_history_projection_survives_message_round_trip() {
     assert_eq!(exact[1].content, "controller-only material");
 }
 
-// Scoped task ownership must survive persistence without erasing the actual operator's authorship.
+// Preserve the live completion through rejection but never reconstruct it from serialized authorship.
 #[tokio::test]
 async fn context_regression_operator_input_remains_actor_evidence() {
     use crate::autonomy::{AutonomyRunner, ScopedTaskRunStore};
@@ -130,9 +136,30 @@ async fn context_regression_operator_input_remains_actor_evidence() {
         .unwrap();
         runner.run("actual operator objective", None).await.unwrap();
         let snapshot = agent.save_state_full().await.unwrap();
+        let link = || {
+            agent
+                .completed_exchange
+                .read()
+                .as_deref()
+                .map(std::ptr::from_ref)
+        };
+        let original = link().expect("completed run must retain its live receipt");
+        let mut invalid = snapshot.clone();
+        invalid
+            .memory
+            .incomplete_native_exchanges
+            .push(ai_agents_core::IncompleteNativeExchange {
+                exchange_id: Some("unsupported".into()),
+                run_id: None,
+                missing_result_ids: vec!["unfinished".into()],
+                unverified_legacy: false,
+            });
+        assert!(agent.restore_state(invalid).await.is_err());
+        assert_eq!(link(), Some(original));
         for restored in [false, true] {
             if restored {
                 agent.restore_state(snapshot.clone()).await.unwrap();
+                assert!(link().is_none());
             }
             let stored = agent.memory.get_messages(None).await.unwrap();
             assert!(stored.iter().all(|m| m.provenance.is_some()));
