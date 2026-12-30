@@ -44,7 +44,8 @@ impl PrivatePauses {
         Ok(())
     }
 
-    // A stale resume must leave the acknowledged pause available for cancellation instead of claiming it first.
+    // An intact owner does not imply the original or an approved replacement source still exists.
+    // Reject before exposing a prompt or claiming the revision so cancellation remains available.
     pub(crate) fn check_host(&self, id: &str, revision: u64) -> Result<()> {
         let owner = self
             .slots
@@ -53,7 +54,11 @@ impl PrivatePauses {
             .or_else(|| self.routes.get(id).map(|(owner, _, _)| owner));
         if owner.is_some_and(|owner| {
             owner.task.as_ref().is_none_or(|(_, v, _)| *v != revision) || !owner.current_host()
-        }) {
+        }) || self
+            .slots
+            .get(id)
+            .is_some_and(|slot| !slot.sources_current())
+        {
             return Err(TaskRunStorageError::NotResumable.into());
         }
         Ok(())
@@ -84,6 +89,30 @@ impl PrivatePauses {
 }
 
 impl PrivateSlot {
+    // Use only the caller's live request and review data. Neither a journal ID nor an old approval extends TTL.
+    fn sources_current(&self) -> bool {
+        let Some(agent) = self.owner.runtime.upgrade() else {
+            return false;
+        };
+        let Some(store) = &agent.output_store else {
+            return false;
+        };
+        let Some(original) = self.call.arguments.get("ref").and_then(Value::as_str) else {
+            return false;
+        };
+        let current = |id: &str| {
+            let entry = store.state.lock().entries.get(id).cloned();
+            entry.is_some_and(|entry| self.owner.same(&entry.owner) && entry.source_current(&agent))
+        };
+        current(original)
+            && self
+                .pending
+                .context
+                .get("ref")
+                .and_then(Value::as_str)
+                .is_none_or(current)
+    }
+
     // The controller still needs the capacity requirement, request identity and original review clocks.
     fn projection(&self) -> Result<BatchApproval> {
         let mut safe = self.pending.clone();
@@ -286,7 +315,7 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Called inside the claimed runtime gate. The journal already matched its live projection and cannot synthesize a request.
+    // A claim can cross the source expiry. Recheck under the runtime gate before restoring the live operands.
     pub(in crate::runtime) fn reopen_output_slot(
         &self,
         batch: &mut TaskBatchState,
@@ -306,6 +335,7 @@ impl RuntimeAgent {
             .remove(&approval.request_id)
             .ok_or_else(invalid)?;
         if !self.output_owner().is_some_and(|now| now.same(&slot.owner))
+            || !slot.sources_current()
             || slot.call.id != batch.calls[index].id
             || slot.call.name != batch.calls[index].name
             || serde_json::to_value(slot.projection()?)? != serde_json::to_value(&*approval)?

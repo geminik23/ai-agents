@@ -52,7 +52,7 @@ impl Query {
             }
     }
 
-    // The saved position belongs to the immutable entry, never to a caller-provided byte offset.
+    // The saved position belongs to the immutable entry, which remains charged across every blocking read.
     pub(super) fn page(
         &self,
         entry: &Entry,
@@ -118,6 +118,13 @@ impl Query {
             }
             let mut raw = Vec::new();
             let n = input.read_until(b'\n', &mut raw).ok()?;
+            #[cfg(all(test, target_os = "linux"))]
+            if lines.is_empty()
+                && n > 0
+                && let Some(gate) = entry.after_first_read.lock().take()
+            {
+                gate.hold();
+            }
             if n == 0 || (!raw.ends_with(b"\n") && next.byte + n as u64 != stream.len()) {
                 break;
             }

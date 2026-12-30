@@ -28,7 +28,9 @@ Output-enabled streaming buffers model decisions. A managed lookup can pause for
 
 For native tool calls, the runtime keeps private replay material in memory for the active exchange and restores the original provider message only on the pinned model request. A subsequent call may require that original protocol history again, not another copy of the excerpt. Missing or expired material, a changed target or an incompatible provider can stop the exchange. This is not a promise of compatibility with every remote provider.
 
-Keep the original process alive through these waits. A checkpoint does not contain the private operands needed to resume them. Do not prepare a restart while a private lookup, excerpt or replay is pending. A timeout does not approve a private lookup. Protect the [local review channel](@/docs/rust-api.md#output-host), ordinary producer previews, user-visible answers and any traffic your host captures separately.
+Keep the original process alive through these waits. Restart preparation refuses a pending private lookup, excerpt or replay because the checkpoint cannot restore the private material. This refusal leaves the live pause available for cancellation. A timeout does not approve a private lookup.
+
+Increasing the model limit does not renew the output lifetime. If the source expires while waiting for approval or model capacity, the host cannot use that pause to retrieve or send the result. Cancel the paused task at its current revision instead of retrying the approval or running the producer again. Protect the [local review channel](@/docs/rust-api.md#output-host), ordinary producer previews, user-visible answers and any traffic your host captures separately.
 
 ## Task support boundaries
 

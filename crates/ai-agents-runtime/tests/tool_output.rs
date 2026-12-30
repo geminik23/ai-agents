@@ -14,6 +14,9 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[path = "support/output_lifetime.rs"]
+mod output_lifetime;
+
 struct Documents(AtomicUsize);
 #[async_trait]
 impl Tool for Documents {

@@ -1299,7 +1299,7 @@ impl AutonomyRunner {
 
     // The retained gate is released before optional restart preparation reacquires it; pending work remains owner-protected throughout.
     // Only controller reentry after an acknowledged response uses entry's terminal settlement; interrupted interactions retain their exact live cursor for recovery.
-    // Check the private target and human-response clock before claiming; the executor rechecks both under the gate.
+    // A pending sibling page can expire during another review. Check it and the original review before claim.
     async fn resume_inner(
         &self,
         run_id: &str,
@@ -1506,6 +1506,8 @@ impl AutonomyRunner {
                 AgentError::Config("this checkpoint needs compatible live-owner restoration".into())
             })?;
         owner.check()?;
+        self.agent
+            .check_output_wait(&owner, payload.objective_revision)?;
         let mut cleanup = OwnedTurnCleanup::new(owner.clone());
         let claimed = self.claim_retained(&snapshot, &mut cleanup).await?;
         let mut paused = self

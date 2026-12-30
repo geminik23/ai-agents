@@ -11,6 +11,9 @@ use std::io::Write;
 use std::io::{Read, Seek};
 use std::sync::atomic::AtomicUsize;
 use uuid::Uuid;
+#[cfg(test)]
+#[path = "output_boundary_tests.rs"]
+mod boundary_tests;
 #[path = "output_continuation.rs"]
 mod continuation;
 #[path = "output_pages.rs"]
@@ -353,6 +356,19 @@ struct Entry {
     cursors: Mutex<HashMap<String, pages::Position>>,
     runner: Option<Weak<dyn ai_agents_tools::CommandRunner>>,
     _reservation: Reservation,
+    #[cfg(all(test, target_os = "linux"))]
+    after_first_read: Mutex<Option<boundary_tests::IoGate>>,
+}
+impl Entry {
+    // An outstanding reader can keep the bytes alive after expiry. Check time and runner identity independently.
+    fn source_current(&self, agent: &RuntimeAgent) -> bool {
+        self.expires > Instant::now()
+            && self.runner.as_ref().is_none_or(|old| {
+                old.upgrade().is_some_and(|runner| {
+                    Arc::ptr_eq(&runner, &agent.tools.command_runner_slot().read())
+                })
+            })
+    }
 }
 struct Page {
     entry: Arc<Entry>,
@@ -386,6 +402,8 @@ pub(crate) struct Store {
     used: Arc<AtomicUsize>,
     count: Arc<AtomicUsize>,
     producers: HashMap<String, Arc<dyn Tool>>,
+    #[cfg(all(test, target_os = "linux"))]
+    after_first_stream: Mutex<Option<boundary_tests::IoGate>>,
 }
 struct Access {
     agent: WeakRuntimeAgent,
@@ -401,7 +419,7 @@ struct ModelSlot {
 tokio::task_local! {static ACCESS:Option<Access>; static SLOT:ModelSlot;}
 
 impl Store {
-    // Installation pins resolved producers and the actual destination, not merely their names.
+    // Each installation pins resolved producers and the destination and owns its own I/O namespace.
     pub(crate) fn install(
         agent: &mut RuntimeAgent,
         policy: ToolOutputPolicy,
@@ -442,6 +460,8 @@ impl Store {
             policy,
             destination,
             producers,
+            #[cfg(all(test, target_os = "linux"))]
+            after_first_stream: Default::default(),
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 pending: HashMap::new(),
@@ -489,7 +509,7 @@ impl Store {
         state.entries.clear();
         state.expired.clear();
     }
-    // Never publish an incomplete stream or a reference whose owner changed during blocking storage.
+    // The blocking worker owns the charge across both writes, even if the caller disappears between streams.
     async fn save(
         self: &Arc<Self>,
         owner: Owner,
@@ -516,10 +536,16 @@ impl Store {
             None
         };
         let disk = dir.is_some();
+        #[cfg(all(test, target_os = "linux"))]
+        let mut gate = self.after_first_stream.lock().take();
         let write = move || {
             let mut saved = HashMap::new();
             for (k, s) in streams {
                 saved.insert(k, Body::save(s, dir.as_deref())?);
+                #[cfg(all(test, target_os = "linux"))]
+                if let Some(gate) = gate.take() {
+                    gate.hold();
+                }
             }
             Some((saved, reservation))
         };
@@ -545,6 +571,8 @@ impl Store {
             expires: Instant::now() + ttl,
             cursors: Default::default(),
             _reservation: reservation,
+            #[cfg(all(test, target_os = "linux"))]
+            after_first_read: Default::default(),
         });
         if !entry
             .owner
@@ -804,16 +832,59 @@ impl RuntimeAgent {
         }
         Ok((result, timed, cancelled, invoked, eligible))
     }
-    // A live runner replacement and a generation change both invalidate the old reference.
+    // Recheck the source after host sampling, which can cross its original expiry.
     fn readable(&self, entry: &Entry) -> bool {
-        entry.expires > Instant::now()
-            && self
-                .output_owner()
-                .is_some_and(|now| entry.owner.same(&now))
-            && entry.runner.as_ref().is_none_or(|old| {
-                old.upgrade()
-                    .is_some_and(|r| Arc::ptr_eq(&r, &self.tools.command_runner_slot().read()))
+        self.output_owner()
+            .is_some_and(|now| entry.owner.same(&now))
+            && entry.source_current(self)
+    }
+
+    // A paused model has no active task-local execution. Check its actual owner before consuming the host response.
+    // The eventual provider dispatch still needs the full in-scope check, including actor and child identity.
+    pub(crate) fn check_output_wait(
+        &self,
+        owner: &Arc<crate::autonomy::RunOwner>,
+        revision: u64,
+    ) -> Result<()> {
+        let Some(store) = &self.output_store else {
+            return Ok(());
+        };
+        let (pages, replay) = {
+            let state = store.state.lock();
+            if state.expired_page {
+                return Err(crate::autonomy::TaskRunStorageError::NotResumable.into());
+            }
+            if state.pending.is_empty() && state.replay.is_empty() {
+                return Ok(());
+            }
+            (
+                state.pending.values().cloned().collect::<Vec<_>>(),
+                state.replay.clone(),
+            )
+        };
+        let run = Arc::downgrade(owner);
+        let current = |stored: &Owner| {
+            stored
+                .task
+                .as_ref()
+                .is_some_and(|(original, v, _)| original.ptr_eq(&run) && *v == revision)
+                && stored.current_host()
+        };
+        if pages
+            .iter()
+            .all(|p| current(&p.entry.owner) && p.entry.source_current(self))
+            && replay.iter().all(|r| {
+                current(&r.owner)
+                    && r.expires > Instant::now()
+                    && r.sources
+                        .iter()
+                        .all(|s| s.upgrade().is_some_and(|entry| entry.source_current(self)))
             })
+        {
+            Ok(())
+        } else {
+            Err(crate::autonomy::TaskRunStorageError::NotResumable.into())
+        }
     }
     // Disk work holds the reservation on cancellation. Bind the result to the reader as well as its call.
     async fn read_page(

@@ -15,6 +15,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Private lookups: reject expired reviews and model waits before consuming the pause so the host can still cancel it
 - Repository checks: verify named Cargo tests through a separate libtest result pipe instead of accepting success lines printed to stdout
 - Personal memory: separate failed and completed input and avoid repeating relationship changes when retrying storage
 - Summarization: reject incomplete or empty model summaries before replacing history
