@@ -317,18 +317,18 @@ impl AgentSpawner {
         Ok(reservations)
     }
 
-    /// Share LLM connections across all spawned agents.
+    /// Install admission once so all children inherit the same provider handles and routing.
     pub fn with_shared_llms(mut self, registry: LLMRegistry) -> Self {
-        self.llm_registry = Some(registry);
+        self.llm_registry = Some(crate::builder::managed_registry(&registry));
         self.llm_registry_observed = false;
         self
     }
 
-    /// Share an LLM registry that is already wrapped by observed providers.
-    pub fn with_shared_observed_llms(mut self, registry: LLMRegistry) -> Self {
-        self.llm_registry = Some(registry);
-        self.llm_registry_observed = true;
-        self
+    /// An observation wrapper alone cannot certify that a shared provider enforces invocation limits.
+    pub fn with_shared_observed_llms(self, registry: LLMRegistry) -> Self {
+        let mut spawner = self.with_shared_llms(registry);
+        spawner.llm_registry_observed = true;
+        spawner
     }
 
     /// Share a storage backend (e.g. one SQLite DB for all NPCs).

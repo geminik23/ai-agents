@@ -1324,7 +1324,7 @@ impl RuntimeAgent {
         .expect("Invalid hierarchical runtime routing; use RuntimeAgent::try_new")
     }
 
-    /// Constructs auxiliary consumers fallibly while preserving legacy optional selection.
+    /// Install admission for direct raw registries before constructing auxiliary consumers.
     /// One shared live state owns execution identity; internal controller handles reuse its history, locks and generations rather than copying them.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
@@ -1339,6 +1339,16 @@ impl RuntimeAgent {
         llm_registry
             .validate_router_roles()
             .map_err(|error| AgentError::Config(error.to_string()))?;
+        // Builder and shared spawner bindings are already managed and must keep their exact identities.
+        let llm_registry = if llm_registry.aliases().iter().any(|alias| {
+            llm_registry
+                .get(alias)
+                .is_ok_and(|provider| !provider.manages_invocation_admission())
+        }) {
+            Arc::new(crate::builder::managed_registry(&llm_registry))
+        } else {
+            llm_registry
+        };
         let root_turn_gate = Arc::new(tokio::sync::Mutex::new(()));
         let capture = Arc::new(incremental_memory::Capture::default());
         let memory: Arc<dyn Memory> = Arc::new(crate::autonomy::TaskMemory::new(
