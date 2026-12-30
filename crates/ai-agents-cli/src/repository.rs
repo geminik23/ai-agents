@@ -738,8 +738,8 @@ fn declaration(
     {
         return Err("output readers require tool_output.enabled".into());
     }
-    let interval = prepared.fact_interval();
-    let (mut spec, policy, images) = prepared.into_complete_parts();
+    // Bind only host-controlled fields after the repository allowlist has rejected unsupported declarations.
+    let mut spec = prepared.spec().clone();
     let root = root.to_str().ok_or("UTF-8 workspace required")?;
     let Some(ContextSource::Runtime { default, .. }) = spec.context.get_mut("workspace_root")
     else {
@@ -816,11 +816,7 @@ fn declaration(
     }
     spec.hitl = Some(Default::default());
     spec.observability.export.write_report = false;
-    spec.validate()?;
-    Ok(PreparedAgentSpec::new(spec, policy)
-        .with_image_policy(images)
-        .with_output_policy(output)?
-        .with_fact_interval(interval)?)
+    Ok(prepared.with_edited_spec(spec)?)
 }
 
 fn requires_receipt(gate: &ai_agents::autonomy::CompletionGate, id: &str) -> bool {

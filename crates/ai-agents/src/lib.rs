@@ -415,11 +415,13 @@ pub mod template {
             self.inner.variables()
         }
 
+        /// Legacy projection after rendering. Omitted iteration limits become configured on typed rebuild.
+        /// Prefer `load_and_prepare` to retain source presence and policies outside the typed schema.
         pub fn load_and_parse(&self, template_name: &str) -> Result<AgentSpec> {
             self.load_and_prepare(template_name)?.try_into_spec()
         }
 
-        /// Renders inheritance while retaining source presence for task-only model-loop limits.
+        /// Render inheritance while retaining source-aware limits and optional policies through validated edits.
         pub fn load_and_prepare(&self, template_name: &str) -> Result<PreparedAgentSpec> {
             let renderer = TemplateRenderer::new();
             let variables = self.variables();
@@ -740,6 +742,37 @@ mod tests {
         fn assert_type<T>() {}
         assert_type::<crate::llm::MultiLLMRouter>();
         assert_type::<crate::MultiLLMRouter>();
+    }
+
+    #[test]
+    fn prepared_edit_facade_template_retains_source_policies() {
+        let directory = std::env::temp_dir().join(format!(
+            "ai-agents-template-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("desk.yaml"), "name: '{{ title }}'\nsystem_prompt: Help\nmemory:\n  facts: {enabled: true, extraction: {interval_turns: 3}}\n").unwrap();
+        let mut loader = crate::TemplateLoader::new();
+        loader
+            .add_search_path(&directory)
+            .set_variable("title", "Desk");
+        let prepared = loader.load_and_prepare("desk.yaml").unwrap();
+        assert_eq!(prepared.spec().name, "Desk");
+        let mut spec = prepared.spec().clone();
+        spec.name = "Intake".into();
+        let edited = prepared.with_edited_spec(spec).unwrap();
+        assert_eq!(edited.spec().name, "Intake");
+        assert_eq!(edited.fact_interval(), 3);
+        assert_eq!(
+            edited.task_iteration_policy(),
+            prepared.task_iteration_policy()
+        );
+        assert!(loader.load_and_parse("desk.yaml").is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

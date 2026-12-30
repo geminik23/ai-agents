@@ -7,7 +7,7 @@ use crate::workspace_report::WorkspaceReport;
 use ai_agents::AgentBuilder;
 use ai_agents::autonomy::{AutonomyExtensions, HostRevisionSource, HostValidationBinding};
 use ai_agents::context::{ContextManager, ContextSource, ScopedInstructionFiles};
-use ai_agents::spec::{AgentSpec, LLMConfigOrSelector, PreparedAgentSpec, TaskIterationPolicy};
+use ai_agents::spec::{AgentSpec, LLMConfigOrSelector, PreparedAgentSpec};
 use ai_agents::tool_security::CommandRuleConfig;
 use ai_agents::tools::{
     CommandRequest, CommandResponse, CommandRunner, CommandTool, FileListTool, GlobTool, GrepTool,
@@ -42,7 +42,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct WorkspaceSetup {
     spec: AgentSpec,
-    task_iteration_policy: TaskIterationPolicy,
+    // Keep the source policies separate from the mutable host bindings until final validation.
+    declaration: Box<PreparedAgentSpec>,
     root: PathBuf,
     // Root mode has no host-selected primary file; the agent discovers its own targets.
     source: Option<PathBuf>,
@@ -366,7 +367,8 @@ fn prepare_workspace(
     } else {
         READ_ONLY_YAML
     };
-    let (mut spec, task_iteration_policy) = PreparedAgentSpec::from_yaml_strict(yaml)?.into_parts();
+    let declaration = Box::new(PreparedAgentSpec::from_yaml_strict(yaml)?);
+    let mut spec = declaration.spec().clone();
     select_provider(&mut spec, provider, model)?;
     spec.tool_security
         .tools
@@ -455,7 +457,7 @@ fn prepare_workspace(
     };
     Ok(WorkspaceSetup {
         spec,
-        task_iteration_policy,
+        declaration,
         root,
         source: Some(source),
         sources: selected,
@@ -520,8 +522,8 @@ pub fn prepare_root(
         argv,
         timeout_ms: None,
     };
-    let (mut spec, task_iteration_policy) =
-        PreparedAgentSpec::from_yaml_strict(ROOT_YAML)?.into_parts();
+    let declaration = Box::new(PreparedAgentSpec::from_yaml_strict(ROOT_YAML)?);
+    let mut spec = declaration.spec().clone();
     select_provider(&mut spec, provider, model)?;
     // The YAML owns approval and overwrite behavior; the host binds only paths it has validated.
     for name in ["file_read", "file_list", "glob", "grep"] {
@@ -584,7 +586,7 @@ pub fn prepare_root(
     let guard = WorkspaceGuard::new(root.clone(), WorkspaceScope::Root, Vec::new())?;
     Ok(WorkspaceSetup {
         spec,
-        task_iteration_policy,
+        declaration,
         root,
         source: None,
         sources: Vec::new(),
@@ -781,10 +783,8 @@ impl WorkspaceSetup {
     }
 
     pub fn builder(&self) -> Result<AgentBuilder> {
-        let mut builder = AgentBuilder::from_prepared_spec(PreparedAgentSpec::new(
-            self.spec.clone(),
-            self.task_iteration_policy.clone(),
-        ));
+        let prepared = self.declaration.with_edited_spec(self.spec.clone())?;
+        let mut builder = AgentBuilder::from_prepared_spec(prepared);
         if let Some(provider) = &self.automatic_instructions {
             let manager = Arc::new(ContextManager::new(
                 self.spec.context.clone(),

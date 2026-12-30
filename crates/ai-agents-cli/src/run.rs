@@ -470,6 +470,8 @@ async fn validate_spec(
     Ok(())
 }
 
+/// Legacy typed projection. A typed rebuild loses omitted iteration limits.
+/// Keep the prepared file input and its parent directory when constructing a runtime.
 pub fn load_spec(path: &Path) -> Result<AgentSpec> {
     Ok(load_prepared_spec(path)?.try_into_spec()?)
 }
@@ -753,6 +755,23 @@ mod tests {
             error.contains("attachments.images") && error.contains("max_iamges"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn prepared_edit_cli_source_retains_the_full_policy_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.yaml");
+        fs::write(&path, "name: Source\nsystem_prompt: Test\nmax_iterations: 10\nattachments: {images: {max_images: 2}}\nmemory: {type: compacting, max_summary_length: 3000, facts: {enabled: true, extraction: {interval_turns: 3}}}\ntool_output: {enabled: true}\n").unwrap();
+        let prepared = load_prepared_spec(&path).unwrap();
+        assert_eq!(prepared.fact_interval(), 3);
+        assert_eq!(prepared.image_policy().unwrap().max_images, 2);
+        assert_eq!(prepared.compaction_policy().max_summary_length, Some(3000));
+        assert!(prepared.output_policy().enabled);
+        assert_eq!(
+            serde_json::to_value(prepared.task_iteration_policy()).unwrap()["root_configured"],
+            true
+        );
+        assert!(load_spec(&path).is_err());
     }
 
     #[test]
