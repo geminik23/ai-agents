@@ -2940,6 +2940,63 @@ fn task_subprocess_broken_pipe_reports_io_failure_without_panicking_or_replaying
 }
 
 #[test]
+fn context_write_rejects_startup_collision_before_any_request() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("tools: []\n");
+    let file = f.dir.join("initial.json");
+    std::fs::write(&file, r#"{"item":"private-old-value"}"#).unwrap();
+    let out = f.run(
+        &[
+            "run",
+            agent.to_str().unwrap(),
+            "--plain",
+            "--context-file",
+            file.to_str().unwrap(),
+            "--context",
+            "item.total=42",
+        ],
+        "",
+    );
+    assert_exit(&out, 1);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to set context: item.total"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("private-old-value"));
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn context_write_repl_reports_only_applied_updates_and_unsets_literal_keys() {
+    let f = Fixture::new(&[]);
+    let agent = f.agent("tools: []\n");
+    let out = f.run(
+        &["run", agent.to_str().unwrap(), "--plain", "--context", "preferences=null"],
+        "/context set preferences.color 7\n/context\n/context set preferences {}\n/context set preferences.color 9\n/context unset preferences.color\n/context\n",
+    );
+    assert_exit(&out, 0);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Failed to set context") && stderr.contains("preferences.color"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("preferences: null"), "{stdout}");
+    assert_eq!(
+        stdout.matches("Set: preferences.color").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("Key not found: preferences.color"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("color: 9"), "{stdout}");
+    assert_eq!(f.calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn repl_subprocess_ordinary_recoverable_error_keeps_context_commands_usable() {
     let f = Fixture::new(&["ordinary answer"]);
     let agent = f.agent("tools: []\ncontext:\n  user: {type: runtime, required: true}\n");
