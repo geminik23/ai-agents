@@ -3280,6 +3280,8 @@ runtime:
 
 Buffered streaming with `buffer_until_routing_done` hides unresolved main-stream text while a parallel state-transition branch can still discard it. The buffer limit applies while routing is unresolved. Once the transition branch misses or fails, later chunks are not counted against that unresolved-route buffer. If the route wins, stale buffered text is dropped and the committed route response is emitted. If the main branch wins, buffered chunks are emitted only when they still match the committed response; otherwise the committed response content is emitted.
 
+**Development checkout.** Scheduling decides when memory work runs. It does not grant another model call. With [Rust host limits](@/docs/rust-api.md#host-call-limits), background facts, relationship updates and inline overflow use the initiating host's allowance. Keep that scope open through the drain to authorize queued work. An ordinary turn can return a response even if optional maintenance fails.
+
 Background facts and relationship updates use actor-scoped ordering. Freshness waits are task-aware: `facts.await_before_next_turn` flushes pending fact tasks, and `relationships.await_before_next_turn` flushes pending relationship tasks. Use `same_actor` when low response tail latency is acceptable but the next turn from the same actor must see fresh memory.
 
 ---

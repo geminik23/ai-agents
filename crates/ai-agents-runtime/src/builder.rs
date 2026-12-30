@@ -66,6 +66,12 @@ fn observe_provider(
     ))
 }
 
+// Normalize raw host registries before any auxiliary consumer freezes a handle.
+// The managed layer leaves providers that already own admission, including observed wrappers, intact.
+pub(crate) fn managed_registry(registry: &LLMRegistry) -> LLMRegistry {
+    registry.map_providers(|_, provider| ai_agents_llm::managed_provider(provider))
+}
+
 // Preserve routing and the original bindings when installing the one observation layer.
 fn wrap_registry_with_observability(
     registry: LLMRegistry,
@@ -804,13 +810,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Set a raw LLM registry that may still need observability wrapping.
+    /// Install admission for raw providers before any optional observation layer.
     pub fn llm_registry(mut self, registry: LLMRegistry) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.llm_registry =
-            Some(registry.map_providers(|_, provider| ai_agents_llm::managed_provider(provider)));
+        self.llm_registry = Some(managed_registry(&registry));
         self.llm_registry_observed = false;
         self
     }
@@ -1562,6 +1567,7 @@ impl AgentBuilder {
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
+    // Once consumers capture these providers, runtime construction must preserve their exact handles.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -2024,7 +2030,8 @@ impl AgentBuilder {
                 }
             }
         }
-        let mut agent = RuntimeAgent::try_new(
+        // The builder has already frozen the handles used by routing, tools and memory.
+        let mut agent = RuntimeAgent::from_prepared_registry(
             info,
             llm_registry_arc.clone(),
             memory,

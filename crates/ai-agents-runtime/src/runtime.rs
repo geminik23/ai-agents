@@ -1324,10 +1324,42 @@ impl RuntimeAgent {
         .expect("Invalid hierarchical runtime routing; use RuntimeAgent::try_new")
     }
 
-    /// Constructs auxiliary consumers fallibly while preserving legacy optional selection.
+    /// Install admission for direct raw registries before constructing auxiliary consumers.
     /// One shared live state owns execution identity; internal controller handles reuse its history, locks and generations rather than copying them.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
+        info: AgentInfo,
+        llm_registry: Arc<LLMRegistry>,
+        memory: Arc<dyn Memory>,
+        tools: Arc<ToolRegistry>,
+        skills: Vec<SkillDefinition>,
+        system_prompt: String,
+        max_iterations: u32,
+    ) -> Result<Self> {
+        let llm_registry = if llm_registry.aliases().iter().any(|alias| {
+            llm_registry
+                .get(alias)
+                .is_ok_and(|provider| !provider.manages_invocation_admission())
+        }) {
+            Arc::new(crate::builder::managed_registry(&llm_registry))
+        } else {
+            llm_registry
+        };
+        Self::from_prepared_registry(
+            info,
+            llm_registry,
+            memory,
+            tools,
+            skills,
+            system_prompt,
+            max_iterations,
+        )
+    }
+
+    /// Construct a runtime from the exact bindings already captured by the builder and its auxiliary consumers.
+    /// Rewrapping here could split an authoritative registry from its live router, storage, or tool bindings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared_registry(
         info: AgentInfo,
         llm_registry: Arc<LLMRegistry>,
         memory: Arc<dyn Memory>,

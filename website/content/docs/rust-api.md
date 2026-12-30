@@ -1409,6 +1409,33 @@ let agent = AgentBuilder::new()
     .build()?;
 ```
 
+### Host limits for ordinary calls {#host-call-limits}
+
+**Development checkout.** A Rust host can supply an `Arc<dyn ai_agents_core::autonomy::InvocationAdmission>` for an ordinary call tree. Keep the scope open through the work you want to authorize. For streaming, poll the stream inside the scope. The following example uses an idle, exclusively owned `RuntimeAgent` with automatic facts enabled and a host implementation that records each decision.
+
+```rust
+use ai_agents_llm::scope_invocation_admission;
+use ai_agents_runtime::Agent;
+
+let (reply, maintenance) = scope_invocation_admission(host.clone(), async {
+    let reply = agent.chat("I prefer evening service").await;
+    let maintenance = agent.flush_background_tasks().await;
+    (reply, maintenance)
+}).await;
+
+// Inspect both results even if the main turn succeeded.
+let response = reply?;
+maintenance?;
+```
+
+For a turn that needs one main request and one fact extraction, try a limit of one, then two on a fresh conversation. With one slot, only the main provider runs. With two, both can run and each needs its own receipt. Changing between inline, parallel and background scheduling preserves that limit. A successful ordinary reply can coexist with a rejected optional extraction. Check host decisions and the drain result separately. The drain waits for scheduled work, but it cannot prove there is no [pending input](#pending-actor-memory). A later `flush_pending_memory()` can send more text to a provider, so scope that retry explicitly for the correct actor.
+
+Framework workers preserve the initiating admission, deadline and checks through nested dispatch, including concurrent children, broadcasts and inline overflow. Sharing a provider between callers does not pool their budgets. New inherited calls are refused after the initiating scope returns or is dropped. Closing the scope alone leaves an already dispatched attempt with its original owner for settlement. Keep stopped and expired admissions current through `execution_stopped` and `remaining_duration`. Retain uncertain reservations on interruption or failed settlement. A cancellation request alone cannot prove a request was never sent.
+
+The builder, a directly constructed runtime and a spawner with shared providers install the managed layer for raw providers. A provider reporting `manages_invocation_admission()` must enforce or delegate the full contract itself. When pricing is required, the selected provider must quote the actual request. A missing bound prevents dispatch even if the host acknowledges the attempt. A known unused attempt can settle as `not_invoked`. Managed Tasks use their existing run ledger and ceilings. Configure those limits on the Task itself.
+
+For your own Tokio workers, capture `ai_agents_llm::CapturedInvocationAdmission::capture()` before spawning and use its `scope` method in the worker. It transfers host admission and its lifetime. Additional [request checks](@/docs/providers.md#request-checks), independent bounds and proof guards still belong to the caller. Arbitrary spawned code and direct SDK calls do not automatically inherit framework controls.
+
 ---
 
 ## Custom Memory

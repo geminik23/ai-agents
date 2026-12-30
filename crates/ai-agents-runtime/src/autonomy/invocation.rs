@@ -141,6 +141,7 @@ pub(crate) fn check_dispatched_invocation() -> ai_agents_core::Result<()> {
 /// Captured live context is propagated explicitly across framework-spawned tasks, never serialized.
 #[derive(Clone, Default)]
 pub(crate) struct InvocationScope {
+    host_admission: Option<ai_agents_llm::CapturedInvocationAdmission>,
     bounds: Option<InvocationBounds>,
     #[cfg(test)]
     clock: Option<Arc<super::invocation_clock::ManualClock>>,
@@ -153,6 +154,7 @@ pub(crate) struct InvocationScope {
 
 impl InvocationScope {
     /// Captures the restriction tree and composition cut before a spawn without replacing ledger or fixed-operation authority.
+    /// Managed runs reinstall their own ledger. Ordinary workers retain the initiating host and its live scope.
     /// Test captures retain the original clock along with its absolute composition deadline.
     pub(crate) fn capture() -> Self {
         #[cfg(test)]
@@ -174,6 +176,11 @@ impl InvocationScope {
             (parent, child) => parent.or(child),
         };
         Self {
+            host_admission: if super::current_execution().is_none() {
+                ai_agents_llm::CapturedInvocationAdmission::capture()
+            } else {
+                None
+            },
             bounds,
             #[cfg(test)]
             clock,
@@ -194,7 +201,7 @@ impl InvocationScope {
 
     /// Nested restrictions intersect; child attribution, host delivery and failure policy survive spawned callbacks without minting another operation.
     /// Inherited mutation tracking observes actual child/fallback hops rather than only the outer record.
-    /// A spawned task must install the captured clock before any child or provider can inspect the bound.
+    /// A spawned task must install the original host and clock before any child or provider can inspect the bound.
     pub(crate) async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
         let future = Box::pin(future);
         let attributed = Box::pin(async {
@@ -224,6 +231,12 @@ impl InvocationScope {
                 Box::pin(super::host_session::scope_session(self.host_session, work)),
             ),
         ));
+        let scoped = Box::pin(async move {
+            match self.host_admission {
+                Some(admission) => admission.scope(scoped).await,
+                None => scoped.await,
+            }
+        });
         #[cfg(test)]
         if let Some(clock) = self.clock {
             return clock.scope(scoped).await;

@@ -39,6 +39,8 @@ fn expire_invocation() {
 struct Admission {
     expire_on_admission: bool,
     expire_on_remaining: bool,
+    clock_reads: AtomicUsize,
+    close_at_dispatch: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     priced: bool,
     admissions: AtomicUsize,
     settlements: AtomicUsize,
@@ -75,6 +77,11 @@ impl InvocationAdmission for Admission {
         self.stop.load(Ordering::SeqCst)
     }
     fn remaining_duration(&self) -> Option<Duration> {
+        if self.clock_reads.fetch_add(1, Ordering::SeqCst) == 1
+            && let Some(close) = self.close_at_dispatch.lock().unwrap().take()
+        {
+            close();
+        }
         if self.expire_on_remaining {
             expire_invocation();
         }
@@ -378,4 +385,28 @@ async fn invocation_bounds_nested_scopes_only_narrow() {
         .is_err()
     );
     assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+}
+
+// The last synchronous host clock check can end the original scope after proof sampling.
+#[tokio::test]
+async fn inherited_admission_closed_by_last_clock_read_never_dispatches() {
+    let admission = Arc::new(Admission::default());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut owner = Box::pin(scope_invocation_admission(admission.clone(), async move {
+        let _ = tx.send(CapturedInvocationAdmission::capture().unwrap());
+        std::future::pending::<()>().await;
+    }));
+    assert!(futures::poll!(owner.as_mut()).is_pending());
+    let inherited = rx.await.unwrap();
+    *admission.close_at_dispatch.lock().unwrap() = Some(Box::new(move || drop(owner)));
+    let raw = Arc::new(Provider::default());
+    let provider = managed_provider(raw.clone());
+    let result = inherited
+        .scope(provider.complete(&[ChatMessage::user("one")], None))
+        .await;
+    assert_eq!(raw.0.load(Ordering::SeqCst), 0);
+    assert!(result.is_err());
+    assert_eq!(admission.admissions.load(Ordering::SeqCst), 1);
+    assert_eq!(admission.refunds.load(Ordering::SeqCst), 1);
+    assert_eq!(admission.abandonments.load(Ordering::SeqCst), 0);
 }

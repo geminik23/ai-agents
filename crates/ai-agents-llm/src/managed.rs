@@ -15,20 +15,80 @@ use ai_agents_core::autonomy::{
 };
 
 tokio::task_local! {
-    static INVOCATION_ADMISSION: Arc<dyn InvocationAdmission>;
+    static INVOCATION_ADMISSION: CapturedInvocationAdmission;
 }
 
-/// Captures explicit authority for transfer across Tokio task boundaries; IDs and labels cannot mint it.
+/// A transferable reference to the same host admission, bounded by the original scope.
+/// Capturing or installing it never creates a new budget or extends that scope.
+#[derive(Clone)]
+pub struct CapturedInvocationAdmission {
+    host: Arc<dyn InvocationAdmission>,
+    lifetime: Arc<AdmissionLifetime>,
+}
+
+#[derive(Debug)]
+struct AdmissionLifetime(std::sync::Weak<()>);
+
+impl AdmissionLifetime {
+    // Only the initiating future owns a strong reference. Workers cannot prolong each other's lifetime.
+    fn closed(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
+
+impl ai_agents_core::autonomy::TaskFinalAdmission for AdmissionLifetime {
+    // A queued worker must not enter a provider after its initiating scope returned or was dropped.
+    fn validate(&self) -> ai_agents_core::Result<()> {
+        if self.closed() {
+            return Err(ai_agents_core::AgentError::Other(
+                "host invocation scope ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Closing admission cannot erase an already dispatched attempt or prevent its original settlement.
+    fn validate_dispatched(&self) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedInvocationAdmission {
+    /// Capture before spawning. An expired capture must never fall back to unscoped execution.
+    pub fn capture() -> Option<Self> {
+        INVOCATION_ADMISSION.try_with(Clone::clone).ok()
+    }
+
+    /// Reinstall the original host and its admission-only guard, including in nested workers.
+    pub async fn scope<F: Future>(self, future: F) -> F::Output {
+        let guard = self.lifetime.clone();
+        INVOCATION_ADMISSION
+            .scope(self, crate::scope_invocation_evidence(vec![guard], future))
+            .await
+    }
+}
+
+/// Return the actual host for an existing invocation. Use `CapturedInvocationAdmission` to transfer its lifetime.
 pub fn current_invocation_admission() -> Option<Arc<dyn InvocationAdmission>> {
-    INVOCATION_ADMISSION.try_with(Arc::clone).ok()
+    INVOCATION_ADMISSION
+        .try_with(|scope| scope.host.clone())
+        .ok()
 }
 
-/// Scope belongs to one invocation tree, not to a globally shared provider or registry.
+/// Install host admission for one invocation tree. Keep this future alive through background work that needs to dispatch.
+/// Returning or dropping the future closes new inherited admissions without refunding an in-flight provider attempt.
 pub async fn scope_invocation_admission<F: Future>(
     admission: Arc<dyn InvocationAdmission>,
     future: F,
 ) -> F::Output {
-    INVOCATION_ADMISSION.scope(admission, future).await
+    let owner = Arc::new(());
+    let scope = CapturedInvocationAdmission {
+        host: admission,
+        lifetime: Arc::new(AdmissionLifetime(Arc::downgrade(&owner))),
+    };
+    let result = INVOCATION_ADMISSION.scope(scope, future).await;
+    drop(owner);
+    result
 }
 
 struct Attempt {
@@ -74,7 +134,8 @@ impl Attempt {
         let Some(admission) = current_invocation_admission() else {
             return Ok(None);
         };
-        let bound = if admission.requires_priced_llm() {
+        let priced = admission.requires_priced_llm();
+        let bound = if priced {
             let request_id = uuid::Uuid::new_v4().to_string();
             let bound = quote(&request_id).inspect_err(|_| admission.reject_priced_request())?;
             if let Some(bound) = &bound {
@@ -87,13 +148,24 @@ impl Attempt {
             None
         };
         let id = admission.admit_priced_llm(bound.clone()).await?;
-        Ok(Some(Self {
+        let mut attempt = Self {
             admission,
             id,
             settled: false,
             dispatched: false,
             bound,
-        }))
+        };
+        // A host may reject a missing quote itself. An attempt-only acknowledgement cannot price it at zero.
+        if priced && attempt.bound.is_none() {
+            attempt.admission.reject_priced_request();
+            attempt
+                .settle(serde_json::json!({"not_invoked": true}))
+                .await?;
+            return Err(LLMError::Config(
+                "missing required provider cost bound".into(),
+            ));
+        }
+        Ok(Some(attempt))
     }
 
     // Failed settlement retains the admitted marker; it is never converted into a refund or cached success.
@@ -233,6 +305,9 @@ async fn bounded_provider<F: Future>(
                 || stopped
                 || remaining.is_some_and(|duration| duration.is_zero())
                 || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
+                // The synchronous host checks above can close the initiating scope after evidence was sampled.
+                // Check its lifetime last, without rerunning callbacks or revoking settlement for a dispatched body.
+                || (!dispatched && INVOCATION_ADMISSION.try_with(|scope| scope.lifetime.closed()).unwrap_or(false))
             {
                 return std::task::Poll::Ready(Err(LLMError::Other(
                     "validation proof or original deadline changed before provider poll".into(),

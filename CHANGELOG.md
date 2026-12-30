@@ -15,6 +15,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Model limits: enforce the Rust host's admission across background memory work, concurrent children and broadcasts. Keep the host scope open until queued calls have started.
 - Session restore: keep the current conversation when a snapshot is rejected and block reuse after an interrupted or unverified custom memory restore
 - Context writes: reject empty paths and report non-object parents without replacing their values. The plain CLI now reports failed nested writes instead of printing a success message.
 - State transitions: check required inputs and select the current actor before timeout actions. Supply required keys before entry and move any initial values to host input or defaults.
