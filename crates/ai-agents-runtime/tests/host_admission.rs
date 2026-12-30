@@ -212,11 +212,17 @@ async fn direct_and_shared_registries_install_admission_before_freezing_handles(
                 } else {
                     AgentSpawner::new().with_shared_llms(providers)
                 };
-                spawner
+                let installed = spawner.llm_registry().unwrap().default().unwrap();
+                let child = spawner
                     .spawn_from_yaml("name: helper\nsystem_prompt: respond\n")
                     .await
                     .unwrap()
-                    .agent
+                    .agent;
+                assert!(Arc::ptr_eq(
+                    &installed,
+                    &child.llm_registry().default().unwrap()
+                ));
+                child
             };
             if source == "managed" {
                 assert!(Arc::ptr_eq(

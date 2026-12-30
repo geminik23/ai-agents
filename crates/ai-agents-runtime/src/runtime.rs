@@ -1336,10 +1336,6 @@ impl RuntimeAgent {
         system_prompt: String,
         max_iterations: u32,
     ) -> Result<Self> {
-        llm_registry
-            .validate_router_roles()
-            .map_err(|error| AgentError::Config(error.to_string()))?;
-        // Builder and shared spawner bindings are already managed and must keep their exact identities.
         let llm_registry = if llm_registry.aliases().iter().any(|alias| {
             llm_registry
                 .get(alias)
@@ -1349,6 +1345,32 @@ impl RuntimeAgent {
         } else {
             llm_registry
         };
+        Self::from_prepared_registry(
+            info,
+            llm_registry,
+            memory,
+            tools,
+            skills,
+            system_prompt,
+            max_iterations,
+        )
+    }
+
+    /// Construct a runtime from the exact bindings already captured by the builder and its auxiliary consumers.
+    /// Rewrapping here could split an authoritative registry from its live router, storage, or tool bindings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared_registry(
+        info: AgentInfo,
+        llm_registry: Arc<LLMRegistry>,
+        memory: Arc<dyn Memory>,
+        tools: Arc<ToolRegistry>,
+        skills: Vec<SkillDefinition>,
+        system_prompt: String,
+        max_iterations: u32,
+    ) -> Result<Self> {
+        llm_registry
+            .validate_router_roles()
+            .map_err(|error| AgentError::Config(error.to_string()))?;
         let root_turn_gate = Arc::new(tokio::sync::Mutex::new(()));
         let capture = Arc::new(incremental_memory::Capture::default());
         let memory: Arc<dyn Memory> = Arc::new(crate::autonomy::TaskMemory::new(

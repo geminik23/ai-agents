@@ -1567,6 +1567,7 @@ impl AgentBuilder {
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
+    // Once consumers capture these providers, runtime construction must preserve their exact handles.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -2029,7 +2030,8 @@ impl AgentBuilder {
                 }
             }
         }
-        let mut agent = RuntimeAgent::try_new(
+        // The builder has already frozen the handles used by routing, tools and memory.
+        let mut agent = RuntimeAgent::from_prepared_registry(
             info,
             llm_registry_arc.clone(),
             memory,
