@@ -21,15 +21,23 @@ impl RuntimeAgent {
         self.autonomy_owner.read().is_some()
     }
 
-    /// Registry retirement excludes owner installation through the existing non-awaiting mutation barrier.
-    pub(crate) fn try_registry_retirement(&self) -> Result<tokio::sync::RwLockWriteGuard<'_, ()>> {
+    /// Retirement must not detach the live subject of a root turn or a session restore.
+    pub(crate) fn try_registry_retirement(
+        &self,
+    ) -> Result<(
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::RwLockWriteGuard<'_, ()>,
+    )> {
+        let root = self.root_turn_gate.try_lock().map_err(|_| {
+            AgentError::Other("runtime has an active root turn or session restore".into())
+        })?;
         let guard = self.autonomy_mutations.try_write().map_err(|_| {
             AgentError::Other("runtime admission or host mutation is active".into())
         })?;
         if self.has_task_owner() {
             return Err(AgentError::Other("runtime is reserved by a task".into()));
         }
-        Ok(guard)
+        Ok((root, guard))
     }
 
     /// Final child enrollment compares the captured implementation's gate, not its human-readable runtime identity.

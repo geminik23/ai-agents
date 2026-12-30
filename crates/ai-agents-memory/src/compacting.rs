@@ -125,6 +125,28 @@ impl Default for CompactingMemoryConfig {
 }
 
 impl CompactingMemory {
+    // Both restore paths hold the operation lock through summary normalization and history replacement.
+    fn install_snapshot(&self, snapshot: MemorySnapshot) {
+        *self.messages.write() = snapshot.messages;
+        let mut text = snapshot.summary;
+        let mut incomplete = snapshot.incomplete_native_exchanges;
+        if incomplete.is_empty() {
+            (text, incomplete) = extract_legacy_incomplete(text);
+        } else {
+            let observations = format_incomplete_native_exchanges(&incomplete);
+            if let Some(summary) = text.as_mut() {
+                if summary == &observations {
+                    text = None;
+                } else if let Some(prefix) = summary.strip_suffix(&format!("\n{observations}")) {
+                    *summary = prefix.to_string();
+                }
+            }
+        }
+        *self.summary.write() = SummaryState { text, incomplete };
+        *self.summarized_count.write() = snapshot.summarized_count;
+        self.compression_history.write().clear();
+    }
+
     // Caller holds operation_lock so an older summary cannot publish after the history is cleared.
     fn clear_locked(&self) {
         *self.summary.write() = SummaryState::default();
@@ -222,24 +244,7 @@ impl ai_agents_core::Memory for CompactingMemory {
 
     async fn restore(&self, snapshot: MemorySnapshot) -> Result<()> {
         let _operation = self.operation_lock.lock().await;
-        *self.messages.write() = snapshot.messages;
-        let mut text = snapshot.summary;
-        let mut incomplete = snapshot.incomplete_native_exchanges;
-        if incomplete.is_empty() {
-            (text, incomplete) = extract_legacy_incomplete(text);
-        } else {
-            let observations = format_incomplete_native_exchanges(&incomplete);
-            if let Some(summary) = text.as_mut() {
-                if summary == &observations {
-                    text = None;
-                } else if let Some(prefix) = summary.strip_suffix(&format!("\n{observations}")) {
-                    *summary = prefix.to_string();
-                }
-            }
-        }
-        *self.summary.write() = SummaryState { text, incomplete };
-        *self.summarized_count.write() = snapshot.summarized_count;
-        self.compression_history.write().clear();
+        self.install_snapshot(snapshot);
         Ok(())
     }
 
@@ -271,6 +276,21 @@ impl ai_agents_core::Memory for CompactingMemory {
 
 #[async_trait]
 impl Memory for CompactingMemory {
+    fn prepare_session_restore(
+        &self,
+        snapshot: &MemorySnapshot,
+    ) -> Result<Option<super::SessionRestoreCommit<'_>>> {
+        NativeRetentionInspection::inspect(&snapshot.messages)?;
+        let operation = self.operation_lock.try_lock().map_err(|_| {
+            ai_agents_core::AgentError::MemoryError("memory is busy during session restore".into())
+        })?;
+        let snapshot = snapshot.clone();
+        Ok(Some(Box::new(move || {
+            let _operation = operation;
+            self.install_snapshot(snapshot);
+        })))
+    }
+
     async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
         let _operation = self.operation_lock.lock().await;
         let summary = self.summary.read();

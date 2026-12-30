@@ -927,6 +927,19 @@ impl DisambiguationManager {
         required
     }
 
+    /// Reserve the current exchange for synchronous session replacement without discarding it on rejection.
+    /// The commit reports whether a confirmation was invalidated so its owner can log after unlocking.
+    pub fn prepare_session_clear(&self) -> Result<impl FnOnce() -> bool + Send + '_> {
+        let mut pending = self.pending_clarification.try_write().map_err(|_| {
+            ai_agents_core::AgentError::Other("clarification exchange is busy".into())
+        })?;
+        Ok(move || {
+            pending
+                .take()
+                .is_some_and(|p| matches!(p.phase, PendingPhase::Confirmation { .. }))
+        })
+    }
+
     /// Clear pending state and record confirmation invalidation without retaining user text.
     pub async fn clear_pending(&self) {
         let pending = self.pending_clarification.write().await.take();

@@ -454,14 +454,18 @@ impl RelationshipManager {
 
     /// Replace all in-memory relationships with a snapshot restored from storage.
     pub fn restore_from_value(&self, value: Value) -> Result<()> {
-        let snapshot = RelationshipSnapshot::from_value(value)?;
+        self.restore(RelationshipSnapshot::from_value(value)?);
+        Ok(())
+    }
+
+    /// Install a previously decoded relationship snapshot using the live model and dimensions.
+    pub fn restore(&self, snapshot: RelationshipSnapshot) {
         let mut relationships = self.relationships.write();
         relationships.clear();
         for mut relationship in snapshot.relationships {
             ensure_relationship_model(&mut relationship, self.config.model, &self.definitions);
             relationships.insert(relationship.actor_id.clone(), relationship);
         }
-        Ok(())
     }
 }
 

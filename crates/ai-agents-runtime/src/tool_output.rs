@@ -1753,6 +1753,71 @@ mod tests {
         assert_eq!(actual, rows);
     }
 
+    // A failed named restore must preserve an actual authorized page, not just its old owner ID.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn session_restore_keeps_live_pages_only_until_commit() {
+        let host = OutputHost::memory("default", ["echo"]);
+        let agent = crate::AgentBuilder::from_yaml("name: pages\nsystem_prompt: inspect\ntools: [echo, read_output]\ntool_output: {enabled: true}\nstates: {initial: first, states: {first: {}}}")
+            .unwrap()
+            .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new("main")))
+            .auto_configure_features().unwrap()
+            .memory(Arc::new(session_restore::FaultMemory::new(1)))
+            .tool_output_host(host.clone()).build().unwrap();
+        let storage = ai_agents_storage::SqliteStorage::in_memory().await.unwrap();
+        let store = agent.output_store.as_ref().unwrap();
+        let owner = agent.output_owner().unwrap();
+        let receipt = store
+            .save(
+                owner.clone(),
+                None,
+                Capture::Text("preserved-page".into()),
+                Reservation::acquire(store),
+            )
+            .await;
+        let id = receipt["output_ref"].as_str().unwrap();
+        let read = || async {
+            let page = agent
+                .read_page(
+                    owner.clone(),
+                    8000,
+                    serde_json::from_value(json!({"ref":id,"stream":"text"})).unwrap(),
+                    false,
+                    "read".into(),
+                )
+                .await?;
+            let mut messages =
+                std::borrow::Cow::Owned(vec![ChatMessage::function("read_output", page)]);
+            let guard = agent
+                .disclose_pages(&store.destination, &mut messages, None)
+                .unwrap()?;
+            // Consume the private receipt through final admission with a local observation in place of a provider.
+            Some(
+                agent
+                    .send_page(guard, async {
+                        Ok(messages.last().unwrap().content.clone())
+                    })
+                    .await
+                    .unwrap(),
+            )
+        };
+        assert!(read().await.unwrap().contains("preserved-page"));
+        let mut candidate = agent.save_state().await.unwrap();
+        candidate.memory.messages.push(ChatMessage::user("new"));
+        candidate.state_machine.as_mut().unwrap().current_state = "absent".into();
+        storage.save("target", &candidate).await.unwrap();
+        assert!(agent.load_from(&storage, "target").await.is_err());
+        assert!(read().await.unwrap().contains("preserved-page"));
+        candidate.state_machine.as_mut().unwrap().current_state = "first".into();
+        storage.save("target", &candidate).await.unwrap();
+        let err = agent.load_from(&storage, "target").await.unwrap_err();
+        assert!(err.to_string().contains("memory restore failed"));
+        assert!(read().await.unwrap().contains("preserved-page"));
+        assert!(agent.load_from(&storage, "target").await.unwrap());
+        assert!(read().await.is_none());
+        assert_eq!(host.used_bytes(), 0);
+    }
+
     // Expiry and quota release are independent: an active reader holds the charge until it exits.
     #[tokio::test]
     async fn expiry_is_visible_only_to_the_original_owner() {

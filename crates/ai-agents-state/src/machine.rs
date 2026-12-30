@@ -259,6 +259,16 @@ impl StateMachine {
 
     /// Restores a valid snapshot and advances generation only when persisted machine state differs.
     pub fn restore(&self, snapshot: StateMachineSnapshot) -> Result<()> {
+        self.prepare_restore(snapshot)?();
+        Ok(())
+    }
+
+    /// Validate a restore against this machine's immutable configuration without advancing its generation.
+    /// Invoke the returned commit only after all other session participants have been prepared.
+    pub fn prepare_restore(
+        &self,
+        snapshot: StateMachineSnapshot,
+    ) -> Result<impl FnOnce() + Send + '_> {
         if self.config.get_state(&snapshot.current_state).is_none() {
             return Err(AgentError::InvalidSpec(format!(
                 "Snapshot contains unknown state: {}",
@@ -266,6 +276,10 @@ impl StateMachine {
             )));
         }
 
+        Ok(move || self.install_snapshot(snapshot))
+    }
+
+    fn install_snapshot(&self, snapshot: StateMachineSnapshot) {
         let _guard = self.state_guard.write();
         let current_history = self.history.read();
         let history_matches = current_history.len() == snapshot.history.len()
@@ -285,7 +299,7 @@ impl StateMachine {
             || !history_matches;
         drop(current_history);
         if !changed {
-            return Ok(());
+            return;
         }
 
         *self.current.write() = snapshot.current_state;
@@ -294,7 +308,6 @@ impl StateMachine {
         *self.no_transition_count.write() = snapshot.no_transition_count;
         *self.history.write() = snapshot.history;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        Ok(())
     }
 
     pub fn config(&self) -> &StateConfig {

@@ -52,6 +52,9 @@ pub(crate) use request_compaction::{PreparedCompaction, RequestCompaction};
 #[path = "incremental_memory.rs"]
 pub(crate) mod incremental_memory;
 
+#[path = "session_restore.rs"]
+mod session_restore;
+
 #[path = "session_lifecycle.rs"]
 mod session_lifecycle;
 use session_lifecycle::Conversation;
@@ -158,17 +161,6 @@ struct StoredSessionRestore {
     images: Option<(Generation, Manifest)>,
     snapshot: AgentSnapshot,
     metadata: Option<ai_agents_core::SessionMetadata>,
-}
-
-struct RuntimeSessionRestorePoint {
-    conversation: Conversation,
-    actor_window: ActorWindow,
-    pending: Arc<RwLock<incremental_memory::Pending>>,
-    images: Option<image_input::ImageSession>,
-    snapshot: AgentSnapshot,
-    metadata: ai_agents_core::SessionMetadata,
-    actor_id: Option<String>,
-    session_id: Option<String>,
 }
 
 impl Drop for ToolResourceGuards {
@@ -1149,6 +1141,10 @@ pub struct RuntimeAgentState {
     completed_exchange: RwLock<Option<Box<crate::autonomy::CompletedExchange>>>,
     /// Session mutations and direct host operations exclude run reservation without changing ordinary root reentry.
     autonomy_mutations: tokio::sync::RwLock<()>,
+    // Snapshots may run inside a turn, while ordinary session replacement requires exclusive access.
+    session_access: tokio::sync::RwLock<()>,
+    // While a custom replacement is unsettled, report only the last committed conversation.
+    restoring: RwLock<Option<ConversationInfo>>,
     autonomy_extensions: Arc<crate::autonomy::FrozenAutonomyExtensions>,
     configured_task_recipe: Option<Box<crate::autonomy::ConfiguredTaskRecipe>>,
 }
@@ -1457,6 +1453,8 @@ impl RuntimeAgent {
                 autonomy_owner: Arc::new(RwLock::new(None)),
                 completed_exchange: Default::default(),
                 autonomy_mutations: tokio::sync::RwLock::new(()),
+                session_access: tokio::sync::RwLock::new(()),
+                restoring: RwLock::new(None),
                 autonomy_extensions: crate::autonomy::AutonomyExtensions::builtins().freeze(),
                 configured_task_recipe: None,
             }),
@@ -1878,7 +1876,9 @@ impl RuntimeAgent {
     }
 
     // Direct operations must carry the private runtime-qualified owner, not a request source label.
+    // A partially restored history cannot be used for direct operations, even without a task owner.
     fn check_autonomy_operation(&self) -> Result<()> {
+        drop(self.session_read()?);
         if let Some(owner) = self.autonomy_owner.read().as_ref() {
             let permitted = crate::autonomy::current_turn_input(&self.root_turn_gate)
                 .is_some_and(|input| Arc::ptr_eq(&input.owner, owner))
@@ -1905,7 +1905,9 @@ impl RuntimeAgent {
     }
 
     // External entry cannot use a run ID or task label to enter a reserved runtime.
+    // Reject a concurrent restore or unconfirmed compensation before waiting on a root gate.
     fn check_autonomy_access(&self) -> Result<()> {
+        drop(self.session_read()?);
         if let Some(owner) = self.autonomy_owner.read().as_ref() {
             return Err(AgentError::Other(format!(
                 "RuntimeAgent '{}' is busy with autonomy run '{}'",
@@ -1917,8 +1919,9 @@ impl RuntimeAgent {
 
     /// Checks actual prepared provider, memory and maintenance bindings before standalone or inherited child work begins.
     /// Managed participation is explicit; registration and optimization flags do not certify hidden custom work.
-    /// Inherited participants bypass ordinary root admission and must check their own batch limit here.
+    /// Inherited participants bypass ordinary root admission and must check session availability and their own batch limit here.
     pub(crate) fn preflight_standalone_autonomy(&self) -> Result<()> {
+        drop(self.session_read()?);
         self.parallel_tools.validate()?;
         if self.autonomy_owner.read().is_none()
             && self
@@ -4511,7 +4514,9 @@ impl RuntimeAgent {
         }
     }
 
+    /// Capture a usable session, including from an owning turn, while excluding concurrent restore.
     pub async fn save_state(&self) -> Result<AgentSnapshot> {
+        let _session = self.session_read()?;
         let memory_snapshot = self.memory.snapshot().await?;
         let state_machine_snapshot = self.state_machine.as_ref().map(|sm| sm.snapshot());
         let context_snapshot = self.context_manager.snapshot();
@@ -4588,8 +4593,9 @@ impl RuntimeAgent {
         Ok(prepared)
     }
 
-    /// Save state including spawned agents manifest, failing before storage on incomplete hierarchy declarations.
+    /// Cover both the snapshot and its registry manifest with one session read lease.
     pub async fn save_state_full(&self) -> Result<AgentSnapshot> {
+        let _session = self.session_read()?;
         let mut snapshot = self.save_state().await?;
         if let Some(ref registry) = self.spawner_registry {
             let entries = registry.persistence_entries()?;
@@ -4628,62 +4634,18 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Restore ordinary session state outside foreground ownership; transcript bytes cannot recreate a live completion receipt.
+    /// Replace an idle session after validating its enabled components, without binding a storage name.
+    /// A rejected candidate preserves the live session. Rebuild after interrupted or unverified custom memory recovery.
     pub async fn restore_state(&self, snapshot: AgentSnapshot) -> Result<()> {
-        self.check_autonomy_access()?;
-        self.validate_incomplete_memory_restore(&snapshot.memory)?;
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        let _admission = self.disambiguation_admission.write().await;
-        if self.state_transition_reserved.load(Ordering::SeqCst) {
-            return Err(AgentError::Other(
-                "Cannot restore state while a state transition is in progress".to_string(),
-            ));
-        }
-        self.invalidate_pending_confirmation("state_restore").await;
-        *self.pending_skill_id.write() = None;
-        if let Some(disambiguator) = self.disambiguation_manager.as_ref() {
-            disambiguator.clear_pending().await;
-        }
-        self.completed_exchange.write().take();
-        self.clear_session_images();
-        self.clear_chat_prefix();
-        self.memory.restore(snapshot.memory).await?;
-        self.detach_pending();
-        *self.actor_window.write() = ActorWindow {
-            bounded: true,
-            ..Default::default()
+        let reservation = self.reserve_session_restore()?;
+        let stored = StoredSessionRestore {
+            pending: Default::default(),
+            images: None,
+            snapshot,
+            metadata: None,
         };
-        self.active_native_exchanges.write().clear();
-
-        if let (Some(sm), Some(sm_snapshot)) = (&self.state_machine, snapshot.state_machine)
-            && !sm_snapshot.current_state.is_empty()
-        {
-            sm.restore(sm_snapshot)?;
-        }
-
-        self.context_manager.restore(snapshot.context);
-
-        if let (Some(persona_value), Some(persona_manager)) =
-            (snapshot.persona, &self.persona_manager)
-        {
-            persona_manager.restore_from_value(persona_value)?;
-        }
-
-        if let (Some(relationship_value), Some(relationship_manager)) =
-            (snapshot.relationships, &self.relationship_manager)
-        {
-            relationship_manager.restore_from_value(relationship_value)?;
-        }
-
-        // A snapshot replaces the live generation but only a named load can establish a storage binding.
-        if let Some(store) = &self.output_store {
-            store.clear();
-        }
-        let mut conversation = self.conversation.write();
-        *conversation = Conversation::new(conversation.generation.wrapping_add(1));
-        info!(agent_id = %snapshot.agent_id, "State restored");
-        Ok(())
+        let prepared = reservation.prepare(None, stored)?;
+        Box::pin(session_restore::Prepared::apply(vec![prepared], None)).await
     }
 
     /// Export without rebinding. Durable originals require the installed host handle.
@@ -4754,152 +4716,18 @@ impl RuntimeAgent {
         }))
     }
 
-    // Retain the live span and its actual counter for rollback, not for export to another runtime.
-    async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
-        let actor_window = self.actor_window.read().clone();
-        let pending = self.pending.read().clone();
-        let conversation = *self.conversation.read();
-        Ok(RuntimeSessionRestorePoint {
-            conversation,
-            actor_window,
-            pending,
-            images: self.image_session.as_ref().map(|s| s.read().clone()),
-            snapshot: self.save_state().await?,
-            metadata: self.session_metadata(),
-            actor_id: self.actor_id(),
-            session_id: self.current_session_id.read().clone(),
-        })
-    }
-
-    // Restore identity from the snapshot but preserve host retention overrides, including an explicit no-expiry.
-    async fn apply_session_restore_unchecked(
-        &self,
-        session_id: &str,
-        stored: StoredSessionRestore,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        self.restore_state(stored.snapshot).await?;
-        *self.pending.write() = stored.pending;
-        let metadata = stored.metadata.unwrap_or_default();
-        if let Some(actor_id) = metadata.actor_id.as_deref() {
-            self.set_actor_id(actor_id)?;
-        } else {
-            self.clear_actor_id()?;
-        }
-        let mut metadata = metadata;
-        if let Some((tags, ttl)) = self.metadata_override.read().as_ref() {
-            metadata.tags.clone_from(tags);
-            metadata.ttl_seconds = *ttl;
-        }
-        *self.session_metadata.write() = metadata;
-        *self.current_session_id.write() = Some(session_id.to_string());
-        self.conversation.write().storage_bound = true;
-        self.apply_image_record(session_id, stored.images);
-        Ok(())
-    }
-
-    // Reattach the original counter, including any settled maintenance, only after restoring its owner.
-    async fn restore_session_restore_point(
-        &self,
-        restore_point: &RuntimeSessionRestorePoint,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        self.restore_state(restore_point.snapshot.clone()).await?;
-        if let Some(actor_id) = restore_point.actor_id.as_deref() {
-            self.set_actor_id(actor_id)?;
-        } else {
-            self.clear_actor_id()?;
-        }
-        *self.actor_window.write() = restore_point.actor_window.clone();
-        *self.pending.write() = restore_point.pending.clone();
-        *self.session_metadata.write() = restore_point.metadata.clone();
-        *self.current_session_id.write() = restore_point.session_id.clone();
-        *self.conversation.write() = restore_point.conversation;
-        self.rollback_images(restore_point.images.clone());
-        Ok(())
-    }
-
-    // A foreground task cannot reserve a partially applied session or prevent its rollback.
-    async fn apply_session_restore(
-        &self,
-        session_id: &str,
-        stored: StoredSessionRestore,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        let before = self.capture_session_restore_point().await?;
-        if let Err(error) = self
-            .apply_session_restore_unchecked(session_id, stored)
-            .await
-        {
-            return match self.restore_session_restore_point(&before).await {
-                Ok(()) => Err(error),
-                Err(rollback_error) => {
-                    self.clear_session_images();
-                    Err(AgentError::Other(format!(
-                        "Session restore failed: {error}; rollback failed: {rollback_error}"
-                    )))
-                }
-            };
-        }
-        Ok(())
-    }
-
-    // Revoke selections on every component whose rollback cannot be confirmed.
-    async fn rollback_session_restore_set(
-        parent: Option<(&RuntimeAgent, &RuntimeSessionRestorePoint)>,
-        children: &[(String, Arc<RuntimeAgent>, RuntimeSessionRestorePoint)],
-    ) -> Vec<String> {
-        let mut errors = Vec::new();
-        if let Some((agent, restore_point)) = parent
-            && let Err(error) = agent.restore_session_restore_point(restore_point).await
-        {
-            agent.clear_session_images();
-            errors.push(format!("parent: {error}"));
-        }
-        for (id, agent, restore_point) in children {
-            if let Err(error) = agent.restore_session_restore_point(restore_point).await {
-                agent.clear_session_images();
-                errors.push(format!("child '{id}': {error}"));
-            }
-        }
-        errors
-    }
-
-    fn restore_failure(error: impl std::fmt::Display, rollback_errors: Vec<String>) -> AgentError {
-        if rollback_errors.is_empty() {
-            AgentError::Other(format!(
-                "Session restore failed: {error}; runtime state was rolled back"
-            ))
-        } else {
-            AgentError::Other(format!(
-                "Session restore failed: {error}; rollback also failed for {}",
-                rollback_errors.join(", ")
-            ))
-        }
-    }
-
-    /// Restore into a fresh epoch, never retaining a borrowed storage reference.
+    /// Read one named session into an idle runtime. Only a missing record returns false.
+    /// The load, validation and publication share one reservation and never reenter direct restore.
     pub async fn load_from(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<bool> {
-        let _root = if self.persistent_images() {
-            Some(
-                self.root_turn_gate
-                    .try_lock()
-                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
-            )
-        } else {
-            None
-        };
+        let reservation = self.reserve_session_restore()?;
         let Some(stored) = self.load_session_restore(storage, session_id).await? else {
             return Ok(false);
         };
-        self.apply_session_restore(session_id, stored).await?;
+        let prepared = reservation.prepare(Some(session_id), stored)?;
+        Box::pin(session_restore::Prepared::apply(vec![prepared], None)).await?;
         Ok(true)
     }
 
-    /// Persist just this agent; versioned images still require their own review and commit.
     pub async fn save_session(&self, session_id: &str) -> Result<()> {
         if self.persistent_images() {
             let review = self.review_image_save(session_id).await?;
@@ -5003,7 +4831,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Restore this runtime and its complete saved child topology from one named session.
+    /// Validate every retained and staged participant before publishing a named session and its topology.
+    /// Conflicting root turns, live tasks and changed registry bindings prevent publication.
     pub async fn restore_session_full(&self, session_id: &str) -> Result<usize> {
         self.init_storage().await?;
         let storage = self.storage.read().clone().ok_or_else(|| {
@@ -5011,15 +4840,12 @@ impl RuntimeAgent {
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )
         })?;
-        let _root = if self.persistent_images() {
-            Some(
-                self.root_turn_gate
-                    .try_lock()
-                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
-            )
-        } else {
-            None
-        };
+        let parent = self.reserve_session_restore()?;
+        let original_entries = self
+            .spawner_registry
+            .as_ref()
+            .map(|registry| registry.reconstruction_entries())
+            .unwrap_or_default();
         let target_parent = self
             .load_session_restore(storage.as_ref(), session_id)
             .await?
@@ -5115,154 +4941,69 @@ impl RuntimeAgent {
             prepared.push((entry.id, prepared_spec));
         }
 
-        let current_ids = registry
-            .as_ref()
-            .map(|registry| {
-                registry
-                    .list()
-                    .into_iter()
-                    .map(|info| info.id)
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let removal_count = current_ids.difference(&target_ids).count();
-        let additions = prepared
+        let current_ids: HashSet<_> = original_entries
             .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        let removal_count = current_ids.difference(&target_ids).count();
+        let additions: Vec<_> = prepared
+            .into_iter()
             .filter(|(id, _)| !current_ids.contains(id))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let mut existing = Vec::new();
-        if let Some(registry) = registry.as_ref() {
-            for (id, _) in prepared.iter().filter(|(id, _)| current_ids.contains(id)) {
-                let agent = registry.get(id).ok_or_else(|| {
-                    AgentError::Config(format!("Retained child disappeared during restore: {id}"))
-                })?;
-                let child_storage = agent.storage().ok_or_else(|| {
-                    AgentError::Config(format!("Child '{id}' has no storage for session restore"))
-                })?;
-                if target_parent.images.is_some() {
-                    self.check_image_child(id, &agent)?;
-                }
-                let stored = agent
-                    .load_session_restore(child_storage.as_ref(), session_id)
-                    .await?
-                    .ok_or_else(|| {
-                        AgentError::Persistence(format!(
-                            "Child '{id}' has no saved session '{session_id}'"
-                        ))
-                    })?;
-                Self::check_child_generation(&target_parent, id, &stored)?;
-                existing.push((id.clone(), agent, stored));
-            }
-        }
-
+            .collect();
         let mut staged = Vec::with_capacity(additions.len());
-        if !additions.is_empty() {
-            let spawner = spawner
-                .as_ref()
-                .expect("restored additions require a spawner");
-            let reservations = spawner.reserve_restore_capacity(additions.len(), removal_count)?;
-            for ((id, spec), reservation) in additions.into_iter().zip(reservations) {
-                let spawned = spawner
-                    .spawn_with_reserved_capacity(id.clone(), spec, reservation)
-                    .await?;
-                let child_storage = spawned.agent.storage().ok_or_else(|| {
-                    AgentError::Config(format!("Child '{id}' has no storage for session restore"))
-                })?;
-                if target_parent.images.is_some() {
-                    self.check_image_child(&id, &spawned.agent)?;
-                }
-                let stored = spawned
-                    .agent
-                    .load_session_restore(child_storage.as_ref(), session_id)
-                    .await?
-                    .ok_or_else(|| {
-                        AgentError::Persistence(format!(
-                            "Child '{id}' has no saved session '{session_id}'"
-                        ))
-                    })?;
-                Self::check_child_generation(&target_parent, &id, &stored)?;
-                staged.push((spawned, stored));
-            }
-        } else if let Some(spawner) = spawner.as_ref() {
-            spawner.reserve_restore_capacity(0, removal_count)?;
-        }
-
-        // Retained children must not cross a root write while the restore set is applied.
-        let mut _child_gates = Vec::new();
-        if target_parent.images.is_some() {
-            for (_, child, _) in &existing {
-                _child_gates.push(
-                    child
-                        .root_turn_gate
-                        .clone()
-                        .try_lock_owned()
-                        .map_err(|_| AgentError::Persistence("child session busy".into()))?,
+        if let Some(spawner) = spawner.as_ref() {
+            let capacity = spawner.reserve_restore_capacity(additions.len(), removal_count)?;
+            for ((id, spec), reservation) in additions.into_iter().zip(capacity) {
+                staged.push(
+                    spawner
+                        .spawn_with_reserved_capacity(id, spec, reservation)
+                        .await?,
                 );
             }
         }
-        let parent_before = self.capture_session_restore_point().await?;
-        let mut existing_before = Vec::with_capacity(existing.len());
-        for (id, agent, _) in &existing {
-            existing_before.push((
-                id.clone(),
-                Arc::clone(agent),
-                agent.capture_session_restore_point().await?,
-            ));
-        }
 
-        //
-        // Every record is loaded before runtime state changes. Registry replacement is the final topology commit point.
-        //
-        for (_, agent, stored) in &existing {
-            if let Err(error) = agent
-                .apply_session_restore_unchecked(session_id, stored.clone())
-                .await
-            {
-                drop(staged);
-                let rollback_errors =
-                    Self::rollback_session_restore_set(None, &existing_before).await;
-                return Err(Self::restore_failure(error, rollback_errors));
+        // Own the actual runtime handles independently of the staged registry entries.
+        let children: Vec<_> = original_entries
+            .iter()
+            .filter(|e| target_ids.contains(&e.id))
+            .map(|e| (e.id.clone(), e.agent.clone()))
+            .chain(staged.iter().map(|e| (e.id.clone(), e.agent.clone())))
+            .collect();
+        let mut records = Vec::with_capacity(children.len() + 1);
+        for (id, child) in &children {
+            let reservation = child.reserve_session_restore()?;
+            let child_storage = child.storage().ok_or_else(|| {
+                AgentError::Config(format!("Child '{id}' has no storage for session restore"))
+            })?;
+            if target_parent.images.is_some() {
+                self.check_image_child(id, child)?;
             }
+            let stored = child
+                .load_session_restore(child_storage.as_ref(), session_id)
+                .await?
+                .ok_or_else(|| {
+                    AgentError::Persistence(format!(
+                        "Child '{id}' has no saved session '{session_id}'"
+                    ))
+                })?;
+            Self::check_child_generation(&target_parent, id, &stored)?;
+            records.push((reservation, stored));
         }
-        for (spawned, stored) in &staged {
-            if let Err(error) = spawned
-                .agent
-                .apply_session_restore_unchecked(session_id, stored.clone())
-                .await
-            {
-                drop(staged);
-                let rollback_errors =
-                    Self::rollback_session_restore_set(None, &existing_before).await;
-                return Err(Self::restore_failure(error, rollback_errors));
-            }
-        }
-        if let Err(error) = self
-            .apply_session_restore_unchecked(session_id, target_parent)
-            .await
-        {
-            drop(staged);
-            let rollback_errors =
-                Self::rollback_session_restore_set(Some((self, &parent_before)), &existing_before)
-                    .await;
-            return Err(Self::restore_failure(error, rollback_errors));
-        }
-
-        if let Some(registry) = registry.as_ref()
-            && let Err(error) = registry
-                .reconcile(
-                    &target_ids,
-                    staged.into_iter().map(|(spawned, _)| spawned).collect(),
-                )
-                .await
-        {
-            let rollback_errors =
-                Self::rollback_session_restore_set(Some((self, &parent_before)), &existing_before)
-                    .await;
-            return Err(Self::restore_failure(error, rollback_errors));
-        }
-
+        // Finish storage callbacks before a prepared memory commit can hold a backing store lock.
+        records.push((parent, target_parent));
+        let group = records
+            .into_iter()
+            .map(|(reservation, stored)| reservation.prepare(Some(session_id), stored))
+            .collect::<Result<Vec<_>>>()?;
+        let topology = registry
+            .as_deref()
+            .map(|registry| session_restore::Topology {
+                registry,
+                expected: &original_entries,
+                target: &target_ids,
+                additions: staged,
+            });
+        Box::pin(session_restore::Prepared::apply(group, topology)).await?;
         Ok(target_ids.len())
     }
 
@@ -20322,7 +20063,7 @@ mod tests {
         assert_eq!(agent.current_state().as_deref(), Some("review"));
     }
 
-    /// Confirms even a same-state restore invalidates manager and skill ownership.
+    /// Invalid input preserves the actual confirmation, while even a same-state success invalidates it.
     #[tokio::test]
     async fn same_state_restore_invalidates_pending_skill_confirmation() {
         let (agent, observed) = state_disambiguation_agent_with_skills(
@@ -20345,6 +20086,16 @@ mod tests {
         let snapshot = agent.save_state().await.unwrap();
         assert_eq!(agent.current_state().as_deref(), Some("active"));
 
+        let manager = agent.disambiguation_manager().unwrap();
+        let pending = manager.pending_checkpoint().await.unwrap();
+        assert!(pending.is_some());
+        let epoch = agent.disambiguation_epoch.load(Ordering::SeqCst);
+        let mut rejected = snapshot.clone();
+        rejected.state_machine.as_mut().unwrap().current_state = "unknown".into();
+        assert!(agent.restore_state(rejected).await.is_err());
+        assert_eq!(manager.pending_checkpoint().await.unwrap(), pending);
+        assert_eq!(agent.disambiguation_epoch.load(Ordering::SeqCst), epoch);
+        assert!(agent.pending_skill_id.read().is_some());
         agent.restore_state(snapshot).await.unwrap();
 
         assert_eq!(agent.current_state().as_deref(), Some("active"));
@@ -21081,12 +20832,18 @@ states:
         assert!(agent.ordinary_input.read().is_none());
     }
 
-    // Rollback must reattach the live inbox and legacy counter rather than stale numeric copies.
+    // A failed write must preserve the actual inbox and progress made by the old counter during compensation.
     #[tokio::test]
     async fn memory_contract_restore_rollback_keeps_actor_counter() {
-        let agent = runtime_storage_agent();
+        let memory = Arc::new(session_restore::FaultMemory::new(1));
+        let counter = memory.counter.clone();
+        let agent = AgentBuilder::new()
+            .system_prompt("Restore")
+            .llm(Arc::new(mock_with_response("done")))
+            .memory(memory)
+            .build()
+            .unwrap();
         agent.set_actor_id("one").unwrap();
-        let counter = Arc::new(RwLock::new(4));
         let first = Some(chrono::Utc::now());
         *agent.actor_window.write() = ActorWindow {
             span: uuid::Uuid::new_v4(),
@@ -21096,11 +20853,10 @@ states:
             count: counter.clone(),
         };
         let inbox = agent.pending.read().clone();
-        let before = agent.capture_session_restore_point().await.unwrap();
-        agent.restore_state(before.snapshot.clone()).await.unwrap();
-        assert!(!Arc::ptr_eq(&agent.pending.read(), &inbox));
-        *counter.write() = 2;
-        agent.restore_session_restore_point(&before).await.unwrap();
+        let mut candidate = agent.save_state().await.unwrap();
+        candidate.memory.messages.push(ChatMessage::user("new"));
+        assert!(agent.restore_state(candidate).await.is_err());
+        assert!(agent.save_state().await.unwrap().memory.messages.is_empty());
         assert!(Arc::ptr_eq(&agent.pending.read(), &inbox));
         let window = agent.actor_window.read();
         assert_eq!(window.first, first);
@@ -21240,6 +20996,7 @@ states:
         ));
     }
 
+    // Only a named load binds storage. A subsequent direct replacement starts an unbound conversation.
     #[tokio::test]
     async fn session_restore_updates_identity_and_clears_stale_actor_binding() {
         let storage = Arc::new(RuntimeStorage::new([
@@ -21262,6 +21019,85 @@ states:
 
         assert_eq!(agent.current_session_id.read().as_deref(), Some("target"));
         assert_eq!(agent.actor_id(), None);
+        agent
+            .restore_state(agent.save_state().await.unwrap())
+            .await
+            .unwrap();
+        assert!(agent.current_session_id.read().is_none());
+        assert!(!agent.session_info().storage_bound);
+    }
+
+    // A late parent failure must leave a prepared child untouched, including live references and counters.
+    #[tokio::test]
+    async fn complete_restore_prepares_the_group_before_any_component_is_published() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::SessionMetadata,
+        ]));
+        let (spawner, registry) = restore_spawner(storage.clone(), 2);
+        let faults = Arc::new(session_restore::FaultMemory::new(1));
+        let parent = AgentBuilder::new()
+            .system_prompt("parent")
+            .llm(Arc::new(mock_with_response("done")))
+            .memory(faults.clone())
+            .build()
+            .unwrap()
+            .with_storage(storage.clone())
+            .with_spawner_handles(spawner.clone(), registry.clone());
+        let spawned = spawner
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        let child = spawned.agent.clone();
+        registry.register(spawned).await.unwrap();
+        child.save_session("group").await.unwrap();
+        child.set_context("live", serde_json::json!(true)).unwrap();
+        child
+            .memory
+            .add_message(ChatMessage::user("current"))
+            .await
+            .unwrap();
+        save_restore_target(&parent, &storage, "group", vec![restore_entry("a")]).await;
+        let info = child.session_info();
+        let parent_info = parent.session_info();
+        let inbox = child.pending.read().clone();
+        let revision = child.context_manager.revision();
+        let child_store = child.storage().unwrap();
+        let valid = child_store.load("group").await.unwrap().unwrap();
+        let mut invalid = valid.clone();
+        invalid
+            .memory
+            .incomplete_native_exchanges
+            .push(ai_agents_core::IncompleteNativeExchange {
+                exchange_id: Some("unknown".into()),
+                run_id: None,
+                missing_result_ids: vec!["missing".into()],
+                unverified_legacy: false,
+            });
+        child_store.save("group", &invalid).await.unwrap();
+        let failure = parent.restore_session_full("group").await.unwrap_err();
+        assert!(failure.to_string().contains("incomplete"), "{failure}");
+        assert_eq!(*faults.counter.read(), 4);
+        child_store.save("group", &valid).await.unwrap();
+        let failure = parent.restore_session_full("group").await.unwrap_err();
+        assert!(
+            failure.to_string().contains("memory restore failed"),
+            "{failure}"
+        );
+        assert_eq!(*faults.counter.read(), 2);
+        assert_eq!(parent.session_info(), parent_info);
+        assert_eq!(child.session_info(), info);
+        assert_eq!(child.context_manager.revision(), revision);
+        assert!(Arc::ptr_eq(&inbox, &child.pending.read()));
+        assert!(Arc::ptr_eq(&child, &registry.get("a").unwrap()));
+        assert_eq!(
+            child.save_state().await.unwrap().memory.messages[0].content,
+            "current"
+        );
+        assert_eq!(parent.restore_session_full("group").await.unwrap(), 1);
+        assert_ne!(child.session_info().id, info.id);
+        assert_eq!(child.session_info().message_count, 0);
+        assert_ne!(parent.session_info().id, parent_info.id);
     }
 
     // A headerless legacy child cannot silently reuse a live source-aware runtime with a looser task-loop policy.
@@ -21389,7 +21225,7 @@ states:
         assert!(parent.image_record("keep").await.unwrap().is_none());
     }
 
-    // A full image session records exact child revisions, not the latest child bearing the same name.
+    // Versioned children require exact revisions and live disclosure choices remain bound to their original epoch.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn complete_restore_versioned_child_requires_namespace_and_exact_generation() {
@@ -21465,7 +21301,7 @@ states:
             Some((
                 g,
                 Manifest {
-                    originals: vec![original],
+                    originals: vec![original.clone()],
                     ..Default::default()
                 },
             )),
@@ -21483,14 +21319,47 @@ states:
         assert_ne!(previous, parent.session_images()[0]);
         assert!(parent.select_image_async(previous).await.is_err());
         drop(pin);
-        // If even rollback cannot acquire state ownership, no catalog entry remains usable.
-        let before = parent.capture_session_restore_point().await.unwrap();
+        // An active transition rejects restore before any catalog mutation.
+        let live = parent.session_images();
         let reserved = parent.reserve_state_transition().unwrap();
-        let errors =
-            RuntimeAgent::rollback_session_restore_set(Some((&parent, &before)), &[]).await;
-        assert_eq!(errors.len(), 1);
-        assert!(parent.session_images().is_empty());
+        assert!(
+            parent
+                .restore_session_full("without-children")
+                .await
+                .is_err()
+        );
+        assert_eq!(parent.session_images(), live);
         drop(reserved);
+        // A separate runtime loses all image authority if a partial write cannot be compensated.
+        let uncertain = AgentBuilder::from_yaml(
+            "name: unconfirmed\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}",
+        )
+        .unwrap()
+        .llm(Arc::new(mock_with_response("done")))
+        .memory(Arc::new(session_restore::FaultMemory::new(2)))
+        .storage(storage.clone())
+        .build()
+        .unwrap();
+        uncertain.enable_image_storage("local", None).unwrap();
+        uncertain.apply_image_record(
+            "before",
+            Some((
+                g,
+                Manifest {
+                    originals: vec![original],
+                    ..Default::default()
+                },
+            )),
+        );
+        let old = uncertain.session_images()[0];
+        let failed = uncertain
+            .restore_state(uncertain.save_state().await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(failed.to_string().contains("rollback"));
+        assert!(uncertain.session_images().is_empty());
+        assert!(uncertain.select_image_async(old).await.is_err());
+        parent.clear_session_images();
         let review = parent.review_image_save("group").await.unwrap();
         parent
             .save_image_parent(
