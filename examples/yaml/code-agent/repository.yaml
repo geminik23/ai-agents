@@ -1,5 +1,10 @@
 # From a trusted repository, run ai-agents-cli run /path/to/this.yaml.
 metadata: {cli_host: repository}
+# The restricted Linux runner needs rustup, bubblewrap and offline dependencies for Cargo tests.
+# The Linux host shares visible files with the selected model after consent. Calls can incur charges.
+# Flow: discuss -> review an edit or isolated Cargo test -> verify the current source.
+# Development CLI: for read-only search, replace the tool list with [file_read, file_list, grep, glob].
+# Ask for the callers of a symbol and check the paths and line numbers. No command grant is needed.
 name: RepositoryCodingAgent
 llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, tool_choice: auto}
 system_prompt: |

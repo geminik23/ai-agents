@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Repository discovery: search in either Linux repository mode and opt into scoped instructions, task change ranges and file-specific Git comparisons
 - Task recovery: compare verified attempts and show selected failure reasons while retaining the existing repair and replanning limits
 - Task working context: share selected verification facts and source visibility with the next primary request through a Rust validator or the Linux repository host
 - Prepared configurations: edit agent names, prompts and host bindings in Rust while retaining YAML iteration limits, image restrictions, memory settings and tool output policy
@@ -18,6 +19,8 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
+- Repository visibility: exclude nested repositories from direct reads, listings, discovery and restricted test inputs
 - Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one
 - Tool records: preserve the executor's classification and admission details when a tool returns conflicting metadata
 - Repository evidence: distinguish incomplete command receipts and pre-existing artifacts from failed checks and recheck replaced artifacts before suggesting repairs

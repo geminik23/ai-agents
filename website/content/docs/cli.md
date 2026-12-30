@@ -81,6 +81,44 @@ In either execution mode, asking for the same check to pass twice requires two d
 
 The repository validator distinguishes the next safe step from the final outcome. A confirmed missing intermediate failure report stops the objective before another edit or command review. If the result is verified but the requested artifact or exit report is missing, continuation can revise only the answer. A missing repeat check can authorize no more than one matching attempt under the existing approval policy. A low relevance score alone does not prove that only wording is wrong. Configure [rework actions](@/docs/yaml-reference.md#validation-rework) to choose when to ask or stop.
 
+#### Search and compare selected files (development) {#repository-discovery}
+
+In a Linux development build, you can search a trusted workspace without enabling local commands. In a copy of `examples/yaml/code-agent/repository.yaml`, replace the top-level `tools` list with `[file_read, file_list, grep, glob]`. Keep the existing approval and validation settings. This grants no edit or command tool. Ask for the definition and callers of a symbol, then check the reported file and line numbers.
+
+The repository host requires absolute search paths. Both execution modes exclude hidden entries, `target`, links and nested repositories with their own `.git` entry. The restricted Cargo projection excludes those entries too. `file_list` lists one visible directory at a time. Additional blocked paths on file reads and listings also constrain discovery. If directory search is refused, use an allowed file as the `grep` path. See [page limits and incomplete searches](@/docs/yaml-reference.md#discovery-pages).
+
+**Optional file context.** To add applicable instructions, compare versions and search files up to 2 MiB, replace the same three top-level sections in your copy with the following. The rest of the recipe stays in place.
+
+```yaml
+tools: [file_read, file_list, grep, glob, workspace_changes, git_status, git_diff]
+context:
+  workspace_root: {type: runtime, required: true}
+  workspace_instructions: {type: instructions, name: workspace_instructions}
+tool_security:
+  enabled: true
+  fail_closed: true
+  tools:
+    grep: {max_file_size_bytes: 2097152, max_results: 50, max_output_chars: 6000}
+```
+
+From the root of a trusted Git checkout containing `src/lib.rs` and `docs/guide.md`, use your own paths in these commands.
+
+```sh
+ai-agents-cli validate /path/to/inspect.yaml --workspace-target src/lib.rs --workspace-target docs/guide.md
+ai-agents-cli run /path/to/inspect.yaml --workspace-target src/lib.rs --workspace-target docs/guide.md
+```
+
+`validate` checks declarations and target eligibility without sending files, loading instruction text or testing the Git installation. `run` can send instruction text, file contents and older Git versions to the configured model and can incur model charges. Review these files and their history before accepting sharing. Keep any `--results` directory private and outside the workspace.
+
+- Pass one to 32 relative filenames with `--workspace-target` when using instructions or any comparison tool. Include `file_read` in every active state. The list limits these extra features. Ordinary file and search grants still apply to the visible workspace.
+- The first target selects the starting instructions for each operator request. The host reads applicable `AGENTS.md` files from the root through the selected parent in order. Reading another selected file switches the scope. Reading outside the selection clears it. New work requests reload the files. A prepared request retained during a capacity wait keeps its original input. Instructions are advisory and cannot grant tools.
+- `workspace_changes` compares one selected absolute path with the task's starting copy and, when available, the last observed read. It reports an enclosing changed range, whether a fresh read is needed and whether earlier checks became stale. A comparison cannot satisfy a read-before-write requirement. Edits already present at the start are part of the baseline. The author of later changes remains unknown.
+- In this host, `git_status` and `git_diff` take a **single selected absolute file** as `path`. Status compares HEAD, the index and the working copy. Diff compares the index to the working file by default. Set `staged: true` for HEAD to index. Renames appear as separate additions and deletions. The host reads raw bytes and executable bits without invoking checkout filters or external diff tools. Results can differ from Git's converted worktree view.
+
+Comparisons keep bounded snapshots in memory for the task. Each version is limited to 256 KiB. Text previews show up to 1,000 characters per side of the enclosing range. Separate changes may include unchanged lines between them. Binary or non-UTF-8 text has no preview. An unavailable comparison cannot prove a clean file. Git inspection requires system Git and an ordinary checkout with a committed HEAD and a local `.git` directory. It rejects unresolved merges, links and submodules. For a workspace without Git, omit the two Git tools and keep `workspace_changes`.
+
+To verify the distinction, start with an unstaged edit and ask how it differs from the index and from the start of the task. The Git comparison should show the edit. The task comparison should show no new change.
+
 #### Check what remains to do (development) {#repository-evidence}
 
 With [working context](@/docs/yaml-reference.md#repository-working-context) enabled, a task that needs another answer can show current verification counts, stale inputs, stale artifacts and missing reports to the primary model. The view works with or without `--results`. The flag still controls a separate, sensitive diagnostic record. It does not turn on model disclosure.
@@ -153,7 +191,7 @@ The repository validator resolves which command outcomes the current objective r
 
 Both `validate` and `run` reject an unknown explicit validation judge alias. A required `builtin.command` validator supplies a command string and is incompatible with trusted argv execution; use an operator check instead. Validation checks preparation, not the availability or success of an external program.
 
-Local mode also supports explicit `grep`/`glob` grants, declared runtime context supplied with `--context`/`--context-file`, multiple retained task states and additional installed checks. States still require the repository receipt gate and retained approvals. Directory search with additional blocked paths is refused: search an explicitly allowed file instead. Workspace source, command arguments and output may reach the provider and reports. Do not place credentials in argv or policy examples. File tool path restrictions do not isolate an approved local process; do not use this mode for untrusted repositories or enable it just to retry a failed isolated command.
+In addition to [scoped discovery](#repository-discovery), local mode supports declared runtime context supplied with `--context`/`--context-file`, multiple retained task states and additional installed checks. States still require the repository receipt gate and retained approvals. If a directory search is blocked, use an explicitly allowed file. Workspace source, command arguments and output may reach the provider and reports. Do not place credentials in argv or policy examples. File tool path restrictions do not isolate an approved local process; do not use this mode for untrusted repositories or enable it just to retry a failed isolated command.
 
 ### `eval`
 
