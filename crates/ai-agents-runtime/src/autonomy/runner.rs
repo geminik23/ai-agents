@@ -2752,6 +2752,12 @@ impl AutonomyRunner {
                 let current = execution.load_owned().await?;
                 let payload: TaskCheckpointPayload = serde_json::from_value(current.payload)?;
                 let (rework, rework_checks) = bound.rework(&scope, &evidence, &payload);
+                // Waiting or resuming cannot select a replacement backend for an earlier validation.
+                let backends = if matches!(&rework, Some(ValidationRework::Evidence(_))) {
+                    self.agent.evidence_backends()
+                } else {
+                    BTreeMap::new()
+                };
                 let transition = source == AutonomyTurnSource::ValidationFix
                     || (lifecycle.current_stage != previous_stage
                         && lifecycle.current_stage
@@ -2842,7 +2848,9 @@ impl AutonomyRunner {
                     data: record });
                 Ok(())
             }).await?;
-                // Only the acknowledged controller decision is exported; delivery never selects another intervention.
+                // Publish the matching live bindings only after the controller decision is acknowledged.
+                *owner.evidence_backends.write() = backends;
+                // Delivery never selects another intervention.
                 super::events::emit(
                     execution,
                     super::events::TaskRunEventKind::ProgressObserved,

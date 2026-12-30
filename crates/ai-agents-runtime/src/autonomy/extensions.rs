@@ -900,6 +900,13 @@ impl FrozenAutonomyExtensions {
         Ok(bound)
     }
 
+    // Fixed validators can use an operation outside the model grant. A backend pin never installs that permit.
+    pub(crate) fn validation_tool_ids(&self) -> impl Iterator<Item = &str> {
+        self.host_validation
+            .values()
+            .map(|binding| binding.tool.as_str())
+    }
+
     /// Immutable binding lookup is revalidated when observation execution reconstructs its permit.
     pub fn host_binding(&self, id: &str) -> Option<&HostValidationBinding> {
         self.host_validation.get(id)

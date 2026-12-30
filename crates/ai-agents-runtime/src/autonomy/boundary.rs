@@ -15,6 +15,9 @@ pub(crate) struct RunOwner {
     pub(crate) actor_id: Option<String>,
     pub(crate) gate: crate::runtime::RootTurnGate,
     pub(crate) targets: Arc<super::CompositionTargets>,
+    // Missing-evidence decisions retain live host bindings across pauses. The journal contains no backend permit.
+    pub(crate) evidence_backends:
+        parking_lot::RwLock<std::collections::BTreeMap<String, ai_agents_core::HostToolBinding>>,
     pub(crate) work: Arc<super::work::OwnedWork>,
     // Live collector cursors advance only with a task journal ACK; serialized telemetry is never admission authority.
     pub(crate) telemetry: super::telemetry::TaskTelemetry,
@@ -69,6 +72,7 @@ impl RunOwner {
             actor_id,
             gate,
             targets: Arc::new(super::CompositionTargets::default()),
+            evidence_backends: Default::default(),
             work: Arc::new(super::work::OwnedWork::default()),
             telemetry: Default::default(),
             observed_branches: Default::default(),

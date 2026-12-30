@@ -396,6 +396,32 @@ impl RunExecution {
         self.acknowledged.read().clone()
     }
 
+    // Only the coordinator enforcing this goal's evidence ceiling can use the retained executable.
+    // A new objective or a child must never inherit an earlier host selection.
+    pub(crate) fn evidence_backend(
+        &self,
+        agent: &crate::RuntimeAgent,
+        id: &str,
+    ) -> Option<ai_agents_core::HostToolBinding> {
+        let binding = self.owner.evidence_backends.read().get(id).cloned()?;
+        if super::current_child_operation().is_some()
+            || !Arc::ptr_eq(&agent.captured_task_owner()?, &self.owner)
+        {
+            return None;
+        }
+        let snapshot = self.acknowledged.read();
+        let payload = &snapshot.payload;
+        let (_, work) = super::rework::restriction(
+            payload["evidence"]["records"]
+                .as_array()?
+                .iter()
+                .filter(|r| r["origin"] == "controller")
+                .map(|r| &r["data"]),
+            payload["objective_revision"].as_u64()?,
+        )?;
+        work["work"].get("evidence").map(|_| binding)
+    }
+
     // Read only the last acknowledged controller decision; serialized IDs never add to the caller's grants.
     pub(crate) fn rework_allows(
         &self,
@@ -447,10 +473,11 @@ impl RunExecution {
             .captured_task_owner()
             .is_some_and(|owner| Arc::ptr_eq(&owner, &self.owner))
             && evidence_scope.is_none_or(|scope| {
-                agent
-                    .autonomy_extensions()
-                    .ensure_targets_current(&scope)
-                    .is_ok()
+                agent.evidence_backend_current(&self.owner, tool)
+                    && agent
+                        .autonomy_extensions()
+                        .ensure_targets_current(&scope)
+                        .is_ok()
             })
     }
 
