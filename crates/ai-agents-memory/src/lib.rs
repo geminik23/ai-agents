@@ -87,9 +87,22 @@ pub fn request_summary_prefix(
         .unwrap_or_else(|| inspection.safe_prefix_len_at_most(requested)))
 }
 
+/// A prepared local memory replacement. Dropping the commit leaves the original history untouched.
+pub type SessionRestoreCommit<'a> = Box<dyn FnOnce() + Send + 'a>;
+
 /// Extended memory trait that preserves the original interface.
 #[async_trait]
 pub trait Memory: ai_agents_core::Memory {
+    /// Validate without mutation and optionally return an infallible synchronous replacement.
+    /// The commit must not perform I/O, invoke callbacks, or schedule work. Dropping it must be safe.
+    /// The default uses the runtime's guarded asynchronous restore and compensation path.
+    fn prepare_session_restore(
+        &self,
+        _snapshot: &MemorySnapshot,
+    ) -> ai_agents_core::Result<Option<SessionRestoreCommit<'_>>> {
+        Ok(None)
+    }
+
     /// Commit an empty conversation synchronously, or return an error without changing the old one.
     /// Implement only for an exclusively owned conversation store. No I/O, callbacks or deferred writes.
     /// Ordinary async clear and snapshot/restore do not guarantee this failure or cancellation boundary.

@@ -367,6 +367,14 @@ impl ai_agents_core::Memory for TaskMemory {
 
 #[async_trait]
 impl Memory for TaskMemory {
+    // Retain the actual backing store's operation lock through the coordinated session commit.
+    fn prepare_session_restore(
+        &self,
+        snapshot: &MemorySnapshot,
+    ) -> Result<Option<ai_agents_memory::SessionRestoreCommit<'_>>> {
+        self.inner.prepare_session_restore(snapshot)
+    }
+
     // Only the backing store can guarantee a failed replacement leaves the transcript intact.
     fn try_clear_for_new_session(&self) -> Result<()> {
         self.inner.try_clear_for_new_session()
