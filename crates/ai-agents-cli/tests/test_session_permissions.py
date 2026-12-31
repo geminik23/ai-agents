@@ -68,7 +68,7 @@ def exercise(binary, workspace, tui, scenario):
     args = [binary, 'run', str(root.parent / 'agent.yaml'), '--share-workspace', '--results', str(root.parent / 'results')]
     if not tui:
         args.append('--plain')
-    if scenario in ('review', 'denied', 'ask', 'remember', 'failed'):
+    if scenario in ('review', 'denied', 'ask', 'remember', 'failed', 'argv', 'cwd', 'clear'):
         args.extend(['--trusted-workspace', policy])
     env = {key: os.environ[key] for key in ('PATH', 'HOME')}
     env.update(OPENAI_API_KEY='offline-test', RUST_LOG='off', TERM='xterm-256color')
@@ -78,7 +78,20 @@ def exercise(binary, workspace, tui, scenario):
         tty = Terminal(master, tui)
         try:
             tty.wait(r'Ask \| 0 remembered')
-            if scenario in ('ask', 'remember', 'failed'):
+            if scenario in ('argv', 'cwd', 'clear'):
+                tty.mode('remember', r'Remember \| 0 remembered')
+                tty.send('First check.')
+                code = tty.wait(r'remember ([a-f0-9]{10})', fresh=True)[1]
+                tty.send('remember ' + code)
+                tty.wait('First result')
+                if scenario == 'clear':
+                    tty.send('/permissions clear')
+                    tty.wait(r'Remember \| 0 remembered')
+                tty.send('Changed request.')
+                tty.wait('DECISION' if tui else 'Reply >')
+                tty.send('no')
+                tty.wait('Type a message' if tui else 'You >')
+            elif scenario in ('ask', 'remember', 'failed'):
                 if scenario != 'ask':
                     tty.mode('remember', r'Remember \| 0 remembered')
                 tty.send('First check.')
@@ -121,6 +134,11 @@ def exercise(binary, workspace, tui, scenario):
                 tty.send('no')
                 tty.wait('Type a message' if tui else 'You >')
             elif scenario == 'denied':
+                tty.send('Check while asking.')
+                tty.wait('Denied at default')
+                tty.mode('remember', r'Remember \| 0 remembered')
+                tty.send('Check while remembering.')
+                tty.wait('Denied while remembering')
                 tty.mode('full', r'Trusted Local \| FULL ACCESS')
                 tty.send('Check the policy.')
                 tty.wait('Not executed')
@@ -192,7 +210,8 @@ class SessionPermissions(unittest.TestCase):
                 replies = [('command', {'argv': ['review-only-fixture'], 'cwd': str(root)})]
             if scenario == 'denied':
                 policy.write_text(json.dumps({'deny_programs': ['denied-fixture']}))
-                replies = [('command', {'argv': ['denied-fixture'], 'cwd': str(root)}), 'Not executed.']
+                denied = ('command', {'argv': ['denied-fixture'], 'cwd': str(root)})
+                replies = [denied, 'Denied at default.', denied, 'Denied while remembering.', denied, 'Not executed.']
             with fixture.local_model(replies, requests, [], [], [], [], [], {}) as url:
                 (base / 'agent.yaml').write_text(fixture.local_chat_recipe(url, native=True))
                 run_in_supervisor(exercise, binary, str(root), tui, scenario)
@@ -208,9 +227,11 @@ class SessionPermissions(unittest.TestCase):
             self.assertFalse(any(e['event'] == 'review' for e in events))
             if scenario == 'denied':
                 tools = [e for e in events if e['event'] == 'tool']
-                self.assertEqual(len(tools), 1)
-                self.assertFalse(tools[0]['executed'])
-                self.assertIsNone(tools[0]['host_confirmation'])
+                self.assertEqual(len(tools), 3)
+                for tool in tools:
+                    self.assertFalse(tool['executed'])
+                    self.assertIsNone(tool['host_confirmation'])
+                    self.assertEqual(tool['policy_outcome'], 'deny')
                 return
             actual = [e for e in events if e['event'] == 'tool' and e['tool'] == 'file_write']
             self.assertEqual(len(actual), 1)
@@ -299,6 +320,60 @@ class SessionPermissions(unittest.TestCase):
                     self.assertEqual(len(mutations), int(scenario == 'full'))
                     if scenario == 'full':
                         self.assertEqual(source.read_text(), 'B')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_PERMISSION_EFFECTS') == '1',
+                         'requires explicit permission for real process effects')
+    def test_command_scope(self):
+        binary = str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve())
+        for tui in (False, True):
+            for scenario in ('argv', 'cwd', 'clear'):
+                with self.subTest(tui=tui, scenario=scenario), tempfile.TemporaryDirectory() as folder:
+                    base = Path(folder)
+                    root = base / 'project'
+                    (root / 'sub').mkdir(parents=True)
+                    (base / 'operator.json').write_text('{}')
+                    marker = base / 'calls'
+                    argv = [sys.executable, '-I', '-B', '-c',
+                            "import sys; open(sys.argv[1], 'a').write('x')", str(marker)]
+                    first = {'argv': argv, 'cwd': str(root)}
+                    second = dict(first)
+                    if scenario == 'argv':
+                        second['argv'] = [*argv, 'other']
+                    if scenario == 'cwd':
+                        second['cwd'] = str(root / 'sub')
+                    outcome = {'kind': 'exit', **first, 'count': 1, 'success': True, 'report': False}
+                    replies = [('command', first), 'First result.', ('command', second)]
+                    with fixture.local_model(replies, [], [], [], [], [], [], {'First check.': [outcome]}) as url:
+                        (base / 'agent.yaml').write_text(fixture.local_chat_recipe(url, native=True))
+                        run_in_supervisor(exercise, binary, str(root), tui, scenario)
+                    self.assertFalse(replies)
+                    self.assertEqual(marker.read_text(), 'x')
+                    events = [json.loads(row) for row in (base / 'results/events.jsonl').read_text().splitlines()]
+                    reviews = [e['proposal']['args'] for e in events if e['event'] == 'review']
+                    self.assertEqual([(r['argv'], r['cwd']) for r in reviews],
+                                     [(r['argv'], r['cwd']) for r in (first, second)])
+
+    def test_redirected_input_cannot_elevate(self):
+        binary = str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve())
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            root = base / 'work'
+            root.mkdir()
+            policy = base / 'operator.json'
+            policy.write_text('{}')
+            agent = base / 'agent.yaml'
+            requests = []
+            with fixture.local_model([], requests, [], [], [], [], [], {}) as url:
+                agent.write_text(fixture.local_chat_recipe(url, native=True))
+                output = subprocess.run(
+                    [binary, 'run', str(agent), '--plain', '--share-workspace'], cwd=root,
+                    input=f'/permissions full {policy}\n/permissions remember\n/permissions\n/quit\n',
+                    capture_output=True, text=True, timeout=20, check=True,
+                    env={'HOME': os.environ['HOME'], 'PATH': os.environ['PATH'], 'OPENAI_API_KEY': 'offline-test'},
+                )
+            self.assertEqual(output.stdout.count('interactive terminal required'), 2)
+            self.assertIn('Restricted | Ask | 0 remembered', output.stdout)
+            self.assertFalse(requests)
 
     def test_plain_policy_denial_and_new_session(self):
         self.run_case(False, 'denied')

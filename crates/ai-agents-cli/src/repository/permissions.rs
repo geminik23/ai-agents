@@ -795,6 +795,59 @@ states: {initial: work, states: {work: {}}}
             *recorder.1.lock().unwrap(),
             [None, Some("remembered_command".into())]
         );
+        // Restore the same operator and path: the saved session still cannot supply live grants.
+        let snapshot = agent.save_state().await?;
+        let command = json!({"argv":["check","one"],"cwd":root});
+        assert!(
+            state
+                .permissions
+                .lock()
+                .unwrap()
+                .remember(Command::exact(&root, &command).unwrap())
+        );
+        agent.restore_state(snapshot).await?;
+        host.sync(&agent)?;
+        assert_eq!(host.status(), "Trusted Local | Ask | 0 remembered");
+        state.permissions.lock().unwrap().change(Mode::Full);
+        agent.reset().await?;
+        host.sync(&agent)?;
+        assert_eq!(host.status(), "Trusted Local | Ask | 0 remembered");
+        state.permissions.lock().unwrap().change(Mode::Full);
+        agent.set_actor_id("another-operator")?;
+        host.sync(&agent)?;
+        assert_eq!(host.status(), "Trusted Local | Ask | 0 remembered");
+
+        // A fresh read worker shares locks and budget, not the foreground's local command capability.
+        use ai_agents::autonomy::IndependentWorkHost;
+        use ai_agents::llm::{SharedBudget, SharedBudgetLimits};
+        state.permissions.lock().unwrap().change(Mode::Full);
+        let jobs = IndependentWorkHost::new(
+            Arc::new(agent),
+            SharedBudget::new(SharedBudgetLimits::default())?,
+            1,
+            2,
+        )?;
+        let reader = Investigation::prepare(
+            &jobs,
+            &yaml.replace("tools: [command]", "tools: [file_read]"),
+            &root,
+            vec!["input".into()],
+            Arc::new(MockLLMProvider::new("unused")),
+        )
+        .await?;
+        for name in ["file_edit", "file_write", "command"] {
+            assert!(reader.lookup("forbidden", name, command.clone()).is_err());
+        }
+        let id = reader.lookup(
+            "authorized",
+            "file_read",
+            json!({"path":root.join("input")}),
+        )?;
+        let done = jobs.wait(id).await?;
+        assert_eq!(reader.evidence(done)?.reads.len(), 1);
+        assert_eq!(jobs.budget().snapshot().command_calls, 0);
+        assert_eq!(host.status(), "Trusted Local | FULL ACCESS | 0 remembered");
+        assert!(jobs.shutdown().await.is_empty());
         Ok(())
     }
 
