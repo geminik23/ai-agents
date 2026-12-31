@@ -612,6 +612,12 @@ async fn capture_manifest(
     cleanup_only: bool,
 ) -> Result<TaskRestoreManifest> {
     paused.owner.check()?;
+    // A process-local shared account cannot be reconstructed from a serialized task counter.
+    if !paused.owner.budgets.is_empty() {
+        return Err(AgentError::Config(
+            "shared budget requires its live task owner".into(),
+        ));
+    }
     if !paused.owner.output_pauses.lock().is_empty() {
         return Err(AgentError::Config(
             "private output continuation requires its live owner".into(),

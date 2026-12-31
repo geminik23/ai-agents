@@ -273,6 +273,7 @@ impl ToolFallbackState {
 // A batch permit borrows the exact gate that must close before release on an unsettled effect.
 // Resource guards stay with the admitted request through attempt settlement, including cancellation by drop.
 struct AdmittedTool<'a> {
+    first_hold: ai_agents_llm::ToolReservation,
     request: ToolExecutionRequest,
     tool: Arc<dyn ai_agents_core::Tool>,
     backend: Option<ai_agents_core::HostToolBinding>,
@@ -1061,6 +1062,8 @@ pub struct RuntimeAgentState {
     automatic_host: RwLock<std::sync::Weak<crate::autonomy::automatic::AutomaticTaskHost>>,
     info: AgentInfo,
     llm_registry: Arc<LLMRegistry>,
+    // A child constructed from its own declaration cannot certify host prices in a later invocation.
+    pub(crate) child_local_pricing: std::sync::OnceLock<()>,
     memory: Arc<dyn Memory>,
     tools: Arc<ToolRegistry>,
     skills: Vec<SkillDefinition>,
@@ -1443,6 +1446,7 @@ impl RuntimeAgent {
         Ok(Self {
             automatic_host: None,
             inner: Arc::new(RuntimeAgentState {
+                child_local_pricing: Default::default(),
                 automatic_host: RwLock::new(std::sync::Weak::new()),
                 info,
                 llm_registry,
@@ -1959,6 +1963,7 @@ impl RuntimeAgent {
     /// Direct configuration must fail before ordinary or automatic turns can commit input or start model work.
     async fn acquire_root_turn(&self) -> Result<RootTurnAdmission> {
         self.check_autonomy_access()?;
+        self.check_child_pricing(ai_agents_llm::BudgetScope::capture().priced())?;
         if let Some(execution) = crate::autonomy::current_execution() {
             execution.stop("unsupported_child_participation");
             return Err(AgentError::Config(
@@ -2403,8 +2408,30 @@ impl RuntimeAgent {
         Ok(providers)
     }
 
+    // Ordinary callers can inject raw extractors after builder preparation, including for explicit drains.
+    // Refuse unknown maintenance bindings under a shared limit rather than silently running outside it.
+    fn check_shared_maintenance(&self) -> Result<()> {
+        if !ai_agents_llm::BudgetScope::capture().is_empty()
+            && crate::autonomy::current_execution().is_none()
+        {
+            self.task_maintenance_providers()?;
+        }
+        Ok(())
+    }
+
+    // Recheck provenance at use, including children registered before a priced scope existed.
+    fn check_child_pricing(&self, priced: bool) -> Result<()> {
+        if priced && self.child_local_pricing.get().is_some() {
+            return Err(AgentError::Config(
+                "priced children require host-installed authoritative provider bindings".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks frozen registry and maintenance participants before a hard-priced run; each actual request still needs its own bound.
     pub(crate) fn preflight_priced_autonomy(&self, priced: bool) -> Result<()> {
+        self.check_child_pricing(priced || ai_agents_llm::BudgetScope::capture().priced())?;
         if priced
             && (self.llm_registry.aliases().iter().any(|alias| {
                 self.llm_registry
@@ -3389,7 +3416,7 @@ impl RuntimeAgent {
         self.format_relationship_for_context().map(|(_, text)| text)
     }
 
-    /// Manually extract recent history without moving the automatic receipt or overtaking a pending write.
+    /// Manually extract recent history without bypassing shared admission, moving the automatic receipt or overtaking a pending write.
     pub async fn extract_facts(
         &self,
         last_n: usize,
@@ -3399,6 +3426,7 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        self.check_shared_maintenance()?;
         if let Some(actor) = self.effective_actor_id()
             && self.background_maintenance.has_pending_scope(&actor)
         {
@@ -7610,6 +7638,7 @@ impl RuntimeAgent {
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
     /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
+    /// A shared tool hold is consumed only at actual dispatch, not on review, local refusal or resumed message delivery.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
@@ -7617,6 +7646,7 @@ impl RuntimeAgent {
         mut ctx: ToolExecutionContext,
         timeout: ValidatedToolTimeout,
         approval_deadline: Option<Instant>,
+        shared: ai_agents_llm::ToolReservation,
     ) -> Result<(ToolResult, bool, bool, bool, bool)> {
         if ai_agents_llm::current_invocation_bounds()
             .is_some_and(|bounds| bounds.remaining().is_zero())
@@ -7674,6 +7704,8 @@ impl RuntimeAgent {
                 ));
             }
         }
+        let budgets = ai_agents_llm::BudgetScope::capture();
+
         // Retain the real host implementation through admission and execution so a slot swap cannot reuse a dead pointer's receipt.
         let mut footprint_binding = None;
         let mut admitted_footprint = None;
@@ -7710,6 +7742,9 @@ impl RuntimeAgent {
         let timer_duration = bounds.map_or(timer_duration, |bounds| {
             timer_duration.min(bounds.remaining())
         });
+        let timer_duration = budgets
+            .remaining()
+            .map_or(timer_duration, |time| time.min(timer_duration));
         let invocation_deadline = crate::autonomy::invocation_clock::now()
             .checked_add(timer_duration)
             .ok_or_else(|| AgentError::Config("tool deadline overflow".into()))?;
@@ -7811,6 +7846,7 @@ impl RuntimeAgent {
                         )
                     })
                     || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
+                    || budgets.remaining().is_some_and(|time| time.is_zero())
                     || (managed && crate::autonomy::invocation_clock::now() >= invocation_deadline)
                 {
                     return Ok(ToolResult::error(
@@ -7822,6 +7858,7 @@ impl RuntimeAgent {
                 if let Some(custody) = &custody_for_future {
                     custody.store(true, Ordering::SeqCst);
                 }
+                shared.dispatch();
                 invoked_by_future.store(true, Ordering::SeqCst);
                 if !ctx.classification.read_only {
                     crate::autonomy::invocation::start_observation_mutation(
@@ -7994,6 +8031,8 @@ impl RuntimeAgent {
     /// Hooks and `ToolExecutionRecord` finalization remain request-level and occur once after this retry loop returns.
     /// Direct approval is checked before each new effect, never against an already returned result.
     /// A spent evidence slot ends retries with the actual failed receipt, not an admission error that hides it.
+    /// Only the first attempt owns the pre-rate hold; each retry must acquire a fresh shared slot.
+    #[allow(clippy::too_many_arguments)]
     async fn run_tool_with_retries(
         &self,
         approval_deadline: Option<Instant>,
@@ -8002,6 +8041,7 @@ impl RuntimeAgent {
         ctx: ToolExecutionContext,
         timeout: ValidatedToolTimeout,
         max_retries: u32,
+        mut first_hold: Option<ai_agents_llm::ToolReservation>,
     ) -> Result<(ToolResult, bool, bool, bool, bool)> {
         let max_retries = if ctx.classification.safely_retryable {
             max_retries
@@ -8023,6 +8063,9 @@ impl RuntimeAgent {
                     && !self.runtime_control.emergency_deny.load(Ordering::SeqCst);
                 (result, false, false, true, eligible)
             } else {
+                let shared = first_hold
+                    .take()
+                    .ok_or(crate::autonomy::TaskRunStorageError::InvalidCheckpoint)?;
                 Box::pin(self.output_attempt(
                     &ctx,
                     self.execute_resolved_tool_once(
@@ -8031,6 +8074,7 @@ impl RuntimeAgent {
                         ctx.clone(),
                         timeout,
                         approval_deadline,
+                        shared,
                     ),
                 ))
                 .await?
@@ -8046,6 +8090,11 @@ impl RuntimeAgent {
             {
                 return Ok((result, timed_out, cancelled, invoked, eligible));
             }
+            // A denied retry must not hide the previous attempt's actual failure or enable fallback.
+            let Ok(next) = Self::reserve_shared_tool(&ctx.canonical_id) else {
+                return Ok((result, timed_out, cancelled, invoked, false));
+            };
+            first_hold = Some(next);
             attempts += 1;
             warn!(tool = %ctx.canonical_id, attempt = attempts, "Retrying failed tool call");
         }
@@ -8251,6 +8300,18 @@ impl RuntimeAgent {
         };
         crate::autonomy::suspension::choice_digest(&prompt, &choice).as_ref() == Some(&digest)
             && (rule.check)(&prompt, &choice, args)
+    }
+
+    // Denying a new tool attempt must stop task fallback without consuming the local rate slot.
+    fn reserve_shared_tool(canonical_id: &str) -> Result<ai_agents_llm::ToolReservation> {
+        ai_agents_llm::BudgetScope::capture()
+            .tool(canonical_id == "command")
+            .map_err(|error| {
+                if let Some(run) = crate::autonomy::current_execution() {
+                    run.stop("shared_budget");
+                }
+                AgentError::Tool(error.to_string())
+            })
     }
 
     // Finish policy, review and lock admission before polling a potentially nested tool.
@@ -9728,6 +9789,24 @@ impl RuntimeAgent {
                 .await;
             return Ok(ControlFlow::Break(record));
         }
+        // Reserve before rate admission. A settled message resumes directly in the retry loop instead.
+        let first_hold = match Self::reserve_shared_tool(&canonical_id) {
+            Ok(hold) => hold,
+            Err(error) => {
+                let reason = error.to_string();
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                drop(batch_permit);
+                self.finish_tool_record_after_resource_guards(resource_guards, &record)
+                    .await;
+                return Ok(ControlFlow::Break(record));
+            }
+        };
         let admission = self.admit_tool_execution(
             versions.runtime_control,
             versions.policy,
@@ -9735,6 +9814,7 @@ impl RuntimeAgent {
             &canonical_id,
         );
         if !matches!(admission, SecurityCheckResult::Allow) {
+            drop(first_hold);
             let latest_control = self.runtime_safety_snapshot();
             let reason = admission
                 .reason()
@@ -9813,6 +9893,7 @@ impl RuntimeAgent {
             admitted_write_footprint: None,
         };
         Ok(ControlFlow::Continue(Box::new(AdmittedTool {
+            first_hold,
             request,
             tool: resolved.tool,
             backend,
@@ -9845,6 +9926,7 @@ impl RuntimeAgent {
         self.check_autonomy_operation()?;
         // Keep the mutation barrier across both phases, but not the preparation poll frame during child dispatch.
         let AdmittedTool {
+            first_hold,
             request,
             tool,
             backend,
@@ -9881,6 +9963,7 @@ impl RuntimeAgent {
                         tool_context,
                         timeout,
                         tool_config.max_retries,
+                        Some(first_hold),
                     )),
                 )),
             )
@@ -13889,6 +13972,8 @@ Respond in JSON format:
     // Initialize once under the root gate and retry failed initialization on the next turn.
     // A rejected refresh or missing key must leave the prior actor, confirmation and timeout actions untouched.
     async fn prepare_turn_context(&self) -> Result<()> {
+        // A stream may be first polled under stricter limits than when its gate was acquired.
+        self.check_child_pricing(ai_agents_llm::BudgetScope::capture().priced())?;
         if !self.context_initialized.load(Ordering::SeqCst) {
             self.context_manager.initialize().await?;
             self.context_initialized.store(true, Ordering::SeqCst);
@@ -13901,13 +13986,13 @@ Respond in JSON format:
         self.check_turn_timeout().await
     }
 
-    // Blocking root turn: readiness, lifecycle hooks, the shared disambiguation gate, then the internal loop.
-    //
+    // Validate scoped maintenance after storage initialization and before any ordinary receive hook.
     async fn run_loop(&self, input: &str) -> Result<AgentResponse> {
         //
         // Blocking execution must fail before a turn starts when required persistence is unavailable.
         //
         self.init_storage().await?;
+        self.check_shared_maintenance()?;
         self.begin_root_turn();
         let _root_cleanup = RootTurnCleanup::new(self);
         info!(input_len = input.len(), "Starting chat");
@@ -17563,6 +17648,11 @@ Respond in JSON format:
         terminal: RuntimeStreamTerminalSlot,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send + 'a>> {
         Box::pin(async_stream::stream! {
+            // The host may first poll the stream inside a shared account after creating it outside.
+            if let Err(error) = self.check_shared_maintenance() {
+                yield StreamChunk::error(error.to_string());
+                return;
+            }
             self.begin_root_turn();
             let _root_cleanup = RootTurnCleanup::new(self);
             self.hooks.on_message_received(input).await;
@@ -24515,6 +24605,7 @@ streaming:
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    // An authorized retry needs a new shared slot, not a second logical policy approval.
     #[tokio::test]
     async fn safely_retryable_tool_receives_a_fresh_deadline_per_attempt() {
         use ai_agents_recovery::{ErrorRecoveryConfig, ToolRecoveryConfig, ToolRetryConfig};
@@ -24546,15 +24637,21 @@ streaming:
             .build()
             .unwrap();
 
-        let record = agent
-            .invoke_tool(ToolExecutionRequest::new(
+        let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let record = budget
+            .scope(agent.invoke_tool(ToolExecutionRequest::new(
                 "retry-deadline-call",
                 "retry_deadline",
                 serde_json::json!({}),
                 ToolCallSource::Manual,
-            ))
+            )))
             .await
             .unwrap();
+        assert_eq!(budget.snapshot().tool_calls, 2);
 
         assert!(record.executed);
         assert!(record.success);
@@ -25708,6 +25805,7 @@ spawner:
         }
     }
 
+    // A shared denial preserves the first local rate slot; the next real call consumes it exactly once.
     #[tokio::test]
     async fn persistent_override_preserves_rate_history_within_generation() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -25737,6 +25835,22 @@ spawner:
             .insert("limited_override".to_string(), policy);
         let generation = agent.runtime_control().set_tool_security(security);
 
+        let denied = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_tool_calls: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        let record = denied
+            .scope(agent.invoke_tool(ToolExecutionRequest::new(
+                "shared-denied",
+                "limited_override",
+                serde_json::json!({"path":"./limited.txt"}),
+                ToolCallSource::Manual,
+            )))
+            .await
+            .unwrap();
+        assert!(!record.executed && record.output.contains("shared budget"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let first = agent
             .invoke_tool(ToolExecutionRequest::new(
                 "limited-first",

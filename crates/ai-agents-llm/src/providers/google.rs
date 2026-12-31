@@ -1099,9 +1099,7 @@ fn parse_response(
         metadata: HashMap::new(),
     };
     // Display usage may synthesize a missing total; only explicit complete billing reports may release a priced bound.
-    if crate::current_invocation_admission()
-        .is_some_and(|admission| admission.requires_priced_llm())
-    {
+    if crate::pricing_required() {
         normalized.metadata.insert(
             "_ai_agents_complete_priced_usage".into(),
             Value::Bool(
@@ -1428,8 +1426,7 @@ fn google_sse_stream(
     response: Response,
 ) -> impl futures::Stream<Item = Result<LLMChunk, LLMError>> + Send {
     // Capture the opening request class; a returned stream can be polled outside its task-local opening scope.
-    let priced = crate::current_invocation_admission()
-        .is_some_and(|admission| admission.requires_priced_llm());
+    let priced = crate::pricing_required();
     async_stream::stream! {
         let mut bytes_stream = response.bytes_stream();
         let mut pending = Vec::<u8>::new();

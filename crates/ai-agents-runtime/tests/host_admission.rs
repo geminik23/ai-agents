@@ -6,7 +6,7 @@ use ai_agents_core::{
     LLMResponse, autonomy::InvocationAdmission,
 };
 use ai_agents_llm::{mock::MockLLMProvider, scope_invocation_admission};
-use ai_agents_runtime::{Agent, AgentBuilder, RuntimeAgent};
+use ai_agents_runtime::{Agent, AgentBuilder, RuntimeAgent, SharedBudget, SharedBudgetLimits};
 use ai_agents_storage::SqliteStorage;
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -136,6 +136,84 @@ runtime:
     agent.init_storage().await.unwrap();
     agent.set_actor_id("client").unwrap();
     agent
+}
+
+// Queueing work cannot replace the host account. A rejected optional tail leaves the user turn intact.
+#[tokio::test]
+async fn shared_budget_follows_ordinary_background_and_nested_scopes() {
+    for limit in 1..=2 {
+        let budget = SharedBudget::new(SharedBudgetLimits {
+            max_llm_calls: Some(limit),
+            ..Default::default()
+        })
+        .unwrap();
+        let main = model("primary", "done");
+        let helper = model("facts", "[]");
+        let agent = notes(main.clone(), helper.clone(), "background").await;
+        let drained = budget
+            .scope(budget.scope(async {
+                agent.chat("Remember").await.unwrap();
+                agent.flush_background_tasks().await
+            }))
+            .await;
+        assert_eq!(drained.is_err(), limit == 1);
+        assert_eq!(main.call_count(), 1);
+        assert_eq!(helper.call_count() as u64, limit - 1);
+        assert_eq!(budget.snapshot().llm_calls, limit);
+    }
+}
+
+// A refusal by either owner consumes neither the shared slot nor a provider entry.
+#[tokio::test]
+async fn shared_budget_releases_only_unused_slots_and_survives_new_conversations() {
+    let budget = SharedBudget::new(SharedBudgetLimits {
+        max_llm_calls: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let p = model("main", "answer");
+    let agent = AgentBuilder::new()
+        .system_prompt("test")
+        .llm(p.clone())
+        .build()
+        .unwrap();
+    let reject = Host::limited(0);
+    assert!(
+        budget
+            .scope(scope_invocation_admission(reject, agent.chat("refused")))
+            .await
+            .is_err()
+    );
+    assert_eq!(budget.snapshot().llm_calls, 0);
+    for policy in [
+        SharedBudgetLimits {
+            max_llm_calls: Some(0),
+            ..Default::default()
+        },
+        SharedBudgetLimits {
+            max_active_seconds: Some(0),
+            ..Default::default()
+        },
+        SharedBudgetLimits {
+            max_wall_seconds: Some(0),
+            ..Default::default()
+        },
+    ] {
+        let narrower = SharedBudget::new(policy).unwrap();
+        assert!(
+            budget
+                .scope(narrower.scope(agent.chat("denied")))
+                .await
+                .is_err()
+        );
+        assert_eq!(budget.snapshot().llm_calls, 0);
+    }
+    assert_eq!(p.call_count(), 0);
+    budget.scope(agent.chat("allowed")).await.unwrap();
+    agent.start_new_session().await.unwrap();
+    assert!(budget.scope(agent.chat("still exhausted")).await.is_err());
+    assert_eq!(p.call_count(), 1);
+    assert_eq!(budget.snapshot().llm_calls, 1);
 }
 
 #[tokio::test]
@@ -598,6 +676,49 @@ runtime:
 }
 
 const UPDATE: &str = r#"{"changes":[{"dimension":"trust","perspective":"agent_to_actor","delta":0.1,"confidence":1.0}]}"#;
+
+// Raw evaluators injected after construction cannot promise that their provider respects shared limits.
+#[tokio::test]
+async fn shared_budget_requires_managed_relationship_bindings() {
+    use ai_agents_relationships::{RelationshipConfig, RelationshipEvaluator, RelationshipManager};
+    for managed in [false, true] {
+        let primary = model("main", "ok");
+        let raw = model("relations", UPDATE);
+        let helper: Arc<dyn LLMProvider> = if managed {
+            ai_agents_llm::managed_provider(raw.clone())
+        } else {
+            raw.clone()
+        };
+        let mut config = RelationshipConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.auto_update.enabled = true;
+        config.persistence.enabled = false;
+        let manager = RelationshipManager::from_config_with_evaluator(
+            config,
+            Some(Arc::new(RelationshipEvaluator::new(helper))),
+        )
+        .unwrap();
+        let agent = AgentBuilder::new()
+            .system_prompt("help")
+            .llm(primary.clone())
+            .build()
+            .unwrap()
+            .with_relationships(Arc::new(manager));
+        agent.set_actor_id("person").unwrap();
+        let budget = SharedBudget::new(SharedBudgetLimits {
+            max_llm_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let result = budget.scope(agent.chat("hello")).await;
+        assert_eq!(result.is_ok(), managed, "{result:?}");
+        assert_eq!(primary.call_count(), usize::from(managed));
+        assert_eq!(raw.call_count(), usize::from(managed));
+        assert_eq!(budget.snapshot().llm_calls, if managed { 2 } else { 0 });
+    }
+}
 
 #[tokio::test]
 async fn relationship_approval_controls_the_persisted_interaction() {

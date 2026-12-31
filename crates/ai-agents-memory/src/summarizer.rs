@@ -160,7 +160,9 @@ impl Summarizer for LLMSummarizer {
             ));
         }
 
-        completed_summary(self.llm.complete(&llm_messages, None).await?)
+        completed_summary(
+            ai_agents_llm::managed_completion(self.llm.as_ref(), &llm_messages, None).await?,
+        )
     }
 
     fn max_batch_size(&self) -> usize {
@@ -186,7 +188,9 @@ impl Summarizer for LLMSummarizer {
             ));
         }
 
-        completed_summary(self.merge_llm.complete(&llm_messages, None).await?)
+        completed_summary(
+            ai_agents_llm::managed_completion(self.merge_llm.as_ref(), &llm_messages, None).await?,
+        )
     }
 }
 
@@ -321,6 +325,35 @@ mod tests {
         ChatMessage::assistant(
             encode_native_tool_call_markers(std::slice::from_ref(&call), Some(&state)).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn shared_budget_limits_raw_summary_and_merge_handles() {
+        let provider = Arc::new(MockLLMProvider::new(vec!["first".into()]));
+        let summarizer = LLMSummarizer::new(provider.clone());
+        let budget = ai_agents_llm::SharedBudget::new(ai_agents_llm::SharedBudgetLimits {
+            max_llm_calls: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        budget
+            .scope(async {
+                assert_eq!(
+                    summarizer
+                        .summarize(&[make_message(Role::User, "document")])
+                        .await
+                        .unwrap(),
+                    "first"
+                );
+                assert!(
+                    summarizer
+                        .merge_summaries(&["a".into(), "b".into()])
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+        assert_eq!(provider.requests().len(), 1);
     }
 
     #[tokio::test]

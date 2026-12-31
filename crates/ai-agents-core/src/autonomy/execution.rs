@@ -99,6 +99,8 @@ pub trait InvocationAdmission: Send + Sync {
     }
     /// A malformed or unbounded priced request cannot be hidden by a provider fallback.
     fn reject_priced_request(&self) {}
+    /// Notify a coordinating run of a shared refusal without consuming or fabricating a local attempt.
+    fn reject_shared_budget(&self) {}
     /// Requests pricing only when the run enforces a declared-priced ceiling.
     fn requires_priced_llm(&self) -> bool {
         false

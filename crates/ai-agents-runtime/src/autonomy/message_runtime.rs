@@ -121,7 +121,7 @@ impl RuntimeAgent {
 
     // Erasure keeps optional recovery context construction out of nested observation and child polling stacks.
     // Terminal recovery errors still publish the settled original; typed re-pause stays unfinished and later uncertainty keeps its custody.
-    // Continued result restrictions also govern resumed hops, without refunding their acknowledged original effects.
+    // Delivery of a settled message has no fresh budget hold; only an actual retry needs a new one.
     async fn recover_settled_message_inner(
         &self,
         frame: &DelegateFrame,
@@ -179,6 +179,7 @@ impl RuntimeAgent {
                         context,
                         timeout,
                         config.max_retries,
+                        None,
                     )),
                 )
                 .await;

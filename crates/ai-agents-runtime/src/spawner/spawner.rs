@@ -496,10 +496,7 @@ impl AgentSpawner {
     // Model-generated child declarations cannot install their own prices or server limits inside a hard-priced run.
     // Only the spawner's host-installed authoritative registry may supply provider capabilities in that scope.
     fn validate_admission(&self, id: &str, spec: &AgentSpec) -> Result<()> {
-        if self.llm_registry.is_none()
-            && ai_agents_llm::current_invocation_admission()
-                .is_some_and(|admission| admission.requires_priced_llm())
-        {
+        if self.llm_registry.is_none() && ai_agents_llm::pricing_required() {
             return Err(AgentError::Config(
                 "priced task children require host-installed authoritative provider bindings"
                     .into(),
@@ -611,6 +608,10 @@ impl AgentSpawner {
             builder = builder.configured_task_source(source);
         }
         let agent = builder.build()?;
+        // A later caller can impose strict pricing even when construction itself was unpriced.
+        if self.llm_registry.is_none() {
+            let _ = agent.child_local_pricing.set(());
+        }
         // A child is not ready for registration until required injected or configured storage capabilities and fact initialization have completed.
         agent.init_storage().await?;
 
@@ -1182,6 +1183,7 @@ llms:
         assert!(error.contains("specialist"), "{error}");
     }
 
+    // A local declaration remains usable outside pricing enforcement, but cannot authorize its own rates later.
     #[tokio::test]
     async fn test_local_mode_configures_single_and_multi_declarations() {
         let single = r#"
@@ -1212,6 +1214,21 @@ llms:
                 .provider_name(),
             "ollama"
         );
+        let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_micro_usd: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = budget
+            .scope(crate::Agent::chat(single.agent.as_ref(), "check"))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host-installed authoritative provider bindings")
+        );
+        assert_eq!(budget.snapshot().llm_calls, 0);
         drop(single);
 
         let multi = spawner.spawn_from_yaml(multi).await.unwrap();

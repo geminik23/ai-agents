@@ -429,7 +429,56 @@ pub struct ProviderUsage {
     pub calls: Vec<ProviderCall>,
 }
 
+/// Advisory threshold crossings for retained provider events, never an admission or billing receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UsageWarnings {
+    pub tokens: bool,
+    pub cost: bool,
+    /// A missing warning does not imply headroom when coverage is incomplete.
+    pub incomplete: bool,
+}
+
 impl ProviderUsage {
+    /// Compare visible provider totals with optional warning thresholds, excluding simulations.
+    /// A known partial subtotal can warn but a missing price cannot establish zero cost.
+    pub fn warnings(&self, tokens: Option<u64>, micro_usd: Option<u64>) -> UsageWarnings {
+        let usage = &self.provider;
+        // Sum each invocation once. A partial call can have a visible side but no legacy total.
+        let mut observed = None::<u64>;
+        let mut known_cost = None::<f64>;
+        for call in &self.calls {
+            if matches!(call.details.origin, UsageOrigin::Mock | UsageOrigin::Replay) {
+                continue;
+            }
+            let fields = &call.details.fields;
+            let count = fields.total.map(|v| v.value).or_else(|| {
+                [fields.input, fields.output]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.value)
+                    .reduce(u64::saturating_add)
+            });
+            if let Some(n) = count {
+                observed = Some(observed.unwrap_or_default().saturating_add(n));
+            }
+            if let Some(cost) = call.estimated_usd.or(call.subtotal_usd) {
+                known_cost = Some(known_cost.unwrap_or_default() + cost);
+            }
+        }
+        UsageWarnings {
+            tokens: tokens
+                .zip(observed)
+                .is_some_and(|(threshold, count)| count >= threshold),
+            cost: micro_usd
+                .zip(known_cost)
+                .is_some_and(|(threshold, cost)| cost >= threshold as f64 / 1_000_000.0),
+            incomplete: self.observations_incomplete
+                || usage.partial
+                || usage.missing > 0
+                || usage.unpriced > 0,
+        }
+    }
+
     /// Use the same deduplicated, redacted events as the owning report.
     pub fn from_events<'a>(
         events: impl IntoIterator<Item = &'a ObservationEvent>,
@@ -623,6 +672,10 @@ mod tests {
             assert_eq!(report.calls[1].estimated_usd, Some(0.));
             assert_eq!(report.calls[4].estimated_usd, None);
             assert_eq!(manager.generate_report().cost_breakdown.priced_events, 4);
+            let warnings = report.warnings(Some(5050), Some(2_000_000));
+            assert!(warnings.tokens && warnings.cost && warnings.incomplete);
+            let higher = report.warnings(Some(5051), Some(3_000_000));
+            assert!(!higher.tokens && !higher.cost && higher.incomplete);
         }
     }
 
@@ -649,6 +702,8 @@ mod tests {
         assert_eq!(report.calls[0].tokens.as_ref().unwrap().total_tokens, 1000);
         assert_eq!(report.total.estimated_usd, None);
         assert_eq!(manager.snapshot_since(cursor).report.dropped_events, 1);
+        let warnings = report.warnings(Some(1000), Some(0));
+        assert!(warnings.tokens && !warnings.cost && warnings.incomplete);
     }
 
     #[test]

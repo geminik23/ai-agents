@@ -3279,6 +3279,7 @@ impl AutonomyRunner {
                 | "priced_capacity"
                 | "write_capacity"
                 | "time_violation"
+                | "shared_budget"
                 | "maintenance_capacity",
             ) => {
                 if execution

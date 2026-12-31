@@ -34,6 +34,8 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
+[Shared budgets](@/docs/rust-api.md#shared-budgets) let a Rust host reserve capacity across chat and tasks before dispatch. An uncertain charge remains protected even after the corresponding usage event leaves the reporting window.
+
 [Usage accounting](@/docs/yaml-reference.md#usage-fields) preserves partial counts and shows the rates behind known costs. Compare provider activity with mock and replay calls, including separate summary and merge roles.
 
 [Repository discovery](@/docs/cli.md#repository-discovery) lets you search a trusted workspace without local command execution, load instructions for selected files and inspect changes since the task began.

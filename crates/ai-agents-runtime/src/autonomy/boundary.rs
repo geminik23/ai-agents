@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An internal capability is minted only while the runtime's root gate excludes competing admission.
 pub(crate) struct RunOwner {
+    // A paused task retains the original account, never a numeric balance from its snapshot.
+    pub(crate) budgets: ai_agents_llm::BudgetScope,
     pub(crate) previous_exchange: Option<Box<super::CompletedExchange>>,
     // Published only on successful release of this owner, after a verified terminal ACK.
     pub(crate) returned_exchange: parking_lot::Mutex<Option<Box<super::CompletedExchange>>>,
@@ -65,6 +67,7 @@ impl RunOwner {
             return Err(AgentError::Config("empty autonomy run identity".into()));
         }
         let owner = Arc::new(Self {
+            budgets: ai_agents_llm::BudgetScope::capture(),
             previous_exchange,
             returned_exchange: Default::default(),
             events: parking_lot::RwLock::new(super::events::current_sink()),

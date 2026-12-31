@@ -621,6 +621,18 @@ impl RuntimeAgent {
                 "image turns cannot be promoted to tasks".into(),
             ));
         }
+        // Promotion must not promise restart for an account that exists only in this process.
+        if !ai_agents_llm::BudgetScope::capture().is_empty()
+            && profile
+                .settings
+                .persistence
+                .as_ref()
+                .is_some_and(|p| p.enabled != Some(false))
+        {
+            return Err(AgentError::Config(
+                "shared budgets cannot be restored across processes".into(),
+            ));
+        }
         self.preflight_priced_autonomy(profile.max_cost_usd.is_some())?;
         self.autonomy_extensions.bind_for_agent(self, &profile)?;
         self.check_autonomy_access()?;

@@ -91,9 +91,21 @@ pub async fn scope_invocation_admission<F: Future>(
     result
 }
 
-struct Attempt {
+/// Adapters that distinguish billing evidence from display usage must honor both ceilings.
+pub fn pricing_required() -> bool {
+    crate::BudgetScope::capture().priced()
+        || current_invocation_admission().is_some_and(|host| host.requires_priced_llm())
+}
+
+struct LocalAttempt {
     admission: Arc<dyn InvocationAdmission>,
     id: String,
+    priced: bool,
+}
+
+struct Attempt {
+    local: Option<LocalAttempt>,
+    shared: Option<crate::budget::Reservation>,
     settled: bool,
     dispatched: bool,
     bound: Option<ProviderCostBound>,
@@ -131,33 +143,68 @@ impl Attempt {
                 "validation invocation deadline exceeded before provider admission".into(),
             ));
         }
-        let Some(admission) = current_invocation_admission() else {
+        let admission = current_invocation_admission();
+        let budgets = crate::BudgetScope::capture();
+        if admission.is_none() && budgets.is_empty() {
             return Ok(None);
+        }
+        let local_price = admission.as_ref().is_some_and(|a| a.requires_priced_llm());
+        let priced = local_price || budgets.priced();
+        let reject_price = || {
+            if let Some(host) = &admission {
+                host.reject_priced_request();
+            }
         };
-        let priced = admission.requires_priced_llm();
         let bound = if priced {
             let request_id = uuid::Uuid::new_v4().to_string();
-            let bound = quote(&request_id).inspect_err(|_| admission.reject_priced_request())?;
+            let bound = quote(&request_id).inspect_err(|_| reject_price())?;
             if let Some(bound) = &bound {
                 bound
                     .validate(&request_id)
-                    .inspect_err(|_| admission.reject_priced_request())?;
+                    .inspect_err(|_| reject_price())?;
             }
             bound
         } else {
             None
         };
-        let id = admission.admit_priced_llm(bound.clone()).await?;
+        // A rejected local admission drops the unused shared hold without locking across the journal await.
+        if budgets.priced() && bound.is_none() {
+            reject_price();
+            return Err(LLMError::Config("missing shared budget price proof".into()));
+        }
+        let shared = if budgets.is_empty() {
+            None
+        } else {
+            Some(budgets.model(bound.as_ref()).inspect_err(|_| {
+                if let Some(host) = &admission {
+                    host.reject_shared_budget();
+                }
+            })?)
+        };
+        let local = if let Some(admission) = admission {
+            let id = admission
+                .admit_priced_llm(if local_price { bound.clone() } else { None })
+                .await?;
+            Some(LocalAttempt {
+                admission,
+                id,
+                priced: local_price,
+            })
+        } else {
+            None
+        };
         let mut attempt = Self {
-            admission,
-            id,
+            local,
+            shared,
             settled: false,
             dispatched: false,
             bound,
         };
         // A host may reject a missing quote itself. An attempt-only acknowledgement cannot price it at zero.
         if priced && attempt.bound.is_none() {
-            attempt.admission.reject_priced_request();
+            if let Some(local) = &attempt.local {
+                local.admission.reject_priced_request();
+            }
             attempt
                 .settle(serde_json::json!({"not_invoked": true}))
                 .await?;
@@ -168,11 +215,36 @@ impl Attempt {
         Ok(Some(attempt))
     }
 
-    // Failed settlement retains the admitted marker; it is never converted into a refund or cached success.
+    fn admission(&self) -> Option<&Arc<dyn InvocationAdmission>> {
+        self.local.as_ref().map(|local| &local.admission)
+    }
+
     async fn settle(&mut self, result: serde_json::Value) -> Result<(), LLMError> {
-        self.admission
-            .settle_priced_llm(&self.id, result, None)
-            .await?;
+        self.acknowledge(result, None).await
+    }
+
+    // The shared balance cannot release a difference before the original journal acknowledges it.
+    // A shared-only quote is never injected into an unpriced task checkpoint.
+    async fn acknowledge(
+        &mut self,
+        result: serde_json::Value,
+        receipt: Option<ProviderCostSettlement>,
+    ) -> Result<(), LLMError> {
+        if let Some(local) = &self.local {
+            local
+                .admission
+                .settle_priced_llm(
+                    &local.id,
+                    result,
+                    if local.priced { receipt.clone() } else { None },
+                )
+                .await?;
+        }
+        if let Some(shared) = self.shared.take()
+            && self.dispatched
+        {
+            shared.settle(receipt.as_ref());
+        }
         self.settled = true;
         Ok(())
     }
@@ -194,11 +266,7 @@ impl Attempt {
             Ok(response) => serde_json::json!({"response":response}),
             Err(error) => serde_json::json!({"error":error.to_string()}),
         };
-        self.admission
-            .settle_priced_llm(&self.id, data, settlement)
-            .await?;
-        self.settled = true;
-        Ok(())
+        self.acknowledge(data, settlement).await
     }
 
     // Final stream billing uses a distinct capability; unary hooks must never receive a fabricated ordinary response.
@@ -216,23 +284,18 @@ impl Attempt {
         if let (Some(bound), Some(settlement)) = (&self.bound, &settlement) {
             validate_cost_settlement(bound, settlement)?;
         }
-        self.admission
-            .settle_priced_llm(
-                &self.id,
-                serde_json::json!({"stream_finished":true}),
-                settlement,
-            )
-            .await?;
-        self.settled = true;
-        Ok(())
+        self.acknowledge(serde_json::json!({"stream_finished":true}), settlement)
+            .await
     }
 }
 
 impl Drop for Attempt {
     // Dispatch may have occurred, so abandoned work remains charged even when its speculative branch loses.
     fn drop(&mut self) {
-        if !self.settled {
-            self.admission.abandon_llm(&self.id);
+        if !self.settled
+            && let Some(local) = &self.local
+        {
+            local.admission.abandon_llm(&local.id);
         }
     }
 }
@@ -244,6 +307,9 @@ fn check_provider_result(admission: Option<&Arc<dyn InvocationAdmission>>) -> Re
     let stopped = admission.is_some_and(|admission| admission.execution_stopped());
     let remaining = admission.and_then(|admission| admission.remaining_duration());
     if proof.is_err()
+        || crate::BudgetScope::capture()
+            .remaining()
+            .is_some_and(|time| time.is_zero())
         || stopped
         || remaining.is_some_and(|duration| duration.is_zero())
         || crate::current_invocation_bounds().is_some_and(|bounds| bounds.remaining().is_zero())
@@ -263,7 +329,8 @@ async fn bounded_provider<F: Future>(
     future: F,
 ) -> Result<F::Output, LLMError> {
     let bounds = crate::current_invocation_bounds();
-    let admission = attempt.as_ref().map(|attempt| attempt.admission.clone());
+    let budgets = crate::BudgetScope::capture();
+    let admission = attempt.as_deref().and_then(Attempt::admission).cloned();
     if admission
         .as_ref()
         .is_some_and(|admission| admission.execution_stopped())
@@ -286,6 +353,7 @@ async fn bounded_provider<F: Future>(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
+    let remaining = remaining.into_iter().chain(budgets.remaining()).min();
     let work = async {
         let mut dispatched = attempt.as_ref().is_some_and(|attempt| attempt.dispatched);
         let mut future = std::pin::pin!(future);
@@ -305,6 +373,7 @@ async fn bounded_provider<F: Future>(
                 || stopped
                 || remaining.is_some_and(|duration| duration.is_zero())
                 || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
+                || budgets.remaining().is_some_and(|time| time.is_zero())
                 // The synchronous host checks above can close the initiating scope after evidence was sampled.
                 // Check its lifetime last, without rerunning callbacks or revoking settlement for a dispatched body.
                 || (!dispatched && INVOCATION_ADMISSION.try_with(|scope| scope.lifetime.closed()).unwrap_or(false))
@@ -315,6 +384,7 @@ async fn bounded_provider<F: Future>(
             }
             // Only this final non-awaiting boundary proves dispatch; a rejected first poll remains an acknowledged non-invocation.
             if let Some(attempt) = attempt.as_mut() {
+                if let Some(shared) = attempt.shared.as_mut() { shared.dispatch(); }
                 attempt.dispatched = true;
             }
             dispatched = true;
@@ -374,7 +444,7 @@ pub async fn managed_completion(
     if let Some(attempt) = &mut attempt {
         attempt.settle_response(provider, &result).await?;
     }
-    check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+    check_provider_result(attempt.as_ref().and_then(Attempt::admission))?;
     result
 }
 
@@ -405,7 +475,7 @@ pub async fn managed_choice(
         };
         attempt.settle(evidence).await?;
     }
-    check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+    check_provider_result(attempt.as_ref().and_then(Attempt::admission))?;
     result
 }
 
@@ -428,6 +498,7 @@ impl ManagedProvider {
     ) -> Result<ai_agents_core::ImageStream, LLMError> {
         let bounds = crate::current_invocation_bounds();
         let evidence = crate::current_invocation_evidence();
+        let budgets = crate::BudgetScope::capture();
         let mut attempt = if images.is_some() {
             Self::admit_images().await?
         } else {
@@ -458,70 +529,79 @@ impl ManagedProvider {
             move |(mut source, mut attempt, done, bounds, mut final_usage)| {
                 let evidence = evidence.clone();
                 let provider = provider.clone();
+                let budgets = budgets.clone();
                 async move {
-                    crate::scope_invocation_evidence(
-                        evidence,
-                        crate::scope_invocation_bounds(bounds, async move {
-                            if done {
-                                return None;
-                            }
-                            // EOF/error acknowledgement belongs to the same captured restriction scope as the returned stream body.
-                            let next = match bounded_provider(attempt.as_mut(), source.next()).await
-                            {
-                                Ok(next) => next,
-                                Err(error) => {
-                                    return Some((
-                                        Err(error),
-                                        (source, attempt, true, bounds, final_usage),
-                                    ));
+                    budgets
+                        .scope(crate::scope_invocation_evidence(
+                            evidence,
+                            crate::scope_invocation_bounds(bounds, async move {
+                                if done {
+                                    return None;
                                 }
-                            };
-                            match next {
-                                Some(Ok(chunk)) => {
-                                    // Only an explicit final receipt may become billing evidence; partial frames never release a bound.
-                                    if chunk.is_final {
-                                        final_usage = chunk.usage;
+                                // EOF/error acknowledgement belongs to the same captured restriction scope as the returned stream body.
+                                let next =
+                                    match bounded_provider(attempt.as_mut(), source.next()).await {
+                                        Ok(next) => next,
+                                        Err(error) => {
+                                            return Some((
+                                                Err(error),
+                                                (source, attempt, true, bounds, final_usage),
+                                            ));
+                                        }
+                                    };
+                                match next {
+                                    Some(Ok(chunk)) => {
+                                        // Only an explicit final receipt may become billing evidence; partial frames never release a bound.
+                                        if chunk.is_final {
+                                            final_usage = chunk.usage;
+                                        }
+                                        Some((
+                                            Ok(chunk),
+                                            (source, attempt, false, bounds, final_usage),
+                                        ))
                                     }
-                                    Some((Ok(chunk), (source, attempt, false, bounds, final_usage)))
-                                }
-                                Some(Err(error)) => {
-                                    let settlement = if let Some(attempt) = &mut attempt {
-                                        attempt
+                                    Some(Err(error)) => {
+                                        let settlement =
+                                            if let Some(attempt) = &mut attempt {
+                                                attempt
                                             .settle(serde_json::json!({"error":error.to_string()}))
                                             .await
-                                    } else {
-                                        Ok(())
-                                    };
-                                    Some((
-                                        Err(settlement.err().unwrap_or(error)),
-                                        (source, attempt, true, bounds, final_usage),
-                                    ))
-                                }
-                                None => {
-                                    if let Some(admitted) = &mut attempt
-                                        && let Err(error) = admitted
-                                            .settle_stream(provider.as_ref(), final_usage.as_ref())
-                                            .await
-                                    {
-                                        return Some((
-                                            Err(error),
+                                            } else {
+                                                Ok(())
+                                            };
+                                        Some((
+                                            Err(settlement.err().unwrap_or(error)),
                                             (source, attempt, true, bounds, final_usage),
-                                        ));
+                                        ))
                                     }
-                                    if let Err(error) = check_provider_result(
-                                        attempt.as_ref().map(|attempt| &attempt.admission),
-                                    ) {
-                                        return Some((
-                                            Err(error),
-                                            (source, attempt, true, bounds, final_usage),
-                                        ));
+                                    None => {
+                                        if let Some(admitted) = &mut attempt
+                                            && let Err(error) = admitted
+                                                .settle_stream(
+                                                    provider.as_ref(),
+                                                    final_usage.as_ref(),
+                                                )
+                                                .await
+                                        {
+                                            return Some((
+                                                Err(error),
+                                                (source, attempt, true, bounds, final_usage),
+                                            ));
+                                        }
+                                        if let Err(error) = check_provider_result(
+                                            attempt.as_ref().and_then(Attempt::admission),
+                                        ) {
+                                            return Some((
+                                                Err(error),
+                                                (source, attempt, true, bounds, final_usage),
+                                            ));
+                                        }
+                                        None
                                     }
-                                    None
                                 }
-                            }
-                        }),
-                    )
-                    .await
+                            }),
+                        ))
+                        .await
                 }
             },
         );
@@ -589,7 +669,7 @@ impl LLMProvider for ManagedProvider {
                 .settle_response(self.inner.as_ref(), &result)
                 .await?;
         }
-        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+        check_provider_result(attempt.as_ref().and_then(Attempt::admission))?;
         result
     }
 
@@ -612,7 +692,7 @@ impl LLMProvider for ManagedProvider {
                 .settle_response(self.inner.as_ref(), &result)
                 .await?;
         }
-        check_provider_result(attempt.as_ref().map(|attempt| &attempt.admission))?;
+        check_provider_result(attempt.as_ref().and_then(Attempt::admission))?;
         result
     }
 
@@ -645,7 +725,7 @@ impl LLMProvider for ManagedProvider {
                 .settle_response(self.inner.as_ref(), &result)
                 .await?;
         }
-        check_provider_result(attempt.as_ref().map(|a| &a.admission))?;
+        check_provider_result(attempt.as_ref().and_then(Attempt::admission))?;
         result
     }
 

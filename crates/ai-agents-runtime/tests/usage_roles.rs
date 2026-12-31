@@ -2,6 +2,7 @@
 use ai_agents_core::{
     ChatMessage, FinishReason, LLMChunk, LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse,
     TokenUsage,
+    autonomy::{ProviderCostBound, ProviderCostSettlement, ProviderRequest},
     usage::{self, UsageFields, UsageOrigin},
 };
 use ai_agents_observability::{ModelPricing, ObservabilityConfig, ObservabilityManager};
@@ -37,6 +38,33 @@ impl LLMProvider for Meter {
     }
     fn usage_origin(&self) -> UsageOrigin {
         UsageOrigin::Mock
+    }
+    // Fixed fixture fees are independent of optional display token reports.
+    fn request_cost_bound(
+        &self,
+        request: &ProviderRequest<'_>,
+    ) -> Result<Option<ProviderCostBound>, LLMError> {
+        Ok(Some(ProviderCostBound {
+            provider_identity: self.model.into(),
+            pricing_identity: "fixture".into(),
+            request_id: request.request_id.into(),
+            max_micro_usd: if self.model == "main-model" {
+                50_000
+            } else {
+                40_000
+            },
+        }))
+    }
+    // Each successful fixture invocation owes its entire fixed fee.
+    fn settle_request_cost(
+        &self,
+        bound: &ProviderCostBound,
+        _: &LLMResponse,
+    ) -> Result<Option<ProviderCostSettlement>, LLMError> {
+        Ok(Some(ProviderCostSettlement {
+            bound: bound.clone(),
+            charged_micro_usd: bound.max_micro_usd,
+        }))
     }
     fn input_token_limit(&self) -> Option<u32> {
         Some(self.limit.load(Ordering::SeqCst) as u32)
@@ -75,6 +103,62 @@ impl LLMProvider for Meter {
     {
         Err(LLMError::Other("unexpected stream".into()))
     }
+}
+
+// Eviction of the summary event cannot make its charge available to the primary request.
+#[tokio::test]
+async fn shared_budget_keeps_auxiliary_fees_after_observation_loss() {
+    use ai_agents_memory::{LLMSummarizer, Summarizer};
+    let mut cfg = ObservabilityConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    cfg.aggregation.window_size = 1;
+    let manager = ObservabilityManager::new(cfg);
+    let main = Meter::new("main-model");
+    let summary = Meter::new("summary-model");
+    let merge = Meter::new("merge-model");
+    let agent = AgentBuilder::new()
+        .system_prompt("help")
+        .llm(main.clone())
+        .llm_alias("short", summary.clone())
+        .llm_alias("merge", merge.clone())
+        .observability(manager.clone())
+        .build()
+        .unwrap();
+    let helper = LLMSummarizer::new(agent.llm_registry().get("short").unwrap())
+        .with_merge_llm(agent.llm_registry().get("merge").unwrap());
+    let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+        max_micro_usd: Some(100_000),
+        ..Default::default()
+    })
+    .unwrap();
+    budget
+        .scope(async {
+            let batch = helper
+                .summarize(&[ChatMessage::user("input")])
+                .await
+                .unwrap();
+            assert_eq!(
+                helper
+                    .merge_summaries(&["earlier".into(), batch])
+                    .await
+                    .unwrap(),
+                "Merged facts"
+            );
+            assert!(manager.provider_usage().observations_incomplete);
+            assert!(agent.chat("work").await.is_err());
+        })
+        .await;
+    assert_eq!(main.entries.load(Ordering::SeqCst), 0);
+    assert_eq!(summary.entries.load(Ordering::SeqCst), 1);
+    assert_eq!(merge.entries.load(Ordering::SeqCst), 1);
+    let view = budget.snapshot();
+    assert_eq!(
+        (view.settled_micro_usd, view.remaining_micro_usd),
+        (80_000, Some(20_000))
+    );
+    assert_eq!(view.llm_calls, 2);
 }
 
 #[tokio::test]
@@ -123,14 +207,22 @@ memory:
         .build()
         .unwrap(),
     );
+    let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+        max_llm_calls: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
     for n in 0..4 {
-        agent
-            .chat(&format!("{n} {}", "한".repeat(200)))
+        budget
+            .scope(agent.chat(&format!("{n} {}", "한".repeat(200))))
             .await
             .unwrap();
     }
     main.limit.store(900, Ordering::SeqCst);
-    agent.chat("Summarize the decision").await.unwrap();
+    budget
+        .scope(agent.chat("Summarize the decision"))
+        .await
+        .unwrap();
     main.limit.store(10000, Ordering::SeqCst);
     let config = serde_yaml::from_str(
         r#"
@@ -145,7 +237,11 @@ completion: {judge: {llm: quality, criteria: [Correctness]}}
         Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "roles".into()).unwrap());
     let runner =
         AutonomyRunner::try_new(agent, config, Default::default(), store, "roles".into()).unwrap();
-    let run = runner.run("Answer and verify.", None).await.unwrap().run;
+    let run = budget
+        .scope(runner.run("Answer and verify.", None))
+        .await
+        .unwrap()
+        .run;
     assert_eq!(run.status, TaskRunStatus::Completed);
     let report = manager.provider_usage();
     let mut total = 0;
@@ -172,6 +268,7 @@ completion: {judge: {llm: quality, criteria: [Correctness]}}
             }
         }
     }
+    assert_eq!(budget.snapshot().llm_calls, total as u64);
     assert_eq!(report.total.calls, total as u64);
     assert_eq!(report.simulation.calls, total as u64);
     assert_eq!(report.provider.calls, 0);
