@@ -420,6 +420,12 @@ impl CliRepl {
                 }
                 control.cancel();
             }
+            #[cfg(target_os = "linux")]
+            if io.repository_host && crate::repository::investigations::reserved(input) {
+                let message = io.explore_control(input).await;
+                io.write(format!("{message}\n")).await?;
+                continue;
+            }
             // Attachment commands must not become model text on unsupported terminals or malformed input.
             let mut prepared = None;
             let command = input

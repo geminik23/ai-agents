@@ -232,7 +232,12 @@ async fn run_with_host_options(
                 targets,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"));
+            .map_err(|e| {
+                match e.downcast::<crate::repository::InvestigationRecovery>() {
+                    Ok(owner) => anyhow::Error::new(*owner),
+                    Err(other) => anyhow::anyhow!("{other}"),
+                }
+            });
         }
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");

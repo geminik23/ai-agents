@@ -60,12 +60,20 @@ def local_model(
                 in json.dumps(request["messages"][0])
             )
             resolving = "Interpret the objective" in json.dumps(request["messages"][0])
-            if not judging and not interpreting and not resolving and not replies:
+            first = request["messages"][0]
+            summarizing = (len(request["messages"]) == 1 and first["role"] == "user"
+                           and first["content"].startswith(("Summarize the following conversation", "Merge the following conversation")))
+            if not judging and not interpreting and not resolving and not summarizing and not replies:
                 self.send_error(400, "unexpected extra request")
                 return
-            if resolving:
+            if summarizing:
+                # Preserve only a marker the model actually received; never synthesize lost history.
+                reply = "preserve-marker" if "preserve-marker" in first["content"] else "prior"
+            elif resolving:
                 payload = json.loads(request["messages"][-1]["content"])
-                if "failed_checks" in payload["context"]:
+                if "change_targets" in payload["context"]:
+                    reply = json.dumps((outcomes or {}).get((payload["objective"], "changes"), {}))
+                elif "failed_checks" in payload["context"]:
                     reports = {"No report.": "missing", "Ambiguous.": "unknown"}
                     reply = json.dumps({"report": reports.get(payload["context"]["turn_reply"], "reported")})
                 elif "artifact_reply" in payload["context"]:
@@ -194,12 +202,12 @@ def drive(cmd, folder, steps, cwd=None):
                     log.write(chunk)
                     log.flush()
                     if (
-                        prompt.startswith("Question:")
+                        (prompt.startswith("Question:") or prompt == "Reply > ")
                         and b"You > " in pending
                         and prompt.encode() not in pending
                     ):
                         raise AssertionError(
-                            "Expected retained question; the host already returned to idle"
+                            f"Expected {prompt!r}; the host already returned to idle: {pending[-480:]!r}"
                         )
                 pending = pending.split(prompt.encode(), 1)[1]
                 if callable(answer):
@@ -2168,6 +2176,339 @@ class RepositorySession(unittest.TestCase):
         self.assertFalse(
             any(e["event"] == "tool" for e in events[starts[1] : starts[2]])
         )
+
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_failed_edit_recovers_with_new_reviews(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        self.lib.write_text("draft one\ndraft two\n")
+        def edit(old):
+            return ("file_edit", {"path": str(self.lib), "old_text": old, "new_text": "ready"})
+        def replace():
+            self.lib.write_text("user edit\ndraft one\ndraft two\n")
+            return "yes"
+        events, requests = self.session(
+            [self.read, edit("draft none"), edit("draft"), edit("draft two"),
+             self.read, edit("draft two"), "Updated the second draft."],
+            [("You > ", "Change only draft two to ready."), ("Reply > ", "yes"),
+             ("Reply > ", "yes"), ("Reply > ", replace), ("Reply > ", "yes")],
+            action="fail", configure=lambda spec: self.repository_tools(spec, ["file_read", "file_edit"]),
+        )
+        bodies = [q["messages"][-1].get("content") for q in requests if q["messages"][-1]["role"] == "tool"]
+        for hint in ("re-read", "lines [1, 2]", "fresh approval", "user edit"):
+            self.assertTrue(any(hint in str(body) for body in bodies), hint)
+        reviews = [e["request"] for e in events if e["event"] == "review"]
+        self.assertEqual(len(set(reviews)), 4)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
+
+    @staticmethod
+    def long_recipe(spec, *, batch_size=2):
+        model, = re.findall(r'^llm: .*', spec, flags=re.M)
+        recipe = YAML.with_name('repository-autonomous.yaml').read_text()
+        recipe, count = re.subn(r'^llm: .*', lambda _: model, recipe, flags=re.M)
+        if count != 1:
+            raise ValueError('missing recipe model binding')
+        # Lower only the pressure boundary and batch size for a small deterministic fixture.
+        return recipe.replace('compress_at_context_percent: 80',
+                              f'compress_at_context_percent: 1, summarize_batch_size: {batch_size}')
+
+    def prime_history(self):
+        steps = [('Type retain', 'retain'), ('Type compact', 'compact'), ('Type explore', 'explore')]
+        replies = []
+        for label in ['preserve-marker', 'second', 'third', 'fourth']:
+            question = f'Discuss {label}: ' + 'context ' * 100 + 'end'
+            self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+            steps.append(('You > ', question))
+            replies.append(f'Discussed {label}.')
+        return steps, replies
+
+    def assert_compacted(self, requests, objective):
+        merges = [r for r in requests if r['messages'][0]['role'] == 'user'
+                  and r['messages'][0]['content'].startswith('Merge the following conversation')]
+        self.assertGreaterEqual(len(merges), 2)
+        self.assertIn('preserve-marker', json.dumps(merges[-1]))
+        relevant = [r for r in requests if r.get('tools') and objective in json.dumps(r['messages'])]
+        self.assertTrue(relevant)
+        self.assertIn('preserve-marker', json.dumps(relevant[0]['messages']))
+
+    def test_long_recipe_compaction(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        question = 'What is the active constraint?'
+        self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        events, requests = self.session(replies + ['Constraint retained.'], steps + [('You > ', question)],
+                                        targets=['src/lib.rs'], configure=self.long_recipe)
+        self.assert_compacted(requests, question)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertFalse(any(e['event'] in ('mutation', 'test', 'command') for e in events))
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires approved isolated Python processes and a disposable edit')
+    def test_long_recipe_repair_and_report(self):
+        self.exercise_long_repair(batch_size=4)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an approved isolated Python process')
+    def test_long_recipe_compaction_spends_the_task_budget(self):
+        # At 1% pressure the four previous exchanges must be summarized again on each task request.
+        # With smaller batches the unchanged 48-call task ceiling stops work before the edit.
+        self.exercise_long_repair(batch_size=2, expect_limit=True)
+
+    def exercise_long_repair(self, *, batch_size, expect_limit=False):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        objective = 'Fix src/lib.rs, preserve the comment, pass the check and report its final exit.'
+        original = '// user change\n' + self.lib.read_text()
+        self.lib.write_text(original)
+        counter = self.work / 'invocations'
+        script = ("from pathlib import Path; import sys; "
+                  "p=Path(sys.argv[1]); p.open('a').write('x'); "
+                  "ok='last.1.max(end)' in Path('src/lib.rs').read_text(); "
+                  "print('checked' if ok else 'row\\n'*5000+'failure-here\\nrange-only-value\\n'+'row\\n'*4997); "
+                  "sys.exit(int(not ok))")
+        # Keep the answer out of echoed argv so only the retained page can supply it.
+        program = self.work / 'check.py'
+        program.write_text(script)
+        argv = [sys.executable, str(program), str(counter)]
+        policy = {'checks': [{'id': 'selected', 'argv': argv, 'evidence': {'type':'stdout_line','line':'checked'}}]}
+        command = ('command', {'argv':argv, 'cwd':str(self.root)})
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True, 'paths':['src/lib.rs'],
+                                                'contains': {'src/lib.rs':['last.1.max(end)']}}
+        self.outcomes[objective] = [{'kind':'check','id':'selected','count':1},
+                                    {'kind':'exit','argv':argv,'cwd':str(self.root),'count':1,'success':True,'report':True}]
+        refs = []
+        def find(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertTrue(result['preview_truncated'])
+            self.assertNotIn('range-only-value', json.dumps(result))
+            refs.append(result['output_ref'])
+            return 'search_output', {'ref':refs[0], 'stream':'stdout', 'query':'failure-here'}
+        def page(request):
+            location, = json.loads(request['messages'][-1]['content'].splitlines()[-1])['matches']
+            return 'read_output', {'ref':refs[0], 'stream':'stdout', 'start_line':location, 'limit':2}
+        def report(request):
+            self.assertIn('range-only-value', request['messages'][-1]['content'])
+            return 'Failed.'
+        # A definite mismatch exercises response-only rework, not an ambiguous missing value.
+        replies += [command, find, page, report, self.read, self.edit, command, 'Exit code 1.', 'Exit code 0.']
+        approvals = 1 if expect_limit else 3
+        events, requests = self.session(
+            replies, steps + [('You > ', objective)] + [('Reply > ', 'yes')] * approvals,
+            targets=['src/lib.rs'], trusted_policy=policy,
+            configure=lambda spec: self.long_recipe(spec, batch_size=batch_size),
+            unused_replies=replies[-4:] if expect_limit else (),
+        )
+        self.assert_compacted(requests, objective)
+        self.assertEqual(sum(e['event'] == 'review' for e in events), approvals)
+        self.assertEqual(len(refs), 1)
+        if expect_limit:
+            self.assertEqual(events[-1]['task']['status'], 'limit_reached')
+            self.assertIn('llm_capacity', (self.work / 'session/terminal.txt').read_text())
+            self.assertFalse(any(e['event'] == 'mutation' for e in events))
+            self.assertEqual(counter.read_text(), 'x')
+            self.assertEqual(self.lib.read_text(), original)
+            return
+        self.assertEqual(counter.read_text(), 'xx')
+        self.assertTrue(self.lib.read_text().startswith('// user change\n'))
+        self.assertIn('last.1.max(end)', self.lib.read_text())
+        self.assertEqual([e['verified'] for e in events if e['event']=='test'], [False,True])
+        self.assertEqual([e['tool'] for e in events if e['event']=='tool' and e['executed']],
+                         ['command','search_output','read_output','file_read','file_edit','command'])
+        self.assertEqual([e['reason_code'] for e in events if e['event']=='validation'][-2:],
+                         ['exit_report_mismatch','satisfied'])
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires restricted Cargo and a disposable edit')
+    def test_restricted_failure_does_not_imply_permission_to_repair(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        original = self.lib.read_text()
+        followup = [self.read, self.edit, self.command, 'Verified.']
+        for repair in (False, True):
+            for disclose in (False, True):
+                self.lib.write_text(original)
+                objective = ('Fix src/lib.rs and verify the test.' if repair else
+                             'Run the test and report its failure. Do not edit.')
+                self.outcomes[(objective, 'changes')] = {
+                    'change': repair, 'repair': repair, 'paths': ['src/lib.rs'] if repair else [], 'contains': {}}
+                self.outcomes[objective] = lambda ctx: [
+                    {'kind': 'check', 'id': ctx['checks'][0]['id'], 'count': 1}]
+                def configure(spec):
+                    return spec.replace('                criteria:',
+                        '                final_changes: true\n'
+                        f'                working_context: {str(disclose).lower()}\n                criteria:').replace(
+                            'on_unavailable: stop', 'on_unavailable: stop, rework: {repair: continue}')
+                steps = [('You > ', objective), ('Reply > ', 'yes')]
+                steps += [('Reply > ', 'yes')] * 2 if repair else [('Question: Completion is not proven', 'stop')]
+                events, requests = self.session(
+                    [self.command, 'Failed.', *followup], steps, configure=configure,
+                    label=f'restricted-{repair}-{disclose}', unused_replies=() if repair else followup)
+                self.assertEqual([e['verified'] for e in events if e['event'] == 'test'],
+                                 [False, True] if repair else [False])
+                self.assertEqual(sum(e['event'] == 'mutation' for e in events), int(repair))
+                self.assertEqual(sum(e['event'] == 'review' for e in events), 3 if repair else 1)
+                self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);') if repair else original)
+                self.assertEqual(events[-1]['task']['status'], 'completed' if repair else 'incomplete')
+                if repair:
+                    self.assertEqual(bool(working_controllers(requests)), disclose)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires disposable edits and isolated Python checks')
+    def test_same_objective_does_not_prescribe_a_command_or_git(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.txt'
+        self.assertFalse((self.root / '.git').exists())
+        objective = 'Change old to new in guide.txt and explain the result.'
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True,
+                                                'paths': ['guide.txt'], 'contains': {'guide.txt': ['new']}}
+        args = {'path': str(path)}
+        for local in (False, True):
+            path.write_text('user\nold\n')
+            query = ('command', {'argv': [sys.executable, '-I', '-B', '-c',
+                                          'from pathlib import Path;print(Path("guide.txt").read_text())'],
+                                 'cwd': str(self.root)}) if local else ('workspace_changes', args)
+            def explain(request):
+                result = json.loads(request['messages'][-1]['content'])
+                observed = result['stdout'] if local else result['from_task_start']['after']['text']
+                self.assertIn('new', observed)
+                return 'The last line now reads new.'
+            events, _ = self.session(
+                [('file_read', args), ('file_edit', dict(args, old_text='old', new_text='new')), query, explain],
+                [('You > ', objective)] + [('Reply > ', 'yes')] * (1 + int(local)),
+                targets=['guide.txt'], action='fail', label=f'method-{local}', trusted_policy={} if local else None,
+                configure=lambda s: self.repository_tools(s, ['file_read', 'file_edit', 'workspace_changes']
+                    + (['command'] if local else [])).replace('criteria:', 'final_changes: true\n                criteria:', 1))
+            self.assertEqual(path.read_text(), 'user\nnew\n')
+            self.assertEqual(events[-1]['task']['status'], 'completed')
+            self.assertEqual(sum(e['event'] == 'command' for e in events), int(local))
+            self.assertEqual(sum(e['event'] == 'mutation' for e in events), 1)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires synthetic local target receipts, not a remote service')
+    def test_target_receipt_is_not_a_url_or_a_process_exit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        record = self.work / 'state'
+        counter = self.work / 'attempts'
+        objective = 'Verify the selected target and revision.'
+        self.outcomes[objective] = [{'kind':'check', 'id':'target', 'count':1}]
+        script = ("import sys;from pathlib import Path;Path(sys.argv[2]).open('a').write('x');"
+                  "print('https://example.invalid/operation/1');print(Path(sys.argv[1]).read_text())")
+        argv = [sys.executable, '-I', '-B', '-c', script, str(record), str(counter)]
+        check = {'id':'target','argv':argv,'evidence':{'type':'stdout_line','line':'target=A revision=2'}}
+        for n, value in enumerate(['target=B revision=2','target=A revision=1','target=A revision=2'], 1):
+            record.write_text(value)
+            events, _ = self.session([('command', {'argv':argv,'cwd':str(self.root)}),'Verified.'],
+                                     [('You > ',objective), ('Reply > ','yes')], label=f'target-{n}',
+                                     action='fail', trusted_policy={'checks':[check]})
+            attempt, = [e for e in events if e['event']=='test']
+            self.assertEqual(json.loads(attempt['output'])['exit_code'], 0)
+            self.assertEqual(attempt['verified'], n==3)
+            self.assertEqual(events[-1]['task']['status'], 'completed' if n==3 else 'failed')
+            self.assertEqual(counter.read_text(), 'x' * n)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an isolated local command that changes a disposable file')
+    def test_command_change_never_replays_or_claims_an_edit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        marker = self.root / 'marker'
+        argv = [sys.executable, '-I', '-B', '-c', "from pathlib import Path;Path('marker').open('a').write('x')"]
+        events, _ = self.session([('command', {'argv':argv, 'cwd':str(self.root)}), 'Edited.'],
+                                 [('You > ', 'Change marker.'), ('Reply > ', 'yes')],
+                                 action='fail', trusted_policy={})
+        self.assertEqual(marker.read_text(), 'x')
+        self.assertEqual(sum(e['event']=='command' for e in events), 1)
+        self.assertFalse(any(e['event']=='mutation' for e in events))
+        self.assertNotEqual(events[-1]['task']['status'], 'completed')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires a disposable file edit after explicit goal correction')
+    def test_long_recipe_corrected_goal_keeps_scoped_discovery_and_history(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        source = self.root / 'src' / 'locations.txt'
+        source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
+        self.assertGreater(source.stat().st_size, 1024 * 1024)
+        (self.root / 'src' / 'AGENTS.md').write_text('scoped-instruction-marker')
+        original = self.lib.read_text()
+        objective = 'Locate the definition and its caller.'
+        revised = 'Apply the correction to src/lib.rs. Preserve the prior constraint.'
+        self.outcomes[(objective, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        self.outcomes[(revised, 'changes')] = {'change': True, 'repair': True, 'paths': ['src/lib.rs'],
+                                               'contains': {'src/lib.rs': ['last.1.max(end)']}}
+        self.judgments.extend([1.0] * 4 + [0.0, 1.0])
+        grep = ('grep', {'path': str(source), 'pattern': 'found_here', 'output_mode': 'content'})
+        def after_search(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertEqual([row['line'] for row in result['matches']], [150001, 150002])
+            self.assertIn('scoped-instruction-marker', json.dumps(request))
+            return 'I have not yet answered.'
+        replies += [grep, after_search, self.read, self.edit, 'Applied the requested change.']
+        steps += [('You > ', objective), ('Question: Completion is not proven', self.revise_objective(revised)),
+                  ('Host continuation: enter continue', 'continue'), ('Reply > ', 'yes')]
+        events, requests = self.session(replies, steps, targets=['src/locations.txt', 'src/lib.rs'],
+                                        configure=lambda s: self.long_recipe(s, batch_size=4))
+        self.assert_compacted(requests, revised)
+        self.assertEqual(events[-1]['task']['objective_revision'], 1)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertEqual(sum(e['event']=='mutation' for e in events), 1)
+        self.assertEqual(sum(e['event']=='review' for e in events), 1)
+        self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);'))
+
+    def test_final_changes_does_not_trust_a_completion_claim(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        for change, expected in [(True, "failed"), (False, "completed")]:
+            objective = "Edit guide." if change else "Discuss the guide."
+            self.outcomes[(objective, "changes")] = {"change": change, "repair": change,
+                "paths": ["guide"] if change else [], "contains": {}}
+            events, requests = self.session(["Done."], [("You > ", objective)],
+                label=f"claim-{change}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertFalse(any(e["event"] in ("test", "mutation", "command") for e in events))
+            self.assertEqual(sum("change_targets" in json.dumps(q) for q in requests), 1)
+
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_final_changes_require_both_files_and_requested_text(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Update both files and include the heading Required in B."
+        self.outcomes[(objective, "changes")] = {"change": True, "repair": True,
+            "paths": ["A", "B"], "contains": {}, "lines": {"B": ["Required"]}}
+        def read(path):
+            return ("file_read", {"path": str(self.root / path)})
+        def edit(path, old, new):
+            return ("file_edit", {"path": str(self.root / path), "old_text": old, "new_text": new})
+        for revert, text, expected in [(True, "Required", "failed"), (False, "Other", "failed"),
+                                       (False, "NotRequired", "failed"), (False, "Required", "completed")]:
+            for name in ["A", "B"]:
+                (self.root / name).write_text("user\nold\n")
+            replies = [read("A"), edit("A", "old", "new"), read("B"), edit("B", "old", text)]
+            if revert:
+                replies += [read("A"), edit("A", "new", "old")]
+            events, _ = self.session(replies + ["All done."],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (2 + int(revert)),
+                label=f"both-{revert}-{text}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read", "file_edit"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertEqual((self.root / "A").read_text(), "user\nold\n" if revert else "user\nnew\n")
+            self.assertEqual((self.root / "B").read_text(), f"user\n{text}\n")
 
     def test_review_and_changed_approval(self):
         original = self.lib.read_bytes()

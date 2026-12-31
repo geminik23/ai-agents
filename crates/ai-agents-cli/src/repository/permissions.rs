@@ -112,7 +112,8 @@ impl Controller {
                 }),
             )
         };
-        let watch = Watch::for_workspace(&state.root, on)?;
+        let capture = state.tested.lock().unwrap().check_content;
+        let watch = Watch::workspace(&state.root, on, capture)?;
         anyhow::ensure!(
             !on || state
                 .local
@@ -128,7 +129,9 @@ impl Controller {
         agent.set_command_runner(runner);
         state.local.active.store(on, Ordering::Release);
         *state.watch.lock().unwrap() = Some(watch);
-        state.tested.lock().unwrap().clear();
+        let mut ledger = state.tested.lock().unwrap();
+        ledger.commands.clear();
+        ledger.interrupt();
         state.review.lock().unwrap().take();
         Ok(())
     }

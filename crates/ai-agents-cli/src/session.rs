@@ -62,6 +62,11 @@ pub(crate) enum Output {
         generation: u64,
         result: Box<SessionResult>,
     },
+    #[cfg(target_os = "linux")]
+    Control {
+        generation: u64,
+        message: String,
+    },
     Rejected {
         generation: u64,
         message: String,
@@ -274,6 +279,10 @@ pub(crate) struct FrontendSession {
     pub(crate) conversation_commands: bool,
     pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
+    pub(crate) repository_host: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) investigations: Option<Arc<crate::repository::investigations::Desk>>,
+    #[cfg(target_os = "linux")]
     pub(crate) permissions: Option<Arc<crate::repository::permissions::Controller>>,
     pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
@@ -406,6 +415,8 @@ impl FrontendSession {
                         }
                         continue;
                     }
+                    #[cfg(target_os = "linux")]
+                    Output::Control { .. } => continue,
                     Output::Accepted(_)
                     | Output::Result { .. }
                     | Output::Rejected { .. }
@@ -434,6 +445,10 @@ impl FrontendSession {
         Self {
             input,
             delivery: None,
+            #[cfg(target_os = "linux")]
+            investigations: None,
+            #[cfg(target_os = "linux")]
+            repository_host: false,
             ui: false,
             ui_generation: 0,
             endpoint: None,
@@ -472,6 +487,10 @@ impl FrontendSession {
                 delivery: None,
                 ui_generation: 0,
                 conversation_commands: false,
+                #[cfg(target_os = "linux")]
+                investigations: None,
+                #[cfg(target_os = "linux")]
+                repository_host: false,
                 endpoint: None,
                 #[cfg(target_os = "linux")]
                 permissions: None,
@@ -631,6 +650,15 @@ impl FrontendSession {
         tokio::select! {
             result = observation => Some(result),
             _ = &mut self.interrupt => None,
+        }
+    }
+
+    // Keep unavailable local controls out of model history and never reinterpret pasted controls as operator intent.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn explore_control(&mut self, line: &str) -> String {
+        match &self.investigations {
+            Some(desk) => desk.command(line).await,
+            None => "[Explore] Not enabled; no input sent".into(),
         }
     }
 
@@ -1053,6 +1081,10 @@ impl FrontendSession {
                         Some(Input::Line(line)) if self.permissions.is_some() && crate::repository::permissions::Controller::reserved(&line) => {
                             let message = self.permissions.as_ref().unwrap().command(None, &line);
                             permission_notice=Some(Output::Diagnostic(format!("{message}\n")));
+                        }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(line)) if self.repository_host && crate::repository::investigations::reserved(&line) => {
+                            permission_notice=Some(Output::Diagnostic("Explore controls require an idle foreground; input discarded.\n".into()));
                         }
                         Some(Input::Paste(_)) => {
                             permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
@@ -2245,6 +2277,10 @@ mod tests {
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
             delivery: None,
+            #[cfg(target_os = "linux")]
+            investigations: None,
+            #[cfg(target_os = "linux")]
+            repository_host: false,
             input,
             conversation_commands: false,
             ui: false,

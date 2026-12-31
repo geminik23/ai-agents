@@ -14,6 +14,8 @@ pub(super) struct Policy {
     #[serde(skip)]
     source: PathBuf,
     #[serde(skip)]
+    guard: Option<Watch>,
+    #[serde(skip)]
     identity: (u64, u64, i64, i64),
     #[serde(default)]
     env: HashMap<String, String>,
@@ -42,6 +44,9 @@ impl Policy {
     pub fn load(path: &Path, root: &Path) -> Result<Self> {
         let selected = std::path::absolute(path)?;
         let path = path.canonicalize()?;
+        if selected != path {
+            return Err("use the canonical operator policy path without symbolic links".into());
+        }
         if selected.starts_with(root) || path.starts_with(root) || !path.is_file() {
             return Err("choose a trusted operator policy file outside the workspace".into());
         }
@@ -53,6 +58,7 @@ impl Policy {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut policy: Self = serde_yaml::from_str(&text)?;
+        policy.guard = Some(Watch::external(&path)?);
         policy.source = selected;
         policy.identity = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
         if !policy.is_current() {
@@ -99,6 +105,10 @@ impl Policy {
         self.source == other.source && self.identity == other.identity && self.is_current()
     }
 
+    pub fn observed(&self) -> bool {
+        self.guard.as_ref().is_some_and(|w| w.current().is_some())
+    }
+
     pub fn is_current(&self) -> bool {
         fs::metadata(&self.source).is_ok_and(|m| {
             m.is_file()
@@ -141,6 +151,12 @@ impl Check {
     }
 
     // External artifacts are not watched workspace inputs. Track replacement even with identical content.
+    pub fn artifact_watch(&self) -> Option<Watch> {
+        let Proof::FreshFile { path, .. } = &self.evidence else {
+            return None;
+        };
+        Watch::external(path).ok()
+    }
     pub fn artifact_version(&self) -> Option<(u64, u64, i64, i64)> {
         let Proof::FreshFile { path, .. } = &self.evidence else {
             return None;

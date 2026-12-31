@@ -54,6 +54,16 @@ pub(crate) async fn run_with_startup(
         if !literal && line.is_empty() {
             continue;
         }
+        #[cfg(target_os = "linux")]
+        if !literal && crate::repository::investigations::reserved(line) && io.repository_host {
+            let message = io.explore_control(line).await;
+            io.send_ui(Output::Control {
+                generation: io.generation(),
+                message,
+            })
+            .await?;
+            continue;
+        }
         if !literal && matches!(line, "/quit" | "/exit") {
             return Ok(());
         }

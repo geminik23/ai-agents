@@ -117,13 +117,14 @@ pub(crate) async fn run_prepared_shared(
     output: mpsc::Receiver<Output>,
     restored: Option<crate::session::RestoredTask>,
 ) -> Result<()> {
+    let delivery = session.delivery.clone();
     render_session(
         agent,
         config,
         theme_name,
         (session, input, output),
         restored,
-        None,
+        delivery.as_deref(),
     )
     .await
 }
@@ -208,6 +209,7 @@ async fn render_session(
     #[cfg(target_os = "linux")]
     {
         app.permissions.clone_from(&session.permissions);
+        app.repository_host = session.repository_host;
     }
     app.attach_host(input.clone());
     let (endpoint, endpoint_rx) = tokio::sync::watch::channel(Endpoint::Open);

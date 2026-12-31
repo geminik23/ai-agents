@@ -164,7 +164,7 @@ completion: {validator_passed: work}
     }
     assert_eq!(result.run.status, TaskRunStatus::Completed);
     assert!(fs::read_to_string(source)?.contains("u32 = 9"));
-    assert_eq!(state.tested.lock().unwrap().len(), 1);
+    assert_eq!(state.tested.lock().unwrap().commands.len(), 1);
     let calls = provider.call_history();
     assert!(calls[1].messages.iter().any(|m| m.content == choices));
     let data: Value =
@@ -195,6 +195,237 @@ completion: {validator_passed: work}
             .iter()
             .any(|m| m.content.contains("Changed to nine"))
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn edit_diagnostics_reread_requires_a_new_decision() -> Result<()> {
+    use ai_agents::tools::{ToolApprovalRecord, ToolApprovalStatus};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes");
+    fs::write(&path, "draft\n")?;
+    let state = Arc::new(State {
+        root: dir.path().into(),
+        local: Default::default(),
+        selection: None,
+        permissions: Default::default(),
+        watch: Default::default(),
+        review: Default::default(),
+        results: None,
+        tested: Default::default(),
+        awaiting_validation: Default::default(),
+    });
+    let tools = workspace_tools(&state, &Default::default())?;
+    let input = json!({"path":path});
+    let read = || tools.get("file_read").unwrap();
+    let ctx = ToolExecutionContext::test("file_read");
+    let old = state.refresh()?;
+    assert!(read().execute(input.clone(), ctx.clone()).await.success);
+    let args = json!({"path":path,"old_text":"draft","new_text":"done","dry_run":true});
+    let propose = |version| {
+        let epoch = state.permissions.lock().unwrap().epoch;
+        *state.review.lock().unwrap() = Some(Review {
+            id: "review".into(),
+            tool: "file_edit".into(),
+            args: args.clone(),
+            epoch,
+            token: Some(version),
+            remember: false,
+            challenge: None,
+        });
+    };
+    propose(old.clone());
+    fs::write(&path, "draft\ndraft\n")?;
+    let mut edit_ctx = ToolExecutionContext::test("file_edit");
+    edit_ctx.policy_snapshot = json!({"read_paths":[dir.path()], "write_paths":[dir.path()], "require_read_before_write":true});
+    edit_ctx.approval = Some(ToolApprovalRecord {
+        status: ToolApprovalStatus::Approved,
+        reason: None,
+        modified_arguments: None,
+    });
+    let edit = tools.get("file_edit").unwrap();
+    let stale = edit.execute(args.clone(), edit_ctx.clone()).await;
+    assert!(!stale.success && stale.output.contains("fresh approval"));
+    let result = read().execute(input, ctx).await;
+    assert!(result.success);
+    let new = state.current().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(result.metadata.unwrap()["_workspace_read"], new);
+    assert!(!edit.execute(args.clone(), edit_ctx.clone()).await.success);
+    propose(new);
+    let hint = edit.execute(args.clone(), edit_ctx).await;
+    assert!(
+        !hint.success && hint.output.contains("lines [1, 2]"),
+        "{}",
+        hint.output
+    );
+    assert_eq!(fs::read_to_string(path)?, "draft\ndraft\n");
+    Ok(())
+}
+
+#[test]
+fn edit_diagnostics_never_expand_the_read_grant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let yaml = r#"name: Edits
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tools: [file_read, file_edit]
+context: {workspace_root: {type: runtime, required: true}}
+tool_security:
+  enabled: true
+  fail_closed: true
+  tools:
+    file_read: {blocked_paths: [private]}
+    file_edit: {blocked_paths: [readonly]}
+states: {initial: work, states: {work: {}}}
+"#;
+    let policy = local::Policy::default();
+    for local in [None, Some(&policy)] {
+        let prepared = declaration(yaml, dir.path(), local)?;
+        let edit = &prepared.spec().tool_security.tools["file_edit"];
+        for name in ["private", "readonly"] {
+            assert!(
+                edit.blocked_paths
+                    .contains(&dir.path().join(name).display().to_string())
+            );
+        }
+        let narrow = yaml.replace("work: {}", "work: {tools: [file_edit]}");
+        let prepared = declaration(&narrow, dir.path(), local)?;
+        assert!(
+            prepared.spec().tool_security.tools["file_edit"]
+                .read_paths
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_compaction_reaches_the_selected_model() -> Result<()> {
+    use ai_agents::Agent;
+    let dir = tempfile::tempdir()?;
+    let yaml = r#"name: History
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tools: []
+context: {workspace_root: {type: runtime, required: true}}
+tool_security: {enabled: true, fail_closed: true}
+states: {initial: work, states: {work: {}}}
+max_context_tokens: 10000
+memory: {type: compacting, compress_at_context_percent: 80, max_summary_length: 25000, summarize_batch_size: 2, max_recent_messages: 2}
+"#;
+    let mut model = MockLLMProvider::new("one-binding");
+    model.set_responses(
+        [
+            "a",
+            "b",
+            "c",
+            "d",
+            "first",
+            "second",
+            "combined",
+            "third",
+            "merged latest",
+            "answer",
+        ]
+        .map(String::from)
+        .to_vec(),
+        false,
+    );
+    let agent = AgentBuilder::from_prepared_spec(declaration(yaml, dir.path(), None)?)
+        .llm(Arc::new(model.clone()))
+        .build()?;
+    for marker in ["original", "correction", "recheck", "keep original"] {
+        agent
+            .chat(&format!("{marker} {}", "한".repeat(200)))
+            .await?;
+    }
+    assert_eq!(model.call_count(), 4);
+    model.set_input_token_limit(Some(900));
+    agent.chat("now?").await?;
+    let calls = model.call_history();
+    assert_eq!(calls.len(), 10);
+    for (request, expected) in
+        calls[4..9]
+            .iter()
+            .zip(["original", "correction", "second", "recheck", "combined"])
+    {
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.content.contains(expected))
+        );
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("keep original") || m.content.contains("now?"))
+        );
+    }
+    for expected in ["merged latest", "keep original", "now?"] {
+        assert!(
+            calls[9]
+                .messages
+                .iter()
+                .any(|m| m.content.contains(expected))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_compaction_is_explicit_and_provider_free_at_validation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let recipe = &fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/yaml/code-agent/repository.yaml"),
+    )?;
+    let compact =
+        "memory: {type: compacting, compress_at_context_percent: 70, max_summary_length: 25000}";
+    let yaml = format!("{recipe}\n{compact}\ntool_output: {{enabled: true}}\n");
+    let local = local::Policy::default();
+    for policy in [None, Some(&local)] {
+        let original = declaration(recipe, dir.path(), policy)?;
+        assert!(!original.spec().memory.is_compacting());
+        let prepared = declaration(&yaml, dir.path(), policy)?;
+        assert_eq!(prepared.compaction_policy().max_summary_length, Some(25000));
+        assert_eq!(
+            prepared.compaction_policy().compress_at_context_percent,
+            Some(70)
+        );
+        assert!(prepared.output_policy().enabled);
+        for suffix in [
+            "actor_memory: {}",
+            "facts: {}",
+            "relationships: {}",
+            "session: {}",
+            "summarizer_llm: private",
+            "token_budget: {}",
+        ] {
+            let invalid = yaml.replace("25000}", &format!("25000, {suffix}}}"));
+            assert!(
+                declaration(&invalid, dir.path(), policy).is_err(),
+                "{suffix}"
+            );
+        }
+        for invalid in [
+            yaml.replace(": 70,", ": 100,"),
+            yaml.replace("compacting", "in-memory"),
+            yaml.replace("25000", "0"),
+        ] {
+            assert!(declaration(&invalid, dir.path(), policy).is_err());
+        }
+    }
+    run(
+        &yaml,
+        dir.path(),
+        RepositoryOptions {
+            check_only: true,
+            ..Default::default()
+        },
+    )
+    .await?;
     Ok(())
 }
 

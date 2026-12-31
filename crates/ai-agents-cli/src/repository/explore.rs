@@ -135,6 +135,7 @@ impl<'host> Investigation<'host> {
         if grants.is_empty()
             || grants.iter().any(|id| !reader(id))
             || prepared.output_policy().enabled
+            || spec.memory.is_compacting()
         {
             return Err("use a read-only investigation declaration".into());
         }
@@ -265,6 +266,72 @@ impl<'host> Investigation<'host> {
                 evidence.reads.len(),
                 evidence.lines.len()
             ))
+        }
+    }
+
+    // The CLI binds exactly one selected target. Report only observed locations, never matching text or model prose.
+    pub(super) fn locations(
+        &self,
+    ) -> impl Fn(WorkStatus) -> Option<String> + Send + Sync + 'static + use<> {
+        let observations = self.observations.clone();
+        let state = self.state.clone();
+        let version = state.observed();
+        move |work| {
+            if !matches!(
+                work.phase,
+                WorkPhase::Finished(ai_agents::autonomy::TaskRunStatus::Completed)
+            ) || version.is_none()
+                || state.observed() != version
+            {
+                return None;
+            }
+            let target = state.selection.as_ref()?.targets.first()?;
+            let slot = observations.by_attempt.lock().ok()?;
+            let (id, attempt, facts) = slot.as_ref()?;
+            if (*id, *attempt) != (work.id, work.attempt)
+                || facts.reads.is_empty()
+                || facts.reads.iter().any(|(_, p)| p != target)
+            {
+                return None;
+            }
+            // Single-file grep reports its basename. Only accept that exact projection after checking
+            // every executed input against this one absolute target, never by suffix or across files.
+            let name = Path::new(target.file_name()?);
+            let lines = facts
+                .lines
+                .iter()
+                .filter(|(p, _, _)| p == target || p == name)
+                .take(8)
+                .map(|(_, a, b)| {
+                    if a == b {
+                        a.to_string()
+                    } else {
+                        format!("{a}-{b}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            let coverage = if facts.incomplete || facts.lines.len() > lines.len() {
+                "partial coverage"
+            } else {
+                "observed ranges only"
+            };
+            let ranges = if lines.is_empty() {
+                "none observed".into()
+            } else {
+                lines.join(", ")
+            };
+            Some(format!(
+                "{} reads; lines {ranges} ({coverage})",
+                facts.reads.len()
+            ))
+        }
+    }
+
+    // Retain the worker's guard without creating a cycle through the independent host.
+    pub(super) fn revoker(&self) -> impl Fn() + Send + Sync + 'static + use<> {
+        let state = self.state.clone();
+        move || {
+            state.watch.lock().unwrap().take();
         }
     }
 

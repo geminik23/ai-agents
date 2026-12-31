@@ -31,6 +31,7 @@ use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 mod changes;
 mod explore;
+pub(crate) mod investigations;
 pub use explore::{Investigation, InvestigationEvidence};
 #[path = "repository/command.rs"]
 mod command;
@@ -40,6 +41,7 @@ mod evidence;
 mod local;
 mod outcomes;
 pub(crate) mod permissions;
+mod proof;
 mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
@@ -60,6 +62,7 @@ struct CommandProof {
     verdict: outcomes::Receipt,
     process: Option<ai_agents::tools::output::ProcessEvidence>,
     artifact: Option<(u64, u64, i64, i64)>,
+    artifact_watch: Option<Watch>,
     operands: Value,
 }
 
@@ -72,7 +75,7 @@ pub(crate) struct State {
     review: Mutex<Option<Review>>,
     results: Option<PathBuf>,
     // Only the installed workspace tool can attest to the source revision and proof at execution.
-    tested: Mutex<BTreeMap<String, CommandProof>>,
+    tested: Mutex<proof::Ledger>,
     // After a failed test the controller must see that failure before any further effects.
     awaiting_validation: Mutex<bool>,
 }
@@ -82,6 +85,15 @@ impl State {
             return None;
         }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
+            return None;
+        }
+        self.observed()
+    }
+    // Validation samples latched invalidations, never paths, file contents or diagnostic logs.
+    fn observed(&self) -> Option<String> {
+        if self.local.as_ref().is_some_and(|p| !p.observed())
+            || !self.tested.lock().unwrap().current()
+        {
             return None;
         }
         self.watch
@@ -102,11 +114,12 @@ impl State {
                 "operator policy changed; start a new session",
             ));
         }
+        let capture = self.tested.lock().unwrap().check_content;
         let mut watch = self.watch.lock().unwrap();
         if let Some(version) = watch.as_ref().and_then(Watch::current) {
             return Ok(version.into());
         }
-        *watch = Some(Watch::for_workspace(&self.root, self.local.is_some())?);
+        *watch = Some(Watch::workspace(&self.root, self.local.is_some(), capture)?);
         watch
             .as_ref()
             .and_then(Watch::current)
@@ -119,6 +132,11 @@ impl State {
                 .create(true)
                 .append(true)
                 .open(dir.join("events.jsonl"))?;
+            let pending = std::mem::take(&mut self.tested.lock().unwrap().diagnostics);
+            for event in pending {
+                serde_json::to_writer(&mut file, &event)?;
+                file.write_all(b"\n")?;
+            }
             let mut bytes = serde_json::to_vec(&entry)?;
             bytes.push(b'\n');
             file.write_all(&bytes)?;
@@ -150,23 +168,22 @@ impl State {
 }
 impl HostRevisionSource for State {
     fn revision(&self) -> ai_agents::Result<String> {
-        let version = self.current().ok_or_else(|| {
+        let version = self.observed().ok_or_else(|| {
             ai_agents::AgentError::Config(
                 "repository changed; review the current inputs in a new task".into(),
             )
         })?;
         // Gate freshness includes external outputs without treating the build's own writes as source edits.
-        if let Some(policy) = self.local.as_ref() {
+        if self.local.is_some() {
             use sha2::{Digest, Sha256};
-            let artifacts: Vec<_> = policy
-                .checks
-                .iter()
-                .map(local::Check::artifact_version)
-                .collect();
-            return Ok(format!(
-                "{:x}",
-                Sha256::digest(json!([version, artifacts]).to_string())
-            ));
+            let mut digest = Sha256::new();
+            digest.update(version);
+            for proof in self.tested.lock().unwrap().commands.values() {
+                if let Some(watch) = &proof.artifact_watch {
+                    digest.update(watch.current().unwrap_or("invalid"));
+                }
+            }
+            return Ok(format!("{:x}", digest.finalize()));
         }
         Ok(version)
     }
@@ -197,7 +214,15 @@ impl CliTaskObserver for State {
     }
 
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
+        self.tested.lock().unwrap().begin();
         let version = self.refresh().map_err(|e| e.to_string())?;
+        let origin = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.inputs.clone());
+        self.tested.lock().unwrap().origin = origin;
         if let Some(selection) = &self.selection {
             selection.begin(&self.root);
             if self.current().as_ref() != Some(&version) {
@@ -205,7 +230,6 @@ impl CliTaskObserver for State {
             }
         }
         self.record(json!({"event":"request","input":input}));
-        self.tested.lock().unwrap().clear();
         self.permissions.lock().unwrap().delegated.clear();
         *self.awaiting_validation.lock().unwrap() = false;
         self.review.lock().unwrap().take();
@@ -324,6 +348,8 @@ impl CliTaskObserver for State {
 }
 enum RepositoryImplementation {
     Tool(Arc<dyn Tool>),
+    // Only an explicit foreground read may establish a new workspace generation.
+    ForegroundRead(Arc<dyn Tool>, ai_agents::tools::FileVersionStore),
     Grep(ai_agents::tools::GrepTool),
     Glob(ai_agents::tools::GlobTool),
     List(FileListTool),
@@ -333,7 +359,7 @@ impl std::ops::Deref for RepositoryImplementation {
     type Target = dyn Tool;
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Tool(tool) => tool.as_ref(),
+            Self::Tool(tool) | Self::ForegroundRead(tool, _) => tool.as_ref(),
             Self::Grep(tool) => tool,
             Self::Glob(tool) => tool,
             Self::List(tool) => tool,
@@ -589,6 +615,16 @@ impl Tool for RepositoryTool {
         if id == "command" {
             operands.as_object_mut().unwrap().remove("expected_test");
         }
+        if let RepositoryImplementation::ForegroundRead(_, versions) = &self.inner
+            && self.state.current().is_none()
+        {
+            // Never renew an approval, a command proof or an independent worker by rereading a file.
+            self.state.tested.lock().unwrap().interrupt();
+            versions.clear();
+            if self.state.refresh().is_err() {
+                return ToolResult::error("Workspace unavailable for a fresh read");
+            }
+        }
         let version = self.state.current();
         let reading = if id == "file_read" && self.state.selection.is_some() {
             path.and_then(|p| Watch::for_file(&self.state.root, p).ok())
@@ -636,6 +672,18 @@ impl Tool for RepositoryTool {
         } else {
             (invoke.await, None, None)
         };
+        if let RepositoryImplementation::ForegroundRead(_, versions) = &self.inner
+            && (version.is_none() || self.state.current() != version)
+        {
+            versions.clear();
+            return ToolResult::error(
+                "Workspace changed during file_read; read the current file again",
+            );
+        }
+        if id == "file_edit" && !result.success && self.state.current() != version {
+            // Preserve executor evidence for any uncertain effect; discard only stale advisory text.
+            result.output = "Workspace changed during file_edit; inspect the current file before proposing a new edit".into();
+        }
         if id == "file_read"
             && result.success
             && let (Some(selection), Some(path)) = (&self.state.selection, path)
@@ -653,6 +701,14 @@ impl Tool for RepositoryTool {
             && self.state.current() == version
         {
             // The same workspace watch must span the entire read. A later watch cannot endorse old bytes.
+            if let (RepositoryImplementation::ForegroundRead(_, versions), Some(path)) =
+                (&self.inner, path)
+                && let Some(file) = versions.get(path)
+                && serde_json::from_str::<Value>(&result.output)
+                    .is_ok_and(|out| out["version"]["sha256"] == file.sha256)
+            {
+                self.state.tested.lock().unwrap().read(path, file.sha256);
+            }
             result
                 .metadata
                 .get_or_insert_with(Default::default)
@@ -660,13 +716,33 @@ impl Tool for RepositoryTool {
         }
         if mutation && performed(&result.output) && result.success {
             let path = path.expect("guarded mutation returned a receipt without a path");
-            self.state.refresh().ok();
+            let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
+            // The old per-file watch is expected to expire for this operation alone.
+            let content = self.state.tested.lock().unwrap().check_content;
+            let digest = self.state.refresh().ok().and_then(|token| {
+                proof::verified_digest(path, &receipt, content).filter(|_| {
+                    self.state
+                        .watch
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(Watch::current)
+                        == Some(token.as_str())
+                })
+            });
+            self.state.tested.lock().unwrap().applied(
+                path,
+                &call,
+                receipt["created"] == true,
+                digest,
+            );
             if self.state.results.is_some() {
                 let after = fs::read_to_string(path).ok();
                 self.state.record(json!({"event":"mutation","call":call,"path":path.strip_prefix(&self.state.root).ok(),"before":before,"after":after}));
             }
         } else if id == "command" {
             let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
+            let artifact_watch = check.and_then(local::Check::artifact_watch);
             let artifact = check.and_then(local::Check::artifact_version);
             use outcomes::Receipt;
             let verdict = if !result.success {
@@ -698,6 +774,7 @@ impl Tool for RepositoryTool {
                     .tested
                     .lock()
                     .unwrap()
+                    .commands
                     .entry(call.clone())
                     .and_modify(|proof| {
                         proof.verdict = Receipt::Unavailable;
@@ -709,6 +786,7 @@ impl Tool for RepositoryTool {
                         verdict,
                         process,
                         artifact,
+                        artifact_watch,
                         operands: args.clone(),
                     });
             }
@@ -768,6 +846,7 @@ fn declaration(
                     | "context"
                     | "tool_security"
                     | "tool_output"
+                    | "memory"
                     | "autonomy"
                     | "states"
                     | "max_iterations"
@@ -846,7 +925,32 @@ fn declaration(
     if !raw["llm"].is_object() {
         return Err("expected a direct provider configuration".into());
     }
+    // Allow only request compaction on the same direct model. Adding aliases, actor memory or
+    // storage here would silently add recipients or retention beyond the operator's consent.
+    if let Some(memory) = raw.get("memory")
+        && (memory["type"] != "compacting"
+            || memory.get("compress_at_context_percent").is_none()
+            || raw.get("llms").is_some()
+            || memory.as_object().is_none_or(|fields| {
+                fields.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "type"
+                            | "compress_at_context_percent"
+                            | "max_summary_length"
+                            | "summarize_batch_size"
+                            | "max_recent_messages"
+                            | "compress_threshold"
+                    )
+                })
+            }))
+    {
+        return Err("unsupported repository host setting: use compacting memory with a context percentage and one direct model".into());
+    }
     let prepared = PreparedAgentSpec::from_yaml_strict(yaml)?;
+    if raw.get("memory").is_some() && prepared.spec().llm.as_config().is_none() {
+        return Err("repository compaction requires a direct model".into());
+    }
     let output = prepared.output_policy();
     if output.enabled && output.storage.mode != ai_agents::OutputMode::Memory {
         return Err("repository output requires memory storage".into());
@@ -871,6 +975,24 @@ fn declaration(
         .into_iter()
         .filter_map(|id| spec.tool_security.tools.get(id))
         .flat_map(|policy| policy.blocked_paths.iter())
+        .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
+        .collect();
+    // The tool policy is shared by all states. Only expose advisory text if every editing state can read.
+    let edit_hints = tools.contains(&json!("file_read"))
+        && spec.states.as_ref().is_some_and(|states| {
+            states.states.values().all(|st| {
+                st.tools.as_ref().is_none_or(|ts| {
+                    !ts.iter().any(|t| t.id() == "file_edit")
+                        || ts.iter().any(|t| t.id() == "file_read")
+                })
+            })
+        });
+    let edit_blocks: Vec<_> = spec
+        .tool_security
+        .tools
+        .get("file_read")
+        .into_iter()
+        .flat_map(|p| &p.blocked_paths)
         .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
         .collect();
     for (id, config) in [
@@ -935,6 +1057,12 @@ fn declaration(
         }
         if matches!(id, "grep" | "glob" | "file_list") {
             effective.blocked_paths.extend(read_blocks.iter().cloned());
+        }
+        if id == "file_edit" {
+            effective.blocked_paths.extend(edit_blocks.iter().cloned());
+            if !edit_hints {
+                effective.read_paths.clear();
+            }
         }
         spec.tool_security.tools.insert(id.into(), effective);
     }
@@ -1098,6 +1226,30 @@ pub(crate) async fn run_selected(
             return Err("workspace sharing declined".into());
         }
     }
+    if !check_only && prepared.spec().memory.is_compacting() {
+        let model = prepared
+            .spec()
+            .llm
+            .as_config()
+            .ok_or("missing summary destination")?;
+        let endpoint = model
+            .base_url
+            .as_deref()
+            .or_else(|| model.extra.get("base_url").and_then(Value::as_str))
+            .map(|s| url::Url::parse(s).map(|url| url.origin().ascii_serialization()))
+            .transpose()?
+            .unwrap_or_else(|| "provider default".into());
+        println!(
+            "Primary, summary and merge: {:?} / {:?} at {endpoint:?}. Eligible conversation and workspace history may be sent again for compaction at additional cost. Type compact to allow summary and merge requests:",
+            model.provider, model.model
+        );
+        std::io::stdout().flush()?;
+        let mut choice = String::new();
+        std::io::stdin().read_line(&mut choice)?;
+        if choice.trim() != "compact" {
+            return Err("repository compaction declined".into());
+        }
+    }
     if !check_only && let Some(dir) = &results {
         let parent = dir
             .parent()
@@ -1120,6 +1272,7 @@ pub(crate) async fn run_selected(
         tested: Mutex::default(),
         awaiting_validation: Mutex::default(),
     });
+    let explore = investigations::Setup::prepare(yaml, &state, config.builtin_commands)?;
     let mut extensions = AutonomyExtensions::builtins();
     let spec = prepared.spec();
     let states = spec.states.as_ref().ok_or("missing conversation state")?;
@@ -1187,6 +1340,13 @@ pub(crate) async fn run_selected(
                 .into());
             }
         }
+        if receipts[0]
+            .config
+            .as_ref()
+            .is_some_and(|v| v["final_changes"] == true)
+        {
+            state.tested.lock().unwrap().check_content = true;
+        }
         ids.insert(receipts[0].id.clone());
         let tools: std::collections::BTreeSet<String> = spec
             .tools
@@ -1202,6 +1362,11 @@ pub(crate) async fn run_selected(
         if state.selection.is_some() && !tools.contains("file_read") {
             return Err(
                 "selected workspace context requires file_read in every active profile".into(),
+            );
+        }
+        if explore.is_some() && !(tools.contains("grep") && tools.contains("file_read")) {
+            return Err(
+                "repository_explore requires file_read and grep in every foreground state".into(),
             );
         }
         command_enabled |= tools.contains("command");
@@ -1223,6 +1388,17 @@ pub(crate) async fn run_selected(
     if check_only {
         println!("Configuration ready for {root:?}");
         return Ok(());
+    }
+    if explore.is_some() {
+        println!(
+            "Explore is limited to numbered selected files. Type explore to enable /explore find (local) and /explore ask (sends selected text to the primary model and may add costs):"
+        );
+        std::io::stdout().flush()?;
+        let mut choice = String::new();
+        std::io::stdin().read_line(&mut choice)?;
+        if choice.trim() != "explore" {
+            return Err("repository investigation declined".into());
+        }
     }
     state.refresh()?;
     let cargo = (command_enabled && state.local.is_none())
@@ -1254,6 +1430,7 @@ pub(crate) async fn run_selected(
         let (session, input, output) = crate::session::FrontendSession::embedded();
         (session, Some((input, output)))
     };
+    io.repository_host = true;
     io.task_observer = Some(state.clone());
     let security =
         ai_agents::tool_security::ToolSecurityEngine::try_new(spec.tool_security.clone())?;
@@ -1325,20 +1502,70 @@ pub(crate) async fn run_selected(
         agent.set_context(&key, value)?;
     }
     agent.set_question_handler(Some(io.bridge()));
-    match ui {
-        Some((input, output)) => {
-            crate::tui::run_prepared(agent, config, theme, io, input, output).await?
+    if let Some(setup) = explore {
+        let agent = Arc::new(agent);
+        let (desk, delivery) = setup.connect(agent.clone(), state.clone())?;
+        io.investigations = Some(desk.clone());
+        let result = match ui {
+            Some((input, output)) => {
+                io.delivery = Some(Arc::new(delivery));
+                crate::tui::run_prepared_shared(agent, config, theme, io, input, output, None).await
+            }
+            None => {
+                CliRepl::with_delivery(agent, delivery)?
+                    .with_config(config)
+                    .task_observer(state)
+                    .run_with_io(io)
+                    .await
+            }
+        };
+        // A renderer or transport error still leaves the original host responsible for all workers.
+        let unresolved = desk.host.shutdown().await;
+        if !unresolved.is_empty() {
+            return Err(Box::new(InvestigationRecovery {
+                host: desk.host.clone(),
+                unresolved,
+            }));
         }
-        None => {
-            CliRepl::new(agent)
-                .with_config(config)
-                .task_observer(state)
-                .run_with_io(io)
-                .await?
+        result?;
+    } else {
+        match ui {
+            Some((input, output)) => {
+                crate::tui::run_prepared(agent, config, theme, io, input, output).await?
+            }
+            None => {
+                CliRepl::new(agent)
+                    .with_config(config)
+                    .task_observer(state)
+                    .run_with_io(io)
+                    .await?
+            }
         }
     }
     Ok(())
 }
+
+/// Live recovery handoff for an embedding application. Keep the owner until cleanup is independently confirmed.
+/// Neither the IDs nor an error message can recreate the host in another process.
+pub struct InvestigationRecovery {
+    pub host: Arc<ai_agents::autonomy::IndependentWorkHost>,
+    pub unresolved: Vec<ai_agents::autonomy::WorkId>,
+}
+impl std::fmt::Display for InvestigationRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} investigations need recovery; cleanup not confirmed. Do not retry or remove the workspace.",
+            self.unresolved.len()
+        )
+    }
+}
+impl std::fmt::Debug for InvestigationRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for InvestigationRecovery {}
 
 fn workspace_tools(
     state: &Arc<State>,
@@ -1385,6 +1612,10 @@ fn build_workspace_tools(
             continue;
         }
         let inner = match id {
+            "file_read" if !investigation => RepositoryImplementation::ForegroundRead(
+                base.get(id).ok_or("workspace reader missing")?,
+                base.file_version_store(),
+            ),
             "file_list" => RepositoryImplementation::List(FileListTool::new()),
             "grep" if grants.contains(id) => {
                 RepositoryImplementation::Grep(ai_agents::tools::GrepTool::new())

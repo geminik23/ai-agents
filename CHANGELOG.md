@@ -3,8 +3,9 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Repository completion: distinguish retained changes from reverted edits and optionally check all resolved file targets and required text
 - Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
-- Independent work: keep chatting during bounded read-only tasks in a Rust host, control individual jobs and inspect current repository evidence on Linux
+- Independent work: keep chatting during bounded read-only tasks in a Rust host or opt into selected-file investigations with shared limits and idle results in the Linux repository CLI
 - Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
 - Shared budgets: limit model, tool and command calls, time and verified provider costs across chat and tasks in one Rust host, with separate usage warnings
 - Usage reports: inspect the source of each token count, role-specific totals, simulated calls and partial cost estimates with optional cache creation rates
@@ -16,9 +17,10 @@
 - Private lookups: resume approval and capacity waits with the live task owner and keep native replay material out of saved history
 - Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions
 - Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
-- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests
+- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
 
 ### Changed
+- Workspace policies: use a canonical local policy path without symbolic links so replacement invalidates validation
 - Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
 - Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
@@ -27,6 +29,7 @@
 - Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
 - Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
 - Repository visibility: exclude nested repositories from direct reads, listings, discovery and restricted test inputs
+- Edit recovery: respect repository read exclusions in edit diagnostics and allow a fresh foreground read without renewing stale approvals or checks
 - Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one
 - Tool records: preserve the executor's classification and admission details when a tool returns conflicting metadata
 - Repository evidence: distinguish incomplete command receipts and pre-existing artifacts from failed checks and recheck replaced artifacts before suggesting repairs

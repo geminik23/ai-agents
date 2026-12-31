@@ -51,8 +51,14 @@ impl Selection {
             .map(|t| t.name())
             .filter(|id| changes::TOOLS.contains(id))
             .collect();
-        let selected =
-            instructions || !inspections.is_empty() || (selected_only && !targets.is_empty());
+        let selected = instructions
+            || !inspections.is_empty()
+            || (selected_only && !targets.is_empty())
+            || spec
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("repository_explore"))
+                .is_some();
         if targets.is_empty() && !selected {
             return Ok(None);
         }
