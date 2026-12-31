@@ -38,6 +38,26 @@ fn foreground() -> Result<IndependentWorkHost> {
     )?)
 }
 
+struct InvestigationRecipient<F>(F);
+impl<F: Fn(WorkStatus) -> Option<String> + Send + Sync> ai_agents::autonomy::DeliveryRecipient
+    for InvestigationRecipient<F>
+{
+    fn authorize(
+        &self,
+        _: ai_agents::ConversationInfo,
+        _: Option<&str>,
+        _: Option<WorkStatus>,
+    ) -> bool {
+        true
+    }
+    fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+        0
+    }
+    fn report(&self, work: WorkStatus, _: &WorkOutcome) -> Option<String> {
+        (self.0)(work)
+    }
+}
+
 // Changing the index without touching the selected file must retire the original observation, even after ABA.
 #[tokio::test]
 async fn explore_index_change_expires_evidence() -> Result<()> {
@@ -98,7 +118,7 @@ async fn explore_real_file_while_chatting() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("notes.txt");
     fs::write(&file, "intro\nneedle\nend\n")?;
-    let host = foreground()?;
+    let host = Arc::new(foreground()?);
     let provider = Arc::new(MockLLMProvider::new("unused"));
     let worker = Investigation::prepare(
         &host,
@@ -119,7 +139,11 @@ async fn explore_real_file_while_chatting() -> Result<()> {
         .lock()
         .unwrap() = Some((entered.clone(), release.clone()));
     let args = json!({"path":file,"pattern":"needle","output_mode":"content"});
+    let goal = host.delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))?;
+    let recipient = Arc::new(InvestigationRecipient(worker.reporter()));
+    let endpoint = host.connect_delivery(recipient.clone(), 2)?;
     let id = worker.lookup("find", "grep", args.clone())?;
+    host.bind_delivery(goal, id)?;
     timeout(Duration::from_secs(10), async {
         entered.acquire().await.unwrap().forget();
         assert_eq!(worker.lookup("find", "grep", args).unwrap(), id);
@@ -131,6 +155,13 @@ async fn explore_real_file_while_chatting() -> Result<()> {
         release.add_permits(1);
         let done = host.wait(id).await.unwrap();
         assert_eq!(done.phase, WorkPhase::Finished(TaskRunStatus::Completed));
+        let notice = endpoint.wait().await.unwrap();
+        let (attempt, text) = endpoint.present(notice).unwrap();
+        assert!(text.contains("Repository reads: 1; line ranges: 1"));
+        assert!(!text.contains("needle") && !text.contains("notes.txt"));
+        endpoint.displayed(attempt).unwrap();
+        let retry = host.connect_delivery(recipient, 2).unwrap();
+        let queued = retry.wait().await.unwrap();
         let evidence = worker.evidence(done).unwrap();
         assert_eq!(evidence.lines.len(), 1);
         assert_eq!(evidence.lines[0].1, 2);
@@ -140,6 +171,8 @@ async fn explore_real_file_while_chatting() -> Result<()> {
         fs::write(&file, "changed").unwrap();
         fs::write(&file, "intro\nneedle\nend\n").unwrap();
         assert!(worker.evidence(done).is_err());
+        assert!(retry.present(queued).is_err());
+        assert_eq!(retry.pending().unwrap(), None);
         assert!(host.outcome(id).is_err());
         assert!(host.shutdown().await.is_empty());
     })

@@ -34,7 +34,7 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 ## In development
 
-[Independent work](@/docs/rust-api.md#independent-work) lets Rust hosts keep chatting during a bounded investigation, wait for one job and inspect its current result. Linux hosts can bind the repository readers without installing editing or command tools.
+[Independent work](@/docs/rust-api.md#independent-work) lets Rust hosts keep chatting during a bounded investigation, wait for one job and inspect its current result. Linux hosts can bind the repository readers without installing editing or command tools. [Idle notifications](@/docs/rust-api.md#idle-delivery) deliver current authorized results to connected Rust or embedded terminal hosts without replaying work.
 
 [Shared budgets](@/docs/rust-api.md#shared-budgets) let a Rust host reserve capacity across chat and tasks before dispatch. An uncertain charge remains protected even after the corresponding usage event leaves the reporting window.
 

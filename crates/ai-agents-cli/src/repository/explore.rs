@@ -236,6 +236,37 @@ impl<'host> Investigation<'host> {
         Ok(evidence)
     }
 
+    /// Supply a bounded host projection for the exact investigation. The recipient must still authorize disclosure.
+    /// No path, excerpt, model response or search argument is included in this summary.
+    pub fn reporter(&self) -> impl Fn(WorkStatus) -> Option<String> + Send + Sync + 'static {
+        let observations = self.observations.clone();
+        let state = self.state.clone();
+        let version = state.current();
+        move |work| {
+            if !matches!(work.phase, WorkPhase::Finished(_))
+                || version.is_none()
+                || state.current() != version
+            {
+                return None;
+            }
+            let slot = observations.by_attempt.lock().ok()?;
+            let (id, attempt, evidence) = slot.as_ref()?;
+            if *id != work.id || *attempt != work.attempt || evidence.reads.is_empty() {
+                return None;
+            }
+            let coverage = if evidence.incomplete {
+                "partial coverage"
+            } else {
+                "observed ranges only"
+            };
+            Some(format!(
+                "Repository reads: {}; line ranges: {} ({coverage})",
+                evidence.reads.len(),
+                evidence.lines.len()
+            ))
+        }
+    }
+
     /// Irreversibly invalidate this binding for new calls and result disclosure. Cancel separately to drain.
     pub fn revoke(&self) {
         self.state.watch.lock().unwrap().take();

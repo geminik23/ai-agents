@@ -40,6 +40,11 @@ pub(crate) enum Input {
     Error,
 }
 pub(crate) enum Output {
+    // Never put an already disclosed report in the bounded terminal queue.
+    Notice(
+        std::sync::Weak<ai_agents::autonomy::DeliverySession>,
+        ai_agents::autonomy::DeliveryNotice,
+    ),
     Accepted(u64),
     Prompt {
         id: u64,
@@ -63,6 +68,22 @@ pub(crate) enum Output {
     Diagnostic(String),
     Flush(oneshot::Sender<()>),
 }
+// Output admission follows queueing and acquiring stdout. A flush confirms the write, not receipt.
+pub(crate) fn write_notice(
+    writer: &mut impl Write,
+    endpoint: std::sync::Weak<ai_agents::autonomy::DeliverySession>,
+    notice: ai_agents::autonomy::DeliveryNotice,
+) -> io::Result<()> {
+    if let Some(connection) = endpoint.upgrade()
+        && let Ok((attempt, text)) = connection.present(notice)
+    {
+        writeln!(writer, "\n[Work] {text}")?;
+        writer.flush()?;
+        let _ = connection.displayed(attempt);
+    }
+    Ok(())
+}
+
 enum Callback {
     Approval(ApprovalRequest, oneshot::Sender<ApprovalResult>),
     Question(QuestionRequest, oneshot::Sender<QuestionResponse>),
@@ -249,6 +270,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
     pub(crate) conversation_commands: bool,
+    pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
     pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
@@ -305,6 +327,14 @@ impl FrontendSession {
             let stdout = io::stdout();
             while let Some(message) = writes.blocking_recv() {
                 let text = match message {
+                    Output::Notice(endpoint, notice) => {
+                        let mut writer = stdout.lock();
+                        if write_notice(&mut writer, endpoint, notice).is_err() {
+                            let _ = failed_tx.blocking_send(());
+                            break;
+                        }
+                        continue;
+                    }
                     Output::Text(text) => text,
                     Output::Diagnostic(text) => {
                         if io::stderr()
@@ -344,6 +374,7 @@ impl FrontendSession {
         let (callback_tx, callbacks) = mpsc::channel(32);
         Self {
             input,
+            delivery: None,
             ui: false,
             ui_generation: 0,
             endpoint: None,
@@ -377,6 +408,7 @@ impl FrontendSession {
             Self {
                 input,
                 ui: true,
+                delivery: None,
                 ui_generation: 0,
                 conversation_commands: false,
                 endpoint: None,
@@ -568,6 +600,12 @@ impl FrontendSession {
     where
         F: Future<Output = Result<OperationResult>> + Send,
     {
+        // Do not charge idle input time or move the entire REPL through nested budget futures.
+        if let Some(delivery) = self.delivery.clone() {
+            return delivery
+                .foreground(Box::pin(self.drive_inner(work, events, None)))
+                .await;
+        }
         self.drive_inner(work, events, None).await
     }
 
@@ -2069,6 +2107,7 @@ mod tests {
             .unwrap();
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
+            delivery: None,
             input,
             conversation_commands: false,
             ui: false,
