@@ -5,6 +5,145 @@ use super::{
 };
 use crate::{SharedBudget, SharedBudgetLimits};
 
+// Hold the final storage response past the last safe revision boundary.
+#[tokio::test]
+async fn independent_late_correction_keeps_original_outcome() {
+    use super::continuation_test_support::{ReceiptStore, store};
+    timeout(Duration::from_secs(10), async {
+        let p = RecordingProvider::new(&["done"]);
+        let (agent, _, _) = fixture(p.clone(), 4);
+        let fault = ReceiptStore::new(
+            store(agent.info().id, "late.v1", false).await,
+            "hold",
+            TaskRunStatus::Completed,
+        );
+        fault.armed.store(true, Ordering::SeqCst);
+        let runner = AutonomyRunner::try_new(
+            agent,
+            runner_tests::config(4),
+            Default::default(),
+            fault.clone(),
+            "late.v1".into(),
+        )
+        .unwrap();
+        let host = host(1, 1);
+        let id = host
+            .submit(
+                "a",
+                WorkOperation::Task {
+                    runner: Arc::new(runner),
+                    objective: "original".into(),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        fault.reached.acquire().await.unwrap().forget();
+        host.correct(host.status(id).unwrap(), "late".into())
+            .unwrap();
+        fault.release.add_permits(1);
+        let done = host.wait(id).await.unwrap();
+        assert!(!done.correction_pending);
+        assert!(done.correction_missed);
+        assert_eq!(done.objective_revision, 0);
+        let WorkOutcome::Task(result) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert_eq!(result.run.objective, "original");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+struct Seats(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl ai_agents_core::Tool for Seats {
+    // Use a fixed, host-installed service for both sides of the conflict.
+    fn id(&self) -> &str {
+        "seats"
+    }
+    // No aliases can substitute another operation.
+    fn name(&self) -> &str {
+        self.id()
+    }
+    // This synthetic service never contacts an external system.
+    fn description(&self) -> &str {
+        "Look up seat availability"
+    }
+    // Each query selects a time independently of conversation context.
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{"hour":{"type":"integer"}}})
+    }
+    // Reads share a serial service connection even though they cannot write.
+    fn safety_metadata(&self) -> ai_agents_core::ToolSafetyMetadata {
+        ai_agents_core::ToolSafetyMetadata {
+            concurrency_safe: false,
+            ..ai_agents_core::ToolSafetyMetadata::read_only(ai_agents_core::ToolOperationKind::Read)
+        }
+    }
+    // The first query loses its acknowledgement after actual dispatch.
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        _: ai_agents_core::ToolExecutionContext,
+    ) -> ai_agents_core::ToolResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if args["hour"] == 19 {
+            ai_agents_core::ToolResult::error_with_uncertain_effect("unknown")
+        } else {
+            ai_agents_core::ToolResult::ok("available")
+        }
+    }
+}
+
+// A conflicting read must not reach a service whose previous operation is still unresolved.
+#[tokio::test]
+async fn independent_direct_read_retains_lock() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 2);
+        let count = Arc::new(AtomicUsize::new(0));
+        let submit = |hour: u32| {
+            let worker = host
+                .worker_builder(crate::AgentBuilder::new())
+                .system_prompt("lookup")
+                .llm(RecordingProvider::new(&[]))
+                .tool(Arc::new(Seats(count.clone())))
+                .build()
+                .unwrap();
+            host.submit(
+                &hour.to_string(),
+                WorkOperation::Read {
+                    agent: Arc::new(worker),
+                    tool: "seats".into(),
+                    arguments: serde_json::json!({"hour":hour}),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap()
+        };
+        let a = submit(19);
+        let unresolved = host.wait(a).await.unwrap();
+        assert_eq!(unresolved.phase, WorkPhase::RecoveryRequired);
+        let b = submit(20);
+        while host.status(b).unwrap().phase == WorkPhase::Queued {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        host.acknowledge_read_cleanup(unresolved).unwrap();
+        assert!(host.acknowledge_read_cleanup(unresolved).is_err());
+        assert_eq!(
+            host.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(host.budget().snapshot().llm_calls, 0);
+        assert_eq!(host.budget().snapshot().tool_calls, 2);
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 // Shutdown cancels queued work without dispatch and leaves unacknowledged provider work protected.
 #[tokio::test]
 async fn independent_shutdown_distinguishes_cancel_and_cleanup() {

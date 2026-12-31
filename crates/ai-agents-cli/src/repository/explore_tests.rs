@@ -38,6 +38,61 @@ fn foreground() -> Result<IndependentWorkHost> {
     )?)
 }
 
+// Changing the index without touching the selected file must retire the original observation, even after ABA.
+#[tokio::test]
+async fn explore_index_change_expires_evidence() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let file = root.join("notes.txt");
+    fs::write(&file, "original")?;
+    let git = |args: &[&str]| -> Result<()> {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .args(["--no-pager", "-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    git(&["add", "--", "notes.txt"])?;
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--no-gpg-sign",
+        "-qm",
+        "fixture",
+    ])?;
+    fs::write(&file, "second")?;
+    let host = foreground()?;
+    let yaml = YAML.replace("workspace_changes", "git_diff");
+    let worker = Investigation::prepare(
+        &host,
+        &yaml,
+        root,
+        vec!["notes.txt".into()],
+        Arc::new(MockLLMProvider::new("unused")),
+    )
+    .await?;
+    let id = worker.lookup("compare", "git_diff", json!({"path":file,"staged":true}))?;
+    let done = timeout(Duration::from_secs(10), host.wait(id)).await??;
+    assert!(worker.evidence(done).is_ok());
+    let index = root.join(".git/index");
+    let previous = fs::read(&index)?;
+    git(&["add", "--", "notes.txt"])?;
+    fs::write(index, previous)?;
+    assert!(worker.evidence(done).is_err());
+    assert!(host.outcome(id).is_err());
+    assert!(host.shutdown().await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn explore_real_file_while_chatting() -> Result<()> {
     let dir = tempfile::tempdir()?;

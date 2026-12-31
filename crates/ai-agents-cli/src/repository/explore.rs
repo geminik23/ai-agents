@@ -162,6 +162,12 @@ impl<'host> Investigation<'host> {
             tested: Default::default(),
             awaiting_validation: Default::default(),
         });
+        let git = grants.contains("git_status") || grants.contains("git_diff");
+        *state.watch.lock().unwrap() = Some(if git {
+            Watch::for_comparison(&state.root)?
+        } else {
+            Watch::for_workspace(&state.root, false)?
+        });
         let registry = build_workspace_tools(&state, &grants, true)?;
         let readers = grants.into_iter().map(str::to_owned).collect();
         let security =
@@ -177,7 +183,7 @@ impl<'host> Investigation<'host> {
             .task_interaction_delivery(true)
             .build_task_host()
             .await?;
-        let version = state.refresh()?;
+        let version = state.revision()?;
         if let Some(selection) = &state.selection {
             selection.begin(&state.root);
         }

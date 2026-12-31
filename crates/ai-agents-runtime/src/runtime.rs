@@ -141,6 +141,7 @@ struct ToolResourceGuards {
     guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     locks: ToolResourceLocks,
     task_owner: Option<Arc<crate::autonomy::RunOwner>>,
+    independent: Option<crate::autonomy::independent::ReadCustody>,
     retain_on_drop: bool,
     effect_custody: Arc<AtomicBool>,
 }
@@ -164,19 +165,24 @@ struct StoredSessionRestore {
 }
 
 impl Drop for ToolResourceGuards {
-    // Once a task invocation may have started, drop/error cannot assert that its host effects stopped.
+    // Transfer uncertain guards to the actual task owner or the independent direct reader before releasing anything.
     fn drop(&mut self) {
         if (self.retain_on_drop || self.effect_custody.load(Ordering::SeqCst))
-            && let Some(owner) = self.task_owner.take()
+            && (self.task_owner.is_some() || self.independent.is_some())
         {
             let retained = Self {
                 guards: std::mem::take(&mut self.guards),
                 locks: self.locks.clone(),
                 task_owner: None,
+                independent: None,
                 retain_on_drop: false,
                 effect_custody: Arc::new(AtomicBool::new(false)),
             };
-            owner.retain_effect_guard(retained);
+            if let Some(owner) = self.task_owner.take() {
+                owner.retain_effect_guard(retained);
+            } else if let Some(owner) = self.independent.take() {
+                owner.lock().push(Box::new(retained));
+            }
             return;
         }
         self.guards.clear();
@@ -7985,7 +7991,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Acquires declared locks in stable order; run cancellation and deadline stops also bound waits on retained uncertain-effect protection.
+    /// Acquires declared locks in stable order, retaining the direct reader's custody before the first body poll.
+    /// Cancellation and deadline stops bound waits on retained uncertain-effect protection.
     async fn acquire_tool_resource_locks(&self, keys: &[String]) -> Option<ToolResourceGuards> {
         let locks = {
             let mut table = self.resource_locks.write();
@@ -8007,6 +8014,7 @@ impl RuntimeAgent {
             locks: Arc::clone(&self.resource_locks),
             task_owner: crate::autonomy::current_execution()
                 .map(|execution| execution.owner.clone()),
+            independent: crate::autonomy::independent::read_custody(),
             retain_on_drop: false,
             effect_custody: Arc::new(AtomicBool::new(false)),
         };
@@ -9929,6 +9937,7 @@ impl RuntimeAgent {
     // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
     // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
     // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
+    // A dispatched independent read with an uncertain timeout cannot trigger a fallback under retained locks.
     async fn execute_tool_record_scoped(
         &self,
         request: ToolExecutionRequest,
@@ -9999,7 +10008,10 @@ impl RuntimeAgent {
                 && tool_output::READERS.contains(&canonical_id.as_str()))
             && eligible
             && !cancelled
-            && !(timed_out && invoked && crate::autonomy::current_execution().is_some())
+            && !(timed_out
+                && invoked
+                && (crate::autonomy::current_execution().is_some()
+                    || crate::autonomy::independent::read_custody().is_some()))
         {
             match &tool_config.on_failure {
                 ToolFailureAction::Skip => {

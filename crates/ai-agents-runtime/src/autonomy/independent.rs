@@ -96,6 +96,8 @@ pub struct WorkStatus {
     pub attempt: u64,
     pub phase: WorkPhase,
     pub correction_pending: bool,
+    /// The original terminal result won a race with a correction that was never applied.
+    pub correction_missed: bool,
 }
 
 /// Exact local evidence. Do not export raw task results, prompts or tool arguments to other actors.
@@ -114,7 +116,10 @@ struct State {
     stopped: bool,
 }
 
+pub(crate) type ReadCustody = Arc<Mutex<Vec<Box<dyn Send>>>>;
+
 pub(super) struct Job {
+    custody: ReadCustody,
     foreground: Arc<RuntimeAgent>,
     conversation: crate::ConversationInfo,
     actor: Option<String>,
@@ -255,6 +260,7 @@ impl IndependentWorkHost {
         }
         let id = WorkId(Uuid::new_v4());
         let job = Arc::new(Job {
+            custody: Default::default(),
             foreground: self.chat.clone(),
             conversation: self.conversation,
             actor: self.actor.clone(),
@@ -274,6 +280,7 @@ impl IndependentWorkHost {
                     attempt: 0,
                     phase: WorkPhase::Queued,
                     correction_pending: false,
+                    correction_missed: false,
                 },
                 outcome: None,
                 resume: None,
@@ -412,6 +419,23 @@ impl IndependentWorkHost {
         self.job(seen.id)?.cancel(Some(seen))
     }
 
+    /// A trusted operator attests that this exact direct read has stopped and its effects were reconciled.
+    /// This releases only held locks, never refunds costs, repeats the read or certifies a successful result.
+    pub fn acknowledge_read_cleanup(&self, seen: WorkStatus) -> Result<()> {
+        let job = self.job(seen.id)?;
+        let mut state = job.state.lock();
+        if !matches!(job.original, WorkOperation::Read { .. })
+            || state.status != seen
+            || seen.phase != WorkPhase::RecoveryRequired
+            || !state.stopped
+        {
+            return Err(denied());
+        }
+        job.custody.lock().clear();
+        job.publish(&mut state, WorkPhase::Finished(TaskRunStatus::Incomplete));
+        Ok(())
+    }
+
     /// Stop intake, request cancellation and await every owner. Unresolved IDs must remain protected.
     /// A caller may bound the wait and retry shutdown; this never drops the owned operations.
     pub async fn shutdown(&self) -> Vec<WorkId> {
@@ -468,6 +492,16 @@ impl Drop for Owner {
 }
 
 tokio::task_local! {static CURRENT: Arc<Job>;}
+
+// Direct tool execution has no task journal to hold its guards. Never displace an existing task owner.
+pub(crate) fn read_custody() -> Option<ReadCustody> {
+    CURRENT
+        .try_with(|job| {
+            matches!(job.original, WorkOperation::Read { .. }).then(|| job.custody.clone())
+        })
+        .ok()
+        .flatten()
+}
 
 // Explicitly transport the read restriction into framework-spawned work, without extending job custody.
 pub(super) fn capture() -> Option<Weak<Job>> {
@@ -762,12 +796,18 @@ impl Job {
             }
             WorkOutcome::Read(_) => TaskRunStatus::Failed,
         };
-        let phase = if !status.is_terminal() || self.session.has_protected_work() {
+        let phase = if !status.is_terminal()
+            || self.session.has_protected_work()
+            || !self.custody.lock().is_empty()
+        {
             WorkPhase::RecoveryRequired
         } else {
             WorkPhase::Finished(status)
         };
         let mut state = self.state.lock();
+        // A late correction cannot hide the winning result or relabel it with a newer objective.
+        state.status.correction_missed = state.correction.take().is_some();
+        state.status.correction_pending = false;
         state.outcome = Some(outcome);
         self.publish(&mut state, phase);
     }
