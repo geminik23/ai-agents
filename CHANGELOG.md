@@ -4,6 +4,7 @@
 
 ### Added
 - Independent work: keep chatting during bounded read-only tasks in a Rust host, control individual jobs and inspect current repository evidence on Linux
+- Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
 - Shared budgets: limit model, tool and command calls, time and verified provider costs across chat and tasks in one Rust host, with separate usage warnings
 - Usage reports: inspect the source of each token count, role-specific totals, simulated calls and partial cost estimates with optional cache creation rates
 - Repository discovery: search in either Linux repository mode and opt into scoped instructions, task change ranges and file-specific Git comparisons

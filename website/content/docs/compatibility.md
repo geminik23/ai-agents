@@ -42,7 +42,7 @@ Increasing the model limit does not renew the output lifetime. If the source exp
 
 ## Independent work in development
 
-[Independent work](@/docs/rust-api.md#independent-work) is opt-in for same-process Rust hosts. Existing chat, foreground task, stream and snapshot contracts do not change. Only the embedded repository investigation adapter requires Linux. Keep the live host and its individual worker bindings; a job ID, session save or task checkpoint cannot recreate them. No automatic delivery, background writes, process restart or distributed execution is provided. Runtime policy is not an OS sandbox.
+[Independent work](@/docs/rust-api.md#independent-work) is opt-in for same-process Rust hosts. Existing chat, foreground task, stream and snapshot contracts do not change. Only the embedded repository investigation adapter requires Linux. Keep the live host and its individual worker bindings; a job ID, session save or task checkpoint cannot recreate them. [Idle delivery](@/docs/rust-api.md#idle-delivery) requires a live authenticated connection. It supports bounded notice retries after same-host reconnection, not background writes, process restart, distributed execution or exactly-once display. Runtime policy is not an OS sandbox.
 
 ## Shared budgets in development {#shared-budget-scope}
 

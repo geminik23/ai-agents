@@ -893,7 +893,7 @@ Custom LLM provider examples - from implementing `LLMProvider` from scratch to m
 | `custom-provider` | Implement `LLMProvider` from scratch with an offline echo/rule-based provider - no API key needed |
 | `openai-compatible` | HTTP adapter for any OpenAI-compatible server (LM Studio, Ollama, vLLM, LocalAI, TGI) |
 | `multi-provider` | Multi-provider routing with `MultiLLMRouter` - expensive model for users, cheap model for internal tasks |
-| `independent-work` | Development checkout: finish two chat turns while a read-only seat lookup waits; check one actual tool call and drain the host offline |
+| `independent-work` | Development checkout: finish two chat turns during a seat lookup, change the hour and recover the current notice on reconnect without a third lookup (offline) |
 | `task-events` | Offline task events with run-local settings, a retained question and explicit resume; no API key or tools |
 | `automatic-tasks` | YAML state/skill automatic task entry, safe events and explicit host resume through the same controller; offline with no tools or API key |
 | `task-domain-live` | Explicitly authorized provider-backed task REPL with the same synthetic domain and user-configured limits; provider-free dry checking |

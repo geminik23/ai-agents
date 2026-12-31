@@ -290,6 +290,12 @@ Controls apply while the foreground session retains the run. A plain reply uses 
 
 Ordinary composing parents can wait for independently hosted child tasks. Their questions are serviced before the parent returns; independent child decisions do not overwrite one another. Children already inside a task instead retain the controller's coordinating request, sibling state and single completion owner. Answering a child does not restart the parent or replay completed siblings.
 
+### Embedded idle notifications (development) {#embedded-delivery}
+
+A Rust application can supply the original `Arc<RuntimeAgent>` and a [live delivery session](@/docs/rust-api.md#idle-delivery) to `ai_agents_cli::CliRepl::with_delivery(agent, session)?.run()` or `ai_agents_cli::tui::run_tui_with_delivery(agent, config, theme, session)`. The application must install appropriate approval handling, authenticate the terminal operator and keep the independent work host alive through shutdown. Ordinary `run` and YAML alone do not create that host.
+
+A plain `[Work]` notice can arrive without another line of input. The TUI shows a temporary overlay outside the conversation transcript; resize if it cannot fit. A pending prompt retains its reply, and the overlay does not select a task or clear the editor. A successful write or complete draw records presentation, **not** an authenticated receipt. Protect terminal scrollback and redirects. Reconnecting the same live host may show an unconfirmed result again; starting another CLI process does not reconnect it.
+
 ### Output, cancellation and exit
 
 `--json` emits bounded default-redacted task events followed, on normal delivery, by a safe result record containing run ID, revision, status and counters. Exact local questions and necessary review fields go to stderr, not JSON exports; they may contain sensitive data and should not be captured as diagnostics. Raw checkpoints, native history and owner tokens are not exported. Plain output includes the final response and actual task status. Missing measurements remain unavailable rather than zero or Pass.
