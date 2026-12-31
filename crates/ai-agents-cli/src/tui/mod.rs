@@ -192,9 +192,10 @@ async fn render_session(
     let subscriber = tracing_subscriber::registry().with(TuiLogLayer::new(tx.clone(), log_level));
     let _ = tracing::subscriber::set_global_default(subscriber);
     enable_raw_mode().context("failed to enable raw mode")?;
-    let terminal_guard = TerminalGuard {
-        bracketed: agent.image_epoch().is_some(),
-    };
+    let bracketed = agent.image_epoch().is_some();
+    #[cfg(target_os = "linux")]
+    let bracketed = bracketed || session.permissions.is_some();
+    let terminal_guard = TerminalGuard { bracketed };
     execute!(io::stdout(), EnterAlternateScreen).context("failed to enter alternate screen")?;
     if terminal_guard.bracketed {
         execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
@@ -204,6 +205,10 @@ async fn render_session(
     let name = theme_name.unwrap_or_else(|| "dark".into());
     let theme = resolve_theme(&name).unwrap_or_else(|| resolve_theme("dark").unwrap());
     let mut app = App::new(agent.clone(), config.clone(), tx, theme, name);
+    #[cfg(target_os = "linux")]
+    {
+        app.permissions.clone_from(&session.permissions);
+    }
     app.attach_host(input.clone());
     let (endpoint, endpoint_rx) = tokio::sync::watch::channel(Endpoint::Open);
     session.set_endpoint(endpoint_rx);
