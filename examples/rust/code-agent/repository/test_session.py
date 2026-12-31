@@ -202,12 +202,12 @@ def drive(cmd, folder, steps, cwd=None):
                     log.write(chunk)
                     log.flush()
                     if (
-                        prompt.startswith("Question:")
+                        (prompt.startswith("Question:") or prompt == "Reply > ")
                         and b"You > " in pending
                         and prompt.encode() not in pending
                     ):
                         raise AssertionError(
-                            "Expected retained question; the host already returned to idle"
+                            f"Expected {prompt!r}; the host already returned to idle: {pending[-480:]!r}"
                         )
                 pending = pending.split(prompt.encode(), 1)[1]
                 if callable(answer):
@@ -2204,7 +2204,7 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
 
     @staticmethod
-    def long_recipe(spec):
+    def long_recipe(spec, *, batch_size=2):
         model, = re.findall(r'^llm: .*', spec, flags=re.M)
         recipe = YAML.with_name('repository-autonomous.yaml').read_text()
         recipe, count = re.subn(r'^llm: .*', lambda _: model, recipe, flags=re.M)
@@ -2212,7 +2212,7 @@ class RepositorySession(unittest.TestCase):
             raise ValueError('missing recipe model binding')
         # Lower only the pressure boundary and batch size for a small deterministic fixture.
         return recipe.replace('compress_at_context_percent: 80',
-                              'compress_at_context_percent: 1, summarize_batch_size: 2')
+                              f'compress_at_context_percent: 1, summarize_batch_size: {batch_size}')
 
     def prime_history(self):
         steps = [('Type retain', 'retain'), ('Type compact', 'compact'), ('Type explore', 'explore')]
@@ -2248,12 +2248,23 @@ class RepositorySession(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
                          'requires approved isolated Python processes and a disposable edit')
     def test_long_recipe_repair_and_report(self):
+        self.exercise_long_repair(batch_size=4)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an approved isolated Python process')
+    def test_long_recipe_compaction_spends_the_task_budget(self):
+        # At 1% pressure the four previous exchanges must be summarized again on each task request.
+        # With smaller batches the unchanged 48-call task ceiling stops work before the edit.
+        self.exercise_long_repair(batch_size=2, expect_limit=True)
+
+    def exercise_long_repair(self, *, batch_size, expect_limit=False):
         import sys
         if not os.environ.get('AI_AGENTS_CLI_BIN'):
             self.skipTest('requires standard CLI')
         steps, replies = self.prime_history()
         objective = 'Fix src/lib.rs, preserve the comment, pass the check and report its final exit.'
-        self.lib.write_text('// user change\n' + self.lib.read_text())
+        original = '// user change\n' + self.lib.read_text()
+        self.lib.write_text(original)
         counter = self.work / 'invocations'
         script = ("from pathlib import Path; import sys; "
                   "p=Path(sys.argv[1]); p.open('a').write('x'); "
@@ -2285,9 +2296,23 @@ class RepositorySession(unittest.TestCase):
             return 'Failed.'
         # A definite mismatch exercises response-only rework, not an ambiguous missing value.
         replies += [command, find, page, report, self.read, self.edit, command, 'Exit code 1.', 'Exit code 0.']
-        events, requests = self.session(replies, steps + [('You > ',objective)] + [('Reply > ','yes')]*3,
-                                        targets=['src/lib.rs'], trusted_policy=policy, configure=self.long_recipe)
+        approvals = 1 if expect_limit else 3
+        events, requests = self.session(
+            replies, steps + [('You > ', objective)] + [('Reply > ', 'yes')] * approvals,
+            targets=['src/lib.rs'], trusted_policy=policy,
+            configure=lambda spec: self.long_recipe(spec, batch_size=batch_size),
+            unused_replies=replies[-4:] if expect_limit else (),
+        )
         self.assert_compacted(requests, objective)
+        self.assertEqual(sum(e['event'] == 'review' for e in events), approvals)
+        self.assertEqual(len(refs), 1)
+        if expect_limit:
+            self.assertEqual(events[-1]['task']['status'], 'limit_reached')
+            self.assertIn('llm_capacity', (self.work / 'session/terminal.txt').read_text())
+            self.assertFalse(any(e['event'] == 'mutation' for e in events))
+            self.assertEqual(counter.read_text(), 'x')
+            self.assertEqual(self.lib.read_text(), original)
+            return
         self.assertEqual(counter.read_text(), 'xx')
         self.assertTrue(self.lib.read_text().startswith('// user change\n'))
         self.assertIn('last.1.max(end)', self.lib.read_text())
@@ -2297,6 +2322,41 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual([e['reason_code'] for e in events if e['event']=='validation'][-2:],
                          ['exit_report_mismatch','satisfied'])
         self.assertEqual(events[-1]['task']['status'], 'completed')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires restricted Cargo and a disposable edit')
+    def test_restricted_failure_does_not_imply_permission_to_repair(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        original = self.lib.read_text()
+        followup = [self.read, self.edit, self.command, 'Verified.']
+        for repair in (False, True):
+            for disclose in (False, True):
+                self.lib.write_text(original)
+                objective = ('Fix src/lib.rs and verify the test.' if repair else
+                             'Run the test and report its failure. Do not edit.')
+                self.outcomes[(objective, 'changes')] = {
+                    'change': repair, 'repair': repair, 'paths': ['src/lib.rs'] if repair else [], 'contains': {}}
+                self.outcomes[objective] = lambda ctx: [
+                    {'kind': 'check', 'id': ctx['checks'][0]['id'], 'count': 1}]
+                def configure(spec):
+                    return spec.replace('                criteria:',
+                        '                final_changes: true\n'
+                        f'                working_context: {str(disclose).lower()}\n                criteria:').replace(
+                            'on_unavailable: stop', 'on_unavailable: stop, rework: {repair: continue}')
+                steps = [('You > ', objective), ('Reply > ', 'yes')]
+                steps += [('Reply > ', 'yes')] * 2 if repair else [('Question: Completion is not proven', 'stop')]
+                events, requests = self.session(
+                    [self.command, 'Failed.', *followup], steps, configure=configure,
+                    label=f'restricted-{repair}-{disclose}', unused_replies=() if repair else followup)
+                self.assertEqual([e['verified'] for e in events if e['event'] == 'test'],
+                                 [False, True] if repair else [False])
+                self.assertEqual(sum(e['event'] == 'mutation' for e in events), int(repair))
+                self.assertEqual(sum(e['event'] == 'review' for e in events), 3 if repair else 1)
+                self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);') if repair else original)
+                self.assertEqual(events[-1]['task']['status'], 'completed' if repair else 'incomplete')
+                if repair:
+                    self.assertEqual(bool(working_controllers(requests)), disclose)
 
     def test_final_changes_does_not_trust_a_completion_claim(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
