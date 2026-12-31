@@ -1428,7 +1428,7 @@ These inputs are generated into the model-facing tool schemas when the tool is g
 
 | Tool | Required inputs | Optional inputs and defaults |
 |------|-----------------|------------------------------|
-| `glob` | `pattern` | `path: "."`, `max_results: 100`, `offset: 0`, `include_dirs: false`, `sort: path` |
+| `glob` | `pattern` | `path: "."`, `max_results: 100`, `offset: 0`, `include_dirs: false`, `sort: path`, `max_output_chars: 20000` (development) |
 | `grep` | `pattern` | `mode: regex`, `path: "."`, `include_glob`, `case_sensitive: false`, `output_mode: files_with_matches`, `context: 0`, `max_results: 250`, `offset: 0`, `max_file_size_bytes: 1048576`, `max_output_chars: 20000` |
 | `file_read` | `path` | `start_line: 1`, `end_line`, `max_lines: 2000`, `max_bytes: 1048576` |
 | `file_list` | `path` | `recursive: false`, `include_glob`, `exclude_glob`, `include_hidden: false`, `max_results: 200`, `offset: 0`, `sort: path` |
@@ -1458,6 +1458,16 @@ For `file_edit` to show nearby mismatch context or existing file lines in its di
 A [development Linux repository host](@/docs/cli.md#trusted-local-commands-development-linux-cli) may install operator-reviewed local argv execution; repository YAML cannot enable it. The following describes the default policy.
 
 `command` is not a shell. Granting the tool is not enough: the command policy must include an exact `allowed_commands` argv entry or a `command_templates` entry before the built-in can execute. `commands.allow` is legacy command-name matching and does not replace the exact argv allowlist.
+
+### Bounded search pages (development) {#discovery-pages}
+
+`grep`, `glob` and `file_list` apply the zero-based `offset` before sizing the returned page. Use a non-null `next_offset` for the next request with the same path, query and ordering. Every call checks permissions and scans again. Restart from zero after input or policy changes. A page that cannot fit one complete item and its JSON structure fails explicitly.
+
+- `max_results` limits the page to at most 400 grep rows, 200 glob paths or 1,000 directory entries. The default serialized page limit is 20,000 characters, including escaped characters. A smaller host limit wins. In content mode, matching is line by line. Overlapping context appears once, and a preview longer than 1,000 characters sets `text_truncated` on that row. The rest of the file is still searched.
+- Check `scan_complete` before treating a missing result as evidence of absence. When files are skipped or unreadable, `total_count` is null. Inspect `unreadable` and, for grep, `skipped_binary`, `skipped_large` and `scan_limit_reached`. `truncated` can also indicate a partial page or shortened preview. The `files` list describes the returned rows.
+- Grep defaults to 1 MiB per file. In the [Linux repository host](@/docs/cli.md#repository-discovery), an explicit `tool_security.tools.grep.max_file_size_bytes` can raise that limit up to 8 MiB or set a smaller one. A model argument cannot raise the host allowance. Each grep scan admits at most 64 MiB of file input. All three tools bound traversal to 100,000 entries, 16 MiB of path data and a cooperative 30-second deadline or a shorter execution timeout. Narrow the path if a scan hits a limit.
+
+The input table above describes the general built-ins. The [repository host](@/docs/cli.md#repository-discovery) also offers a file-specific interface to Git and an optional `workspace_changes` tool. Those comparisons and scoped instructions need explicit operator targets. Declaring search tools alone never enables them.
 
 ### Retained tool output {#retained-tool-output}
 

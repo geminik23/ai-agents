@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::Stdio;
+
+mod selected;
+pub use selected::{GitFile, GitFileVersions};
 
 use ai_agents_core::{
     PathPolicyBinding, ResultLimitBinding, ResultLimitKind, Tool, ToolExecutionContext,
@@ -162,6 +165,7 @@ impl Tool for GitStatusTool {
             return ToolResult::error(reason);
         }
         let branch = run_git(&cwd, &["branch", "--show-current"])
+            .await
             .ok()
             .map(|output| output.trim().to_string())
             .filter(|output| !output.is_empty());
@@ -169,7 +173,7 @@ impl Tool for GitStatusTool {
         if !input.include_untracked {
             args.push("--untracked-files=no");
         }
-        let raw = match run_git(&cwd, &args) {
+        let raw = match run_git(&cwd, &args).await {
             Ok(raw) => raw,
             Err(error) => return ToolResult::error(error),
         };
@@ -317,8 +321,11 @@ impl Tool for GitDiffTool {
                 summary_args.push(path);
             }
         }
-        let summary_raw = run_git(&cwd, &summary_args).unwrap_or_default();
-        let diff_raw = match run_git(&cwd, &diff_args) {
+        let summary_raw = match run_git(&cwd, &summary_args).await {
+            Ok(data) => data,
+            Err(error) => return ToolResult::error(error),
+        };
+        let diff_raw = match run_git(&cwd, &diff_args).await {
             Ok(diff) => diff,
             Err(error) => return ToolResult::error(error),
         };
@@ -353,30 +360,73 @@ fn vcs_metadata() -> ToolSafetyMetadata {
     }
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    // Inspection must not refresh the index or invoke configured fsmonitor, textconv or external-diff helpers.
-    let output = Command::new("git")
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.untrackedCache=false",
-        ])
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .map_err(|error| format!("Failed to run git: {}", error))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("git exited with status {}", output.status)
-        } else {
-            stderr
-        });
+// Bound collection before parsing, including status summaries and data that will later be shortened.
+const MAX_GIT_BYTES: usize = 4 * 1024 * 1024;
+
+fn inspection(cwd: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args([
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.untrackedCache=false",
+    ])
+    .current_dir(cwd)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
+async fn bounded_output(
+    mut command: tokio::process::Command,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let mut child = command
+        .spawn()
+        .map_err(|_| "Git inspection could not start")?;
+    let mut output = Vec::new();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or("Git output is unavailable")?
+            .take(limit as u64 + 1);
+        stdout
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| "Git output is unavailable")?;
+        if output.len() > limit {
+            return Err("Git inspection exceeded the byte limit");
+        }
+        let exit = child
+            .wait()
+            .await
+            .map_err(|_| "Git exit status is unavailable")?;
+        if !exit.success() {
+            return Err("Git inspection did not succeed");
+        }
+        Ok(())
+    })
+    .await
+    .unwrap_or(Err("Git inspection timed out"));
+    if let Err(reason) = result {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(reason.into());
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(output)
+}
+
+async fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = inspection(cwd);
+    cmd.args(args);
+    let bytes = bounded_output(cmd, MAX_GIT_BYTES).await?;
+    String::from_utf8(bytes).map_err(|_| "Git output is not UTF-8".into())
 }
 
 fn validate_path(path: &Path) -> Result<(), String> {
@@ -438,7 +488,17 @@ fn default_true() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use tempfile::tempdir;
+    fn setup(cwd: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
 
     fn git_available() -> bool {
         Command::new("git")
@@ -450,10 +510,64 @@ mod tests {
 
     fn init_repo() -> tempfile::TempDir {
         let dir = tempdir().unwrap();
-        run_git(dir.path(), &["init"]).unwrap();
-        run_git(dir.path(), &["config", "user.email", "test@example.com"]).unwrap();
-        run_git(dir.path(), &["config", "user.name", "Test User"]).unwrap();
+        setup(dir.path(), &["init"]);
+        setup(dir.path(), &["config", "user.email", "test@example.com"]);
+        setup(dir.path(), &["config", "user.name", "Test User"]);
         dir
+    }
+
+    #[tokio::test]
+    async fn selected_git_queries_are_literal_and_bounded_at_collection() {
+        if !git_available() {
+            return;
+        }
+        let dir = init_repo();
+        let root = dir.path();
+        let target = Path::new("readme[1].txt");
+        std::fs::write(root.join(target), "v1").unwrap();
+        std::fs::write(root.join("readme1.txt"), "unselected").unwrap();
+        setup(root, &["add", "--all"]);
+        setup(root, &["commit", "-m", "baseline"]);
+        std::fs::write(root.join(target), "v2").unwrap();
+        setup(root, &["add", "--all"]);
+        let snapshots = GitStatusTool::new()
+            .read_file_versions(root, target, 2)
+            .await
+            .unwrap();
+        assert_eq!(snapshots.head.unwrap().bytes, b"v1");
+        assert_eq!(snapshots.index.unwrap().bytes, b"v2");
+        for path in ["..", ".git/index", "sub/../readme1.txt"] {
+            assert!(
+                GitStatusTool::new()
+                    .read_file_versions(root, Path::new(path), 1024)
+                    .await
+                    .is_err()
+            );
+        }
+        std::fs::write(root.join(target), "private-content".repeat(50_000)).unwrap();
+        setup(root, &["add", "--all"]);
+        let error = GitStatusTool::new()
+            .read_file_versions(root, target, 4096)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.contains("private-content"));
+        assert!(!error.contains("readme"));
+        assert!(run_git(root, &["status", "--porcelain"]).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn git_reader_omits_errors_from_an_unavailable_repository() {
+        if !git_available() {
+            return;
+        }
+        let root = tempdir().unwrap();
+        let error = GitStatusTool::new()
+            .read_file_versions(root.path(), Path::new("private-path"), 512)
+            .await
+            .err()
+            .unwrap();
+        assert!(!error.contains("private-path"));
     }
 
     #[tokio::test]
@@ -503,8 +617,8 @@ mod tests {
         }
         let dir = init_repo();
         std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
-        run_git(dir.path(), &["add", "a.txt"]).unwrap();
-        run_git(dir.path(), &["commit", "-m", "initial"]).unwrap();
+        setup(dir.path(), &["add", "a.txt"]);
+        setup(dir.path(), &["commit", "-m", "initial"]);
         std::fs::write(dir.path().join("a.txt"), "hello\nworld\n").unwrap();
         let result = GitDiffTool::new()
             .execute(

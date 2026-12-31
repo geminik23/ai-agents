@@ -866,10 +866,10 @@ fn legacy_policy_bindings(tool_id: &str) -> ToolPolicyBindings {
     match tool_id {
         "glob" => ToolPolicyBindings {
             path_fields: vec![PathPolicyBinding::read("path").with_default_path(".")],
-            result_limit_fields: vec![ResultLimitBinding::new(
-                "max_results",
-                ResultLimitKind::MaxResults,
-            )],
+            result_limit_fields: vec![
+                ResultLimitBinding::new("max_results", ResultLimitKind::MaxResults),
+                ResultLimitBinding::new("max_output_chars", ResultLimitKind::MaxOutputChars),
+            ],
             ..Default::default()
         },
         "grep" => ToolPolicyBindings {

@@ -15,9 +15,18 @@ async fn main() {
 
 async fn async_main() -> anyhow::Result<()> {
     // Keep existing embedded Cli, Command and ValidateArgs literals and exhaustive matches valid.
+    let target = || {
+        Arg::new("workspace-target")
+        .long("workspace-target")
+        .action(ArgAction::Append)
+        .value_name("RELATIVE_FILE")
+        .value_parser(clap::value_parser!(std::path::PathBuf))
+        .help("Select a repository file for declared instructions or read-only comparisons. Repeat for additional files")
+    };
     let matches = Cli::command()
         .mut_subcommand("run", |cmd| {
-            cmd.arg(Arg::new("attachment-store")
+            cmd.arg(target().conflicts_with_all(["attachment-store","allow-session-cleanup"]))
+            .arg(Arg::new("attachment-store")
                 .long("attachment-store")
                 .value_name("NAME=DIR")
                 .conflicts_with("allow-session-cleanup")
@@ -33,13 +42,23 @@ async fn async_main() -> anyhow::Result<()> {
                 .long("explain-llms")
                 .action(ArgAction::SetTrue)
                 .help("Explain declared model selections without loading providers or credentials");
-            cmd.arg(explain)
+            cmd.arg(explain).arg(target())
         })
         .get_matches();
     let explain = matches
         .subcommand_matches("validate")
         .is_some_and(|m| m.get_flag("explain-llms"));
     let args = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let Some(("run" | "validate", command)) = matches.subcommand()
+        && let Some(paths) = command.get_many::<std::path::PathBuf>("workspace-target")
+    {
+        return ai_agents_cli::run::run_with_workspace_targets(
+            args,
+            paths.cloned().collect(),
+            explain,
+        )
+        .await;
+    }
     if let Some(host) = matches.subcommand_matches("run") {
         if let Some(binding) = host.get_one::<String>("attachment-store")
             && let ai_agents_cli::Command::Run(options) = args.command

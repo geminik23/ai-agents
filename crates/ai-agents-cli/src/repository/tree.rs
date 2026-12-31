@@ -33,23 +33,49 @@ pub(super) fn accessible(root: &Path, path: &Path) -> bool {
     true
 }
 
+// A nested repository is another workspace, including when its Git metadata is a file or link.
+// Check every ancestor even for directly named files. Only a confirmed absence permits descent.
+pub(super) fn discoverable(root: &Path, path: &Path) -> bool {
+    if !accessible(root, path) || !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    for p in path.ancestors().take_while(|p| *p != root) {
+        if p.is_dir() && separate_repository(p) {
+            return false;
+        }
+    }
+    true
+}
+
+fn separate_repository(dir: &Path) -> bool {
+    !matches!(fs::symlink_metadata(dir.join(".git")),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+}
+
 // Visit plain visible files only. Watches are installed before enumerating each directory.
 pub(super) fn walk(
     root: &Path,
     mut directory: impl FnMut(&Path) -> std::io::Result<()>,
     mut file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    walk_inner(root, &mut directory, &mut file, false)
+    walk_inner(root, &mut directory, &mut file, None)
 }
 
 fn walk_inner(
     root: &Path,
     directory: &mut impl FnMut(&Path) -> std::io::Result<()>,
     file: &mut impl FnMut(&Path) -> std::io::Result<()>,
-    watch_all: bool,
+    observer: Option<(&Watch, bool)>,
 ) -> std::io::Result<()> {
+    let watch_all = observer.is_some_and(|(_, all)| all);
     let mut dirs = vec![root.to_owned()];
     while let Some(dir) = dirs.pop() {
+        // Even an excluded root must signal removal of its metadata before it can become visible.
+        if let Some((watch, _)) = observer {
+            watch.observe(&dir)?;
+        }
+        if !watch_all && dir != root && separate_repository(&dir) {
+            continue;
+        }
         directory(&dir)?;
         for entry in fs::read_dir(&dir)? {
             let path = entry?.path();
@@ -72,8 +98,13 @@ pub(super) struct Watch {
     id: String,
 }
 impl Watch {
-    pub fn for_workspace(root: &Path, watch_all: bool) -> std::io::Result<Self> {
-        let fd = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?;
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            fd: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?,
+            id: uuid::Uuid::new_v4().to_string(),
+        })
+    }
+    fn observe(&self, dir: &Path) -> std::io::Result<()> {
         let flags = WatchFlags::CREATE
             | WatchFlags::DELETE
             | WatchFlags::MODIFY
@@ -83,23 +114,46 @@ impl Watch {
             | WatchFlags::MOVE_SELF
             | WatchFlags::DELETE_SELF
             | WatchFlags::DONT_FOLLOW;
-        walk_inner(
-            root,
-            &mut |dir| {
-                inotify::add_watch(&fd, dir, flags)?;
-                Ok(())
-            },
-            &mut |_| Ok(()),
-            watch_all,
-        )?;
-        let watch = Self {
-            fd,
-            id: uuid::Uuid::new_v4().to_string(),
-        };
-        if watch.current().is_none() {
+        inotify::add_watch(&self.fd, dir, flags)?;
+        Ok(())
+    }
+    fn ready(self) -> std::io::Result<Self> {
+        if self.current().is_none() {
             return Err(std::io::Error::other("repository changed during review"));
         }
-        Ok(watch)
+        Ok(self)
+    }
+    pub fn for_workspace(root: &Path, watch_all: bool) -> std::io::Result<Self> {
+        let watch = Self::new()?;
+        walk_inner(
+            root,
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+            Some((&watch, watch_all)),
+        )?;
+        watch.ready()
+    }
+
+    // Watch each existing ancestor before descent. This independent observation cannot renew an approval.
+    pub fn for_file(root: &Path, path: &Path) -> std::io::Result<Self> {
+        let invalid = || std::io::Error::other("selected path unavailable");
+        let parent = path.parent().ok_or_else(invalid)?;
+        let relative = parent.strip_prefix(root).map_err(|_| invalid())?;
+        if !discoverable(root, path) || !visible(relative) {
+            return Err(invalid());
+        }
+        let watch = Self::new()?;
+        watch.observe(root)?;
+        let mut dir = root.to_owned();
+        for part in relative.components() {
+            dir.push(part.as_os_str());
+            match fs::symlink_metadata(&dir) {
+                Ok(m) if m.is_dir() => watch.observe(&dir)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                _ => return Err(invalid()),
+            }
+        }
+        watch.ready()
     }
     pub fn current(&self) -> Option<&str> {
         matches!(
@@ -110,5 +164,42 @@ impl Watch {
             Ok(0)
         )
         .then_some(self.id.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_workspace_is_not_copied_and_removing_its_boundary_expires_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let nested = root.join("other");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join(".git"), "gitdir: elsewhere").unwrap();
+        fs::write(nested.join("data"), "excluded").unwrap();
+        fs::write(root.join("guide"), "visible").unwrap();
+        let watch = Watch::for_workspace(root, false).unwrap();
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        walk(
+            root,
+            |d| {
+                directories.push(d.to_owned());
+                Ok(())
+            },
+            |f| {
+                files.push(f.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(directories, [root]);
+        assert_eq!(files, [root.join("guide")]);
+        assert!(watch.current().is_some());
+        fs::remove_file(nested.join(".git")).unwrap();
+        assert!(watch.current().is_none());
+        assert!(discoverable(root, &nested.join("data")));
     }
 }

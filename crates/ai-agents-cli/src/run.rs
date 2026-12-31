@@ -85,7 +85,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None, None, None, false).await
+    run_with_host_options(options, false, None, None, None, false, Vec::new()).await
 }
 
 /// The operator explicitly trusts this local configuration and startup actor, not subsequent REPL input.
@@ -96,6 +96,33 @@ pub async fn run_with_session_cleanup(args: RunArgs) -> Result<()> {
 /// Bind NAME=DIR for interactive use only when the agent declares the same external image store.
 pub async fn run_with_attachment_store(args: RunArgs, binding: String) -> Result<()> {
     run_with_binding(args, Some(binding), false).await
+}
+
+/// Select repository files independently of command execution and preserve the public argument structs.
+pub async fn run_with_workspace_targets(
+    cli: Cli,
+    targets: Vec<PathBuf>,
+    explain: bool,
+) -> Result<()> {
+    match cli.command {
+        CliCommand::Run(args) => {
+            run_with_host_options(
+                RunOptions::from_run_args(&args),
+                args.share_workspace,
+                args.trusted_workspace,
+                args.results,
+                None,
+                false,
+                targets,
+            )
+            .await
+        }
+        CliCommand::Validate(args) => {
+            crate::init_tracing();
+            validate_spec(&args.agent, args.trusted_workspace, explain, targets).await
+        }
+        _ => anyhow::bail!("workspace targets require run or validate"),
+    }
 }
 
 fn run_with_binding(
@@ -110,6 +137,7 @@ fn run_with_binding(
         args.results,
         binding,
         cleanup,
+        Vec::new(),
     )
 }
 
@@ -120,6 +148,7 @@ async fn run_with_host_options(
     results: Option<PathBuf>,
     attachment_store: Option<String>,
     allow_session_cleanup: bool,
+    targets: Vec<PathBuf>,
 ) -> Result<()> {
     let loaded = read_prepared(&options.agent_path)?;
     let prepared = loaded.prepared;
@@ -187,7 +216,7 @@ async fn run_with_host_options(
                     && options.actor.is_none(),
                 "repository host owns its workspace context and actor"
             );
-            return crate::repository::run(
+            return crate::repository::run_selected(
                 &loaded.source,
                 &std::env::current_dir()?,
                 crate::repository::RepositoryOptions {
@@ -200,6 +229,7 @@ async fn run_with_host_options(
                     config: resolve_cli_config(&spec, &metadata),
                     theme: metadata.theme,
                 },
+                targets,
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e}"));
@@ -208,7 +238,7 @@ async fn run_with_host_options(
         anyhow::bail!("repository host requires Linux");
     }
     anyhow::ensure!(
-        results.is_none() && !share_workspace && trusted_workspace.is_none(),
+        results.is_none() && !share_workspace && trusted_workspace.is_none() && targets.is_empty(),
         "repository options require a repository host"
     );
     if !is_tui {
@@ -414,7 +444,7 @@ pub async fn validate_agent(path: &Path) -> Result<()> {
 }
 
 async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> Result<()> {
-    validate_spec(path, trusted_workspace, false).await
+    validate_spec(path, trusted_workspace, false, Vec::new()).await
 }
 
 /// Explain the file's declared selections without constructing providers or probing accounts.
@@ -422,24 +452,25 @@ pub async fn validate_and_explain_llms(
     path: &Path,
     trusted_workspace: Option<PathBuf>,
 ) -> Result<()> {
-    validate_spec(path, trusted_workspace, true).await
+    validate_spec(path, trusted_workspace, true, Vec::new()).await
 }
 
 async fn validate_spec(
     path: &Path,
     trusted_workspace: Option<PathBuf>,
     explain: bool,
+    targets: Vec<PathBuf>,
 ) -> Result<()> {
     let loaded = read_prepared(path)?;
     let spec = loaded.prepared.spec();
     let repository = repository_host(spec)?;
     anyhow::ensure!(
-        repository || trusted_workspace.is_none(),
+        repository || (trusted_workspace.is_none() && targets.is_empty()),
         "workspace policy requires repository host"
     );
     if repository {
         #[cfg(target_os = "linux")]
-        crate::repository::run(
+        crate::repository::run_selected(
             &loaded.source,
             &std::env::current_dir()?,
             crate::repository::RepositoryOptions {
@@ -447,6 +478,7 @@ async fn validate_spec(
                 trusted_workspace,
                 ..Default::default()
             },
+            targets,
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;

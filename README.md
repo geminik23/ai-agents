@@ -100,6 +100,8 @@ The runtime also reuses capacity in [independent tool batches](website/content/d
 
 **Development checkout only:** use [`/session info` and `/new`](website/content/docs/cli.md#new-conversation) to inspect or replace the current conversation without restarting the CLI. Save first if you need the current history. The published 1.3 CLI does not include these commands.
 
+In a development checkout, the [Linux repository host](website/content/docs/cli.md#repository-discovery) can search files without a command grant and compare selected paths with their task-start, staged and committed versions.
+
 ## Documentation
 
 [Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)
