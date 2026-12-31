@@ -112,7 +112,8 @@ impl Controller {
                 }),
             )
         };
-        let watch = Watch::for_workspace(&state.root, on)?;
+        let capture = state.tested.lock().unwrap().check_content;
+        let watch = Watch::workspace(&state.root, on, capture)?;
         anyhow::ensure!(
             !on || state
                 .local

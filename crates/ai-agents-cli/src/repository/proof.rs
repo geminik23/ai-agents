@@ -13,16 +13,22 @@ pub(super) struct Ledger {
     start: BTreeMap<PathBuf, Option<String>>,
     latest: BTreeMap<PathBuf, (String, Verified)>,
     after_interruption: BTreeMap<PathBuf, String>,
+    prior_inputs: BTreeMap<PathBuf, BTreeSet<String>>,
     pub check_content: bool,
+    pub origin: Option<Arc<tree::Inputs>>,
+    wrote: bool,
     interrupted: bool,
     pub diagnostics: Vec<Value>,
 }
 
 impl Ledger {
     pub fn begin(&mut self) {
+        self.origin = None;
+        self.wrote = false;
         self.commands.clear();
         self.start.clear();
         self.after_interruption.clear();
+        self.prior_inputs.clear();
         self.latest.clear();
         self.interrupted = false;
     }
@@ -30,7 +36,16 @@ impl Ledger {
     // An external change breaks the chain for previously unseen paths. Never rebase the objective on it.
     pub fn interrupt(&mut self) {
         self.interrupted = true;
-        self.after_interruption.clear();
+        // An interruption on B must not make a later restoration of an external version of A count as our edit.
+        for (path, digest) in std::mem::take(&mut self.after_interruption) {
+            let earlier = self.prior_inputs.entry(path.clone()).or_default();
+            if earlier.len() >= 16 && !earlier.contains(&digest) {
+                // Lose proof rather than forgetting a possible external baseline.
+                self.start.remove(&path);
+            } else {
+                earlier.insert(digest);
+            }
+        }
         self.latest.clear();
     }
 
@@ -39,16 +54,28 @@ impl Ledger {
             if self.start.contains_key(path) {
                 self.after_interruption.entry(path.into()).or_insert(digest);
             }
-        } else if self.start.len() < MAX_FILES {
-            self.start.entry(path.into()).or_insert(Some(digest));
+        } else if self.start.len() < MAX_FILES
+            && !self.start.contains_key(path)
+            && (!self.wrote
+                || !self.check_content
+                || self.origin.as_ref().is_some_and(|o| o.unchanged(path)))
+        {
+            self.start.insert(path.into(), Some(digest));
         }
     }
 
     pub fn applied(&mut self, path: &Path, call: &str, created: bool, digest: Option<Verified>) {
         self.latest.remove(path);
-        if created && !self.interrupted && self.start.len() < MAX_FILES {
+        if created
+            && !self.interrupted
+            && self.start.len() < MAX_FILES
+            && (!self.wrote
+                || !self.check_content
+                || self.origin.as_ref().is_some_and(|o| o.absent(path)))
+        {
             self.start.entry(path.into()).or_insert(None);
         }
+        self.wrote = true;
         if let Some(mut digest) = digest
             && self.start.contains_key(path)
             && (!self.interrupted || self.after_interruption.contains_key(path))
@@ -74,7 +101,11 @@ impl Ledger {
         Some(
             last == call
                 && start.as_ref() != Some(&digest.hash)
-                && self.after_interruption.get(path) != Some(&digest.hash),
+                && self.after_interruption.get(path) != Some(&digest.hash)
+                && !self
+                    .prior_inputs
+                    .get(path)
+                    .is_some_and(|set| set.contains(&digest.hash)),
         )
     }
 
@@ -85,6 +116,17 @@ impl Ledger {
     }
 
     pub fn content_matches(&self, root: &Path, goal: &Objective) -> Option<bool> {
+        for (name, required) in &goal.lines {
+            let (_, v) = self.latest.get(&root.join(name))?;
+            v.guard.current()?;
+            let text = v.content.as_deref()?;
+            if !required
+                .iter()
+                .all(|expected| text.lines().any(|line| line == expected))
+            {
+                return Some(false);
+            }
+        }
         for (name, required) in &goal.contains {
             let (_, v) = self.latest.get(&root.join(name))?;
             v.guard.current()?;
@@ -144,16 +186,19 @@ pub(super) struct Objective {
     pub repair: bool,
     pub paths: BTreeSet<String>,
     pub contains: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub lines: BTreeMap<String, Vec<String>>,
 }
 impl Objective {
     pub fn parse(value: &str) -> Option<Self> {
         let v: Self = serde_json::from_str(value).ok()?;
         if (!v.change && !v.paths.is_empty())
-            || v.contains.iter().any(|(path, values)| {
+            || v.contains.iter().chain(&v.lines).any(|(path, values)| {
                 !v.paths.contains(path)
                     || values.is_empty()
                     || values.iter().any(|s| s.trim().is_empty())
             })
+            || v.lines.values().flatten().any(|s| s.contains(['\r', '\n']))
             || v.paths.len() > MAX_FILES
             || v.paths.iter().any(|p| {
                 p.is_empty()
@@ -215,6 +260,9 @@ mod tests {
         ledger.read(a, "external".into());
         ledger.applied(a, "edit", false, sample(a, "solution"));
         assert_eq!(ledger.retained(a, "edit"), Some(true));
+        // A second interruption on another path cannot erase the pre-edit external baseline.
+        ledger.interrupt();
+        ledger.read(a, "solution".into());
         ledger.applied(a, "undo", false, sample(a, "external"));
         assert_eq!(ledger.retained(a, "undo"), Some(false));
         ledger.applied(Path::new("late"), "four", false, sample(b, "new"));

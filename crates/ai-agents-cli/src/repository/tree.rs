@@ -57,13 +57,13 @@ pub(super) fn walk(
     mut directory: impl FnMut(&Path) -> std::io::Result<()>,
     mut file: impl FnMut(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    walk_inner(root, &mut directory, &mut file, None)
+    walk_inner(root, &mut directory, &mut |p, _| file(p), None)
 }
 
 fn walk_inner(
     root: &Path,
     directory: &mut impl FnMut(&Path) -> std::io::Result<()>,
-    file: &mut impl FnMut(&Path) -> std::io::Result<()>,
+    file: &mut impl FnMut(&Path, &fs::Metadata) -> std::io::Result<()>,
     observer: Option<(&Watch, bool)>,
 ) -> std::io::Result<()> {
     let watch_all = observer.is_some_and(|(_, all)| all);
@@ -86,20 +86,55 @@ fn walk_inner(
             if m.is_dir() {
                 dirs.push(path);
             } else if m.is_file() && m.nlink() == 1 {
-                file(&path)?;
+                file(&path, &m)?;
             }
         }
     }
     Ok(())
 }
 
+// Fixed-size identity witnesses from the existing walk, without collecting paths, file text or an extra scan.
+// A missing witness is not evidence of absence if the observation bound was reached.
+#[derive(Default)]
+pub(super) struct Inputs {
+    files: BTreeMap<[u8; 32], (u64, u64, i64, i64)>,
+    limited: bool,
+}
+impl Inputs {
+    fn key(path: &Path) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(path.as_os_str().as_encoded_bytes()).into()
+    }
+    fn stamp(m: &fs::Metadata) -> (u64, u64, i64, i64) {
+        (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+    }
+    fn observe(&mut self, path: &Path, meta: &fs::Metadata) {
+        if self.files.len() < 100_000 {
+            self.files.insert(Self::key(path), Self::stamp(meta));
+        } else {
+            self.limited = true;
+        }
+    }
+    pub fn unchanged(&self, path: &Path) -> bool {
+        self.files.get(&Self::key(path)).is_some_and(|before| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_file() && m.nlink() == 1 && *before == Self::stamp(&m))
+        })
+    }
+    pub fn absent(&self, path: &Path) -> bool {
+        !self.limited && !self.files.contains_key(&Self::key(path))
+    }
+}
+
 pub(super) struct Watch {
+    pub inputs: Option<Arc<Inputs>>,
     fd: OwnedFd,
     id: String,
 }
 impl Watch {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
+            inputs: None,
             fd: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC)?,
             id: uuid::Uuid::new_v4().to_string(),
         })
@@ -151,14 +186,26 @@ impl Watch {
         watch.ready()
     }
     pub fn for_workspace(root: &Path, watch_all: bool) -> std::io::Result<Self> {
-        let watch = Self::new()?;
+        Self::workspace(root, watch_all, false)
+    }
+    pub fn workspace(root: &Path, watch_all: bool, capture: bool) -> std::io::Result<Self> {
+        let mut watch = Self::new()?;
         watch.pin_ancestors(root)?;
+        let mut inputs = capture.then(Inputs::default);
         walk_inner(
             root,
             &mut |_| Ok(()),
-            &mut |_| Ok(()),
+            &mut |path, m| {
+                if let Some(inputs) = &mut inputs
+                    && path.strip_prefix(root).is_ok_and(visible)
+                {
+                    inputs.observe(path, m);
+                }
+                Ok(())
+            },
             Some((&watch, watch_all)),
         )?;
+        watch.inputs = inputs.map(Arc::new);
         watch.ready()
     }
 
@@ -226,6 +273,27 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_watch_cannot_endorse_a_late_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("late");
+        let b = dir.path().join("edited");
+        let c = dir.path().join("unchanged");
+        for path in [&a, &b, &c] {
+            fs::write(path, "original").unwrap();
+        }
+        let original = Watch::workspace(dir.path(), false, true).unwrap();
+        let start = original.inputs.unwrap();
+        fs::write(&b, "edited").unwrap();
+        fs::rename(&a, dir.path().join("old")).unwrap();
+        fs::write(&a, "external").unwrap();
+        let new = Watch::workspace(dir.path(), false, true).unwrap();
+        assert!(new.inputs.unwrap().unchanged(&a));
+        assert!(!start.unchanged(&a));
+        assert!(start.unchanged(&c));
+        assert!(!start.absent(&a));
+    }
 
     #[test]
     fn ancestor_replacement_invalidates_existing_and_missing_outputs() {

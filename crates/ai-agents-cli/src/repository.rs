@@ -114,11 +114,12 @@ impl State {
                 "operator policy changed; start a new session",
             ));
         }
+        let capture = self.tested.lock().unwrap().check_content;
         let mut watch = self.watch.lock().unwrap();
         if let Some(version) = watch.as_ref().and_then(Watch::current) {
             return Ok(version.into());
         }
-        *watch = Some(Watch::for_workspace(&self.root, self.local.is_some())?);
+        *watch = Some(Watch::workspace(&self.root, self.local.is_some(), capture)?);
         watch
             .as_ref()
             .and_then(Watch::current)
@@ -215,6 +216,13 @@ impl CliTaskObserver for State {
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
         self.tested.lock().unwrap().begin();
         let version = self.refresh().map_err(|e| e.to_string())?;
+        let origin = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|w| w.inputs.clone());
+        self.tested.lock().unwrap().origin = origin;
         if let Some(selection) = &self.selection {
             selection.begin(&self.root);
             if self.current().as_ref() != Some(&version) {

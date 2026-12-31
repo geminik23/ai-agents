@@ -2358,6 +2358,80 @@ class RepositorySession(unittest.TestCase):
                 if repair:
                     self.assertEqual(bool(working_controllers(requests)), disclose)
 
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires disposable edits and isolated Python checks')
+    def test_same_objective_does_not_prescribe_a_command_or_git(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.txt'
+        self.assertFalse((self.root / '.git').exists())
+        objective = 'Change old to new in guide.txt and explain the result.'
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True,
+                                                'paths': ['guide.txt'], 'contains': {'guide.txt': ['new']}}
+        args = {'path': str(path)}
+        for local in (False, True):
+            path.write_text('user\nold\n')
+            query = ('command', {'argv': [sys.executable, '-I', '-B', '-c',
+                                          'from pathlib import Path;print(Path("guide.txt").read_text())'],
+                                 'cwd': str(self.root)}) if local else ('workspace_changes', args)
+            def explain(request):
+                result = json.loads(request['messages'][-1]['content'])
+                observed = result['stdout'] if local else result['from_task_start']['after']['text']
+                self.assertIn('new', observed)
+                return 'The last line now reads new.'
+            events, _ = self.session(
+                [('file_read', args), ('file_edit', dict(args, old_text='old', new_text='new')), query, explain],
+                [('You > ', objective)] + [('Reply > ', 'yes')] * (1 + int(local)),
+                targets=['guide.txt'], action='fail', label=f'method-{local}', trusted_policy={} if local else None,
+                configure=lambda s: self.repository_tools(s, ['file_read', 'file_edit', 'workspace_changes']
+                    + (['command'] if local else [])).replace('criteria:', 'final_changes: true\n                criteria:', 1))
+            self.assertEqual(path.read_text(), 'user\nnew\n')
+            self.assertEqual(events[-1]['task']['status'], 'completed')
+            self.assertEqual(sum(e['event'] == 'command' for e in events), int(local))
+            self.assertEqual(sum(e['event'] == 'mutation' for e in events), 1)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires synthetic local target receipts, not a remote service')
+    def test_target_receipt_is_not_a_url_or_a_process_exit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        record = self.work / 'state'
+        counter = self.work / 'attempts'
+        objective = 'Verify the selected target and revision.'
+        self.outcomes[objective] = [{'kind':'check', 'id':'target', 'count':1}]
+        script = ("import sys;from pathlib import Path;Path(sys.argv[2]).open('a').write('x');"
+                  "print('https://example.invalid/operation/1');print(Path(sys.argv[1]).read_text())")
+        argv = [sys.executable, '-I', '-B', '-c', script, str(record), str(counter)]
+        check = {'id':'target','argv':argv,'evidence':{'type':'stdout_line','line':'target=A revision=2'}}
+        for n, value in enumerate(['target=B revision=2','target=A revision=1','target=A revision=2'], 1):
+            record.write_text(value)
+            events, _ = self.session([('command', {'argv':argv,'cwd':str(self.root)}),'Verified.'],
+                                     [('You > ',objective), ('Reply > ','yes')], label=f'target-{n}',
+                                     action='fail', trusted_policy={'checks':[check]})
+            attempt, = [e for e in events if e['event']=='test']
+            self.assertEqual(json.loads(attempt['output'])['exit_code'], 0)
+            self.assertEqual(attempt['verified'], n==3)
+            self.assertEqual(events[-1]['task']['status'], 'completed' if n==3 else 'failed')
+            self.assertEqual(counter.read_text(), 'x' * n)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an isolated local command that changes a disposable file')
+    def test_command_change_never_replays_or_claims_an_edit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        marker = self.root / 'marker'
+        argv = [sys.executable, '-I', '-B', '-c', "from pathlib import Path;Path('marker').open('a').write('x')"]
+        events, _ = self.session([('command', {'argv':argv, 'cwd':str(self.root)}), 'Edited.'],
+                                 [('You > ', 'Change marker.'), ('Reply > ', 'yes')],
+                                 action='fail', trusted_policy={})
+        self.assertEqual(marker.read_text(), 'x')
+        self.assertEqual(sum(e['event']=='command' for e in events), 1)
+        self.assertFalse(any(e['event']=='mutation' for e in events))
+        self.assertNotEqual(events[-1]['task']['status'], 'completed')
+
     def test_final_changes_does_not_trust_a_completion_claim(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
             self.skipTest("requires standard CLI")
@@ -2380,12 +2454,13 @@ class RepositorySession(unittest.TestCase):
             self.skipTest("requires standard CLI")
         objective = "Update both files and include the heading Required in B."
         self.outcomes[(objective, "changes")] = {"change": True, "repair": True,
-            "paths": ["A", "B"], "contains": {"B": ["Required"]}}
+            "paths": ["A", "B"], "contains": {}, "lines": {"B": ["Required"]}}
         def read(path):
             return ("file_read", {"path": str(self.root / path)})
         def edit(path, old, new):
             return ("file_edit", {"path": str(self.root / path), "old_text": old, "new_text": new})
-        for revert, text, expected in [(True, "Required", "failed"), (False, "Other", "failed"), (False, "Required", "completed")]:
+        for revert, text, expected in [(True, "Required", "failed"), (False, "Other", "failed"),
+                                       (False, "NotRequired", "failed"), (False, "Required", "completed")]:
             for name in ["A", "B"]:
                 (self.root / name).write_text("user\nold\n")
             replies = [read("A"), edit("A", "old", "new"), read("B"), edit("B", "old", text)]
