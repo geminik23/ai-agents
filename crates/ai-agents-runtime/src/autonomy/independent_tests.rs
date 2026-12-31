@@ -275,7 +275,10 @@ async fn independent_lost_ack_retains_owner() {
 #[tokio::test]
 async fn independent_approval_isolated_across_turns() {
     timeout(Duration::from_secs(10), async {
-        let host = host(1, 2);
+        let host = Arc::new(host(1, 2));
+        let endpoint = host
+            .connect_delivery(Arc::new(Recipient::default()), 1)
+            .unwrap();
         let provider = RecordingProvider::new(&["done", "done", "done"]);
         let (agent, _, store) = fixture(provider.clone(), 8);
         let mut config = runner_tests::config(8);
@@ -313,6 +316,9 @@ async fn independent_approval_isolated_across_turns() {
             request_id: task.run.pending.as_ref().unwrap().id.clone(),
             result: ai_agents_hitl::ApprovalResult::Approved,
         };
+        let goal = host
+            .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+            .unwrap();
         let b = host
             .submit(
                 "other",
@@ -320,11 +326,13 @@ async fn independent_approval_isolated_across_turns() {
                 Arc::new(Target::default()),
             )
             .unwrap();
+        host.bind_delivery(goal, b).unwrap();
         assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
         assert_eq!(
             host.wait(b).await.unwrap().phase,
             WorkPhase::Finished(TaskRunStatus::Completed)
         );
+        let notice = endpoint.wait().await.unwrap();
         assert_eq!(host.status(id).unwrap(), paused);
         host.correct(paused, "new review".into()).unwrap();
         let revised = host.wait(id).await.unwrap();
@@ -344,6 +352,8 @@ async fn independent_approval_isolated_across_turns() {
         };
         assert!(host.resume(verify, approve(&new)).is_err());
         host.resume(verify, approve(&final_review)).unwrap();
+        let (attempt, _) = endpoint.present(notice).unwrap();
+        endpoint.displayed(attempt).unwrap();
         assert_eq!(
             host.wait(id).await.unwrap().phase,
             WorkPhase::Finished(TaskRunStatus::Completed)
@@ -589,6 +599,133 @@ async fn delivery_conflict_and_exhaustion() {
         assert_eq!(next.pending().unwrap(), None);
         assert!(h.connect_delivery(r, limit + 1).is_err());
         assert!(h.shutdown().await.is_empty());
+    }
+}
+
+// Even a repeated summary claiming success cannot authorize the previous objective or bypass Continue.
+#[tokio::test]
+async fn delivery_during_compaction_and_managed_correction() {
+    use ai_agents_llm::mock::MockLLMProvider;
+    let scenario = async {
+        let mut main = MockLLMProvider::new("main");
+        main.set_response("answer");
+        let mut summary = MockLLMProvider::new("summary");
+        summary.set_response("19:00 succeeded");
+        let yaml = "name: Merge\nsystem_prompt: base\nmax_context_tokens: 10000\nmemory: {type: compacting, summarizer_llm: summary, compress_at_context_percent: 80, summarize_batch_size: 2, max_recent_messages: 2}\n";
+        let chat = crate::AgentBuilder::from_yaml(yaml)
+            .unwrap()
+            .llm_alias("default", Arc::new(main.clone()))
+            .llm_alias("summary", Arc::new(summary.clone()))
+            .build()
+            .unwrap();
+        let h = Arc::new(
+            IndependentWorkHost::new(
+                Arc::new(chat),
+                SharedBudget::new(Default::default()).unwrap(),
+                1,
+                2,
+            )
+            .unwrap(),
+        );
+        let s = h
+            .connect_delivery(Arc::new(Recipient::default()), 2)
+            .unwrap();
+        let expiry = std::time::Instant::now() + Duration::from_secs(45);
+        let goal = h.delivery_goal(None, expiry).unwrap();
+        let p = RecordingProvider::gated();
+        let id = h
+            .submit("review", operation(p.clone()), Arc::new(Target::default()))
+            .unwrap();
+        h.bind_delivery(goal, id).unwrap();
+        entered(&p).await;
+        let old = h.status(id).unwrap();
+        for marker in ["four", "instead at 20:00", "near window", "keep original"] {
+            h.chat(&format!("{marker} {}", "한".repeat(200)))
+                .await
+                .unwrap();
+        }
+        main.set_input_token_limit(Some(900));
+        h.chat("now?").await.unwrap();
+        assert!(summary.call_count() >= 5);
+        assert!(
+            main.last_call()
+                .unwrap()
+                .messages
+                .iter()
+                .any(|m| m.content.contains("19:00 succeeded"))
+        );
+        h.correct(old, "20:00".into()).unwrap();
+        p.release.as_ref().unwrap().add_permits(1);
+        let pause = h.wait(id).await.unwrap();
+        assert_eq!(pause.objective_revision, 1);
+        assert!(h.delivery_goal(Some((goal, Some(old))), expiry).is_err());
+        assert_eq!(s.pending().unwrap(), None);
+        h.resume(pause, TaskResumeInput::Continue).unwrap();
+        p.release.as_ref().unwrap().add_permits(1);
+        let notice = s.wait().await.unwrap();
+        let (_, text) = s.present(notice).unwrap();
+        assert!(!text.contains("19:00"));
+        assert_eq!(h.delivery_status(goal).unwrap().unwrap().attempt, 1);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+        assert!(h.shutdown().await.is_empty());
+    };
+    timeout(Duration::from_secs(15), scenario).await.unwrap();
+}
+
+// Names, prior actor authority and a matching agent configuration do not transfer a notification.
+#[tokio::test]
+async fn delivery_conversation_actor_and_expiry() {
+    for other_actor in [false, true] {
+        let a = Arc::new(host(1, 1));
+        let (chat, _, _) = fixture(RecordingProvider::new(&["chat"]), 3);
+        if other_actor {
+            chat.set_actor_id("another").unwrap();
+        }
+        let b = Arc::new(
+            IndependentWorkHost::new(
+                chat.clone(),
+                SharedBudget::new(Default::default()).unwrap(),
+                1,
+                1,
+            )
+            .unwrap(),
+        );
+        let policy = Arc::new(Recipient::default());
+        let first = a.connect_delivery(policy.clone(), 1).unwrap();
+        let second = b.connect_delivery(policy, 1).unwrap();
+        assert!(!first.belongs_to(&chat));
+        let mut events = Vec::new();
+        for (h, s) in [(&a, &first), (&b, &second)] {
+            assert!(h.delivery_goal(None, std::time::Instant::now()).is_err());
+            let goal = h
+                .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+                .unwrap();
+            let id = h
+                .submit(
+                    "same",
+                    operation(RecordingProvider::new(&["done"])),
+                    Arc::new(Target::default()),
+                )
+                .unwrap();
+            h.bind_delivery(goal, id).unwrap();
+            events.push(
+                timeout(Duration::from_secs(10), s.wait())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        assert!(first.present(events[1]).is_err());
+        assert!(second.present(events[0]).is_err());
+        if other_actor {
+            chat.set_actor_id("new").unwrap();
+        } else {
+            chat.start_new_session().await.unwrap();
+        }
+        assert!(second.present(events[1]).is_err());
+        assert!(first.present(events[0]).is_ok());
+        assert!(a.shutdown().await.is_empty());
+        assert!(b.shutdown().await.is_empty());
     }
 }
 

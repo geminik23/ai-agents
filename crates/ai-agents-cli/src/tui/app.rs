@@ -400,9 +400,24 @@ impl App {
             });
     }
 
+    // Hidden prompts still own the next reply. Never steal focus from a decision, attachment or save.
+    pub(super) fn accepts_notice(&self) -> bool {
+        !self.host_busy
+            && !self.is_thinking
+            && self.host_prompt.is_none()
+            && self.modal.is_none()
+            && self.pending_question.is_none()
+            && self.commands.is_empty()
+            && !self.composer.busy()
+            && !self.composer.draft.waiting()
+            && !self.save_dialog.pending()
+    }
+
     pub(crate) fn host_output(&mut self, output: crate::session::Output) {
         use crate::session::{OperationResult, Output};
         match output {
+            // Plain writer messages never enter the TUI. Its renderer admits notices directly.
+            Output::Notice(..) => (),
             Output::Accepted(generation) => {
                 if generation == self.host_generation
                     && let Some(display) = self.composer.queued.take()
@@ -2784,6 +2799,101 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(rendered.contains("review line"));
+    }
+
+    #[tokio::test]
+    async fn idle_delivery_preserves_prompt_and_editor() {
+        use ai_agents::autonomy::{
+            DeliveryRecipient, HostRevisionSource, IndependentWorkHost, WorkOperation, WorkStatus,
+        };
+        struct Local;
+        impl DeliveryRecipient for Local {
+            fn authorize(
+                &self,
+                _: ai_agents::ConversationInfo,
+                _: Option<&str>,
+                _: Option<WorkStatus>,
+            ) -> bool {
+                true
+            }
+            fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+                0
+            }
+        }
+        impl HostRevisionSource for Local {
+            fn revision(&self) -> ai_agents::Result<String> {
+                Ok("current".into())
+            }
+        }
+        let mut app = test_app();
+        let host = Arc::new(
+            IndependentWorkHost::new(
+                app.agent.clone(),
+                ai_agents::llm::SharedBudget::new(Default::default()).unwrap(),
+                1,
+                1,
+            )
+            .unwrap(),
+        );
+        let session = host.connect_delivery(Arc::new(Local), 1).unwrap();
+        let yaml = "name: Work\nsystem_prompt: Read\nautonomy:\n  enabled: true\n  completion: {response_not_empty: true}\n";
+        let worker = host
+            .worker_builder(AgentBuilder::from_yaml(yaml).unwrap())
+            .llm(Arc::new(UnusedLlm))
+            .build_task_host()
+            .await
+            .unwrap();
+        let goal = host
+            .delivery_goal(None, Instant::now() + std::time::Duration::from_secs(30))
+            .unwrap();
+        app.input.insert_str("draft");
+        app.host_output(crate::session::Output::Prompt {
+            id: 7,
+            text: "Review".into(),
+            question: None,
+        });
+        let id = host
+            .submit(
+                "review",
+                WorkOperation::Task {
+                    runner: worker.task_runner().unwrap(),
+                    objective: "unrelated".into(),
+                },
+                Arc::new(Local),
+            )
+            .unwrap();
+        host.bind_delivery(goal, id).unwrap();
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(10), session.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!app.accepts_notice());
+        assert_eq!(app.host_prompt.as_ref().unwrap().0, 7);
+        app.host_output(crate::session::Output::PromptClosed(7));
+        assert!(app.accepts_notice());
+        let (attempt, text) = session.present(notice).unwrap();
+        let overlay = super::super::Overlay {
+            attempt,
+            text,
+            until: Instant::now(),
+            displayed: false,
+        };
+        for (w, h, fits) in [(3, 4, false), (80, 20, true)] {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| {
+                    app.render(f);
+                    assert_eq!(overlay.draw(f), fits);
+                })
+                .unwrap();
+            if fits {
+                session.displayed(attempt).unwrap();
+            }
+        }
+        assert_eq!(app.input.lines()[0], "draft");
+        assert!(session.visible(attempt));
+        assert!(host.shutdown().await.is_empty());
     }
 
     #[test]

@@ -164,6 +164,7 @@ pub struct CliRepl {
     command_handler: Option<CommandHandler>,
     task_observer: Option<std::sync::Arc<dyn CliTaskObserver>>,
     startup_task: Option<crate::session::RestoredTask>,
+    delivery: Option<std::sync::Arc<ai_agents::autonomy::DeliverySession>>,
     // After explicit replacement, an actor-scoped store can still contain runs from the old conversation.
     conversation_runs: Option<std::collections::HashSet<String>>,
 }
@@ -194,6 +195,7 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: None,
+            delivery: None,
             conversation_runs: None,
         }
     }
@@ -206,8 +208,26 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: Some(restored),
+            delivery: None,
             conversation_runs: None,
         }
+    }
+
+    /// Embed the live foreground and its authenticated delivery connection. The caller retains worker cleanup.
+    pub fn with_delivery(
+        agent: std::sync::Arc<RuntimeAgent>,
+        delivery: ai_agents::autonomy::DeliverySession,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(delivery.belongs_to(&agent), "different delivery host");
+        Ok(Self {
+            agent,
+            config: CliReplConfig::default(),
+            command_handler: None,
+            task_observer: None,
+            startup_task: None,
+            delivery: Some(std::sync::Arc::new(delivery)),
+            conversation_runs: None,
+        })
     }
 
     pub fn with_config(mut self, config: CliReplConfig) -> Self {
@@ -290,6 +310,7 @@ impl CliRepl {
 
     // Polls operations in the original task so the terminal session and foreground work share one lifetime.
     async fn run_loop(mut self, mut io: crate::session::FrontendSession) -> anyhow::Result<()> {
+        io.delivery.clone_from(&self.delivery);
         io.task_observer.clone_from(&self.task_observer);
         io.conversation_commands = self.config.builtin_commands;
         if let Some(ref welcome) = self.config.welcome {
@@ -359,7 +380,22 @@ impl CliRepl {
 
             io.write(prompt_str).await?;
             io.finish().await?;
-            let Some(line) = io.next_line().await? else {
+            let line = if let Some(delivery) = &self.delivery
+                && !draft.waiting()
+                && !save_dialog.pending()
+            {
+                tokio::select! { biased;
+                    line = io.next_line() => line?,
+                    Ok(notice) = delivery.wait() => {
+                        io.send_ui(crate::session::Output::Notice(std::sync::Arc::downgrade(delivery),notice)).await?;
+                        io.finish().await?;
+                        continue;
+                    }
+                }
+            } else {
+                io.next_line().await?
+            };
+            let Some(line) = line else {
                 break;
             };
             let input = line.text.trim();
@@ -1962,6 +1998,132 @@ mod tests {
         assert_eq!(child.load(key).await.unwrap().unwrap().agent_id, "nested");
         assert_eq!(db.load(key).await.unwrap().unwrap().agent_id, "foreign");
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn plain_idle_delivery_rechecks_before_write_without_input() {
+        use crate::session::{FrontendSession, Input, Output, write_notice};
+        use ai_agents::autonomy::{
+            DeliveryRecipient, HostRevisionSource, IndependentWorkHost, WorkOperation, WorkStatus,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Policy(AtomicBool);
+        impl HostRevisionSource for Policy {
+            fn revision(&self) -> ai_agents::Result<String> {
+                Ok("immutable".into())
+            }
+        }
+        impl DeliveryRecipient for Policy {
+            fn authorize(
+                &self,
+                _: ai_agents::ConversationInfo,
+                _: Option<&str>,
+                _: Option<WorkStatus>,
+            ) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+                0
+            }
+        }
+        for revoke in [false, true] {
+            let scenario = async {
+                let agent = Arc::new(
+                    ai_agents::AgentBuilder::new()
+                        .system_prompt("foreground")
+                        .llm(Arc::new(TaskProvider))
+                        .build()
+                        .unwrap(),
+                );
+                let host = Arc::new(
+                    IndependentWorkHost::new(
+                        agent.clone(),
+                        ai_agents::llm::SharedBudget::new(Default::default()).unwrap(),
+                        1,
+                        1,
+                    )
+                    .unwrap(),
+                );
+                let policy = Arc::new(Policy(AtomicBool::new(true)));
+                let session = host.connect_delivery(policy.clone(), 1).unwrap();
+                let repl = CliRepl::with_delivery(agent, session).unwrap();
+                let (io, input, mut output) = FrontendSession::embedded();
+                let yaml = "name: Work\nsystem_prompt: Read\nautonomy:\n  enabled: true\n  completion: {response_not_empty: true}\n";
+                let worker = host
+                    .worker_builder(ai_agents::AgentBuilder::from_yaml(yaml).unwrap())
+                    .llm(Arc::new(TaskProvider))
+                    .build_task_host()
+                    .await
+                    .unwrap();
+                let reader = async {
+                    let mut started = false;
+                    let mut received = false;
+                    let mut bytes = Vec::new();
+                    while let Some(message) = output.recv().await {
+                        match message {
+                            Output::Flush(ack) => {
+                                let _ = ack.send(());
+                                if !started {
+                                    started = true;
+                                    let goal = host
+                                        .delivery_goal(
+                                            None,
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(30),
+                                        )
+                                        .unwrap();
+                                    let id = host
+                                        .submit(
+                                            "work",
+                                            WorkOperation::Task {
+                                                runner: worker.task_runner().unwrap(),
+                                                objective: "private objective".into(),
+                                            },
+                                            policy.clone(),
+                                        )
+                                        .unwrap();
+                                    host.bind_delivery(goal, id).unwrap();
+                                }
+                            }
+                            Output::Notice(endpoint, notice) => {
+                                assert!(!received);
+                                received = true;
+                                policy.0.store(!revoke, Ordering::SeqCst);
+                                write_notice(&mut bytes, endpoint, notice).unwrap();
+                                input
+                                    .send(Input::Line("next question".into()))
+                                    .await
+                                    .unwrap();
+                            }
+                            Output::Text(line) if line.contains("done") => {
+                                input.send(Input::Line("/quit".into())).await.unwrap();
+                            }
+                            _ => (),
+                        }
+                    }
+                    assert!(received);
+                    let text = String::from_utf8(bytes).unwrap();
+                    assert_eq!(
+                        text.contains("Execution: Completed - no verified report"),
+                        !revoke
+                    );
+                    assert!(!text.contains("private objective"));
+                    if revoke {
+                        assert!(text.is_empty());
+                    }
+                };
+                let (result, ()) = tokio::join!(repl.run_with_io(io), reader);
+                result.unwrap();
+                assert_eq!(host.budget().snapshot().llm_calls, 2);
+                assert!(host.shutdown().await.is_empty());
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), scenario)
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]

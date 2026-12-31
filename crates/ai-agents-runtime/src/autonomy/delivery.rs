@@ -188,6 +188,18 @@ pub struct DeliveryNotice {
     work: WorkStatus,
 }
 
+impl DeliveryNotice {
+    /// Associate a notification with the host's selected goal without exporting the raw execution.
+    pub fn goal(self) -> DeliveryGoal {
+        self.goal
+    }
+
+    /// The observed source revision and attempt are for correlation, not disclosure authority.
+    pub fn work(self) -> WorkStatus {
+        self.work
+    }
+}
+
 /// A single output admission, not evidence of rendering, receipt, success or approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeliveryAttempt {
@@ -198,6 +210,11 @@ pub struct DeliveryAttempt {
 }
 
 impl DeliveryAttempt {
+    /// Correlate a receipt with the exact selected work, not the next available notification.
+    pub fn notice(self) -> DeliveryNotice {
+        self.notice
+    }
+
     /// Only a host-confirmed explanation counts as a report, even when the worker completed.
     pub fn includes_report(self) -> bool {
         self.report
@@ -408,14 +425,14 @@ impl DeliverySession {
         })
     }
 
-    /// Check a previously presented notice again before repainting. It cannot authorize another attempt.
+    /// Revalidate even an admitted but not yet fully drawn notice before resizing or repainting.
     pub fn visible(&self, attempt: DeliveryAttempt) -> bool {
         if attempt.notice.connection != self.connection
             || attempt.disclosure != self.recipient.disclosure_revision(attempt.notice.work)
         {
             return false;
         }
-        matches!(self.progress(attempt.notice.goal), Ok(DeliveryProgress::Displayed(old) | DeliveryProgress::Acknowledged(old)) if old == attempt)
+        matches!(self.progress(attempt.notice.goal), Ok(DeliveryProgress::Attempted(old) | DeliveryProgress::Displayed(old) | DeliveryProgress::Acknowledged(old)) if old == attempt && attempt.disclosure == self.recipient.disclosure_revision(attempt.notice.work))
     }
 
     /// Return only still-authorized receipt state. This read never consumes a notice.

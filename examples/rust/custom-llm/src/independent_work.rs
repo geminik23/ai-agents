@@ -1,10 +1,11 @@
 //! From examples/rust/custom-llm run cargo run --offline --bin independent-work.
 //! No keys, network, external reservations or file writes. The provider answers only the two chat turns.
-//! Flow: submit a lookup -> observe actual entry -> finish two turns -> release -> inspect -> drain.
-//! Change the hour to 20: the lookup returns zero seats without changing the foreground answers.
+//! Flow: hold the 19:00 read -> finish two turns -> select 20:00 -> deliver -> lose receipt -> reconnect.
+//! Change the second hour to 21 to see the same zero count attributed to a different request.
 use ai_agents::AgentBuilder;
 use ai_agents::autonomy::{
-    HostRevisionSource, IndependentWorkHost, TaskRunStatus, WorkOperation, WorkOutcome, WorkPhase,
+    DeliveryRecipient, HostRevisionSource, IndependentWorkHost, TaskRunStatus, WorkOperation,
+    WorkOutcome, WorkPhase, WorkStatus,
 };
 use ai_agents::llm::{
     ChatMessage, FinishReason, LLMChunk, LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse,
@@ -95,6 +96,40 @@ impl LLMProvider for Replies {
     }
 }
 
+struct LocalViewer(ai_agents::ConversationInfo);
+impl DeliveryRecipient for LocalViewer {
+    // One trusted local endpoint. A service must authenticate each connection and enforce live grants.
+    fn authorize(
+        &self,
+        conversation: ai_agents::ConversationInfo,
+        actor: Option<&str>,
+        _: Option<WorkStatus>,
+    ) -> bool {
+        conversation.id == self.0.id
+            && conversation.generation == self.0.generation
+            && actor.is_none()
+    }
+    fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+        0
+    }
+    fn report(&self, _: WorkStatus, outcome: &WorkOutcome) -> Option<String> {
+        let WorkOutcome::Read(record) = outcome else {
+            return None;
+        };
+        if !record.executed
+            || !record.success
+            || record.output_truncated
+            || record.canonical_id != "availability"
+        {
+            return None;
+        }
+        let hour = record.executed_arguments["hour"].as_u64()?;
+        let available =
+            serde_json::from_str::<Value>(&record.output).ok()?["available"].as_u64()?;
+        Some(format!("{hour}:00, {available} available"))
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let model = Arc::new(Replies::default());
@@ -104,11 +139,15 @@ async fn main() -> Result<()> {
         .build()?;
     let budget = SharedBudget::new(SharedBudgetLimits {
         max_llm_calls: Some(2),
-        max_tool_calls: Some(1),
+        max_tool_calls: Some(2),
         max_command_calls: Some(0),
         ..Default::default()
     })?;
-    let host = IndependentWorkHost::new(Arc::new(chat), budget, 1, 2)?;
+    let viewer = Arc::new(LocalViewer(chat.session_info()));
+    let host = Arc::new(IndependentWorkHost::new(Arc::new(chat), budget, 2, 2)?);
+    let session = host.connect_delivery(viewer.clone(), 2)?;
+    let expiry = std::time::Instant::now() + Duration::from_secs(60);
+    let first = host.delivery_goal(None, expiry)?;
     let seats = Arc::new(Seats::default());
     let worker = host
         .worker_builder(AgentBuilder::new())
@@ -122,6 +161,8 @@ async fn main() -> Result<()> {
         arguments: json!({"hour":19}),
     };
     let id = host.submit("party", operation.clone(), seats.clone())?;
+    host.bind_delivery(first, id)?;
+    let later = Arc::new(Seats::default());
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         seats.entered.notified().await;
         // A lost receipt is recovered by retrying the same submission, not by running the tool again.
@@ -130,6 +171,31 @@ async fn main() -> Result<()> {
             println!("{}", host.chat(question).await?.content);
         }
         assert_eq!(host.status(id)?.phase, WorkPhase::Running);
+        let current = host.delivery_goal(Some((first, host.delivery_status(first)?)), expiry)?;
+        let worker = host
+            .worker_builder(AgentBuilder::new())
+            .system_prompt("Read only")
+            .llm(model.clone())
+            .tool(later.clone())
+            .build()?;
+        let hour = 20;
+        let second = host.submit(
+            "later",
+            WorkOperation::Read {
+                agent: Arc::new(worker),
+                tool: "availability".into(),
+                arguments: json!({"hour":hour}),
+            },
+            later.clone(),
+        )?;
+        host.bind_delivery(current, second)?;
+        later.entered.notified().await;
+        later.release.notify_one();
+        let notice = session.wait().await?;
+        let (attempt, text) = session.present(notice)?;
+        assert!(text.contains(&format!("{hour}:00, 0 available")));
+        println!("{text}");
+        session.displayed(attempt)?;
         seats.release.notify_one();
         let status = host.wait(id).await?;
         assert_eq!(status.phase, WorkPhase::Finished(TaskRunStatus::Completed));
@@ -137,13 +203,29 @@ async fn main() -> Result<()> {
             return Err("expected a tool receipt".into());
         };
         assert!(record.executed && record.success);
-        println!("{}: {}", host.target_revision(status)?, record.output);
-        assert_eq!(host.budget().snapshot().tool_calls, 1);
+        assert_eq!(
+            serde_json::from_str::<Value>(&record.output)?["available"],
+            4
+        );
+        assert!(session.pending()?.is_none());
+        // Simulate a missing receipt and a newly authenticated endpoint, not another lookup.
+        session.disconnect();
+        let reconnected = host.connect_delivery(viewer, 2)?;
+        let (retry, replay) = reconnected.present(reconnected.wait().await?)?;
+        assert_eq!(text, replay);
+        assert_ne!(retry, attempt);
+        println!("Reconnected: {replay}");
+        reconnected.displayed(retry)?;
+        // The synthetic receiver explicitly confirms the exact report, independently of stdout.
+        reconnected.acknowledge(retry)?;
+        assert!(reconnected.pending()?.is_none());
+        assert_eq!(host.budget().snapshot().tool_calls, 2);
         assert_eq!(model.0.load(Ordering::SeqCst), 2);
         Result::Ok(())
     })
     .await;
     seats.release.notify_one();
+    later.release.notify_one();
     if !host.shutdown().await.is_empty() {
         return Err("cleanup is unconfirmed".into());
     }
