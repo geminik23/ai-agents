@@ -114,7 +114,7 @@ impl Policy {
             .map(|c| json!({"id":c.id,"argv":c.argv}))
             .collect::<Vec<_>>();
         format!(
-            "Propose non-interactive argv with the absolute workspace cwd for individual operator approval. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
+            "Propose non-interactive argv with the absolute workspace cwd under the current operator policy. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
             json!(checks)
         )
     }

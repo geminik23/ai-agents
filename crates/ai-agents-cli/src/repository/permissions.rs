@@ -14,16 +14,34 @@ pub(super) struct Binding {
     policy: OnceLock<local::Policy>,
     active: AtomicBool,
     startup: bool,
+    directory: Option<fs::File>,
 }
 
 impl Binding {
-    pub(super) fn new(policy: Option<local::Policy>) -> Self {
+    pub(super) fn new(root: &Path, policy: Option<local::Policy>) -> std::io::Result<Self> {
         let startup = policy.is_some();
-        Self {
+        Ok(Self {
             policy: policy.map(OnceLock::from).unwrap_or_default(),
             active: AtomicBool::new(startup),
             startup,
-        }
+            directory: Some(fs::File::open(root)?),
+        })
+    }
+
+    // Pin the directory, not its contents: ordinary edits are allowed, substitution at the same path is not.
+    pub(super) fn owns(&self, root: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        self.directory.as_ref().is_none_or(|pinned| {
+            pinned
+                .metadata()
+                .ok()
+                .zip(root.symlink_metadata().ok())
+                .is_some_and(|(a, b)| {
+                    b.is_dir()
+                        && (a.dev(), a.ino()) == (b.dev(), b.ino())
+                        && root.canonicalize().is_ok_and(|p| p == root)
+                })
+        })
     }
     pub(super) fn as_ref(&self) -> Option<&local::Policy> {
         if self.active.load(Ordering::Acquire) {
@@ -119,6 +137,10 @@ impl Controller {
     pub(crate) fn sync(&self, agent: &RuntimeAgent) -> anyhow::Result<()> {
         let info = agent.session_info();
         let mut p = self.state.permissions.lock().unwrap();
+        if !self.state.local.owns(&self.state.root) {
+            p.change(Mode::Ask);
+            anyhow::bail!("workspace replaced; restart required");
+        }
         p.bind((
             info.id,
             info.generation,
@@ -215,6 +237,9 @@ impl Controller {
                     self.status(),
                     self.state.root
                 )));
+            }
+            "paste-rejected" => {
+                anyhow::bail!("pasted terminal input discarded; type a control or reply explicitly")
             }
             "ask" => p.change(Mode::Ask),
             "cancel" => (),
@@ -676,7 +701,12 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = dir.path().join("operator");
         fs::write(&path, "{}").unwrap();
-        let binding = Binding::new(Some(local::Policy::load(&path, &root).unwrap()));
+        let binding =
+            Binding::new(&root, Some(local::Policy::load(&path, &root).unwrap())).unwrap();
+        assert!(binding.owns(&root));
+        fs::rename(&root, dir.path().join("previous")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!binding.owns(&root));
         assert!(binding.as_ref().unwrap().is_current());
         fs::rename(&path, dir.path().join("old")).unwrap();
         fs::write(&path, "{}").unwrap();

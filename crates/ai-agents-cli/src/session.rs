@@ -36,6 +36,8 @@ pub(crate) enum Input {
         line: String,
     },
     Line(String),
+    // Plain terminal paste is data only, never a control or a queued reply.
+    Paste(String),
     Eof,
     Error,
 }
@@ -290,8 +292,45 @@ pub(crate) struct FrontendSession {
     interrupt: std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct RepositoryPaste;
+
+#[cfg(target_os = "linux")]
+impl RepositoryPaste {
+    pub(crate) fn start(enabled: bool) -> io::Result<Option<Self>> {
+        if !enabled {
+            return Ok(None);
+        }
+        crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
+        Ok(Some(Self))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RepositoryPaste {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    }
+}
+
+// A paste can span many canonical terminal lines. Reject the entire frame, including a final partial control.
+fn pasted_line(line: &str, inside: &mut bool) -> bool {
+    let mut reject = *inside;
+    for part in line.split('\x1b').skip(1) {
+        if part.starts_with("[200~") || part.starts_with("[201~") {
+            reject = true;
+            *inside = part.starts_with("[200~");
+        }
+    }
+    reject
+}
+
 impl FrontendSession {
     pub(crate) fn terminal(json: bool, input_available: bool) -> Self {
+        Self::terminal_inner(json, input_available, false)
+    }
+
+    pub(crate) fn terminal_inner(json: bool, input_available: bool, protected: bool) -> Self {
         // On Windows, querying a synchronous pipe for terminal information can wait behind read_line.
         // Check before the reader starts; this is not a substitute for live disclosure or save approval.
         let terminal_input = input_available && io::stdin().is_terminal();
@@ -302,6 +341,7 @@ impl FrontendSession {
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 let mut reader = stdin.lock();
+                let mut inside = false;
                 loop {
                     let mut line = String::new();
                     let read = reader
@@ -311,11 +351,28 @@ impl FrontendSession {
                     let event = match read {
                         Ok(0) => Input::Eof,
                         Ok(_) if line.len() <= INPUT_BYTES => {
-                            Input::Line(line.trim_end_matches(['\r', '\n']).to_string())
+                            let text = line.trim_end_matches(['\r', '\n']);
+                            let continued = inside;
+                            if protected && pasted_line(text, &mut inside) {
+                                if inside {
+                                    continue;
+                                }
+                                let plain = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+                                if continued
+                                    || plain.trim_start().starts_with('/')
+                                    || plain.chars().any(char::is_control)
+                                {
+                                    Input::Line("/permissions paste-rejected".into())
+                                } else {
+                                    Input::Paste(plain)
+                                }
+                            } else {
+                                Input::Line(text.to_string())
+                            }
                         }
                         _ => Input::Error,
                     };
-                    let terminal = !matches!(event, Input::Line(_));
+                    let terminal = !matches!(event, Input::Line(_) | Input::Paste(_));
                     if tx.blocking_send(event).is_err() || terminal {
                         break;
                     }
@@ -612,7 +669,7 @@ impl FrontendSession {
                 self.ui_generation = generation;
                 Ok(Some(line.into()))
             }
-            Some(Input::Line(line)) => Ok(Some(line.into())),
+            Some(Input::Line(line) | Input::Paste(line)) => Ok(Some(line.into())),
             Some(Input::Reply { .. }) => Ok(Some(String::new().into())),
             Some(Input::Error) => {
                 self.eof = true;
@@ -704,6 +761,11 @@ impl FrontendSession {
         let mut dirty = true;
         let mut presented: Option<Prompt> = None;
         let mut pending_output = None::<Output>;
+        #[cfg(target_os = "linux")]
+        let permission_input = !self.ui && self.permissions.as_ref().is_some_and(|c| c.interactive);
+        #[cfg(not(target_os = "linux"))]
+        let permission_input = false;
+        let mut permission_notice = None::<Output>;
         let mut stopping = false;
         let mut quit = false;
         let mut output_lost = false;
@@ -872,7 +934,13 @@ impl FrontendSession {
                 }
             }
             // Buffered plain replies wait for a real prompt; input read-ahead is bounded and never creates speculative chat turns.
-            if presented.is_some() && !self.queued.is_empty() {
+            if pending_output.is_none() && !stopping {
+                pending_output = permission_notice.take();
+            }
+            if presented.is_some()
+                && (!permission_input || pending_output.is_none())
+                && !self.queued.is_empty()
+            {
                 let line = self.queued.pop_front().unwrap();
                 let answer = self.permission_reply(presented.as_ref(), &line);
                 match respond(
@@ -956,7 +1024,7 @@ impl FrontendSession {
                 failed=self.output_failed.recv(), if !output_lost && !self.ui => {
                     if failed.is_some() {output_lost=true;self.suppressed_output=true;pending_output=None;stopping=true;host.close_input();}
                 }
-                input=self.input.recv(), if !self.eof && self.queued.len()<16 => {
+                input=self.input.recv(), if !self.eof && (self.queued.len()<16 || permission_input) => {
                     match input {
                         Some(Input::Submit{generation,..}) => { pending_output=Some(Output::Rejected{generation,message:"Foreground already occupied; draft not submitted".into()}); }
                         Some(Input::UiLine { generation, line }) => {
@@ -984,7 +1052,10 @@ impl FrontendSession {
                         #[cfg(target_os = "linux")]
                         Some(Input::Line(line)) if self.permissions.is_some() && crate::repository::permissions::Controller::reserved(&line) => {
                             let message = self.permissions.as_ref().unwrap().command(None, &line);
-                            pending_output=Some(Output::Diagnostic(format!("{message}\n")));
+                            permission_notice=Some(Output::Diagnostic(format!("{message}\n")));
+                        }
+                        Some(Input::Paste(_)) => {
+                            permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
@@ -999,6 +1070,13 @@ impl FrontendSession {
                         Some(Input::Line(_)) if self.ui => {pending_output=Some(Output::Diagnostic("Use the displayed prompt identity for TUI responses\n".into()));}
                         Some(Input::Line(line)) if crate::attachments::Draft::reserved(line.trim()) => {
                             pending_output=Some(diagnostic("Image commands require an idle conversation; input discarded.\n".into(),self.json));
+                        }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(_)) if permission_input && self.queued.len() >= 16 => {
+                            // Leave room for revocation even if an unattended operation never asks another question.
+                            self.permissions.as_ref().unwrap().command(None, "/permissions ask");
+                            self.queued.clear();
+                            permission_notice=Some(Output::Diagnostic("Input queue full; buffered input discarded and standing permission revoked.\n".into()));
                         }
                         Some(Input::Line(line))=>self.queued.push_back(line),
                         _=>{ self.eof=true; if self.queued.is_empty(){host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;} }
@@ -1936,6 +2014,24 @@ mod tests {
         io.interrupt = Box::pin(async { Ok(()) });
         let result = io.observe(std::future::pending::<()>()).await;
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn pasted_permission_frames_cannot_supply_a_reply_or_confirmation() {
+        let mut inside = false;
+        for line in [
+            "\x1b[200~text",
+            "/permissions confirm 1234",
+            "remember 1234",
+            "yes\x1b[201~",
+        ] {
+            assert!(pasted_line(line, &mut inside));
+        }
+        assert!(!pasted_line("yes", &mut inside));
+        assert!(pasted_line(
+            "/permissions \x1b[200~confirm 1234\x1b[201~",
+            &mut inside
+        ));
     }
 
     #[test]

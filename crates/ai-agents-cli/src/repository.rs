@@ -78,6 +78,9 @@ pub(crate) struct State {
 }
 impl State {
     fn current(&self) -> Option<String> {
+        if !self.local.owns(&self.root) {
+            return None;
+        }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
             return None;
         }
@@ -89,6 +92,11 @@ impl State {
             .map(str::to_owned)
     }
     fn refresh(&self) -> std::io::Result<String> {
+        if !self.local.owns(&self.root) {
+            return Err(std::io::Error::other(
+                "workspace replaced; restart required",
+            ));
+        }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
             return Err(std::io::Error::other(
                 "operator policy changed; start a new session",
@@ -177,7 +185,8 @@ impl ai_agents::AgentHooks for State {
 
     async fn on_tool_execution_record(&self, tool: &ai_agents::tools::ToolExecutionRecord) {
         self.record(json!({"event":"tool","call":tool.call_id,"tool":tool.canonical_id,"path":tool.executed_arguments.get("path"),
-            "approval":tool.approval,"executed":tool.executed,"success":tool.success}));
+            "approval":tool.approval,"policy_outcome":tool.policy.outcome,"host_confirmation":tool.metadata.get("host_confirmation"),
+            "executed":tool.executed,"success":tool.success}));
     }
 }
 
@@ -1102,7 +1111,7 @@ pub(crate) async fn run_selected(
     }
     let state = Arc::new(State {
         selection,
-        local: permissions::Binding::new(local),
+        local: permissions::Binding::new(&root, local)?,
         permissions: Default::default(),
         root: root.clone(),
         watch: Mutex::default(),
@@ -1231,8 +1240,16 @@ pub(crate) async fn run_selected(
             "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output. The host adds --logfile /libtest-results for trusted standard Rust harnesses."
         );
     }
+    let protected = plain
+        && config.builtin_commands
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let _paste = crate::session::RepositoryPaste::start(protected)?;
     let (mut io, ui) = if plain {
-        (crate::session::FrontendSession::terminal(false, true), None)
+        (
+            crate::session::FrontendSession::terminal_inner(false, true, protected),
+            None,
+        )
     } else {
         let (session, input, output) = crate::session::FrontendSession::embedded();
         (session, Some((input, output)))
