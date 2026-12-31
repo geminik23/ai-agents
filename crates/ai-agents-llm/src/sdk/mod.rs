@@ -497,11 +497,7 @@ impl ChatClient {
             .json()
             .await
             .map_err(|_| Error::Protocol("invalid completion JSON"))?;
-        let supplied = payload.envelope.usage.is_some();
         let output = wire::complete(payload.envelope)?;
-        if supplied && output.usage.is_none() {
-            ai_agents_core::usage::invalid_usage();
-        }
         if let Some(model) = payload.model.as_deref() {
             ai_agents_core::usage::reported_model(model);
         }

@@ -287,6 +287,7 @@ impl LLMProvider for MockLLMProvider {
         let mut response = self.get_next_response();
 
         if response.usage.is_none() {
+            ai_agents_core::usage::estimated_tokens();
             let prompt_tokens = Self::estimate_tokens(messages);
             let completion_tokens = (response.content.len() / 4) as u32;
             response.usage = Some(TokenUsage::new(prompt_tokens, completion_tokens));
@@ -313,6 +314,7 @@ impl LLMProvider for MockLLMProvider {
         let mut response = self.get_next_response();
         Self::validate_tool_response(&response, &request.choice)?;
         if response.usage.is_none() {
+            ai_agents_core::usage::estimated_tokens();
             let prompt_tokens = Self::estimate_tokens(messages);
             let completion_tokens = (response.content.len() / 4) as u32;
             response.usage = Some(TokenUsage::new(prompt_tokens, completion_tokens));
@@ -353,6 +355,7 @@ impl LLMProvider for MockLLMProvider {
                 let usage = if let Some(u) = response.usage {
                     Some(u)
                 } else {
+                    ai_agents_core::usage::estimated_tokens();
                     let prompt_tokens = Self::estimate_tokens(messages);
                     let completion_tokens = (content.len() / 4) as u32;
                     Some(TokenUsage::new(prompt_tokens, completion_tokens))

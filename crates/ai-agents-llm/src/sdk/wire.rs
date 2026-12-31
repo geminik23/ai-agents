@@ -19,6 +19,7 @@ pub(super) struct Envelope<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "RawUsage")]
 pub(super) struct UsageReceipt {
     pub cost: Option<Value>,
     prompt_tokens: Option<u32>,
@@ -28,8 +29,95 @@ pub(super) struct UsageReceipt {
     completion_tokens_details: Option<std::collections::BTreeMap<String, Option<u32>>>,
 }
 
+// Numeric fields share the same bounds across protocols. Presence, normalization and errors remain adapter decisions.
+pub(super) fn counter(
+    value: Option<&Value>,
+    field: ai_agents_core::usage::UsageField,
+    invalid: &mut std::collections::BTreeSet<ai_agents_core::usage::UsageField>,
+) -> Option<u32> {
+    let v = value.filter(|v| !v.is_null())?;
+    let count = v.as_u64().and_then(|n| u32::try_from(n).ok());
+    if count.is_none() {
+        invalid.insert(field);
+    }
+    count
+}
+
+// Keep field-level observations independent of the strict SDK receipt.
+#[derive(Deserialize)]
+struct RawUsage {
+    cost: Option<Value>,
+    prompt_tokens: Option<Value>,
+    completion_tokens: Option<Value>,
+    total_tokens: Option<Value>,
+    prompt_tokens_details: Option<Value>,
+    completion_tokens_details: Option<Value>,
+}
+
+impl TryFrom<RawUsage> for UsageReceipt {
+    type Error = &'static str;
+
+    fn try_from(raw: RawUsage) -> Result<Self, Self::Error> {
+        use ai_agents_core::usage::{self, UsageField::*, UsageFields};
+        let mut invalid = std::collections::BTreeSet::new();
+        let prompt_tokens = counter(raw.prompt_tokens.as_ref(), Input, &mut invalid);
+        let completion_tokens = counter(raw.completion_tokens.as_ref(), Output, &mut invalid);
+        let total_tokens = counter(raw.total_tokens.as_ref(), Total, &mut invalid);
+        let prompt_tokens_details = raw
+            .prompt_tokens_details
+            .map(serde_json::from_value)
+            .transpose();
+        let completion_tokens_details = raw
+            .completion_tokens_details
+            .map(serde_json::from_value)
+            .transpose();
+        if prompt_tokens_details.is_err() {
+            invalid.insert(CachedInput);
+        }
+        if completion_tokens_details.is_err() {
+            invalid.insert(ReasoningOutput);
+        }
+        if !invalid.is_empty() {
+            let mut fields = UsageFields::reported(prompt_tokens, completion_tokens, total_tokens);
+            if invalid.contains(&Total) {
+                fields.total = None;
+            }
+            fields.invalid.extend(invalid);
+            usage::provisional(fields);
+            usage::invalid_usage();
+            return Err("invalid chat usage field");
+        }
+        Ok(Self {
+            cost: raw.cost,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            prompt_tokens_details: prompt_tokens_details.map_err(|_| "invalid prompt details")?,
+            completion_tokens_details: completion_tokens_details
+                .map_err(|_| "invalid completion details")?,
+        })
+    }
+}
+
 impl UsageReceipt {
+    pub fn fields(&self) -> ai_agents_core::usage::UsageFields {
+        ai_agents_core::usage::UsageFields::reported(
+            self.prompt_tokens,
+            self.completion_tokens,
+            self.total_tokens,
+        )
+    }
     pub fn complete(self) -> Option<Usage> {
+        ai_agents_core::usage::observe(
+            self.fields(),
+            self.prompt_tokens_details
+                .as_ref()
+                .and_then(|m| m.get("cached_tokens").copied().flatten()),
+            None,
+            self.completion_tokens_details
+                .as_ref()
+                .and_then(|m| m.get("reasoning_tokens").copied().flatten()),
+        );
         let (prompt_tokens, completion_tokens, total_tokens) = (
             self.prompt_tokens?,
             self.completion_tokens?,
