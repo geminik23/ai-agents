@@ -95,6 +95,13 @@ pub(crate) async fn scope_response_admission<F: Future>(
         .await
 }
 
+// A pending response, including a rejection, must not be superseded by a later standing grant.
+pub(crate) fn has_retained_response() -> bool {
+    RESPONSE_ADMISSION
+        .try_with(|admission| !admission.bindings.lock().is_empty())
+        .unwrap_or(false)
+}
+
 /// Receipt consumption must find the same eagerly installed live binding, even if current approval gates changed.
 /// Returns whether this exact live receipt carries a timeout disposition, never a fresh human response.
 pub(crate) fn bind_response(request_id: &str, call_id: &str) -> Result<bool> {

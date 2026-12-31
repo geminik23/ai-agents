@@ -45,6 +45,10 @@ pub(crate) async fn run_with_startup(
         }
     }
     while let Some(submission) = io.next_line().await? {
+        #[cfg(target_os = "linux")]
+        if let Some(control) = &io.permissions {
+            control.sync(&agent)?;
+        }
         let line = submission.text.trim();
         let literal = submission.literal || submission.input.is_some();
         if !literal && line.is_empty() {

@@ -14,7 +14,7 @@ Building the libraries or CLI requires **Rust 1.94 or newer**, including builds 
 
 The 1.3 SQLite backend uses SQLx 0.9.1 and the bundled SQLite from libsqlite3-sys 0.40.x (SQLite 3.54.0 or newer). This addresses [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html) without changing the storage schema or requiring a system SQLite installation. Library consumers that do not enable SQLite do not acquire this native dependency.
 
-The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML.
+The Linux repository CLI defaults to restricted offline Cargo tests. Its [trusted local mode](@/docs/cli.md#trusted-local-commands-development-linux-cli) is operator-selected, not inferred from existing agent YAML. Development builds still ask by default. Interactive [session permissions](@/docs/cli.md#session-permissions) are opt-in; there is no saved grant to migrate. Type approval replies directly: the interactive repository host rejects bracketed pastes as replies or permission controls.
 
 ## Turn preparation in development {#turn-preparation}
 

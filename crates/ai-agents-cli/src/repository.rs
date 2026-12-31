@@ -27,7 +27,7 @@ use ai_agents::{TaskHostInteraction, TaskHostPrompt, TaskRunResult, TaskStreamOp
 
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 mod changes;
 mod explore;
@@ -39,6 +39,7 @@ mod evidence;
 #[path = "repository/local.rs"]
 mod local;
 mod outcomes;
+pub(crate) mod permissions;
 mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
@@ -48,6 +49,9 @@ struct Review {
     tool: String,
     args: Value,
     token: Option<String>,
+    epoch: uuid::Uuid,
+    remember: bool,
+    challenge: Option<String>,
 }
 
 // The foreground owns a single review at a time. The transcript is evidence, never a grant.
@@ -59,9 +63,10 @@ struct CommandProof {
     operands: Value,
 }
 
-struct State {
+pub(crate) struct State {
     selection: Option<selection::Selection>,
-    local: Option<local::Policy>,
+    local: permissions::Binding,
+    permissions: Mutex<permissions::Permissions>,
     root: PathBuf,
     watch: Mutex<Option<Watch>>,
     review: Mutex<Option<Review>>,
@@ -73,6 +78,9 @@ struct State {
 }
 impl State {
     fn current(&self) -> Option<String> {
+        if !self.local.owns(&self.root) {
+            return None;
+        }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
             return None;
         }
@@ -84,6 +92,11 @@ impl State {
             .map(str::to_owned)
     }
     fn refresh(&self) -> std::io::Result<String> {
+        if !self.local.owns(&self.root) {
+            return Err(std::io::Error::other(
+                "workspace replaced; restart required",
+            ));
+        }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
             return Err(std::io::Error::other(
                 "operator policy changed; start a new session",
@@ -134,11 +147,6 @@ impl State {
         entry["kind"] = json!(kind);
         self.record(entry);
     }
-    fn exact_review(&self, id: &str, args: &Value) -> bool {
-        let mut review = self.review.lock().unwrap();
-        let Some(r) = review.take() else { return false };
-        r.tool == id && r.args == *args && r.token.is_some() && r.token == self.current()
-    }
 }
 impl HostRevisionSource for State {
     fn revision(&self) -> ai_agents::Result<String> {
@@ -148,7 +156,7 @@ impl HostRevisionSource for State {
             )
         })?;
         // Gate freshness includes external outputs without treating the build's own writes as source edits.
-        if let Some(policy) = &self.local {
+        if let Some(policy) = self.local.as_ref() {
             use sha2::{Digest, Sha256};
             let artifacts: Vec<_> = policy
                 .checks
@@ -177,7 +185,8 @@ impl ai_agents::AgentHooks for State {
 
     async fn on_tool_execution_record(&self, tool: &ai_agents::tools::ToolExecutionRecord) {
         self.record(json!({"event":"tool","call":tool.call_id,"tool":tool.canonical_id,"path":tool.executed_arguments.get("path"),
-            "approval":tool.approval,"executed":tool.executed,"success":tool.success}));
+            "approval":tool.approval,"policy_outcome":tool.policy.outcome,"host_confirmation":tool.metadata.get("host_confirmation"),
+            "executed":tool.executed,"success":tool.success}));
     }
 }
 
@@ -197,6 +206,7 @@ impl CliTaskObserver for State {
         }
         self.record(json!({"event":"request","input":input}));
         self.tested.lock().unwrap().clear();
+        self.permissions.lock().unwrap().delegated.clear();
         *self.awaiting_validation.lock().unwrap() = false;
         self.review.lock().unwrap().take();
         Ok(())
@@ -227,6 +237,7 @@ impl CliTaskObserver for State {
         });
 
         if let TaskHostPrompt::Approval { trigger, .. } = &i.prompt {
+            let epoch = self.permissions.lock().unwrap().epoch;
             let mut review = self.review.lock().unwrap();
             if review.as_ref().is_some_and(|r| r.id == i.request_id) {
                 return;
@@ -234,6 +245,9 @@ impl CliTaskObserver for State {
             let token = self.current();
             *review = Some(Review {
                 id: i.request_id.clone(),
+                epoch,
+                remember: false,
+                challenge: None,
                 tool: trigger["name"].as_str().unwrap_or("").into(),
                 args: trigger["args"].clone(),
                 token,
@@ -388,7 +402,7 @@ impl Tool for RepositoryTool {
         } else if self.id() == "file_write" {
             "Create a new UTF-8 file. To change an existing file, read its current contents and use file_edit."
         } else if self.id() == "command"
-            && let Some(local) = &self.state.local
+            && let Some(local) = self.state.local.as_ref()
         {
             &local.description
         } else if self.id() == "command" {
@@ -555,11 +569,16 @@ impl Tool for RepositoryTool {
         if (mutation || id == "command") && *self.state.awaiting_validation.lock().unwrap() {
             return ToolResult::error(RETURN_TO_CONTROLLER);
         }
-        if (mutation || id == "command") && !self.state.exact_review(id, &args) {
-            return ToolResult::error(
-                "Reviewed operands or repository revision changed; request fresh approval",
-            );
-        }
+        let entry = if mutation || id == "command" {
+            let Some(entry) = self.state.exact_review(id, &args, &ctx) else {
+                return ToolResult::error(
+                    "Reviewed operands or repository revision changed; request fresh approval",
+                );
+            };
+            Some(entry)
+        } else {
+            None
+        };
         let before = if mutation && self.state.results.is_some() {
             path.and_then(|p| fs::read_to_string(p).ok())
         } else {
@@ -583,23 +602,39 @@ impl Tool for RepositoryTool {
             .and_then(|p| p.check(&args, &self.state.root));
         let fresh = check.is_some_and(local::Check::ready);
         let observe = id == "command" && ai_agents::tools::output::participating(&ctx);
+        let invoke = async {
+            if mutation {
+                // The guarded file tools perform the write synchronously. Recheck on every poll, never lock across a yield.
+                let mut work = self.inner.execute(operands, ctx.clone());
+                return std::future::poll_fn(|cx| {
+                    let mut p = self.state.permissions.lock().unwrap();
+                    if !self.state.enter(&mut p, entry.as_ref().unwrap(), &ctx) {
+                        return std::task::Poll::Ready(ToolResult::error(
+                            "File permission expired before entry",
+                        ));
+                    }
+                    work.as_mut().poll(cx)
+                })
+                .await;
+            }
+            let work = self.inner.execute(operands, ctx.clone());
+            if let Some(entry) = entry {
+                permissions::ENTRY.scope(entry, work).await
+            } else {
+                work.await
+            }
+        };
         let (mut result, process, cargo) = if id == "command" && self.state.local.is_none() {
             let name = args["expected_test"].as_str().unwrap_or_default();
-            let (result, verdict) =
-                command::observe_cargo(&self.state, &call, name, self.inner.execute(operands, ctx))
-                    .await;
+            let (result, verdict) = command::observe_cargo(&self.state, &call, name, invoke).await;
             (result, None, Some(verdict))
         } else if observe {
             let line = check.and_then(local::Check::stdout_target);
-            let (result, proof) = ai_agents::tools::output::observe_process(
-                &ctx,
-                line,
-                self.inner.execute(operands, ctx.clone()),
-            )
-            .await;
+            let (result, proof) =
+                ai_agents::tools::output::observe_process(&ctx, line, invoke).await;
             (result, proof, None)
         } else {
-            (self.inner.execute(operands, ctx).await, None, None)
+            (invoke.await, None, None)
         };
         if id == "file_read"
             && result.success
@@ -1076,7 +1111,8 @@ pub(crate) async fn run_selected(
     }
     let state = Arc::new(State {
         selection,
-        local,
+        local: permissions::Binding::new(&root, local)?,
+        permissions: Default::default(),
         root: root.clone(),
         watch: Mutex::default(),
         review: Mutex::default(),
@@ -1204,8 +1240,16 @@ pub(crate) async fn run_selected(
             "Sharing visible repository files at {root:?}. Hidden entries, target and links are excluded. Tests run offline in a disposable read-only source copy; the provider receives test output. The host adds --logfile /libtest-results for trusted standard Rust harnesses."
         );
     }
+    let protected = plain
+        && config.builtin_commands
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    let _paste = crate::session::RepositoryPaste::start(protected)?;
     let (mut io, ui) = if plain {
-        (crate::session::FrontendSession::terminal(false, true), None)
+        (
+            crate::session::FrontendSession::terminal_inner(false, true, protected),
+            None,
+        )
     } else {
         let (session, input, output) = crate::session::FrontendSession::embedded();
         (session, Some((input, output)))
@@ -1218,6 +1262,15 @@ pub(crate) async fn run_selected(
     } else {
         security
     };
+    if config.builtin_commands {
+        io.permissions = Some(Arc::new(permissions::Controller {
+            state: state.clone(),
+            initial: security.clone(),
+            cargo: cargo.clone(),
+            yaml: yaml.to_owned(),
+            interactive: io.bridge().terminal_input && std::io::stdout().is_terminal(),
+        }));
+    }
     let context_manager = state
         .selection
         .as_ref()
@@ -1242,6 +1295,7 @@ pub(crate) async fn run_selected(
                 .with_revision(move || target.current()),
         );
     }
+    let bindings = permissions::Installed::capture(&registry);
     let agent = builder
         .tools(registry)
         .hooks(state.clone())
@@ -1264,6 +1318,9 @@ pub(crate) async fn run_selected(
         }));
     }
 
+    if let Some(control) = &io.permissions {
+        control.install(&agent, bindings)?;
+    }
     for (key, value) in context {
         agent.set_context(&key, value)?;
     }

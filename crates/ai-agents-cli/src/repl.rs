@@ -370,6 +370,14 @@ impl CliRepl {
         }
         loop {
             draft.sync(&self.agent);
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &io.permissions {
+                control.sync(&self.agent)?;
+                if control.interactive {
+                    io.write(format!("[{}] /permissions\n", control.status()))
+                        .await?;
+                }
+            }
             let prompt_str = match self.config.prompt {
                 PromptStyle::Simple => "You > ".to_string(),
                 PromptStyle::WithState => {
@@ -403,6 +411,15 @@ impl CliRepl {
                 continue;
             }
 
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &io.permissions {
+                if crate::repository::permissions::Controller::reserved(input) {
+                    io.write(format!("{}\n", control.command(Some(&self.agent), input)))
+                        .await?;
+                    continue;
+                }
+                control.cancel();
+            }
             // Attachment commands must not become model text on unsupported terminals or malformed input.
             let mut prepared = None;
             let command = input

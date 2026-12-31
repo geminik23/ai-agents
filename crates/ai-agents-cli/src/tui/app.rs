@@ -285,6 +285,8 @@ pub struct App {
     toasts: Vec<Toast>,
     host_input: Option<Sender<crate::session::Input>>,
     host_busy: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) permissions: Option<Arc<crate::repository::permissions::Controller>>,
     host_generation: u64,
     hidden_modal: Option<ModalState>,
     host_prompt: Option<(u64, String, Option<QuestionRequest>)>,
@@ -507,6 +509,8 @@ impl App {
                     return;
                 }
                 self.host_busy = false;
+                #[cfg(target_os = "linux")]
+                self.sync_permissions();
                 self.hidden_modal = None;
                 self.host_prompt = None;
                 self.host_answering = false;
@@ -681,7 +685,19 @@ impl App {
     }
 
     // Only a committed replacement retires the old display, even if both sessions have the same actor.
+    #[cfg(target_os = "linux")]
+    fn sync_permissions(&mut self) {
+        if let Some(control) = &self.permissions
+            && !self.host_busy
+            && let Err(error) = control.sync(&self.agent)
+        {
+            self.add_toast(&format!("Execution blocked: {error}"));
+        }
+    }
+
     pub(crate) fn finish_command(&mut self, output: CommandOutput) {
+        #[cfg(target_os = "linux")]
+        self.sync_permissions();
         match output {
             CommandOutput::Messages(messages) => self.command_output(messages),
             CommandOutput::NewConversation(message) => {
@@ -793,6 +809,8 @@ impl App {
             toasts: Vec::new(),
             host_input: None,
             host_busy: false,
+            #[cfg(target_os = "linux")]
+            permissions: None,
             host_generation: 0,
             hidden_modal: None,
             host_prompt: None,
@@ -828,6 +846,17 @@ impl App {
         if let AppMessage::Key(key) = &msg {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 return UpdateResult::Quit;
+            }
+            // Revocation must remain reachable even when a decision owns keyboard focus.
+            #[cfg(target_os = "linux")]
+            if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('g')
+                && let Some(control) = &self.permissions
+            {
+                let message = control.command(None, "/permissions ask");
+                self.sync_permissions();
+                self.add_toast(&message);
+                return UpdateResult::Continue;
             }
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('p') {
                 self.reopen_prompt();
@@ -1279,6 +1308,23 @@ impl App {
             if !self.composer.draft.has_items() && text.len() > 65_536 {
                 self.add_toast("Input exceeds the 64 KiB transport limit; nothing was submitted.");
                 return UpdateResult::Continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &self.permissions {
+                if crate::repository::permissions::Controller::reserved(&text) {
+                    if self.composer.pasted || self.composer.draft.has_items() || prepared.is_some()
+                    {
+                        self.add_toast("Type permission controls explicitly; input not submitted");
+                        return UpdateResult::Continue;
+                    }
+                    let idle = (self.accepts_notice() && self.commands.is_empty())
+                        .then_some(self.agent.as_ref());
+                    let message = control.command(idle, &text);
+                    self.input = TextArea::default();
+                    self.add_system_message(&message);
+                    return UpdateResult::Continue;
+                }
+                control.cancel();
             }
             if self.composer.pasted && (Draft::reserved(&text) || text.starts_with("/save-confirm"))
             {
@@ -2143,9 +2189,25 @@ impl App {
             ])
             .split(size);
 
-        // Title bar
+        // Keep the live mode visible independently of the scrollback and task panel.
+        let title = main_chunks[0];
+        #[cfg(target_os = "linux")]
+        let title = if let Some(control) = &self.permissions {
+            let text = format!("{} /permissions Ctrl+G:Ask ", control.status());
+            let [badge, rest] =
+                Layout::horizontal([Constraint::Length(text.len() as u16), Constraint::Min(0)])
+                    .areas(title);
+            ratatui::widgets::Paragraph::new(text)
+                .style(self.theme.status_fg.add_modifier(Modifier::BOLD))
+                .render(badge, frame.buffer_mut());
+            rest
+        } else {
+            title
+        };
         let status = self.build_status_state();
-        render_status_bar(main_chunks[0], frame.buffer_mut(), &status, &self.theme);
+        if title.width > 0 {
+            render_status_bar(title, frame.buffer_mut(), &status, &self.theme);
+        }
 
         // Content area: optional left panel, chat, optional right panel.
         let content_area = main_chunks[1];

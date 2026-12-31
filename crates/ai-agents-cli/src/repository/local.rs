@@ -95,6 +95,10 @@ impl Policy {
         Ok(policy)
     }
 
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.source == other.source && self.identity == other.identity && self.is_current()
+    }
+
     pub fn is_current(&self) -> bool {
         fs::metadata(&self.source).is_ok_and(|m| {
             m.is_file()
@@ -110,7 +114,7 @@ impl Policy {
             .map(|c| json!({"id":c.id,"argv":c.argv}))
             .collect::<Vec<_>>();
         format!(
-            "Propose non-interactive argv with the absolute workspace cwd for individual operator approval. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
+            "Propose non-interactive argv with the absolute workspace cwd under the current operator policy. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
             json!(checks)
         )
     }
@@ -211,10 +215,9 @@ impl CommandRunner for LocalRunner {
         ctx: ToolExecutionContext,
     ) -> CommandResponse {
         let state = &self.0;
-        let policy = state
-            .local
-            .as_ref()
-            .expect("local runner has an operator policy");
+        let Some(policy) = state.local.as_ref() else {
+            return command::unavailable("local execution binding expired");
+        };
         let cwd = req.cwd.as_deref().map(Path::new);
         if !cwd
             .is_some_and(|p| p.starts_with(&state.root) && p.canonicalize().is_ok_and(|v| v == p))
@@ -226,6 +229,6 @@ impl CommandRunner for LocalRunner {
             );
         }
         req.env.clone_from(&policy.env);
-        ProcessCommandRunner.run_command(req, ctx).await
+        state.spawn_checked(req, ctx).await
     }
 }
