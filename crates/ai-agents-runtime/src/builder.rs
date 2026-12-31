@@ -66,6 +66,40 @@ fn observe_provider(
     ))
 }
 
+// Storage compaction can run outside a main request. Label its existing managed calls without wrapping providers twice.
+struct ObservedStorageSummary(Arc<dyn Summarizer>);
+
+#[async_trait::async_trait]
+impl Summarizer for ObservedStorageSummary {
+    // The underlying summarizer still owns admission for both models.
+    fn supports_task_admission(&self) -> bool {
+        self.0.supports_task_admission()
+    }
+
+    // Preserve the batch constraint of the installed memory backend.
+    fn max_batch_size(&self) -> usize {
+        self.0.max_batch_size()
+    }
+
+    // Attribute only the work the summarizer actually dispatches.
+    async fn summarize(&self, messages: &[ai_agents_core::ChatMessage]) -> Result<String> {
+        ai_agents_observability::with_observation_purpose(
+            ai_agents_observability::ObservationPurpose::Summarization,
+            self.0.summarize(messages),
+        )
+        .await
+    }
+
+    // A merge can use another model and another price. An empty merge generates no synthetic span.
+    async fn merge_summaries(&self, summaries: &[String]) -> Result<String> {
+        ai_agents_observability::with_observation_purpose(
+            ai_agents_observability::ObservationPurpose::Other("summary_merge".into()),
+            self.0.merge_summaries(summaries),
+        )
+        .await
+    }
+}
+
 // Normalize raw host registries before any auxiliary consumer freezes a handle.
 // The managed layer leaves providers that already own admission, including observed wrappers, intact.
 pub(crate) fn managed_registry(registry: &LLMRegistry) -> LLMRegistry {
@@ -1541,6 +1575,7 @@ impl AgentBuilder {
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
     // Recheck the policies bound to the task scope before installing them alongside the captured provider handles.
+    // Storage compaction labels the same managed provider calls without creating a second observation span.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -1791,6 +1826,11 @@ impl AgentBuilder {
                         ));
                     }
                     None => Arc::new(NoopSummarizer),
+                };
+                let summarizer: Arc<dyn Summarizer> = if observability_manager.is_some() {
+                    Arc::new(ObservedStorageSummary(summarizer))
+                } else {
+                    summarizer
                 };
                 Arc::new(CompactingMemory::new(summarizer, config))
             } else {

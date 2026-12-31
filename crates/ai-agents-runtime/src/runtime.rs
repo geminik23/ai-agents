@@ -1885,8 +1885,8 @@ impl RuntimeAgent {
         Some(observation)
     }
 
-    /// Runs a future under a purpose while preserving current trace context.
-    async fn observe_purpose<F, T>(&self, purpose: ObservationPurpose, future: F) -> T
+    /// Scope one actual model consumer without adding an invocation or replacing its task ownership.
+    pub(crate) async fn observe_purpose<F, T>(&self, purpose: ObservationPurpose, future: F) -> T
     where
         F: Future<Output = T>,
     {

@@ -242,6 +242,7 @@ impl RuntimeAgent {
 
     // The request is fully rendered here. Reuse this decision for transport retries, not for another model's limit.
     // Protect live replay before handing a prefix to a summarizer, even when an excerpt adds a synthetic user message.
+    // Only actual summary and merge dispatches get an observation purpose; reusing a prepared prefix adds no charge.
     pub(super) async fn fit_main_request<'a>(
         &self,
         provider: &dyn LLMProvider,
@@ -389,7 +390,7 @@ impl RuntimeAgent {
                 };
                 let mut next = if let Some(previous) = &summary {
                     self.observe_purpose(
-                        ObservationPurpose::Summarization,
+                        ObservationPurpose::Other("summary_merge".into()),
                         policy.summarizer.merge_summaries(&[previous.clone(), part]),
                     )
                     .await?
