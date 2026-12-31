@@ -28,7 +28,7 @@ pub use configured_restore::{
 pub(crate) mod host_session;
 pub(crate) mod independent;
 pub use independent::{
-    IndependentWorkHost, WorkId, WorkOperation, WorkOutcome, WorkPhase, WorkStatus,
+    DeliveryGoal, IndependentWorkHost, WorkId, WorkOperation, WorkOutcome, WorkPhase, WorkStatus,
 };
 #[cfg(test)]
 mod host_session_tests;

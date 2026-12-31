@@ -405,6 +405,54 @@ async fn entered(p: &RecordingProvider) {
         .forget();
 }
 
+// A late outcome, duplicate submission or rejected replacement cannot change the current logical goal.
+#[tokio::test]
+async fn delivery_goal_reverses_completion_without_rebinding() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(2, 2);
+        let expiry = std::time::Instant::now() + Duration::from_secs(30);
+        let first = host.delivery_goal(None, expiry).unwrap();
+        let p = RecordingProvider::gated();
+        let target = Arc::new(Target::default());
+        let a = host
+            .submit("a", operation(p.clone()), target.clone())
+            .unwrap();
+        host.bind_delivery(first, a).unwrap();
+        entered(&p).await;
+        let second = host.delivery_goal(Some(first), expiry).unwrap();
+        assert!(host.delivery_goal(Some(first), expiry).is_err());
+        assert!(host.bind_delivery(second, a).is_err());
+        let b = host
+            .submit(
+                "b",
+                operation(RecordingProvider::new(&["done"])),
+                target.clone(),
+            )
+            .unwrap();
+        let done = host.wait(b).await.unwrap();
+        host.bind_delivery(second, b).unwrap();
+        host.bind_delivery(second, b).unwrap();
+        let mut changes = host.delivery_changes();
+        assert_eq!(host.delivery_status(second).unwrap(), Some(done));
+        p.release.as_ref().unwrap().add_permits(1);
+        changes.changed().await.unwrap();
+        host.wait(a).await.unwrap();
+        assert!(host.outcome(a).is_ok());
+        assert!(host.delivery_status(first).is_err());
+        assert_eq!(host.delivery_status(second).unwrap(), Some(done));
+        let third = host.delivery_goal(Some(second), expiry).unwrap();
+        assert!(
+            host.submit("c", operation(RecordingProvider::gated()), target)
+                .is_err()
+        );
+        assert_eq!(host.delivery_status(third).unwrap(), None);
+        assert!(host.delivery_status(second).is_err());
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 // A finished sibling must not wake a selective wait, and capacity must return without a foreground poll.
 #[tokio::test]
 async fn independent_capacity_and_selective_wait() {

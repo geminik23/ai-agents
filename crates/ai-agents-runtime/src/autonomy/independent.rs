@@ -17,8 +17,12 @@ use std::{
 use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 
+#[path = "delivery.rs"]
+mod delivery;
+pub use delivery::*;
+
 /// A lookup key within one live host, never a bearer credential.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WorkId(Uuid);
 
 /// A trusted host supplies a dedicated, exclusively owned runtime with only authorized read bindings.
@@ -131,6 +135,8 @@ pub(super) struct Job {
     session: TaskHostSession,
     state: Mutex<State>,
     changed: watch::Sender<()>,
+    host_changed: watch::Sender<()>,
+    ordinal: usize,
     signal: Notify,
 }
 
@@ -160,6 +166,8 @@ pub struct IndependentWorkHost {
     slots: Arc<Semaphore>,
     capacity: usize,
     registry: Mutex<Registry>,
+    changes: watch::Sender<()>,
+    delivery: Mutex<delivery::Book>,
 }
 
 // Do not expose a private request, a path or an authorization token in an admission error.
@@ -185,6 +193,8 @@ impl IndependentWorkHost {
             budget,
             slots: Arc::new(Semaphore::new(parallel)),
             capacity,
+            changes: watch::channel(()).0,
+            delivery: Mutex::default(),
             registry: Mutex::new(Registry {
                 closed: false,
                 jobs: BTreeMap::new(),
@@ -281,6 +291,8 @@ impl IndependentWorkHost {
             original: operation,
             session: TaskHostSession::new(true),
             changed: watch::channel(()).0,
+            host_changed: self.changes.clone(),
+            ordinal: registry.jobs.len(),
             signal: Notify::new(),
             state: Mutex::new(State {
                 status: WorkStatus {
@@ -519,6 +531,7 @@ impl Drop for Owner {
         }
         state.stopped = true;
         self.0.changed.send_replace(());
+        self.0.host_changed.send_replace(());
     }
 }
 
@@ -605,11 +618,13 @@ impl Job {
         Ok(())
     }
 
-    // Subscribers reread the latest state, so coalescing never consumes another job's outcome.
+    // Wake both selective waits and idle delivery, including cancellation before entry and cleanup transitions.
+    // Neither wakeup carries evidence or consumes another job's outcome.
     fn publish(&self, state: &mut State, phase: WorkPhase) {
         state.status.phase = phase;
         state.status.revision += 1;
         self.changed.send_replace(());
+        self.host_changed.send_replace(());
     }
 
     // A stale control must not cancel a later continuation, even for the same job.
