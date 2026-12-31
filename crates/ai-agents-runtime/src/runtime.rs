@@ -1055,6 +1055,10 @@ impl RuntimeControlHandle {
     }
 }
 
+type HostConfirmation = dyn Fn(&RuntimeAgent, &Arc<dyn ai_agents_core::Tool>, &str, &Value) -> Option<&'static str>
+    + Send
+    + Sync;
+
 /// One runtime identity; internal controller handles share its state rather than cloning an agent or its history.
 /// Complete fluent construction before obtaining a task handle; published task state is never copied for reconfiguration.
 pub struct RuntimeAgent {
@@ -1202,6 +1206,8 @@ pub struct RuntimeAgentState {
     abandoned_reads: parking_lot::Mutex<Vec<Box<dyn Send>>>,
     /// Live mutation clock for independent production observations, including ordinary calls on this runtime.
     observation_mutations: Arc<AtomicU64>,
+    /// Live only. Serialized profiles and retained controller responses cannot install this policy.
+    host_confirmation: std::sync::OnceLock<Box<HostConfirmation>>,
     /// Host-only runtime control state.
     runtime_control: Arc<RuntimeControlState>,
     /// Serializes independent externally initiated root turns across blocking and streaming APIs.
@@ -1553,6 +1559,7 @@ impl RuntimeAgent {
                 resource_locks: new_tool_resource_locks(),
                 abandoned_reads: Default::default(),
                 observation_mutations: Arc::new(AtomicU64::new(0)),
+                host_confirmation: Default::default(),
                 runtime_control: Arc::new(RuntimeControlState::default()),
                 root_turn_gate,
                 autonomy_owner: Arc::new(RwLock::new(None)),
@@ -4175,6 +4182,22 @@ impl RuntimeAgent {
     pub fn with_tool_security(mut self, engine: ToolSecurityEngine) -> Self {
         self.tool_security = engine;
         self
+    }
+
+    /// Install once before hosting to let a trusted operator satisfy a tool's default confirmation.
+    /// The callback must match the actual implementation, bind the current call and enforce revocation at effect entry.
+    /// Return only a static audit reason, never arguments or secrets. None keeps individual review.
+    /// Explicit action rules, retained responses, configured HITL, validation and reviewed choices are not delegated.
+    pub fn install_host_confirmation<F>(&self, decide: F) -> Result<()>
+    where
+        F: Fn(&RuntimeAgent, &Arc<dyn ai_agents_core::Tool>, &str, &Value) -> Option<&'static str>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.host_confirmation
+            .set(Box::new(decide))
+            .map_err(|_| AgentError::Config("Host confirmation already installed".into()))
     }
 
     /// Returns the host-only runtime control handle.
@@ -8361,6 +8384,7 @@ impl RuntimeAgent {
     // Finish policy, review and lock admission before polling a potentially nested tool.
     // Denials publish their record here; only the live, locked binding can continue to attempt admission.
     // Reader review templates may render locally but cannot carry private inputs into a localization model.
+    // Delegation binds the same final action as a human review without manufacturing a resumed response.
     async fn prepare_tool_execution<'a>(
         &self,
         request: ToolExecutionRequest,
@@ -8608,9 +8632,8 @@ impl RuntimeAgent {
             modified_arguments: None,
         });
 
-        let mut security_result = security_engine
-            .validate_tool_execution_with_bindings(&canonical_id, &executed_arguments, &bindings)
-            .await?;
+        let (mut security_result, routine) =
+            security_engine.validation_origin(&canonical_id, &executed_arguments, &bindings);
         //
         // Terminal policy denials remain authoritative, while allowed or confirmation-requiring calls must fail host availability before any HITL request.
         // The same capability is checked again after HITL because the host can change while approval waits.
@@ -8682,7 +8705,43 @@ impl RuntimeAgent {
                 },
             };
         }
+        // Consult the live host only for a new model action on its own foreground coordinator.
+        // A tool name, a display prompt or a configured approval style cannot identify this path.
+        let delegated = if routine
+            && !reviewed_choice
+            && matches!(
+                security_result,
+                SecurityCheckResult::RequireConfirmation { .. }
+            )
+            && matches!(request.source, ToolCallSource::Model)
+            && !crate::autonomy::validation_requires_approval(&request)
+            && self.host_confirmation.get().is_some()
+            && !crate::autonomy::response::has_retained_response()
+            && crate::autonomy::IndependentWorkHost::current_work().is_none()
+            && crate::autonomy::current_child_operation().is_none()
+            && crate::autonomy::current_execution().is_some_and(|run| {
+                run.is_coordinator(&self.info.id)
+                    && run.task_interaction_policy()
+                        == Some(crate::autonomy::InteractionAction::PauseRun)
+                    && run.pauses_approval(&self.info.id)
+                    && run.allows_tool(&canonical_id)
+                    && self
+                        .captured_task_owner()
+                        .is_some_and(|o| Arc::ptr_eq(&o, &run.owner))
+            }) {
+            self.host_confirmation.get().and_then(|decide| {
+                decide(self, &resolved.tool, &request.call_id, &executed_arguments)
+            })
+        } else {
+            None
+        };
         match &security_result {
+            SecurityCheckResult::RequireConfirmation { .. } if delegated.is_some() => {
+                if let Some(record) = approval_record.as_mut() {
+                    record.reason = delegated.map(str::to_owned);
+                }
+                metadata.insert("host_confirmation".into(), serde_json::json!(delegated));
+            }
             SecurityCheckResult::Allow => {}
             SecurityCheckResult::Warn { message } => {
                 warn!(tool = %canonical_id, message = %message, "Tool security warning");
@@ -8873,9 +8932,10 @@ impl RuntimeAgent {
             }
         }
 
-        if approval_record
-            .as_ref()
-            .is_some_and(|record| matches!(record.status, ToolApprovalStatus::NotRequired))
+        if delegated.is_none()
+            && approval_record
+                .as_ref()
+                .is_some_and(|record| matches!(record.status, ToolApprovalStatus::NotRequired))
             && let Some(message) =
                 security_engine.classification_approval_message(&canonical_id, &classification)
         {
@@ -9300,10 +9360,11 @@ impl RuntimeAgent {
                 )
                 .is_some();
         let approval_binding = approval_record.as_ref().and_then(|record| {
-            matches!(
-                record.status,
-                ToolApprovalStatus::Approved | ToolApprovalStatus::Modified
-            )
+            (delegated.is_some()
+                || matches!(
+                    record.status,
+                    ToolApprovalStatus::Approved | ToolApprovalStatus::Modified
+                ))
             .then(|| ToolApprovalBinding {
                 canonical_id: canonical_id.clone(),
                 arguments: executed_arguments.clone(),
