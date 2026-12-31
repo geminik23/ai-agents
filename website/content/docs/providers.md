@@ -146,6 +146,13 @@ The [usage report](@/docs/evaluation.md#observability-results) records the selec
 
 For Chat and Responses, compare `requested_model`, `reported_model`, `model_mismatch` and `pricing_key`. A server can report a versioned name or omit the ID. The framework does not strip suffixes or substitute a server-reported name for the configured price. Missing or conflicting evidence cannot prove what a gateway billed. Cache reads and reasoning counts, when present, are already included in the totals. A stream needs a terminal usage frame and normal EOF for a final reported count. Earlier cumulative frames, errors and dropped streams cannot prove a complete receipt.
 
+The protocol adapter can supply [individual counters](@/docs/yaml-reference.md#usage-fields) even when the SDK cannot form a complete usage receipt.
+
+- Chat Completions and Responses keep independent input, output and total counts. Cache reads are part of input and reasoning is part of output. A valid tool call can have no text. In a development checkout, Chat and OpenRouter require a clean end of transport after the final marker.
+- Messages combines ordinary input, cache reads and cache creation. `fields.uncached_input` preserves the ordinary part. A starting output counter alone cannot confirm the final stream output. Cumulative updates replace earlier samples.
+- Google combines candidate and thought counts for output. `fields.candidate_output` preserves the candidate count. A derived sum remains distinct from a reported total.
+- Ollama exposes terminal prompt and generation counts when present. A local provider's own approximation is marked as estimated.
+
 `http_attempts` counts observed generation sends in instrumented transports, not server acceptance or billing. A configured retry ceiling is not evidence that retries ran. Uninstrumented backends may report no count. Model listing and tool traffic are not generation attempts. Observational estimates do not authorize a request or change the [audited task contract](@/docs/providers.md#declared-priced-task-capabilities-development-only).
 
 ## SDK model catalogs {#sdk-model-catalogs-development}

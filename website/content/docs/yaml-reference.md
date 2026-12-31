@@ -3183,7 +3183,36 @@ openai-compatible/model-a: {input_per_1k: 1.0, output_per_1k: 2.0}
 "@cached-input/openai-compatible/model-a": {input_per_1k: 0.5, output_per_1k: 0.0}
 ```
 
-For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. Cache creation, service tiers, long-context adjustments and non-token fees are not separately priced. Missing input/output splits and disabled token classes cannot establish a two-rate cost.
+For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. A development checkout also supports the optional creation rate below. Service tiers, cache lifetime, long-context adjustments and non-token fees remain outside this estimate.
+
+### Per-field usage and partial costs (development) {#usage-fields}
+
+Inspect `provider_usage.calls` in the JSON report. For each call, `fields.input`, `fields.output` and `fields.total` are independent. A present count has a `value` and a `source` of `reported`, `derived` or `estimated`. A missing count is null. An explicit zero is a real value. The original `tokens` object remains available for compatible receipts and whole-text estimates.
+
+| What the provider sends | What to look for |
+| --- | --- |
+| Input only | The reported input remains intact. A known input rate can give a subtotal while the full cost stays unknown. |
+| Output only, including zero | The output value stands on its own. Empty text alone cannot establish an output count. |
+| Total only | The total survives without an invented split. No two-rate quote is possible. |
+| Input and output without a total | A valid sum can be displayed as `derived`. It cannot satisfy a protocol that requires an explicit settlement total. |
+| Inconsistent total | `invalid_usage` and `fields.invalid` flag the conflict. The total is excluded from the quote. |
+| Interrupted stream | The latest `provisional` sample is separate. Inspect `status`, `stream_terminal` and `clean_eof` together. |
+
+`tokens.estimate_when_missing` defaults to true. Text estimates count visible characters in messages or replies and round each group of four up. They cannot measure a missing image receipt, tool schema, hidden reasoning or cache use. Set it to false to leave missing values unknown. Disabling `count_input` or `count_output` also masks the corresponding breakdown and the original total. The older event view can still show the enabled side as a filtered sum.
+
+**Synthetic rate card.** Use these entries under `observability.cost.pricing` in an agent with a matching registered model, or in a separate pricing file. Each rate is USD per 1,000 tokens. These are test values.
+
+```yaml
+test/model: {input_per_1k: 0.001, output_per_1k: 0.005}
+"@cached-input/test/model": {input_per_1k: 0.0001, output_per_1k: 0}
+"@cache-creation-input/test/model": {input_per_1k: 0.002, output_per_1k: 0}
+```
+
+The reserved `@cache-creation-input/` prefix selects one creation rate for the exact base key. Set its output rate to zero. Creation may cost more than ordinary input. Omit a companion to use the base input rate for that class. No rate is inferred from a model alias or a response body.
+
+With 10,000 input tokens including 8,000 cache reads, the known input cost is **$0.0028**. A further 2,000 output tokens including 1,500 reasoning tokens bring the total to 12,000 tokens and **$0.0128**. Removing the read discount gives **$0.0200**. For a separate Messages request, 3,000 ordinary input tokens plus 2,000 reads and 1,000 writes cost **$0.0052** at these rates.
+
+Use `pricing_key`, `pricing_basis` and `pricing` to inspect the applied rate and cost of each side. `subtotal_usd` covers eligible, independently known components. It excludes text estimates, incompatible model identities and simulated calls. `estimated_usd` retains full-call estimates at the registered price. These amounts can overlap. Never add them or treat either one as an invoice or a spending limit.
 
 ### Pricing file example
 

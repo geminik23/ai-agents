@@ -211,6 +211,8 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
+With observability enabled, the development CLI also resolves the pricing file relative to the YAML file and checks the combined rates after applying inline overrides. An orphaned [cache rate](@/docs/yaml-reference.md#usage-fields) fails validation before a provider is constructed.
+
 ### Explain model selection {#explain-llms}
 
 ```sh
@@ -355,7 +357,7 @@ cargo run -p ai-agents-cli -- eval \
 
 Exit codes: `0` all non-skipped scenarios passed, `1` one or more scenario assertions failed or errored, `2` suite parsing, fixture setup, or runtime setup failed before a useful result was produced.
 
-**Provider usage:** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
+With observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`. The configured `run` JSON report covers blocking and streaming turns. In a development checkout, `summary.md` groups the same observed calls by Agent and Judge, and separately by Provider and Simulation. Compare `priced` with `calls` before reading an estimate. The [known component subtotal](@/docs/yaml-reference.md#usage-fields) can overlap the estimate. Do not add the two amounts.
 
 ### Eval suite shape
 

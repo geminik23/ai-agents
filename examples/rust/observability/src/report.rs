@@ -2,7 +2,9 @@
 //
 // Flow: load YAML -> build observed agent -> run chat turns -> print report -> export files
 //
-// Use this pattern when a Rust host wants programmatic access to latency, token, and cost metrics.
+// Run cargo run --bin report from examples/rust/observability with OPENAI_API_KEY set.
+// The configured model receives two prompts and can incur charges. Keep the local report private.
+// Remove the pricing entry in a copy of the YAML to see unpriced calls without a zero-cost claim.
 
 use ai_agents::{Agent, AgentBuilder, Result};
 
@@ -28,8 +30,37 @@ async fn main() -> Result<()> {
         let report = observability.generate_report();
         println!("Total events: {}", report.summary.total_events);
         println!("LLM calls: {}", report.summary.total_llm_calls);
-        println!("Total tokens: {}", report.summary.total_tokens);
-        println!("Estimated cost: ${:.6}", report.summary.total_cost_usd);
+        let usage = observability.provider_usage();
+        println!(
+            "Provider calls with a price estimate {}/{} ({} simulated calls excluded)",
+            usage.provider.priced, usage.provider.calls, usage.simulation.calls
+        );
+        println!(
+            "Reported tokens {} / estimated tokens {} / missing calls {} / mixed calls {}",
+            usage.provider.reported_tokens,
+            usage.provider.estimated_tokens,
+            usage.provider.missing,
+            usage.provider.mixed,
+        );
+        let label = if usage.observations_incomplete || usage.provider.partial {
+            "Partial estimate"
+        } else {
+            "Estimate"
+        };
+        match usage.provider.estimated_usd {
+            Some(usd) => println!("{label} USD {usd:.8}"),
+            None => println!("Full-call estimate unavailable"),
+        }
+        if let Some(usd) = usage.provider.subtotal_usd {
+            println!("Known components USD {usd:.8} (can overlap the estimate)");
+        }
+        for call in usage.calls {
+            let fields = &call.details.fields;
+            println!(
+                "{} via {:?} input={:?} output={:?} total={:?}",
+                call.purpose, call.pricing_key, fields.input, fields.output, fields.total
+            );
+        }
 
         for metric in report.by_purpose {
             let purpose = metric
