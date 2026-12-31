@@ -154,12 +154,14 @@ pub(crate) struct InvocationScope {
     child_operation: Option<String>,
     child_required: Option<bool>,
     host_session: Option<super::TaskHostSession>,
+    independent: Option<std::sync::Weak<super::independent::Job>>,
 }
 
 impl InvocationScope {
     /// Captures the restriction tree and composition cut before a spawn without replacing ledger or fixed-operation authority.
     /// Managed runs reinstall their own ledger. Ordinary workers retain the initiating host and its live scope.
     /// Test captures retain the original clock along with its absolute composition deadline.
+    /// A spawned participant inherits its job's read-only restriction, not another execution slot.
     pub(crate) fn capture() -> Self {
         #[cfg(test)]
         let clock = super::invocation_clock::MANUAL.try_with(Arc::clone).ok();
@@ -194,6 +196,7 @@ impl InvocationScope {
             child_operation: super::current_child_operation(),
             child_required: Some(super::child_required()),
             host_session: super::host_session::current_session(),
+            independent: super::independent::capture(),
         }
     }
 
@@ -217,7 +220,7 @@ impl InvocationScope {
 
     /// Nested restrictions intersect; child attribution, host delivery and failure policy survive spawned callbacks without minting another operation.
     /// Inherited mutation tracking observes actual child/fallback hops rather than only the outer record.
-    /// A spawned task must install the original host and clock before any child or provider can inspect the bound.
+    /// A spawned task must install the original host, independent read restrictions and clock before dispatch.
     pub(crate) async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
         let future = Box::pin(future);
         let attributed = Box::pin(async {
@@ -244,7 +247,10 @@ impl InvocationScope {
             self.evidence,
             scope_invocation_bounds(
                 self.bounds,
-                Box::pin(super::host_session::scope_session(self.host_session, work)),
+                Box::pin(super::independent::scoped(
+                    self.independent,
+                    super::host_session::scope_session(self.host_session, work),
+                )),
             ),
         ));
         // Shared ceilings restrict both ordinary and task-owned workers, independently of local admission.

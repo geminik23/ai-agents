@@ -7643,7 +7643,7 @@ impl RuntimeAgent {
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
     /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
-    /// A shared tool hold is consumed only at actual dispatch, not on review, local refusal or resumed message delivery.
+    /// A shared tool hold is consumed only at actual dispatch, after rechecking independent read restrictions on the final arguments.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,

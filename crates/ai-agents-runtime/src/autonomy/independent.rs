@@ -114,7 +114,10 @@ struct State {
     stopped: bool,
 }
 
-struct Job {
+pub(super) struct Job {
+    foreground: Arc<RuntimeAgent>,
+    conversation: crate::ConversationInfo,
+    actor: Option<String>,
     original: WorkOperation,
     target: Arc<dyn HostRevisionSource>,
     version: String,
@@ -209,6 +212,9 @@ impl IndependentWorkHost {
         if key.trim().is_empty()
             || key.len() > 256
             || super::current_execution().is_some()
+            || CURRENT.try_with(|_| ()).is_ok()
+            || !ai_agents_llm::current_invocation_evidence().is_empty()
+            || matches!(&operation,WorkOperation::Task{objective,..} if objective.trim().is_empty())
             || operation.runtime().same_runtime(&self.chat)
         {
             return Err(denied());
@@ -243,6 +249,9 @@ impl IndependentWorkHost {
         }
         let id = WorkId(Uuid::new_v4());
         let job = Arc::new(Job {
+            foreground: self.chat.clone(),
+            conversation: self.conversation,
+            actor: self.actor.clone(),
             target,
             version,
             binding: agent.independent_binding(),
@@ -325,6 +334,16 @@ impl IndependentWorkHost {
             return Err(denied());
         }
         state.outcome.clone().ok_or_else(denied)
+    }
+
+    /// Return the observed target generation for a still-current result, never a fresh execution grant.
+    pub fn target_revision(&self, seen: WorkStatus) -> Result<String> {
+        let job = self.job(seen.id)?;
+        job.current()?;
+        if job.state.lock().status != seen {
+            return Err(denied());
+        }
+        Ok(job.version.clone())
     }
 
     /// Resume the displayed coordinating request. The runner checks the prompt and checkpoint again.
@@ -447,6 +466,19 @@ impl Drop for Owner {
 
 tokio::task_local! {static CURRENT: Arc<Job>;}
 
+// Explicitly transport the read restriction into framework-spawned work, without extending job custody.
+pub(super) fn capture() -> Option<Weak<Job>> {
+    CURRENT.try_with(Arc::downgrade).ok()
+}
+
+// The invocation evidence guard denies entry if the original job has already disappeared.
+pub(super) async fn scoped<F: std::future::Future>(job: Option<Weak<Job>>, work: F) -> F::Output {
+    match job.and_then(|job| job.upgrade()) {
+        Some(job) => CURRENT.scope(job, work).await,
+        None => work.await,
+    }
+}
+
 // Restrict direct lookups to their exact accepted arguments, including after approval changes.
 pub(crate) fn allows(ctx: &ToolExecutionContext, args: &Value) -> bool {
     CURRENT
@@ -493,7 +525,11 @@ impl TaskFinalAdmission for Admission {
 impl Job {
     // The target source is live and must reject revoked access even if bytes did not change.
     fn current(&self) -> Result<()> {
-        if self.target.revision()? != self.version
+        let now = self.foreground.session_info();
+        if now.id != self.conversation.id
+            || now.generation != self.conversation.generation
+            || self.actor != self.foreground.actor_id()
+            || self.target.revision()? != self.version
             || self.original.runtime().independent_binding() != self.binding
         {
             return Err(denied());
@@ -566,7 +602,7 @@ impl Job {
             if permit.is_none() {
                 continue;
             }
-            let input = {
+            let (input, correction) = {
                 let mut state = self.state.lock();
                 if state.cancelled {
                     continue;
@@ -580,10 +616,11 @@ impl Job {
                 if !state.status.correction_pending {
                     self.publish(&mut state, WorkPhase::Running);
                 }
-                state.resume.take()
+                // A second correction arriving after publication belongs to the next safe boundary.
+                (state.resume.take(), state.correction.take())
             };
             let guard = Arc::new(Admission(Arc::downgrade(self)));
-            let operation = self.execute(paused.as_deref(), input);
+            let operation = self.execute(paused.as_deref(), input, correction);
             let scoped = ai_agents_llm::scope_invocation_evidence(
                 vec![guard],
                 CURRENT.scope(self.clone(), operation),
@@ -630,6 +667,7 @@ impl Job {
         &self,
         paused: Option<&TaskRunResult>,
         input: Option<TaskResumeInput>,
+        correction: Option<String>,
     ) -> Result<WorkOutcome> {
         match &self.original {
             WorkOperation::Read {
@@ -645,15 +683,16 @@ impl Job {
                 );
                 let read = agent.invoke_tool(request);
                 tokio::pin!(read);
-                let record = tokio::select! {result=&mut read=>result?,_=self.signal.notified()=>{if self.state.lock().cancelled{agent.runtime_control().cancel_all();}read.await?}};
+                let record = tokio::select! {
+                    result = &mut read => result?,
+                    _ = self.signal.notified() => {
+                        if self.state.lock().cancelled { agent.runtime_control().cancel_all(); }
+                        read.await?
+                    }
+                };
                 Ok(WorkOutcome::Read(Arc::new(record)))
             }
             WorkOperation::Task { runner, objective } => {
-                let correction = if paused.is_some() {
-                    self.state.lock().correction.take()
-                } else {
-                    None
-                };
                 let operation = async {
                     match (paused, input, correction) {
                         (None, None, None) => Box::pin(runner.run(objective, None)).await,
@@ -705,9 +744,16 @@ impl Job {
     fn finish(&self, outcome: WorkOutcome) {
         let status = match &outcome {
             WorkOutcome::Task(task) => task.run.status,
-            WorkOutcome::Read(record) if record.timed_out || record.cancelled => {
+            WorkOutcome::Read(record)
+                if record.executed
+                    && (record.timed_out
+                        || record.cancelled
+                        || record.metadata.get("task_effect_uncertain")
+                            == Some(&Value::Bool(true))) =>
+            {
                 TaskRunStatus::RecoveryRequired
             }
+            WorkOutcome::Read(record) if record.output_truncated => TaskRunStatus::Incomplete,
             WorkOutcome::Read(record) if record.success && record.executed => {
                 TaskRunStatus::Completed
             }

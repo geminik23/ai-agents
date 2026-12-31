@@ -5,6 +5,205 @@ use super::{
 };
 use crate::{SharedBudget, SharedBudgetLimits};
 
+// Shutdown cancels queued work without dispatch and leaves unacknowledged provider work protected.
+#[tokio::test]
+async fn independent_shutdown_distinguishes_cancel_and_cleanup() {
+    timeout(Duration::from_secs(10), async {
+        let owner = host(1, 2);
+        let p = RecordingProvider::gated();
+        let id = owner
+            .submit("started", operation(p.clone()), Arc::new(Target::default()))
+            .unwrap();
+        entered(&p).await;
+        let other = host(1, 1);
+        assert!(other.status(id).is_err());
+        assert!(other.cancel(owner.status(id).unwrap()).is_err());
+        let q = RecordingProvider::gated();
+        let queued = owner
+            .submit("queued", operation(q.clone()), Arc::new(Target::default()))
+            .unwrap();
+        owner.cancel(owner.status(queued).unwrap()).unwrap();
+        assert_eq!(
+            owner.wait(queued).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Cancelled)
+        );
+        assert_eq!(q.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(owner.shutdown().await, vec![id]);
+        assert_eq!(owner.status(id).unwrap().phase, WorkPhase::RecoveryRequired);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+// A terminal row without its return receipt must neither publish success nor authorize replay.
+#[tokio::test]
+async fn independent_lost_ack_retains_owner() {
+    use super::continuation_test_support::{ReceiptStore, store};
+    for &sqlite in super::continuation_test_support::backends() {
+        let p = RecordingProvider::new(&["done"]);
+        let (agent, _, _) = fixture(p.clone(), 4);
+        let fault = ReceiptStore::new(
+            store(agent.info().id, "lost.v1", sqlite).await,
+            "lost",
+            TaskRunStatus::Completed,
+        );
+        fault.armed.store(true, Ordering::SeqCst);
+        let runner = AutonomyRunner::try_new(
+            agent.clone(),
+            runner_tests::config(4),
+            Default::default(),
+            fault.clone(),
+            "lost.v1".into(),
+        )
+        .unwrap();
+        let host = host(1, 1);
+        let op = WorkOperation::Task {
+            runner: Arc::new(runner),
+            objective: "inspect".into(),
+        };
+        let target = Arc::new(Target::default());
+        let id = host.submit("key", op.clone(), target.clone()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), host.wait(id))
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            WorkPhase::RecoveryRequired
+        );
+        fault.assert_hit();
+        assert!(host.outcome(id).is_err());
+        assert_eq!(host.submit("key", op, target).unwrap(), id);
+        assert_eq!(host.shutdown().await, vec![id]);
+        assert!(agent.captured_task_owner().is_some());
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+// Interleave an acknowledged approval, another job, unrelated chat, then retire the exact old approval.
+#[tokio::test]
+async fn independent_approval_isolated_across_turns() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 2);
+        let provider = RecordingProvider::new(&["done", "done", "done"]);
+        let (agent, _, store) = fixture(provider.clone(), 8);
+        let mut config = runner_tests::config(8);
+        config.defaults.lifecycle = Some(
+            serde_json::from_value(serde_json::json!([{"id":"work"},{"id":"verify"}])).unwrap(),
+        );
+        config.defaults.supervision = Some(SupervisionConfig {
+            stage_changes: Some(ReviewPolicy::RequireApproval),
+            plan_changes: None,
+        });
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store,
+            "prepared-v1".into(),
+        )
+        .unwrap();
+        let id = host
+            .submit(
+                "review",
+                WorkOperation::Task {
+                    runner: Arc::new(runner),
+                    objective: "review".into(),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        let paused = host.wait(id).await.unwrap();
+        assert_eq!(paused.phase, WorkPhase::Paused);
+        let WorkOutcome::Task(old) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        let approve = |task: &TaskRunResult| TaskResumeInput::Approval {
+            request_id: task.run.pending.as_ref().unwrap().id.clone(),
+            result: ai_agents_hitl::ApprovalResult::Approved,
+        };
+        let b = host
+            .submit(
+                "other",
+                operation(RecordingProvider::new(&["done"])),
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
+        assert_eq!(
+            host.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(host.status(id).unwrap(), paused);
+        host.correct(paused, "new review".into()).unwrap();
+        let revised = host.wait(id).await.unwrap();
+        assert!(host.resume(paused, approve(&old)).is_err());
+        assert!(host.resume(revised, approve(&old)).is_err());
+        host.resume(revised, TaskResumeInput::Continue).unwrap();
+        let next = host.wait(id).await.unwrap();
+        let WorkOutcome::Task(new) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert!(host.resume(next, approve(&old)).is_err());
+        host.resume(next, approve(&new)).unwrap();
+        let verify = host.wait(id).await.unwrap();
+        assert_eq!(verify.phase, WorkPhase::Paused);
+        let WorkOutcome::Task(final_review) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert!(host.resume(verify, approve(&new)).is_err());
+        host.resume(verify, approve(&final_review)).unwrap();
+        assert_eq!(
+            host.wait(id).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+// Only the foreground may replace its conversation. A queued lookup must not enter under the replacement.
+#[tokio::test]
+async fn independent_generation_and_queued_revocation() {
+    timeout(Duration::from_secs(10), async {
+        let (chat, _, _) = fixture(RecordingProvider::new(&["chat"]), 3);
+        let owner = IndependentWorkHost::new(
+            chat.clone(),
+            SharedBudget::new(Default::default()).unwrap(),
+            1,
+            2,
+        )
+        .unwrap();
+        let p = RecordingProvider::gated();
+        let target = Arc::new(Target::default());
+        let a = owner
+            .submit("first", operation(p.clone()), target.clone())
+            .unwrap();
+        entered(&p).await;
+        let q = RecordingProvider::gated();
+        let b = owner
+            .submit("second", operation(q.clone()), target.clone())
+            .unwrap();
+        target.0.fetch_add(1, Ordering::SeqCst);
+        p.release.as_ref().unwrap().add_permits(1);
+        assert_eq!(
+            owner.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Failed)
+        );
+        assert_eq!(q.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.outcome(a).is_err());
+        chat.start_new_session().await.unwrap();
+        assert!(owner.status(a).is_err());
+        assert!(owner.submit("other", operation(q), target).is_err());
+        let _unresolved = owner.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
 // Observe actual entry rather than the earlier queue-to-running transition.
 async fn entered(p: &RecordingProvider) {
     p.entered
