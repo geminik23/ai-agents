@@ -14,6 +14,9 @@ struct Selection {
     first_new_job: usize,
     expires: Instant,
     job: Option<Arc<Job>>,
+    progress: DeliveryProgress,
+    projection: Option<(WorkStatus, [u8; 32])>,
+    conflict: bool,
 }
 
 #[derive(Default)]
@@ -21,6 +24,9 @@ pub(super) struct Book {
     slots: BTreeMap<Uuid, Selection>,
     // Jobs are never evicted from the bounded host. A superseded job cannot be adopted again.
     claimed: HashSet<WorkId>,
+    recipient: Option<Arc<dyn DeliveryRecipient>>,
+    connection: Option<Uuid>,
+    max_attempts: u32,
 }
 
 impl Book {
@@ -35,10 +41,11 @@ impl Book {
 
 impl IndependentWorkHost {
     /// Confirm a new logical request or supersede the exact previous goal before submitting its replacement.
+    /// Supply the exact observed worker status (None for an unbound goal) to avoid racing a managed correction.
     /// A refused submission leaves the new goal unbound. Never fall back to an earlier success.
     pub fn delivery_goal(
         &self,
-        previous: Option<DeliveryGoal>,
+        previous: Option<(DeliveryGoal, Option<WorkStatus>)>,
         expires: Instant,
     ) -> Result<DeliveryGoal> {
         self.check()?;
@@ -47,8 +54,13 @@ impl IndependentWorkHost {
         if registry.closed || expires <= Instant::now() {
             return Err(denied());
         }
+        let old_job = previous
+            .map(|(old, _)| book.selection(old).map(|s| s.job.clone()))
+            .transpose()?
+            .flatten();
+        let guard = old_job.as_ref().map(|j| j.state.lock());
         let goal = match previous {
-            Some(old) if book.slots.get(&old.slot).is_some_and(|s| s.goal == old) => DeliveryGoal {
+            Some((old, seen)) if guard.as_ref().map(|s| s.status) == seen => DeliveryGoal {
                 slot: old.slot,
                 revision: old.revision.checked_add(1).ok_or_else(denied)?,
             },
@@ -65,6 +77,9 @@ impl IndependentWorkHost {
                 first_new_job: registry.jobs.len(),
                 expires,
                 job: None,
+                progress: DeliveryProgress::Pending,
+                projection: None,
+                conflict: false,
             },
         );
         self.changes.send_replace(());
@@ -106,7 +121,363 @@ impl IndependentWorkHost {
 
     /// Subscribe before reading snapshots. Every wakeup invalidates the scan, never just one job.
     /// Only the trusted host may observe this signal; it is neither an event log nor a receipt.
-    pub fn delivery_changes(&self) -> watch::Receiver<()> {
+    pub(in crate::autonomy) fn delivery_changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// Attach one authenticated recipient. Reconnect with the original live authority and unchanged limit.
+    /// The caller must authenticate each endpoint before calling this method and disconnect it on loss.
+    pub fn connect_delivery(
+        self: &Arc<Self>,
+        recipient: Arc<dyn DeliveryRecipient>,
+        max_attempts: u32,
+    ) -> Result<DeliverySession> {
+        self.chat.admit_idle_delivery(|| {
+            self.check()?;
+            let mut book = self.delivery.lock();
+            if max_attempts == 0
+                || self.registry.lock().closed
+                || book.recipient.as_ref().is_some_and(|r| {
+                    !Arc::ptr_eq(r, &recipient) || book.max_attempts != max_attempts
+                })
+                || !recipient.authorize(self.conversation, self.actor.as_deref(), None)
+            {
+                return Err(denied());
+            }
+            let connection = Uuid::new_v4();
+            book.recipient = Some(recipient.clone());
+            book.connection = Some(connection);
+            book.max_attempts = max_attempts;
+            self.changes.send_replace(());
+            Ok(DeliverySession {
+                host: self.clone(),
+                recipient,
+                connection,
+            })
+        })
+    }
+}
+
+/// A trusted host binding, not a user-supplied identifier. Do not retain the work host strongly here.
+/// Authorization must be bounded, nonblocking, non-reentrant and synchronized with external revocation.
+pub trait DeliveryRecipient: Send + Sync {
+    /// Check the authenticated endpoint and conversation, plus disclosure of this exact work when supplied.
+    fn authorize(
+        &self,
+        conversation: crate::ConversationInfo,
+        actor: Option<&str>,
+        work: Option<WorkStatus>,
+    ) -> bool;
+
+    /// Non-reused generation of the authorized representation. Advance before narrowing any report permission.
+    /// A constant is appropriate only for immutable disclosures with all-or-nothing authorization.
+    fn disclosure_revision(&self, work: WorkStatus) -> u64;
+
+    /// Return only independently verified, permitted facts. Never forward a model claim, arguments or raw output.
+    /// This pure projection runs outside locks and may be discarded after a concurrent change.
+    fn report(&self, _work: WorkStatus, _outcome: &WorkOutcome) -> Option<String> {
+        None
+    }
+}
+
+/// A queued reference without content. The exact host status includes the worker revision and attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryNotice {
+    connection: Uuid,
+    goal: DeliveryGoal,
+    work: WorkStatus,
+}
+
+/// A single output admission, not evidence of rendering, receipt, success or approval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeliveryAttempt {
+    notice: DeliveryNotice,
+    number: u32,
+    report: bool,
+    disclosure: u64,
+}
+
+impl DeliveryAttempt {
+    /// Only a host-confirmed explanation counts as a report, even when the worker completed.
+    pub fn includes_report(self) -> bool {
+        self.report
+    }
+}
+
+/// Per-result status. Display and explicit receipt are separate even on a successful terminal flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeliveryProgress {
+    Pending,
+    Attempted(DeliveryAttempt),
+    Displayed(DeliveryAttempt),
+    Acknowledged(DeliveryAttempt),
+}
+
+impl DeliveryProgress {
+    // Each connection gets at most one attempt per result. A cleanup transition is a different disposition.
+    fn next(self, notice: DeliveryNotice, limit: u32) -> Option<u32> {
+        match self {
+            Self::Pending => Some(1),
+            Self::Attempted(a) | Self::Displayed(a) | Self::Acknowledged(a)
+                if a.notice.work != notice.work =>
+            {
+                Some(1)
+            }
+            Self::Attempted(a) | Self::Displayed(a)
+                if a.notice.connection != notice.connection && a.number < limit =>
+            {
+                Some(a.number + 1)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The sole live output connection to this host. Dropping it revokes pending notices, not execution.
+pub struct DeliverySession {
+    host: Arc<IndependentWorkHost>,
+    recipient: Arc<dyn DeliveryRecipient>,
+    connection: Uuid,
+}
+
+impl Drop for DeliverySession {
+    // An old endpoint must not disconnect its successor.
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl DeliverySession {
+    /// Invalidate queued references on endpoint loss, even when the output queue retains handles.
+    pub fn disconnect(&self) {
+        let mut book = self.host.delivery.lock();
+        if book.connection == Some(self.connection) {
+            book.connection = None;
+            self.host.changes.send_replace(());
+        }
+    }
+
+    /// Reject installation on a different live runtime even when the agent and actor names match.
+    pub fn belongs_to(&self, agent: &RuntimeAgent) -> bool {
+        self.host.chat.same_runtime(agent)
+    }
+
+    /// Scope the embedding host's existing foreground driver without exporting a budget handle.
+    pub async fn foreground<F: std::future::Future>(&self, work: F) -> F::Output {
+        self.host.budget().scope(work).await
+    }
+
+    // Caller holds the book. Check the live endpoint on every read, including receipt processing.
+    fn check(&self, book: &Book, work: Option<WorkStatus>) -> Result<()> {
+        self.host.check()?;
+        if book.connection != Some(self.connection)
+            || self.host.registry.lock().closed
+            || !self
+                .recipient
+                .authorize(self.host.conversation, self.host.actor.as_deref(), work)
+        {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    // Check the exact source against authoritative state. A conflicting or stale reference cannot advance a cursor.
+    fn resolve(&self, book: &Book, notice: DeliveryNotice) -> Result<Arc<Job>> {
+        if notice.connection != self.connection {
+            return Err(denied());
+        }
+        self.check(book, Some(notice.work))?;
+        let selection = book.selection(notice.goal)?;
+        if selection.conflict {
+            return Err(denied());
+        }
+        let job = selection.job.clone().ok_or_else(denied)?;
+        job.current()?;
+        let state = job.state.lock();
+        if state.status != notice.work
+            || !state.stopped
+            || !matches!(
+                notice.work.phase,
+                WorkPhase::Finished(_) | WorkPhase::RecoveryRequired
+            )
+        {
+            return Err(denied());
+        }
+        drop(state);
+        Ok(job)
+    }
+
+    /// Return a current reference only at an idle boundary. Rescan all slots after coalescing or a gap.
+    pub fn pending(&self) -> Result<Option<DeliveryNotice>> {
+        self.host.chat.admit_idle_delivery(|| {
+            let book = self.host.delivery.lock();
+            self.check(&book, None)?;
+            for selection in book.slots.values() {
+                let Some(job) = &selection.job else { continue };
+                let notice = DeliveryNotice {
+                    goal: selection.goal,
+                    connection: self.connection,
+                    work: job.state.lock().status,
+                };
+                if selection.progress.next(notice, book.max_attempts).is_some()
+                    && self.resolve(&book, notice).is_ok()
+                {
+                    return Ok(Some(notice));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Poll only while the foreground is idle. Drop this wait on input, then subscribe again after the turn.
+    pub async fn wait(&self) -> Result<DeliveryNotice> {
+        let mut changes = self.host.delivery_changes();
+        loop {
+            if let Some(notice) = self.pending()? {
+                return Ok(notice);
+            }
+            changes.changed().await.map_err(|_| denied())?;
+        }
+    }
+
+    /// Resolve at the actual output boundary, not before queueing. Consume the returned text immediately.
+    /// Output failure leaves an attempt unconfirmed. Neither the projection nor a retry drives a worker.
+    pub fn present(&self, notice: DeliveryNotice) -> Result<(DeliveryAttempt, String)> {
+        let job = self.host.chat.admit_idle_delivery(|| {
+            let book = self.host.delivery.lock();
+            let job = self.resolve(&book, notice)?;
+            book.selection(notice.goal)?
+                .progress
+                .next(notice, book.max_attempts)
+                .ok_or_else(denied)?;
+            Ok((job, self.recipient.disclosure_revision(notice.work)))
+        })?;
+        let (job, disclosure) = job;
+        let work = notice.work;
+        let outcome = job.state.lock().outcome.clone();
+        let report = match (work.phase, outcome.as_ref()) {
+            (WorkPhase::Finished(_), Some(outcome)) if !work.correction_missed => {
+                self.recipient.report(work, outcome).filter(|s| {
+                    !s.trim().is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)
+                })
+            }
+            _ => None,
+        };
+        let label = match work.phase {
+            _ if work.correction_missed => "Goal change not applied".to_owned(),
+            WorkPhase::Finished(status) => format!("Execution: {status:?}"),
+            WorkPhase::RecoveryRequired => "Recovery required".to_owned(),
+            _ => return Err(denied()),
+        };
+        let text = match &report {
+            Some(detail) => format!("{label} - {detail}"),
+            None => format!("{label} - no verified report"),
+        };
+        self.host.chat.admit_idle_delivery(|| {
+            let mut book = self.host.delivery.lock();
+            let job = self.resolve(&book, notice)?;
+            let limit = book.max_attempts;
+            let slot = book.slots.get_mut(&notice.goal.slot).ok_or_else(denied)?;
+            let state = job.state.lock();
+            if state.status != work
+                || Instant::now() >= slot.expires
+                || disclosure != self.recipient.disclosure_revision(work)
+            {
+                return Err(denied());
+            }
+            let number = slot.progress.next(notice, limit).ok_or_else(denied)?;
+            // Preserve report identity across reconnect without retaining a second copy of private text.
+            use sha2::{Digest, Sha256};
+            let digest: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+            if slot
+                .projection
+                .is_some_and(|(old, hash)| old == work && hash != digest)
+            {
+                slot.conflict = true;
+                return Err(denied());
+            }
+            slot.projection = Some((work, digest));
+            let attempt = DeliveryAttempt {
+                notice,
+                number,
+                report: report.is_some(),
+                disclosure,
+            };
+            slot.progress = DeliveryProgress::Attempted(attempt);
+            Ok((attempt, text))
+        })
+    }
+
+    /// Check a previously presented notice again before repainting. It cannot authorize another attempt.
+    pub fn visible(&self, attempt: DeliveryAttempt) -> bool {
+        if attempt.notice.connection != self.connection
+            || attempt.disclosure != self.recipient.disclosure_revision(attempt.notice.work)
+        {
+            return false;
+        }
+        matches!(self.progress(attempt.notice.goal), Ok(DeliveryProgress::Displayed(old) | DeliveryProgress::Acknowledged(old)) if old == attempt)
+    }
+
+    /// Return only still-authorized receipt state. This read never consumes a notice.
+    pub fn progress(&self, goal: DeliveryGoal) -> Result<DeliveryProgress> {
+        self.host.chat.admit_idle_delivery(|| {
+            let book = self.host.delivery.lock();
+            let slot = book.selection(goal)?;
+            let job = slot.job.as_ref().ok_or_else(denied)?;
+            let work = job.state.lock().status;
+            self.resolve(
+                &book,
+                DeliveryNotice {
+                    connection: self.connection,
+                    goal,
+                    work,
+                },
+            )?;
+            Ok(if slot.projection.is_some_and(|(old, _)| old != work) {
+                DeliveryProgress::Pending
+            } else {
+                slot.progress
+            })
+        })
+    }
+
+    /// Record confirmed presentation of this exact attempt. This is not a recipient ACK.
+    pub fn displayed(&self, attempt: DeliveryAttempt) -> Result<()> {
+        self.advance(attempt, false)
+    }
+
+    /// Accept only an explicit authenticated receipt after presentation, never a stream cursor or flush.
+    pub fn acknowledge(&self, attempt: DeliveryAttempt) -> Result<()> {
+        self.advance(attempt, true)
+    }
+
+    // Serialize concurrent receipts and reject reordered, stale or unrelated attempts.
+    fn advance(&self, attempt: DeliveryAttempt, ack: bool) -> Result<()> {
+        self.host.chat.admit_idle_delivery(|| {
+            let mut book = self.host.delivery.lock();
+            self.resolve(&book, attempt.notice)?;
+            if attempt.disclosure != self.recipient.disclosure_revision(attempt.notice.work) {
+                return Err(denied());
+            }
+            let slot = book
+                .slots
+                .get_mut(&attempt.notice.goal.slot)
+                .ok_or_else(denied)?;
+            let expected = if ack {
+                DeliveryProgress::Displayed(attempt)
+            } else {
+                DeliveryProgress::Attempted(attempt)
+            };
+            let next = if ack {
+                DeliveryProgress::Acknowledged(attempt)
+            } else {
+                DeliveryProgress::Displayed(attempt)
+            };
+            if slot.progress != expected && slot.progress != next {
+                return Err(denied());
+            }
+            slot.progress = next;
+            Ok(())
+        })
     }
 }

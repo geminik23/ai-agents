@@ -419,8 +419,10 @@ async fn delivery_goal_reverses_completion_without_rebinding() {
             .unwrap();
         host.bind_delivery(first, a).unwrap();
         entered(&p).await;
-        let second = host.delivery_goal(Some(first), expiry).unwrap();
-        assert!(host.delivery_goal(Some(first), expiry).is_err());
+        let seen = host.delivery_status(first).unwrap();
+        assert!(host.delivery_goal(Some((first, None)), expiry).is_err());
+        let second = host.delivery_goal(Some((first, seen)), expiry).unwrap();
+        assert!(host.delivery_goal(Some((first, seen)), expiry).is_err());
         assert!(host.bind_delivery(second, a).is_err());
         let b = host
             .submit(
@@ -440,7 +442,9 @@ async fn delivery_goal_reverses_completion_without_rebinding() {
         assert!(host.outcome(a).is_ok());
         assert!(host.delivery_status(first).is_err());
         assert_eq!(host.delivery_status(second).unwrap(), Some(done));
-        let third = host.delivery_goal(Some(second), expiry).unwrap();
+        let third = host
+            .delivery_goal(Some((second, Some(done))), expiry)
+            .unwrap();
         assert!(
             host.submit("c", operation(RecordingProvider::gated()), target)
                 .is_err()
@@ -451,6 +455,158 @@ async fn delivery_goal_reverses_completion_without_rebinding() {
     })
     .await
     .unwrap();
+}
+
+#[derive(Default)]
+struct Recipient(AtomicUsize);
+impl DeliveryRecipient for Recipient {
+    // A value of one revokes disclosure independently of tool authority.
+    fn authorize(
+        &self,
+        _: crate::ConversationInfo,
+        _: Option<&str>,
+        _: Option<WorkStatus>,
+    ) -> bool {
+        self.0.load(Ordering::SeqCst) != 1
+    }
+    // Narrowing report access need not revoke status access.
+    fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+        u64::from(self.0.load(Ordering::SeqCst) == 5)
+    }
+    // Simulate a policy change during projection, or a conflict on retry.
+    fn report(&self, _: WorkStatus, _: &WorkOutcome) -> Option<String> {
+        match self.0.load(Ordering::SeqCst) {
+            2 => self.0.store(1, Ordering::SeqCst),
+            3 => return Some("conflicting".into()),
+            4 => self.0.store(5, Ordering::SeqCst),
+            _ => (),
+        }
+        Some("test observation".into())
+    }
+}
+
+// Both a lost receipt and a missed wakeup must recover from the same immutable execution.
+#[tokio::test]
+async fn delivery_reconnect_and_receipt_boundaries() {
+    timeout(Duration::from_secs(10), async {
+        let h = Arc::new(host(1, 2));
+        let r = Arc::new(Recipient::default());
+        let s = h.connect_delivery(r.clone(), 2).unwrap();
+        let expiry = std::time::Instant::now() + Duration::from_secs(60);
+        let goal = h.delivery_goal(None, expiry).unwrap();
+        let p = RecordingProvider::new(&["done"]);
+        let target = Arc::new(Target::default());
+        let id = h
+            .submit("lookup", operation(p.clone()), target.clone())
+            .unwrap();
+        h.bind_delivery(goal, id).unwrap();
+        h.wait(id).await.unwrap();
+        let queued = s.wait().await.unwrap();
+        assert_eq!(s.pending().unwrap(), Some(queued));
+        let second = h.connect_delivery(r.clone(), 2).unwrap();
+        assert!(s.present(queued).is_err());
+        drop(s);
+        let notice = second.wait().await.unwrap();
+        r.0.store(2, Ordering::SeqCst);
+        assert!(second.present(notice).is_err());
+        assert!(second.pending().is_err());
+        assert!(h.connect_delivery(r.clone(), 2).is_err());
+        r.0.store(0, Ordering::SeqCst);
+        let (first, text) = second.present(notice).unwrap();
+        assert!(first.includes_report() && text.contains("test observation"));
+        assert!(second.acknowledge(first).is_err());
+        second.displayed(first).unwrap();
+        assert!(second.visible(first));
+        r.0.store(5, Ordering::SeqCst);
+        assert!(!second.visible(first));
+        r.0.store(0, Ordering::SeqCst);
+        assert!(second.present(notice).is_err());
+        assert_eq!(second.pending().unwrap(), None);
+        assert!(
+            h.connect_delivery(Arc::new(Recipient::default()), 2)
+                .is_err()
+        );
+        let third = h.connect_delivery(r.clone(), 2).unwrap();
+        assert!(third.acknowledge(first).is_err());
+        assert_eq!(
+            third.progress(goal).unwrap(),
+            DeliveryProgress::Displayed(first)
+        );
+        let (retry, same) = third.present(third.wait().await.unwrap()).unwrap();
+        assert_eq!(same, text);
+        assert_ne!(retry, first);
+        third.displayed(retry).unwrap();
+        third.acknowledge(retry).unwrap();
+        third.acknowledge(retry).unwrap();
+        assert_eq!(
+            third.progress(goal).unwrap(),
+            DeliveryProgress::Acknowledged(retry)
+        );
+        let last = h.connect_delivery(r, 2).unwrap();
+        assert_eq!(last.pending().unwrap(), None);
+        target.0.fetch_add(1, Ordering::SeqCst);
+        assert!(last.progress(goal).is_err());
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        assert!(h.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+// A changed report for one source revision is isolated; an unavailable endpoint does not reset the retry limit.
+#[tokio::test]
+async fn delivery_conflict_and_exhaustion() {
+    for limit in [1, 2] {
+        let h = Arc::new(host(1, 1));
+        let goal = h
+            .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        let id = h
+            .submit(
+                "same",
+                operation(RecordingProvider::new(&["done"])),
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        h.bind_delivery(goal, id).unwrap();
+        let r = Arc::new(Recipient::default());
+        let s = h.connect_delivery(r.clone(), limit).unwrap();
+        let n = timeout(Duration::from_secs(10), s.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        r.0.store(4, Ordering::SeqCst);
+        assert!(s.present(n).is_err());
+        r.0.store(0, Ordering::SeqCst);
+        s.present(n).unwrap();
+        let next = h.connect_delivery(r.clone(), limit).unwrap();
+        if limit == 2 {
+            r.0.store(3, Ordering::SeqCst);
+            assert!(next.present(next.pending().unwrap().unwrap()).is_err());
+            r.0.store(0, Ordering::SeqCst);
+            assert!(next.progress(goal).is_err());
+        }
+        assert_eq!(next.pending().unwrap(), None);
+        assert!(h.connect_delivery(r, limit + 1).is_err());
+        assert!(h.shutdown().await.is_empty());
+    }
+}
+
+// Closing an empty registry must wake a receiver even without any worker to cancel.
+#[tokio::test]
+async fn delivery_shutdown_wakes_empty_host() {
+    let h = Arc::new(host(1, 1));
+    let s = h
+        .connect_delivery(Arc::new(Recipient::default()), 1)
+        .unwrap();
+    let wait = s.wait();
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    assert!(h.shutdown().await.is_empty());
+    assert!(matches!(
+        futures::poll!(&mut wait),
+        std::task::Poll::Ready(Err(_))
+    ));
 }
 
 // A finished sibling must not wake a selective wait, and capacity must return without a foreground poll.

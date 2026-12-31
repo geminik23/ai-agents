@@ -277,8 +277,33 @@ async fn dropped_partial_restore_prevents_mixed_session_reuse() {
         block: true,
         ..Default::default()
     });
-    let agent = build().memory(memory.clone()).build().unwrap();
+    struct Recipient;
+    impl ai_agents_runtime::autonomy::DeliveryRecipient for Recipient {
+        fn disclosure_revision(&self, _: ai_agents_runtime::autonomy::WorkStatus) -> u64 {
+            0
+        }
+        fn authorize(
+            &self,
+            _: ai_agents_runtime::ConversationInfo,
+            _: Option<&str>,
+            _: Option<ai_agents_runtime::autonomy::WorkStatus>,
+        ) -> bool {
+            true
+        }
+    }
+    let agent = Arc::new(build().memory(memory.clone()).build().unwrap());
     agent.chat("original").await.unwrap();
+    let host = Arc::new(
+        ai_agents_runtime::autonomy::IndependentWorkHost::new(
+            agent.clone(),
+            ai_agents_runtime::SharedBudget::new(Default::default()).unwrap(),
+            1,
+            1,
+        )
+        .unwrap(),
+    );
+    let session = host.connect_delivery(Arc::new(Recipient), 1).unwrap();
+    assert!(session.pending().unwrap().is_none());
     let before = agent.session_info();
     let mut work = Box::pin(agent.restore_state(changed(&agent, "review").await));
     tokio::select! {
@@ -289,7 +314,9 @@ async fn dropped_partial_restore_prevents_mixed_session_reuse() {
     assert!(agent.save_state().await.is_err());
     assert_eq!(agent.session_info(), before);
     assert!(agent.chat("overlap").await.is_err());
+    assert!(session.pending().is_err());
     drop(work);
+    assert!(session.pending().is_err());
     assert_eq!(agent.session_info(), before);
     assert!(agent.chat("next").await.is_err());
     assert!(agent.chat_stream_events("next").await.is_err());

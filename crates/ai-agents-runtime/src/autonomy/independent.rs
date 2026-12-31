@@ -500,11 +500,13 @@ impl IndependentWorkHost {
         unresolved
     }
 
+    // Closing must wake idle delivery even when no cancellable job remains.
     // Cleanup remains possible even after conversation replacement invalidates ordinary control.
     fn close(&self) -> Vec<Arc<Job>> {
         let jobs = {
             let mut registry = self.registry.lock();
             registry.closed = true;
+            self.changes.send_replace(());
             registry.jobs.values().cloned().collect::<Vec<_>>()
         };
         for job in &jobs {

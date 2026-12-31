@@ -51,6 +51,27 @@ impl RuntimeAgent {
         }
     }
 
+    // Serialize the short output decision with turns, actor changes and restore, never with device I/O.
+    // The last committed identity remains visible during uncertain recovery and cannot authorize disclosure.
+    pub(crate) fn admit_idle_delivery<T>(&self, decide: impl FnOnce() -> Result<T>) -> Result<T> {
+        let busy = |_| AgentError::Other("conversation not idle".into());
+        let _root = self.root_turn_gate.try_lock().map_err(busy)?;
+        let _mutation = self.autonomy_mutations.try_write().map_err(busy)?;
+        self.check_autonomy_access()?;
+        if self.pending_automatic_input.read().is_some()
+            || self.pending_skill_id.read().is_some()
+            || self
+                .disambiguation_manager
+                .as_ref()
+                .map(|m| m.has_pending_now())
+                .transpose()?
+                .unwrap_or(false)
+        {
+            return Err(AgentError::Other("conversation awaiting input".into()));
+        }
+        decide()
+    }
+
     /// Start an empty conversation without inheriting runtime-injected context or deleting a stored session.
     /// Use `start_new_session_with_context` to supply required host values again.
     pub async fn start_new_session(&self) -> Result<()> {
