@@ -10,6 +10,8 @@ const MAX_TARGETS: usize = 32;
 
 pub(super) struct Selection {
     pub selected_only: bool,
+    #[cfg(test)]
+    pub body_gate: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
     pub instructions: bool,
     pub comparisons: Option<changes::Comparisons>,
     pub targets: Vec<PathBuf>,
@@ -79,6 +81,8 @@ impl Selection {
         }
         let selection = Self {
             selected_only,
+            #[cfg(test)]
+            body_gate: Mutex::default(),
             instructions,
             comparisons: (!inspections.is_empty()).then(Default::default),
             focus: Mutex::new(files.first().cloned()),

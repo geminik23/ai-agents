@@ -110,7 +110,14 @@ async fn explore_real_file_while_chatting() -> Result<()> {
     .await?;
     let entered = Arc::new(Semaphore::new(0));
     let release = Arc::new(Semaphore::new(0));
-    *worker.observations.gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+    *worker
+        .state
+        .selection
+        .as_ref()
+        .unwrap()
+        .body_gate
+        .lock()
+        .unwrap() = Some((entered.clone(), release.clone()));
     let args = json!({"path":file,"pattern":"needle","output_mode":"content"});
     let id = worker.lookup("find", "grep", args.clone())?;
     timeout(Duration::from_secs(10), async {
@@ -119,6 +126,8 @@ async fn explore_real_file_while_chatting() -> Result<()> {
         assert_eq!(host.chat("one").await.unwrap().content, "first");
         assert_eq!(host.chat("two").await.unwrap().content, "second");
         assert_eq!(host.status(id).unwrap().phase, WorkPhase::Running);
+        assert!(worker.observations.by_attempt.lock().unwrap().is_none());
+        assert!(host.outcome(id).is_err());
         release.add_permits(1);
         let done = host.wait(id).await.unwrap();
         assert_eq!(done.phase, WorkPhase::Finished(TaskRunStatus::Completed));
@@ -135,6 +144,46 @@ async fn explore_real_file_while_chatting() -> Result<()> {
         assert!(host.shutdown().await.is_empty());
     })
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn explore_cancel_after_body_entry_never_replays() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "needle")?;
+    let host = foreground()?;
+    let worker = Investigation::prepare(
+        &host,
+        YAML,
+        dir.path(),
+        vec!["notes.txt".into()],
+        Arc::new(MockLLMProvider::new("unused")),
+    )
+    .await?;
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    *worker
+        .state
+        .selection
+        .as_ref()
+        .unwrap()
+        .body_gate
+        .lock()
+        .unwrap() = Some((entered.clone(), release.clone()));
+    let id = worker.lookup("cancel", "grep", json!({"path":file,"pattern":"needle"}))?;
+    timeout(Duration::from_secs(10), entered.acquire())
+        .await??
+        .forget();
+    host.cancel(host.status(id)?)?;
+    let stopped = timeout(Duration::from_secs(10), host.wait(id)).await??;
+    assert_eq!(stopped.phase, WorkPhase::RecoveryRequired);
+    assert!(worker.evidence(stopped).is_err());
+    assert_eq!(host.shutdown().await, vec![id]);
+    assert_eq!(host.budget().snapshot().tool_calls, 1);
+    // The synthetic gate never started a scan, child process or external service.
+    host.acknowledge_read_cleanup(stopped)?;
+    assert!(host.shutdown().await.is_empty());
     Ok(())
 }
 

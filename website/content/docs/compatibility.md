@@ -40,6 +40,10 @@ Keep the original process alive through these waits. Restart preparation refuses
 
 Increasing the model limit does not renew the output lifetime. If the source expires while waiting for approval or model capacity, the host cannot use that pause to retrieve or send the result. Cancel the paused task at its current revision instead of retrying the approval or running the producer again. Protect the [local review channel](@/docs/rust-api.md#output-host), ordinary producer previews, user-visible answers and any traffic your host captures separately.
 
+## Independent work in development
+
+[Independent work](@/docs/rust-api.md#independent-work) is opt-in for same-process Rust hosts. Existing chat, foreground task, stream and snapshot contracts do not change. Only the embedded repository investigation adapter requires Linux. Keep the live host and its individual worker bindings; a job ID, session save or task checkpoint cannot recreate them. No automatic delivery, background writes, process restart or distributed execution is provided. Runtime policy is not an OS sandbox.
+
 ## Shared budgets in development {#shared-budget-scope}
 
 A [shared budget](@/docs/rust-api.md#shared-budgets) belongs to a live Rust host, not a saved session. Existing callers need no migration. Use the same account across operations that share a ceiling. Scoped tasks can pause and resume in the same process, but not opt into automatic persistent restart. Explicit restart preparation refuses a live shared account without consuming the original pause. Keep the owner available for resume or cancellation. An exported balance is not a recovery credential.

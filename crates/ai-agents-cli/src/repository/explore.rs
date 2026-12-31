@@ -20,8 +20,6 @@ pub struct InvestigationEvidence {
 #[derive(Default)]
 struct Observations {
     by_attempt: Mutex<Option<(WorkId, u64, InvestigationEvidence)>>,
-    #[cfg(test)]
-    gate: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
 }
 
 impl InvestigationEvidence {
@@ -96,14 +94,6 @@ impl ai_agents::AgentHooks for Observations {
             }
             if let Some((_, _, observed)) = slot.as_mut() {
                 observed.observe(record);
-            }
-        }
-        #[cfg(test)]
-        {
-            let gate = self.gate.lock().unwrap().take();
-            if let Some((entered, release)) = gate {
-                entered.add_permits(1);
-                release.acquire().await.unwrap().forget();
             }
         }
     }

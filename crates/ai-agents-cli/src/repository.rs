@@ -508,6 +508,19 @@ impl Tool for RepositoryTool {
             {
                 return ToolResult::error("use explicit file paths when subpaths are blocked");
             }
+            #[cfg(test)]
+            {
+                // Block inside the admitted repository body, before scanning or reporting any result.
+                let gate = self
+                    .state
+                    .selection
+                    .as_ref()
+                    .and_then(|s| s.body_gate.lock().unwrap().take());
+                if let Some((entered, release)) = gate {
+                    entered.add_permits(1);
+                    release.acquire().await.unwrap().forget();
+                }
+            }
             let visible = |p: &Path| tree::discoverable(&self.state.root, p);
             let result = match &self.inner {
                 RepositoryImplementation::List(tool) => {

@@ -27,6 +27,8 @@ Explicit task/skill invocations can supply a partial profile through Rust `*_wit
 
 See [support and compatibility](@/docs/compatibility.md) for host prerequisites and release boundaries, or [migrating from 1.1.2](@/docs/migrating-from-1-1-2.md) for upgrade steps.
 
+**Need the next chat turn before the task finishes?** In a development checkout, a Rust application can [host independent read-only work](@/docs/rust-api.md#independent-work). It retains each worker through pauses and cleanup. This differs from handling child questions while the parent is still waiting. Check the actual result and its target revision, not just the submission receipt.
+
 ## 1. Choose the smallest appropriate profile
 
 Start from the source definitions in `examples/yaml/autonomy/`:
