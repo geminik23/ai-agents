@@ -642,6 +642,162 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
+    // Exercise the real pause, controller reply, second dispatch and revocation without spawning a subprocess.
+    #[tokio::test]
+    async fn permission_remember_resume_and_revoke() -> Result<()> {
+        use ai_agents::autonomy::{TaskResumeInput, TaskRunStatus};
+        use ai_agents::llm::{FinishReason, LLMResponse};
+        use ai_agents_llm::mock::MockLLMProvider;
+        struct Recorder(Arc<State>, Mutex<Vec<Option<String>>>);
+        #[async_trait]
+        impl CommandRunner for Recorder {
+            async fn run_command(
+                &self,
+                request: CommandRequest,
+                ctx: ToolExecutionContext,
+            ) -> CommandResponse {
+                assert_eq!(request.argv, ["check", "one"]);
+                let mut p = self.0.permissions.lock().unwrap();
+                assert!(ENTRY.with(|review| self.0.enter(&mut p, review, &ctx)));
+                self.1
+                    .lock()
+                    .unwrap()
+                    .push(ctx.approval.and_then(|r| r.reason));
+                CommandResponse {
+                    success: true,
+                    exit_code: Some(0),
+                    termination: "exited".into(),
+                    execution_state: ai_agents::tools::CommandExecutionState::Finished,
+                    ..Default::default()
+                }
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("work");
+        fs::create_dir(&root)?;
+        let path = dir.path().join("policy");
+        fs::write(&path, "{}")?;
+        let local = Binding::new(&root, Some(local::Policy::load(&path, &root)?))?;
+        let yaml = r#"name: GrantTest
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tools: [command]
+context: {workspace_root: {type: runtime, required: true}}
+tool_security: {enabled: true, fail_closed: true}
+autonomy: {enabled: true, completion: {response_not_empty: true}, hitl: {on_approval_required: pause_run, on_user_question: pause_run}}
+states: {initial: work, states: {work: {}}}
+"#;
+        let prepared = declaration(yaml, &root, local.as_ref())?;
+        let security = ToolSecurityEngine::try_new(prepared.spec().tool_security.clone())?
+            .with_reviewed_workspace_argv();
+        let state = Arc::new(State {
+            root: root.clone(),
+            local,
+            permissions: Default::default(),
+            selection: None,
+            watch: Default::default(),
+            review: Default::default(),
+            results: None,
+            tested: Default::default(),
+            awaiting_validation: Default::default(),
+        });
+        let host = Arc::new(Controller {
+            state: state.clone(),
+            initial: security.clone(),
+            cargo: None,
+            yaml: yaml.into(),
+            interactive: true,
+        });
+        let registry = workspace_tools(&state, &Default::default())?;
+        let installed = Installed::capture(&registry);
+        let mut model = MockLLMProvider::new("fixture");
+        for id in ["first", "second", "third"] {
+            let call =
+                json!({"id":id,"name":"command","arguments":{"argv":["check","one"],"cwd":root}});
+            model.add_response(
+                LLMResponse::new("", FinishReason::ToolCall)
+                    .with_tool_calls(vec![serde_json::from_value(call)?])?,
+            );
+            model.add_response(LLMResponse::new("Checked.", FinishReason::Stop));
+        }
+        let agent = AgentBuilder::from_prepared_spec(prepared)
+            .tools(registry)
+            .llm(Arc::new(model))
+            .hooks(state.clone())
+            .auto_configure_features()?
+            .tool_security(security)
+            .approval_handler(crate::CliApprovalHandler::from_metadata(None))
+            .task_interaction_delivery(true)
+            .build_task_host()
+            .await?;
+        let recorder = Arc::new(Recorder(state.clone(), Mutex::default()));
+        agent.set_command_runner(recorder.clone());
+        host.install(&agent, installed)?;
+        host.sync(&agent)?;
+        state.permissions.lock().unwrap().change(Mode::Remember);
+        let runner = agent.task_runner()?;
+        for index in 0..3 {
+            state.starting_input("Check.")?;
+            let run = runner.run("Check.", None).await?.run;
+            if index == 1 {
+                assert_eq!(run.status, TaskRunStatus::Completed);
+                let id = *state
+                    .permissions
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .keys()
+                    .next()
+                    .unwrap();
+                assert!(
+                    host.command(Some(&agent), &format!("/permissions revoke {id}"))
+                        .contains("0 remembered")
+                );
+                continue;
+            }
+            let id = &run.key.run_id;
+            let review = runner
+                .task_interaction(id, run.revision)
+                .await?
+                .expect("individual review");
+            state.presenting(&review);
+            let offer = host.offer(&review).expect("exact argv");
+            assert!(!host.select(&review, "remember stale"));
+            let result = if index == 0 {
+                let code = offer
+                    .split("remember ")
+                    .nth(1)
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap();
+                assert!(host.select(&review, &format!("remember {code}")));
+                ai_agents::ApprovalResult::approved()
+            } else {
+                ai_agents::ApprovalResult::rejected(None)
+            };
+            let reply = runner
+                .resume(
+                    id,
+                    run.revision,
+                    TaskResumeInput::Approval {
+                        request_id: review.request_id,
+                        result,
+                    },
+                )
+                .await?;
+            if index == 0 {
+                assert_eq!(reply.run.status, TaskRunStatus::Completed);
+                fs::write(root.join("input"), "new source")?;
+            }
+        }
+        assert_eq!(
+            *recorder.1.lock().unwrap(),
+            [None, Some("remembered_command".into())]
+        );
+        Ok(())
+    }
+
     #[test]
     fn permission_revoke_after_review_denies_the_unstarted_operation() {
         use ai_agents::tools::{ToolApprovalRecord, ToolApprovalStatus};
