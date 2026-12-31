@@ -1546,6 +1546,11 @@ impl RuntimeAgent {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    // Independent admissions must reject registry or policy replacement during a queue wait.
+    pub(crate) fn independent_binding(&self) -> (u64, u64) {
+        (self.tools.version(), self.runtime_control().version())
+    }
+
     // Factory bookkeeping must not keep a runtime alive after its actual execution and registry owners release it.
     pub(crate) fn weak_task_handle(&self) -> WeakRuntimeAgent {
         WeakRuntimeAgent(Arc::downgrade(&self.inner))
@@ -7835,6 +7840,8 @@ impl RuntimeAgent {
                     .as_ref()
                     .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, true))
                     || !self.choice_allows(&ctx.canonical_id, &args)
+                    // Independent reads must remain reads after review, fallback and retry.
+                    || !crate::autonomy::independent::allows(&ctx, &args)
                     || crate::autonomy::response::check_response_admission().is_err()
                     || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
                     || ai_agents_llm::validate_invocation_evidence().is_err()

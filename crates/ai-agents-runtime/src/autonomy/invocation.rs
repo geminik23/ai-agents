@@ -197,6 +197,17 @@ impl InvocationScope {
         }
     }
 
+    // A new host operation inherits restrictions, never the submitting turn's participant catalogue or authority.
+    pub(super) fn independent() -> Self {
+        Self {
+            host_session: None,
+            child_operation: None,
+            child_required: None,
+            mutations: None,
+            ..Self::capture()
+        }
+    }
+
     /// Independent production observations use their runtime's persistent clock, or their enclosing observation tree's shared clock.
     pub(crate) fn observation(clock: Arc<AtomicU64>) -> Self {
         let mut scope = Self::capture();
