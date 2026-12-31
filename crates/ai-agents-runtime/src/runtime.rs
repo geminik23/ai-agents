@@ -1182,6 +1182,8 @@ pub struct RuntimeAgentState {
     background_maintenance: Arc<BackgroundMaintenanceQueue>,
     /// Cross-tool locks for side-effecting calls that target the same resource.
     resource_locks: ToolResourceLocks,
+    // Losing the independent host is not a cleanup receipt. Keep orphaned exclusions while this foreground lives.
+    abandoned_reads: parking_lot::Mutex<Vec<Box<dyn Send>>>,
     /// Live mutation clock for independent production observations, including ordinary calls on this runtime.
     observation_mutations: Arc<AtomicU64>,
     /// Host-only runtime control state.
@@ -1533,6 +1535,7 @@ impl RuntimeAgent {
                 runtime_config: RuntimeConfig::default(),
                 background_maintenance: Arc::new(BackgroundMaintenanceQueue::default()),
                 resource_locks: new_tool_resource_locks(),
+                abandoned_reads: Default::default(),
                 observation_mutations: Arc::new(AtomicU64::new(0)),
                 runtime_control: Arc::new(RuntimeControlState::default()),
                 root_turn_gate,
@@ -1550,6 +1553,11 @@ impl RuntimeAgent {
     /// Compares the actual shared runtime identity, not the address of an internal controller handle.
     pub(crate) fn same_runtime(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    // Unreconciled direct operations must not unlock the foreground when the last host handle is lost.
+    pub(crate) fn retain_abandoned_reads(&self, guards: &mut Vec<Box<dyn Send>>) {
+        self.abandoned_reads.lock().append(guards);
     }
 
     // Share only the resource table, never the foreground's tools, grants or mutable session.

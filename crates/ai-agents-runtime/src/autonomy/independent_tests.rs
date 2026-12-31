@@ -4,6 +4,39 @@ use super::{
     *,
 };
 use crate::{SharedBudget, SharedBudgetLimits};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::time::timeout;
+
+// An unrelated foreground answer cannot consume a paused worker's disclosed prompt.
+#[tokio::test]
+async fn independent_question_and_shutdown() {
+    timeout(Duration::from_secs(10),async {
+        for cancel in [false,true] {
+            let host=host(1,1);
+            let provider=RecordingProvider::new(&["draft","done"]);
+            let agent=host.worker_builder(crate::AgentBuilder::from_yaml("name: Question\nsystem_prompt: Helpful\nautonomy:\n  enabled: true\n  max_turns: 3\n  completion: {response_contains: done}\n  premature_finish: {action: ask_user, on_unavailable: stop}\n").unwrap()).llm(provider.clone()).build_task_host().await.unwrap();
+            let id=host.submit("ask",WorkOperation::Task{runner:agent.task_runner().unwrap(),objective:"research".into()},Arc::new(Target::default())).unwrap();
+            let pause=host.wait(id).await.unwrap();
+            let prompt=host.interaction(pause).await.unwrap();
+            assert_eq!(host.chat("a different question").await.unwrap().content,"first");
+            assert_eq!(host.interaction(pause).await.unwrap().request_id,prompt.request_id);
+            assert!(host.resume(pause,TaskResumeInput::UserAnswer{request_id:"foreign".into(),answer:serde_json::json!("yes")}).is_err());
+            if !cancel{
+                host.resume(pause,TaskResumeInput::UserAnswer{request_id:prompt.request_id,answer:serde_json::json!({"answered":true,"other_text":"continue"})}).unwrap();
+                assert_eq!(host.wait(id).await.unwrap().phase,WorkPhase::Finished(TaskRunStatus::Completed));
+            }
+            assert!(host.shutdown().await.is_empty());
+            assert!(host.interaction(pause).await.is_err());
+            assert_eq!(provider.calls.load(Ordering::SeqCst),if cancel{1}else{2});
+        }
+    }).await.unwrap();
+}
 
 // Hold the final storage response past the last safe revision boundary.
 #[tokio::test]
@@ -81,13 +114,25 @@ impl ai_agents_core::Tool for Seats {
             ..ai_agents_core::ToolSafetyMetadata::read_only(ai_agents_core::ToolOperationKind::Read)
         }
     }
-    // The first query loses its acknowledgement after actual dispatch.
+    // Force one real body timeout without changing the other service requests.
+    fn classify_call(&self, args: &serde_json::Value) -> ai_agents_core::ToolCallClassification {
+        let mut class =
+            ai_agents_core::ToolCallClassification::from_metadata(&self.safety_metadata());
+        if args["hour"] == 18 {
+            class.timeout_ms = Some(30);
+        }
+        class
+    }
+    // One query never returns and another explicitly reports an uncertain effect.
     async fn execute(
         &self,
         args: serde_json::Value,
         _: ai_agents_core::ToolExecutionContext,
     ) -> ai_agents_core::ToolResult {
         self.0.fetch_add(1, Ordering::SeqCst);
+        if args["hour"] == 18 {
+            return std::future::pending().await;
+        }
         if args["hour"] == 19 {
             ai_agents_core::ToolResult::error_with_uncertain_effect("unknown")
         } else {
@@ -100,7 +145,7 @@ impl ai_agents_core::Tool for Seats {
 #[tokio::test]
 async fn independent_direct_read_retains_lock() {
     timeout(Duration::from_secs(10), async {
-        let host = host(1, 2);
+        let host = host(1, 3);
         let count = Arc::new(AtomicUsize::new(0));
         let submit = |hour: u32| {
             let worker = host
@@ -138,6 +183,12 @@ async fn independent_direct_read_retains_lock() {
         assert_eq!(count.load(Ordering::SeqCst), 2);
         assert_eq!(host.budget().snapshot().llm_calls, 0);
         assert_eq!(host.budget().snapshot().tool_calls, 2);
+        let timed = submit(18);
+        let unresolved = host.wait(timed).await.unwrap();
+        assert_eq!(unresolved.phase, WorkPhase::RecoveryRequired);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(host.shutdown().await, vec![timed]);
+        host.acknowledge_read_cleanup(unresolved).unwrap();
         assert!(host.shutdown().await.is_empty());
     })
     .await
@@ -461,14 +512,6 @@ async fn independent_correction_requires_explicit_continue() {
     .await
     .unwrap();
 }
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
-use tokio::time::timeout;
 
 #[derive(Default)]
 struct Target(AtomicUsize);

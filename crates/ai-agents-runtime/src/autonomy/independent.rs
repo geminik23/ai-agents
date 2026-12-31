@@ -134,6 +134,16 @@ pub(super) struct Job {
     signal: Notify,
 }
 
+impl Drop for Job {
+    // Direct reads have no retained runner; a dropped host must not release uncertain effects into live chat.
+    fn drop(&mut self) {
+        let mut guards = self.custody.lock();
+        if !guards.is_empty() {
+            self.foreground.retain_abandoned_reads(&mut guards);
+        }
+    }
+}
+
 struct Registry {
     closed: bool,
     jobs: BTreeMap<String, Arc<Job>>,
@@ -323,17 +333,18 @@ impl IndependentWorkHost {
         Ok(self.job(id)?.state.lock().status)
     }
 
-    /// Wait only for this job's next actionable pause or disposition. Dropping this wait does not cancel work.
+    /// Wait only for this job's next actionable pause or settled driver disposition.
+    /// Dropping this wait does not cancel work or release guards.
     pub async fn wait(&self, id: WorkId) -> Result<WorkStatus> {
         let job = self.job(id)?;
         let mut changes = job.changed.subscribe();
         loop {
-            let status = self.status(id)?;
-            if matches!(
-                status.phase,
-                WorkPhase::Paused | WorkPhase::Finished(_) | WorkPhase::RecoveryRequired
-            ) {
-                return Ok(status);
+            self.check()?;
+            {
+                let state = job.state.lock();
+                if state.status.phase == WorkPhase::Paused || state.stopped {
+                    return Ok(state.status);
+                }
             }
             changes.changed().await.map_err(|_| denied())?;
         }
@@ -352,6 +363,26 @@ impl IndependentWorkHost {
             return Err(denied());
         }
         state.outcome.clone().ok_or_else(denied)
+    }
+
+    /// Read the exact coordinating prompt only while its acknowledged revision and owner are still current.
+    pub async fn interaction(&self, seen: WorkStatus) -> Result<super::TaskHostInteraction> {
+        let job = self.job(seen.id)?;
+        let WorkOperation::Task { runner, .. } = &job.original else {
+            return Err(denied());
+        };
+        let WorkOutcome::Task(result) = self.outcome(seen.id)? else {
+            return Err(denied());
+        };
+        if seen.phase != WorkPhase::Paused || self.status(seen.id)? != seen {
+            return Err(denied());
+        }
+        let prompt = runner
+            .task_interaction(&result.run.key.run_id, result.run.revision)
+            .await?
+            .ok_or_else(denied)?;
+        self.target_revision(seen)?;
+        Ok(prompt)
     }
 
     /// Return the observed target generation for a still-current result, never a fresh execution grant.
@@ -601,6 +632,7 @@ impl Job {
     }
 
     // Waits and human pauses do not consume active budget. A queued resume still owns the old pause.
+    // A wall expiry can interrupt queueing, never the original in-flight operation or its mandatory cleanup.
     async fn drive(
         self: &Arc<Self>,
         slots: Arc<Semaphore>,
@@ -609,19 +641,27 @@ impl Job {
     ) {
         let mut paused: Option<Arc<TaskRunResult>> = None;
         loop {
+            let wall = budget.snapshot().remaining_wall;
             let permit = if self.state.lock().cancelled {
                 None
             } else {
                 tokio::select! {biased;
-                    _=self.signal.notified()=>None,
-                    permit=slots.acquire()=>permit.ok(),
+                    _ = self.signal.notified() => None,
+                    _ = tokio::time::sleep(wall.unwrap_or_default()), if wall.is_some() => None,
+                    permit = slots.acquire() => permit.ok(),
                 }
             };
             let cancel = self.state.lock().cancelled;
-            if cancel || self.current().is_err() {
+            let expired = budget
+                .snapshot()
+                .remaining_wall
+                .is_some_and(|left| left.is_zero());
+            if cancel || expired || self.current().is_err() {
                 if let (Some(old), WorkOperation::Task { runner, .. }) = (&paused, &self.original) {
-                    let result = runner
-                        .cancel_paused(&old.run.key.run_id, old.run.revision)
+                    let cleanup = runner.cancel_paused(&old.run.key.run_id, old.run.revision);
+                    let result = self
+                        .session
+                        .scope_runner(runner.clone(), budget.scope(Box::pin(cleanup)))
                         .await;
                     if let Ok(result) = result {
                         self.finish(WorkOutcome::Task(Arc::new(result)));
@@ -629,6 +669,8 @@ impl Job {
                 } else {
                     let status = if cancel {
                         TaskRunStatus::Cancelled
+                    } else if expired {
+                        TaskRunStatus::LimitReached
                     } else {
                         TaskRunStatus::Failed
                     };

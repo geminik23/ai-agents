@@ -39,6 +39,10 @@ name = "multi-provider"
 path = "src/multi_provider.rs"
 
 [[bin]]
+name = "independent-work"
+path = "src/independent_work.rs"
+
+[[bin]]
 name = "task-events"
 path = "src/task_events.rs"
 
