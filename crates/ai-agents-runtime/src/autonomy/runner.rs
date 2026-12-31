@@ -2024,6 +2024,7 @@ impl AutonomyRunner {
     /// Settle acknowledged invalid observations here so controller reentry never treats them as an interrupted interaction.
     /// Resolve terminal validation policy before capacity or progress can schedule a different continuation.
     /// Persist the next execution ceiling with its decision before any continuation or guidance can dispatch work.
+    /// An independent correction may park only after the completed turn and its owned children have settled.
     #[allow(clippy::too_many_arguments)]
     fn execute<'a>(
         &'a self,
@@ -2477,6 +2478,25 @@ impl AutonomyRunner {
                     Self::collect_tools(execution, &mut evidence).await?;
                     self.checkpoint_persistence_step(execution, &profile.settings, scope.cycle)
                         .await?;
+                    if super::independent::correcting(self) {
+                        let state = ControllerContinuation::decision(
+                            &scope,
+                            &lifecycle,
+                            &progress,
+                            &evidence,
+                            last_response.as_ref(),
+                            &instruction,
+                            source,
+                            forced_continuation,
+                        );
+                        return Box::pin(self.park_review(
+                            execution,
+                            todo,
+                            state,
+                            super::controller::ControllerProposal::Continue,
+                        ))
+                        .await;
+                    }
                 }
                 // Each schedule has its own saved prefix; stage/task eligibility is evaluated after earlier observations.
                 use super::controller::ControllerPhase;

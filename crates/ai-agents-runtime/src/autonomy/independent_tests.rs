@@ -1,0 +1,586 @@
+//! Exercise the actual controller and foreground turn, not a detached mock outcome.
+use super::{
+    runner_tests::{RecordingProvider, fixture},
+    *,
+};
+use crate::{SharedBudget, SharedBudgetLimits};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::time::timeout;
+
+// An unrelated foreground answer cannot consume a paused worker's disclosed prompt.
+#[tokio::test]
+async fn independent_question_and_shutdown() {
+    timeout(Duration::from_secs(10),async {
+        for cancel in [false,true] {
+            let host=host(1,1);
+            let provider=RecordingProvider::new(&["draft","done"]);
+            let agent=host.worker_builder(crate::AgentBuilder::from_yaml("name: Question\nsystem_prompt: Helpful\nautonomy:\n  enabled: true\n  max_turns: 3\n  completion: {response_contains: done}\n  premature_finish: {action: ask_user, on_unavailable: stop}\n").unwrap()).llm(provider.clone()).build_task_host().await.unwrap();
+            let id=host.submit("ask",WorkOperation::Task{runner:agent.task_runner().unwrap(),objective:"research".into()},Arc::new(Target::default())).unwrap();
+            let pause=host.wait(id).await.unwrap();
+            let prompt=host.interaction(pause).await.unwrap();
+            assert_eq!(host.chat("a different question").await.unwrap().content,"first");
+            assert_eq!(host.interaction(pause).await.unwrap().request_id,prompt.request_id);
+            assert!(host.resume(pause,TaskResumeInput::UserAnswer{request_id:"foreign".into(),answer:serde_json::json!("yes")}).is_err());
+            if !cancel{
+                host.resume(pause,TaskResumeInput::UserAnswer{request_id:prompt.request_id,answer:serde_json::json!({"answered":true,"other_text":"continue"})}).unwrap();
+                assert_eq!(host.wait(id).await.unwrap().phase,WorkPhase::Finished(TaskRunStatus::Completed));
+            }
+            assert!(host.shutdown().await.is_empty());
+            assert!(host.interaction(pause).await.is_err());
+            assert_eq!(provider.calls.load(Ordering::SeqCst),if cancel{1}else{2});
+        }
+    }).await.unwrap();
+}
+
+// Hold the final storage response past the last safe revision boundary.
+#[tokio::test]
+async fn independent_late_correction_keeps_original_outcome() {
+    use super::continuation_test_support::{ReceiptStore, store};
+    timeout(Duration::from_secs(10), async {
+        let p = RecordingProvider::new(&["done"]);
+        let (agent, _, _) = fixture(p.clone(), 4);
+        let fault = ReceiptStore::new(
+            store(agent.info().id, "late.v1", false).await,
+            "hold",
+            TaskRunStatus::Completed,
+        );
+        fault.armed.store(true, Ordering::SeqCst);
+        let runner = AutonomyRunner::try_new(
+            agent,
+            runner_tests::config(4),
+            Default::default(),
+            fault.clone(),
+            "late.v1".into(),
+        )
+        .unwrap();
+        let host = host(1, 1);
+        let id = host
+            .submit(
+                "a",
+                WorkOperation::Task {
+                    runner: Arc::new(runner),
+                    objective: "original".into(),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        fault.reached.acquire().await.unwrap().forget();
+        host.correct(host.status(id).unwrap(), "late".into())
+            .unwrap();
+        fault.release.add_permits(1);
+        let done = host.wait(id).await.unwrap();
+        assert!(!done.correction_pending);
+        assert!(done.correction_missed);
+        assert_eq!(done.objective_revision, 0);
+        let WorkOutcome::Task(result) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert_eq!(result.run.objective, "original");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+struct Seats(Arc<AtomicUsize>);
+#[async_trait::async_trait]
+impl ai_agents_core::Tool for Seats {
+    // Use a fixed, host-installed service for both sides of the conflict.
+    fn id(&self) -> &str {
+        "seats"
+    }
+    // No aliases can substitute another operation.
+    fn name(&self) -> &str {
+        self.id()
+    }
+    // This synthetic service never contacts an external system.
+    fn description(&self) -> &str {
+        "Look up seat availability"
+    }
+    // Each query selects a time independently of conversation context.
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type":"object","properties":{"hour":{"type":"integer"}}})
+    }
+    // Reads share a serial service connection even though they cannot write.
+    fn safety_metadata(&self) -> ai_agents_core::ToolSafetyMetadata {
+        ai_agents_core::ToolSafetyMetadata {
+            concurrency_safe: false,
+            ..ai_agents_core::ToolSafetyMetadata::read_only(ai_agents_core::ToolOperationKind::Read)
+        }
+    }
+    // Force one real body timeout without changing the other service requests.
+    fn classify_call(&self, args: &serde_json::Value) -> ai_agents_core::ToolCallClassification {
+        let mut class =
+            ai_agents_core::ToolCallClassification::from_metadata(&self.safety_metadata());
+        if args["hour"] == 18 {
+            class.timeout_ms = Some(30);
+        }
+        class
+    }
+    // One query never returns and another explicitly reports an uncertain effect.
+    async fn execute(
+        &self,
+        args: serde_json::Value,
+        _: ai_agents_core::ToolExecutionContext,
+    ) -> ai_agents_core::ToolResult {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        if args["hour"] == 18 {
+            return std::future::pending().await;
+        }
+        if args["hour"] == 19 {
+            ai_agents_core::ToolResult::error_with_uncertain_effect("unknown")
+        } else {
+            ai_agents_core::ToolResult::ok("available")
+        }
+    }
+}
+
+// A conflicting read must not reach a service whose previous operation is still unresolved.
+#[tokio::test]
+async fn independent_direct_read_retains_lock() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 3);
+        let count = Arc::new(AtomicUsize::new(0));
+        let submit = |hour: u32| {
+            let worker = host
+                .worker_builder(crate::AgentBuilder::new())
+                .system_prompt("lookup")
+                .llm(RecordingProvider::new(&[]))
+                .tool(Arc::new(Seats(count.clone())))
+                .build()
+                .unwrap();
+            host.submit(
+                &hour.to_string(),
+                WorkOperation::Read {
+                    agent: Arc::new(worker),
+                    tool: "seats".into(),
+                    arguments: serde_json::json!({"hour":hour}),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap()
+        };
+        let a = submit(19);
+        let unresolved = host.wait(a).await.unwrap();
+        assert_eq!(unresolved.phase, WorkPhase::RecoveryRequired);
+        let b = submit(20);
+        while host.status(b).unwrap().phase == WorkPhase::Queued {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        host.acknowledge_read_cleanup(unresolved).unwrap();
+        assert!(host.acknowledge_read_cleanup(unresolved).is_err());
+        assert_eq!(
+            host.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(host.budget().snapshot().llm_calls, 0);
+        assert_eq!(host.budget().snapshot().tool_calls, 2);
+        let timed = submit(18);
+        let unresolved = host.wait(timed).await.unwrap();
+        assert_eq!(unresolved.phase, WorkPhase::RecoveryRequired);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        assert_eq!(host.shutdown().await, vec![timed]);
+        host.acknowledge_read_cleanup(unresolved).unwrap();
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+// Shutdown cancels queued work without dispatch and leaves unacknowledged provider work protected.
+#[tokio::test]
+async fn independent_shutdown_distinguishes_cancel_and_cleanup() {
+    timeout(Duration::from_secs(10), async {
+        let owner = host(1, 2);
+        let p = RecordingProvider::gated();
+        let id = owner
+            .submit("started", operation(p.clone()), Arc::new(Target::default()))
+            .unwrap();
+        entered(&p).await;
+        let other = host(1, 1);
+        assert!(other.status(id).is_err());
+        assert!(other.cancel(owner.status(id).unwrap()).is_err());
+        let q = RecordingProvider::gated();
+        let queued = owner
+            .submit("queued", operation(q.clone()), Arc::new(Target::default()))
+            .unwrap();
+        owner.cancel(owner.status(queued).unwrap()).unwrap();
+        assert_eq!(
+            owner.wait(queued).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Cancelled)
+        );
+        assert_eq!(q.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(owner.shutdown().await, vec![id]);
+        assert_eq!(owner.status(id).unwrap().phase, WorkPhase::RecoveryRequired);
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    })
+    .await
+    .unwrap();
+}
+
+// A terminal row without its return receipt must neither publish success nor authorize replay.
+#[tokio::test]
+async fn independent_lost_ack_retains_owner() {
+    use super::continuation_test_support::{ReceiptStore, store};
+    for &sqlite in super::continuation_test_support::backends() {
+        let p = RecordingProvider::new(&["done"]);
+        let (agent, _, _) = fixture(p.clone(), 4);
+        let fault = ReceiptStore::new(
+            store(agent.info().id, "lost.v1", sqlite).await,
+            "lost",
+            TaskRunStatus::Completed,
+        );
+        fault.armed.store(true, Ordering::SeqCst);
+        let runner = AutonomyRunner::try_new(
+            agent.clone(),
+            runner_tests::config(4),
+            Default::default(),
+            fault.clone(),
+            "lost.v1".into(),
+        )
+        .unwrap();
+        let host = host(1, 1);
+        let op = WorkOperation::Task {
+            runner: Arc::new(runner),
+            objective: "inspect".into(),
+        };
+        let target = Arc::new(Target::default());
+        let id = host.submit("key", op.clone(), target.clone()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(10), host.wait(id))
+                .await
+                .unwrap()
+                .unwrap()
+                .phase,
+            WorkPhase::RecoveryRequired
+        );
+        fault.assert_hit();
+        assert!(host.outcome(id).is_err());
+        assert_eq!(host.submit("key", op, target).unwrap(), id);
+        assert_eq!(host.shutdown().await, vec![id]);
+        assert!(agent.captured_task_owner().is_some());
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+// Interleave an acknowledged approval, another job, unrelated chat, then retire the exact old approval.
+#[tokio::test]
+async fn independent_approval_isolated_across_turns() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 2);
+        let provider = RecordingProvider::new(&["done", "done", "done"]);
+        let (agent, _, store) = fixture(provider.clone(), 8);
+        let mut config = runner_tests::config(8);
+        config.defaults.lifecycle = Some(
+            serde_json::from_value(serde_json::json!([{"id":"work"},{"id":"verify"}])).unwrap(),
+        );
+        config.defaults.supervision = Some(SupervisionConfig {
+            stage_changes: Some(ReviewPolicy::RequireApproval),
+            plan_changes: None,
+        });
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store,
+            "prepared-v1".into(),
+        )
+        .unwrap();
+        let id = host
+            .submit(
+                "review",
+                WorkOperation::Task {
+                    runner: Arc::new(runner),
+                    objective: "review".into(),
+                },
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        let paused = host.wait(id).await.unwrap();
+        assert_eq!(paused.phase, WorkPhase::Paused);
+        let WorkOutcome::Task(old) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        let approve = |task: &TaskRunResult| TaskResumeInput::Approval {
+            request_id: task.run.pending.as_ref().unwrap().id.clone(),
+            result: ai_agents_hitl::ApprovalResult::Approved,
+        };
+        let b = host
+            .submit(
+                "other",
+                operation(RecordingProvider::new(&["done"])),
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
+        assert_eq!(
+            host.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(host.status(id).unwrap(), paused);
+        host.correct(paused, "new review".into()).unwrap();
+        let revised = host.wait(id).await.unwrap();
+        assert!(host.resume(paused, approve(&old)).is_err());
+        assert!(host.resume(revised, approve(&old)).is_err());
+        host.resume(revised, TaskResumeInput::Continue).unwrap();
+        let next = host.wait(id).await.unwrap();
+        let WorkOutcome::Task(new) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert!(host.resume(next, approve(&old)).is_err());
+        host.resume(next, approve(&new)).unwrap();
+        let verify = host.wait(id).await.unwrap();
+        assert_eq!(verify.phase, WorkPhase::Paused);
+        let WorkOutcome::Task(final_review) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert!(host.resume(verify, approve(&new)).is_err());
+        host.resume(verify, approve(&final_review)).unwrap();
+        assert_eq!(
+            host.wait(id).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+// Only the foreground may replace its conversation. A queued lookup must not enter under the replacement.
+#[tokio::test]
+async fn independent_generation_and_queued_revocation() {
+    timeout(Duration::from_secs(10), async {
+        let (chat, _, _) = fixture(RecordingProvider::new(&["chat"]), 3);
+        let owner = IndependentWorkHost::new(
+            chat.clone(),
+            SharedBudget::new(Default::default()).unwrap(),
+            1,
+            2,
+        )
+        .unwrap();
+        let p = RecordingProvider::gated();
+        let target = Arc::new(Target::default());
+        let a = owner
+            .submit("first", operation(p.clone()), target.clone())
+            .unwrap();
+        entered(&p).await;
+        let q = RecordingProvider::gated();
+        let b = owner
+            .submit("second", operation(q.clone()), target.clone())
+            .unwrap();
+        target.0.fetch_add(1, Ordering::SeqCst);
+        p.release.as_ref().unwrap().add_permits(1);
+        assert_eq!(
+            owner.wait(b).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Failed)
+        );
+        assert_eq!(q.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.outcome(a).is_err());
+        chat.start_new_session().await.unwrap();
+        assert!(owner.status(a).is_err());
+        assert!(owner.submit("other", operation(q), target).is_err());
+        let _unresolved = owner.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+// Observe actual entry rather than the earlier queue-to-running transition.
+async fn entered(p: &RecordingProvider) {
+    p.entered
+        .as_ref()
+        .unwrap()
+        .acquire()
+        .await
+        .unwrap()
+        .forget();
+}
+
+// A finished sibling must not wake a selective wait, and capacity must return without a foreground poll.
+#[tokio::test]
+async fn independent_capacity_and_selective_wait() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(2, 3);
+        let p = [
+            RecordingProvider::gated(),
+            RecordingProvider::gated(),
+            RecordingProvider::gated(),
+        ];
+        let target = Arc::new(Target::default());
+        let first = operation(p[0].clone());
+        let a = host.submit("a", first.clone(), target.clone()).unwrap();
+        assert!(host.submit("same runtime", first, target.clone()).is_err());
+        let b = host
+            .submit("b", operation(p[1].clone()), target.clone())
+            .unwrap();
+        entered(&p[0]).await;
+        entered(&p[1]).await;
+        let c = host
+            .submit("c", operation(p[2].clone()), target.clone())
+            .unwrap();
+        assert!(
+            host.submit(
+                "overflow",
+                operation(RecordingProvider::gated()),
+                target.clone()
+            )
+            .is_err()
+        );
+        assert_eq!(host.status(c).unwrap().phase, WorkPhase::Queued);
+        assert_eq!(p[2].calls.load(Ordering::SeqCst), 0);
+        let mut wait = Box::pin(host.wait(a));
+        p[1].release.as_ref().unwrap().add_permits(1);
+        tokio::select! {_=&mut wait=>panic!("wrong sibling"),_=entered(&p[2])=>()};
+        assert!(host.outcome(b).is_ok());
+        assert!(futures::poll!(&mut wait).is_pending());
+        drop(wait);
+        for index in [0, 2] {
+            p[index].release.as_ref().unwrap().add_permits(1);
+        }
+        for id in [a, c] {
+            assert_eq!(
+                host.wait(id).await.unwrap().phase,
+                WorkPhase::Finished(TaskRunStatus::Completed)
+            );
+        }
+        target.0.fetch_add(1, Ordering::SeqCst);
+        assert!(host.outcome(b).is_err());
+        assert!(host.shutdown().await.is_empty());
+        assert!(
+            host.submit("later", operation(RecordingProvider::gated()), target)
+                .is_err()
+        );
+    })
+    .await
+    .unwrap();
+}
+
+// A correction cannot inherit an obsolete approval or automatically start a fresh model call.
+#[tokio::test]
+async fn independent_correction_requires_explicit_continue() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 2);
+        let p = RecordingProvider::gated();
+        let id = host
+            .submit("a", operation(p.clone()), Arc::new(Target::default()))
+            .unwrap();
+        entered(&p).await;
+        let old = host.status(id).unwrap();
+        host.correct(old, "check seats at 20:00".into()).unwrap();
+        assert!(host.status(id).unwrap().correction_pending);
+        assert!(host.cancel(old).is_err());
+        p.release.as_ref().unwrap().add_permits(1);
+        let pause = host.wait(id).await.unwrap();
+        assert_eq!(pause.phase, WorkPhase::Paused);
+        assert_eq!((pause.objective_revision, pause.attempt), (1, 1));
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        let other = host
+            .submit(
+                "b",
+                operation(RecordingProvider::new(&["done"])),
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        assert_eq!(
+            host.wait(other).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        host.resume(pause, TaskResumeInput::Continue).unwrap();
+        assert!(host.resume(pause, TaskResumeInput::Continue).is_err());
+        p.release.as_ref().unwrap().add_permits(1);
+        assert_eq!(
+            host.wait(id).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        let WorkOutcome::Task(done) = host.outcome(id).unwrap() else {
+            panic!()
+        };
+        assert_eq!(done.run.objective, "check seats at 20:00");
+        assert_eq!(done.run.counters.llm_attempts, 2);
+        assert_eq!(host.budget().snapshot().llm_calls, 3);
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Default)]
+struct Target(AtomicUsize);
+impl HostRevisionSource for Target {
+    // Replacing a file even with identical bytes advances this host-owned generation.
+    fn revision(&self) -> ai_agents_core::Result<String> {
+        Ok(self.0.load(Ordering::SeqCst).to_string())
+    }
+}
+
+// Independent work must use the same live account while no worker writes the foreground history.
+fn host(limit: usize, capacity: usize) -> IndependentWorkHost {
+    let (chat, _, _) = fixture(RecordingProvider::new(&["first", "second"]), 4);
+    IndependentWorkHost::new(
+        chat,
+        SharedBudget::new(SharedBudgetLimits {
+            max_llm_calls: Some(10),
+            ..Default::default()
+        })
+        .unwrap(),
+        limit,
+        capacity,
+    )
+    .unwrap()
+}
+
+// Bind a fresh, independently owned runtime, not a second handle to the conversation.
+fn operation(provider: Arc<RecordingProvider>) -> WorkOperation {
+    WorkOperation::Task {
+        runner: Arc::new(fixture(provider, 4).1),
+        objective: "check seats at 19:00".into(),
+    }
+}
+
+// The provider must have actually entered before either of the two foreground turns.
+#[tokio::test]
+async fn independent_two_replies_before_release() {
+    timeout(Duration::from_secs(10), async {
+        let host = host(1, 2);
+        let provider = RecordingProvider::gated();
+        let op = operation(provider.clone());
+        let target = Arc::new(Target::default());
+        let id = host.submit("seat", op.clone(), target.clone()).unwrap();
+        provider
+            .entered
+            .as_ref()
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap()
+            .forget();
+        assert_eq!(id, host.submit("seat", op, target.clone()).unwrap());
+        assert!(
+            host.submit("seat", operation(RecordingProvider::gated()), target)
+                .is_err()
+        );
+        assert_eq!(host.chat("one").await.unwrap().content, "first");
+        assert_eq!(host.chat("two").await.unwrap().content, "second");
+        assert_eq!(host.status(id).unwrap().phase, WorkPhase::Running);
+        assert_eq!(host.budget().snapshot().llm_calls, 3);
+        provider.release.as_ref().unwrap().add_permits(1);
+        assert_eq!(
+            host.wait(id).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(host.outcome(id).unwrap(), WorkOutcome::Task(_)));
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}

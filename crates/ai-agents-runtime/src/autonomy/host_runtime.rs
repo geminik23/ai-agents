@@ -118,7 +118,7 @@ impl AutonomyRunner {
         Ok(!expired || super::super::suspension::timeout_approved(&review.id))
     }
 
-    /// Freezes one exact controller proposal before exposure; questions and capacity requests never mint approval or tool authority.
+    /// Freezes one exact controller proposal before exposure; a goal handoff can only continue, never approve old work.
     pub(super) async fn park_review(
         &self,
         execution: &Arc<RunExecution>,
@@ -184,6 +184,7 @@ impl AutonomyRunner {
                         .load(std::sync::atomic::Ordering::Acquire)
                         + 1,
                     kind: match &review.proposal {
+                        ControllerProposal::Continue => TaskPendingKind::HostContinue,
                         ControllerProposal::Question { .. } => TaskPendingKind::UserQuestion,
                         ControllerProposal::Capacity { .. } => TaskPendingKind::Limit,
                         _ => TaskPendingKind::Approval,

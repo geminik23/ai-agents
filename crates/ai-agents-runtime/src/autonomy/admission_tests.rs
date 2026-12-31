@@ -434,6 +434,41 @@ async fn priced_parallel_admission_cannot_share_the_last_slot() {
     assert_eq!(payload.counters.llm_attempts, 1);
 }
 
+// Exercise the independent driver rather than installing a second budget scope around a manually polled runner.
+#[tokio::test]
+async fn independent_priced_dispatch_competes_with_foreground() {
+    struct Stable;
+    impl HostRevisionSource for Stable {
+        // This synthetic target remains current throughout the admission race.
+        fn revision(&self) -> ai_agents_core::Result<String> {
+            Ok("current".into())
+        }
+    }
+    for charge in [Some(200_000), None] {
+        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            let gate=Arc::new(tokio::sync::Semaphore::new(0));
+            let entered=Arc::new(tokio::sync::Notify::new());
+            let chat=Arc::new(crate::AgentBuilder::new().system_prompt("test").llm(Arc::new(PricedProvider{calls:AtomicUsize::new(0),quote:600_000,charge,mismatch:false,block:Some((entered.clone(),gate.clone()))})).build().unwrap());
+            let shared=crate::SharedBudget::new(crate::SharedBudgetLimits{max_micro_usd:Some(1_000_000),..Default::default()}).unwrap();
+            let host=IndependentWorkHost::new(chat,shared.clone(),2,2).unwrap();
+            let mut foreground=Box::pin(host.chat("hold"));
+            tokio::select!{_=entered.notified()=>(),result=&mut foreground=>panic!("no held call: {result:?}")}
+            let submit=|key:&str|{let (provider,runner,_)=priced_fixture(Some(200_000),false);let id=host.submit(key,WorkOperation::Task{runner:Arc::new(runner),objective:"investigate".into()},Arc::new(Stable)).unwrap();(id,provider)};
+            let (id,provider)=submit("first");
+            assert_eq!(host.wait(id).await.unwrap().phase,WorkPhase::Finished(TaskRunStatus::LimitReached));
+            assert_eq!(provider.calls.load(Ordering::SeqCst),0);
+            gate.add_permits(1);
+            let _reply=foreground.await;
+            assert_eq!(shared.snapshot().remaining_micro_usd,Some(if charge.is_some(){800_000}else{400_000}));
+            let (next,provider)=submit("second");
+            let status=host.wait(next).await.unwrap();
+            assert_eq!(status.phase,WorkPhase::Finished(if charge.is_some(){TaskRunStatus::Completed}else{TaskRunStatus::LimitReached}));
+            assert_eq!(provider.calls.load(Ordering::SeqCst),if charge.is_some(){2}else{0});
+            assert!(host.shutdown().await.is_empty());
+        }).await.unwrap();
+    }
+}
+
 // A pending ordinary request must exclude a different task, even with an independent journal.
 #[tokio::test]
 async fn shared_budget_holds_the_last_slot_across_chat_and_tasks() {

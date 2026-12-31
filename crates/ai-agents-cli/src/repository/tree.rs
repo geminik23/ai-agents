@@ -134,6 +134,34 @@ impl Watch {
         watch.ready()
     }
 
+    // The visible tree excludes Git metadata. Watch index, HEAD, packed refs and loose refs without reading objects.
+    pub(super) fn for_comparison(root: &Path) -> std::io::Result<Self> {
+        let watch = Self::for_workspace(root, false)?;
+        let git = root.join(".git");
+        if !fs::symlink_metadata(&git)?.is_dir() {
+            return Err(std::io::Error::other("ordinary Git directory required"));
+        }
+        watch.observe(&git)?;
+        let mut dirs = vec![git.join("refs")];
+        while let Some(dir) = dirs.pop() {
+            if !fs::symlink_metadata(&dir)?.is_dir() {
+                return Err(std::io::Error::other("unsupported Git refs"));
+            }
+            watch.observe(&dir)?;
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    return Err(std::io::Error::other("unsupported Git ref link"));
+                }
+                if kind.is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        watch.ready()
+    }
+
     // Watch each existing ancestor before descent. This independent observation cannot renew an approval.
     pub fn for_file(root: &Path, path: &Path) -> std::io::Result<Self> {
         let invalid = || std::io::Error::other("selected path unavailable");
