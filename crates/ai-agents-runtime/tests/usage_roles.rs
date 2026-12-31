@@ -123,14 +123,22 @@ memory:
         .build()
         .unwrap(),
     );
+    let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+        max_llm_calls: Some(100),
+        ..Default::default()
+    })
+    .unwrap();
     for n in 0..4 {
-        agent
-            .chat(&format!("{n} {}", "한".repeat(200)))
+        budget
+            .scope(agent.chat(&format!("{n} {}", "한".repeat(200))))
             .await
             .unwrap();
     }
     main.limit.store(900, Ordering::SeqCst);
-    agent.chat("Summarize the decision").await.unwrap();
+    budget
+        .scope(agent.chat("Summarize the decision"))
+        .await
+        .unwrap();
     main.limit.store(10000, Ordering::SeqCst);
     let config = serde_yaml::from_str(
         r#"
@@ -145,7 +153,11 @@ completion: {judge: {llm: quality, criteria: [Correctness]}}
         Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "roles".into()).unwrap());
     let runner =
         AutonomyRunner::try_new(agent, config, Default::default(), store, "roles".into()).unwrap();
-    let run = runner.run("Answer and verify.", None).await.unwrap().run;
+    let run = budget
+        .scope(runner.run("Answer and verify.", None))
+        .await
+        .unwrap()
+        .run;
     assert_eq!(run.status, TaskRunStatus::Completed);
     let report = manager.provider_usage();
     let mut total = 0;
@@ -172,6 +184,7 @@ completion: {judge: {llm: quality, criteria: [Correctness]}}
             }
         }
     }
+    assert_eq!(budget.snapshot().llm_calls, total as u64);
     assert_eq!(report.total.calls, total as u64);
     assert_eq!(report.simulation.calls, total as u64);
     assert_eq!(report.provider.calls, 0);

@@ -199,6 +199,47 @@ impl TaskRestoreHost for CaptureHost {
     }
 }
 
+// Even an ordinary approval cannot serialize a live shared account or consume the pending decision.
+#[tokio::test]
+async fn shared_budget_rejects_restart_without_consuming_approval() {
+    let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+        max_llm_calls: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    let f = budget
+        .scope(Paused::start(Wait::Producer, 1800, false))
+        .await;
+    let host = CaptureHost(0.into());
+    let before = f.snapshot().await;
+    let error = f
+        .runner
+        .checkpoint_for_restore(&f.run.key.run_id, f.run.revision, &host)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("shared budget"));
+    assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    assert_eq!(before, f.snapshot().await);
+    // This pause precedes the producer, unlike the reader/delivery fixtures.
+    let cancelled = f
+        .runner
+        .cancel_paused(&f.run.key.run_id, f.run.revision)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(cancelled.status, TaskRunStatus::Cancelled);
+    assert_eq!(
+        (
+            cancelled.counters.llm_attempts,
+            cancelled.counters.tool_attempts
+        ),
+        (1, 0)
+    );
+    assert_eq!(f.model.step.load(Ordering::SeqCst), 1);
+    assert_eq!(f.producer.0.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.snapshot().llm_calls, 1);
+}
+
 #[tokio::test]
 async fn restart_refuses_private_waits_without_consuming_the_live_pause() {
     for (wait, replay) in [

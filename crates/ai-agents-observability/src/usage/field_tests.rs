@@ -136,6 +136,9 @@ fn partial_fields_keep_one_denominator_and_price_only_the_known_side() {
         assert_eq!(u.total.reported_input_tokens, Some(10000));
         assert!(u.total.partial && u.calls[0].tokens.is_none() && u.total.estimated_usd.is_none());
         close(u.total.subtotal_usd, 0.0028);
+        let warned = u.warnings(Some(10000), Some(2700));
+        assert!(warned.incomplete && warned.cost && warned.tokens);
+        assert_eq!(u.warnings(Some(10006), None).tokens, estimate);
         assert_eq!(u.calls[0].pricing.as_ref().unwrap().output_usd, None);
     }
 }
@@ -223,6 +226,7 @@ fn simulated_origins_and_conflicting_models_cannot_add_to_the_provider_subtotal(
     close(u.total.subtotal_usd, 0.002);
     close(u.provider.subtotal_usd, 0.002);
     assert!(u.simulation.subtotal_usd.is_none());
+    assert!(!u.warnings(Some(4000), None).tokens);
     assert_eq!(u.calls[4].model_mismatch, Some(true));
     assert_eq!(u.calls[4].pricing_key.as_deref(), Some("test/model"));
 }

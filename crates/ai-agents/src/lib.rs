@@ -194,9 +194,9 @@ pub mod llm {
         NativeProviderState, NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice,
         ToolSelection,
     };
-    pub use ai_agents_llm::{BudgetSnapshot, LLMRegistry, SharedBudget, SharedBudgetLimits};
     pub use ai_agents_llm::multi::MultiLLMRouter;
     pub use ai_agents_llm::routing::*;
+    pub use ai_agents_llm::{BudgetSnapshot, LLMRegistry, SharedBudget, SharedBudgetLimits};
 
     pub mod providers {
         pub use ai_agents_llm::providers::{
@@ -491,9 +491,9 @@ pub mod observability {
         PrivacyConfig, ProviderCall, ProviderUsage, RawEventsFormat, Redactor, ReportSummary,
         SpanContext, SpanGuard, TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource,
         UnknownPricePolicy, UsageCount, UsageDetails, UsageField, UsageFields, UsageOrigin,
-        UsagePricing, UsageTotals, current_observation_context, resolve_language_from_context,
-        stable_hash, truncate_chars, with_observation_context, with_observation_purpose,
-        with_updated_observation_context,
+        UsagePricing, UsageTotals, UsageWarnings, current_observation_context,
+        resolve_language_from_context, stable_hash, truncate_chars, with_observation_context,
+        with_observation_purpose, with_updated_observation_context,
     };
 }
 
