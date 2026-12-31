@@ -27,7 +27,7 @@ use ai_agents::{TaskHostInteraction, TaskHostPrompt, TaskRunResult, TaskStreamOp
 
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 mod changes;
 mod explore;
@@ -1251,6 +1251,7 @@ pub(crate) async fn run_selected(
             initial: security.clone(),
             cargo: cargo.clone(),
             yaml: yaml.to_owned(),
+            interactive: io.bridge().terminal_input && std::io::stdout().is_terminal(),
         }));
     }
     let context_manager = state

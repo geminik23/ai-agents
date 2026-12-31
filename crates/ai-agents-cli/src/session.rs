@@ -440,6 +440,34 @@ impl FrontendSession {
         )
     }
 
+    fn task_text(&self, task: &TaskPrompt) -> String {
+        let text = render_task_prompt(task);
+        #[cfg(target_os = "linux")]
+        if let Some(offer) = self
+            .permissions
+            .as_ref()
+            .and_then(|p| p.offer(&task.interaction))
+        {
+            return format!("{}{offer}Reply > ", text.trim_end_matches("Reply > "));
+        }
+        text
+    }
+
+    fn permission_reply<'a>(&self, prompt: Option<&Prompt>, line: &'a str) -> &'a str {
+        #[cfg(target_os = "linux")]
+        if let Some(Prompt::Task(task)) = prompt
+            && self
+                .permissions
+                .as_ref()
+                .is_some_and(|p| p.select(&task.interaction, line))
+        {
+            return "yes";
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prompt;
+        line
+    }
+
     fn prompt_output(&mut self, prompt: &Prompt) -> Output {
         if let (Some(observer), Prompt::Task(task)) = (&self.task_observer, prompt) {
             observer.presenting(&task.interaction);
@@ -447,7 +475,7 @@ impl FrontendSession {
         if !self.ui {
             return diagnostic(
                 match prompt {
-                    Prompt::Task(p) => render_task_prompt(p),
+                    Prompt::Task(p) => self.task_text(p),
                     Prompt::Callback(c) => render_callback(
                         c,
                         self.bridge
@@ -461,7 +489,7 @@ impl FrontendSession {
         self.prompt_sequence = self.prompt_sequence.wrapping_add(1);
         let (text, question) = match prompt {
             Prompt::Task(p) => (
-                render_task_prompt(p),
+                self.task_text(p),
                 match &p.interaction.prompt {
                     TaskHostPrompt::Question(q)
                         if p.interaction
@@ -846,9 +874,10 @@ impl FrontendSession {
             // Buffered plain replies wait for a real prompt; input read-ahead is bounded and never creates speculative chat turns.
             if presented.is_some() && !self.queued.is_empty() {
                 let line = self.queued.pop_front().unwrap();
+                let answer = self.permission_reply(presented.as_ref(), &line);
                 match respond(
                     presented.take().unwrap(),
-                    &line,
+                    answer,
                     self.task_observer.clone(),
                     host.clone(),
                     updates_tx.clone(),
@@ -944,12 +973,18 @@ impl FrontendSession {
                             if visible_prompt != Some(id) || presented.is_none() {
                                 pending_output=Some(Output::Diagnostic("[input error] stale or closed prompt\n".into()));
                             } else {
-                                match respond(presented.take().unwrap(), &line, self.task_observer.clone(), host.clone(), updates_tx.clone(), self.json) {
+                                let answer = self.permission_reply(presented.as_ref(), &line);
+                                match respond(presented.take().unwrap(), answer, self.task_observer.clone(), host.clone(), updates_tx.clone(), self.json) {
                                     Ok(Some((id, control))) => {busy.insert(id); controls.push(control);dirty=true;},
                                     Ok(None) => {dirty=true;},
                                     Err((prompt,error)) => {presented=Some(*prompt);pending_output=Some(Output::Diagnostic(format!("[input error] {error}\n")));}
                                 }
                             }
+                        }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(line)) if self.permissions.is_some() && crate::repository::permissions::Controller::reserved(&line) => {
+                            let message = self.permissions.as_ref().unwrap().command(None, &line);
+                            pending_output=Some(Output::Diagnostic(format!("{message}\n")));
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
@@ -1407,7 +1442,7 @@ fn respond(
     }
 }
 // Local approval requires the whole retained trigger and context to fit the displayed review.
-fn require_complete_approval(
+pub(crate) fn require_complete_approval(
     context: &Value,
     trigger: &Value,
     result: &ApprovalResult,

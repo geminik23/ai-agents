@@ -45,6 +45,7 @@ pub(crate) struct Controller {
     pub(super) initial: ToolSecurityEngine,
     pub(super) cargo: Option<PathBuf>,
     pub(super) yaml: String,
+    pub(crate) interactive: bool,
 }
 
 impl Controller {
@@ -124,10 +125,239 @@ impl Controller {
             agent.actor_id(),
             agent.runtime_control().version(),
         ));
+        if self
+            .state
+            .local
+            .as_ref()
+            .is_some_and(|policy| !policy.is_current())
+        {
+            p.change(Mode::Ask);
+        }
         if p.mode != Mode::Full && self.state.local.is_some() && !self.state.local.startup {
             self.switch(agent, None, &mut p)?;
         }
         Ok(())
+    }
+}
+
+struct Pending {
+    code: String,
+    mode: Mode,
+    policy: Option<local::Policy>,
+}
+
+fn challenge() -> String {
+    Uuid::new_v4().simple().to_string()[..10].to_owned()
+}
+
+impl Controller {
+    pub(crate) fn reserved(line: &str) -> bool {
+        line.split_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("/permissions"))
+    }
+
+    pub(crate) fn status(&self) -> String {
+        let p = self.state.permissions.lock().unwrap();
+        let env = match self.state.local.as_ref() {
+            Some(_) if !self.state.local.startup && p.mode != Mode::Full => {
+                "Blocked: restricted return pending"
+            }
+            Some(_) => "Trusted Local",
+            None => "Restricted",
+        };
+        let mode = match p.mode {
+            Mode::Ask => "Ask",
+            Mode::Remember => "Remember",
+            Mode::Full => "FULL ACCESS",
+        };
+        format!("{env} | {mode} | {} remembered", p.grants.len())
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.state.permissions.lock().unwrap().pending = None;
+    }
+
+    // Only the terminal owner can submit this control. A nonce binds consent to a newly displayed proposal,
+    // so read-ahead, pasted task bodies and generic yes/no replies cannot grant standing authority.
+    pub(crate) fn command(&self, agent: Option<&RuntimeAgent>, line: &str) -> String {
+        match self.apply(agent, line) {
+            Ok(Some(message)) => message,
+            Ok(None) => self.status(),
+            Err(e) => format!("Permissions unchanged or blocked: {e}"),
+        }
+    }
+
+    fn apply(&self, idle: Option<&RuntimeAgent>, line: &str) -> anyhow::Result<Option<String>> {
+        if let Some(agent) = idle {
+            self.sync(agent)?;
+        }
+        let args = line
+            .trim()
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, a)| a.trim());
+        let mut p = self.state.permissions.lock().unwrap();
+        let pending = p.pending.take();
+        match args {
+            "" | "list" => {
+                let mut listing = String::new();
+                for (id, command) in &p.grants {
+                    let name = Path::new(&command.argv[0]).file_name().unwrap_or_default();
+                    listing.push_str(&format!(
+                        "\n{id} {name:?} ({} arguments, cwd {:?})",
+                        command.argv.len() - 1,
+                        command.cwd
+                    ));
+                }
+                drop(p);
+                return Ok(Some(format!(
+                    "{} at {:?}{listing}\n/permissions ask | remember | full [POLICY] | revoke ID | clear | cancel",
+                    self.status(),
+                    self.state.root
+                )));
+            }
+            "ask" => p.change(Mode::Ask),
+            "cancel" => (),
+            "clear" => {
+                let mode = p.mode;
+                p.change(mode);
+            }
+            _ if args.starts_with("revoke ") => {
+                let id = Uuid::parse_str(args[7..].trim())?;
+                anyhow::ensure!(p.revoke(id), "no such current grant");
+            }
+            "remember" if p.mode == Mode::Full => p.change(Mode::Remember),
+            _ => {
+                let agent = idle.ok_or_else(|| {
+                    anyhow::anyhow!("wait for an idle conversation before upgrading")
+                })?;
+                anyhow::ensure!(self.interactive, "interactive terminal required");
+                if let Some(answer) = args.strip_prefix("confirm ") {
+                    let selected = pending
+                        .filter(|c| c.code == answer)
+                        .ok_or_else(|| anyhow::anyhow!("expired or incorrect confirmation"))?;
+                    if let Some(policy) = selected.policy {
+                        self.switch(agent, Some(policy), &mut p)?;
+                    }
+                    anyhow::ensure!(
+                        selected.mode != Mode::Full
+                            || self
+                                .state
+                                .local
+                                .as_ref()
+                                .is_some_and(local::Policy::is_current),
+                        "current operator policy required"
+                    );
+                    p.change(selected.mode);
+                } else {
+                    let (mode, policy, warning) = if args == "remember" {
+                        (
+                            Mode::Remember,
+                            None,
+                            "Remember only commands you select. Changed project code can run later.",
+                        )
+                    } else if args == "full" || args.starts_with("full ") {
+                        let path = args[4..].trim();
+                        let policy = if self.state.local.startup {
+                            anyhow::ensure!(
+                                path.is_empty(),
+                                "use the startup policy; restart to replace it"
+                            );
+                            None
+                        } else {
+                            anyhow::ensure!(
+                                !path.is_empty() && self.cargo.is_some(),
+                                "supply an external policy for a command-enabled workspace"
+                            );
+                            Some(
+                                local::Policy::load(Path::new(path), &self.state.root).map_err(
+                                    |_| anyhow::anyhow!("invalid external operator policy"),
+                                )?,
+                            )
+                        };
+                        (
+                            Mode::Full,
+                            policy,
+                            "FULL ACCESS: new commands and edits without individual review. Local OS privileges, not isolated. Commands and output may reach the provider.",
+                        )
+                    } else {
+                        anyhow::bail!("use /permissions for options");
+                    };
+                    let code = challenge();
+                    let message = format!(
+                        "Workspace {:?}\n{warning}\nType /permissions confirm {code} or /permissions cancel",
+                        self.state.root
+                    );
+                    p.pending = Some(Pending { code, mode, policy });
+                    return Ok(Some(message));
+                }
+            }
+        }
+        drop(p);
+        if let Some(agent) = idle {
+            self.sync(agent)?;
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn offer(&self, i: &TaskHostInteraction) -> Option<String> {
+        let TaskHostPrompt::Approval {
+            trigger, context, ..
+        } = &i.prompt
+        else {
+            return None;
+        };
+        if !self.interactive
+            || i.restoration_review.is_some()
+            || trigger["name"] != "command"
+            || crate::session::require_complete_approval(
+                context,
+                trigger,
+                &ai_agents::ApprovalResult::approved(),
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let p = self.state.permissions.lock().unwrap();
+        let mut review = self.state.review.lock().unwrap();
+        let r = review.as_mut()?;
+        if p.mode != Mode::Remember
+            || r.id != i.request_id
+            || p.epoch != r.epoch
+            || p.grants.len() >= MAX_GRANTS
+        {
+            return None;
+        }
+        Command::exact(&self.state.root, &r.args)?;
+        let code = r.challenge.get_or_insert_with(challenge);
+        Some(format!(
+            "yes = once; no = reject; remember {code} = allow exact command for session, including changed project code.\n"
+        ))
+    }
+
+    pub(crate) fn select(&self, i: &TaskHostInteraction, text: &str) -> bool {
+        let Some(code) = text.trim().strip_prefix("remember ") else {
+            return false;
+        };
+        let p = self.state.permissions.lock().unwrap();
+        let mut review = self.state.review.lock().unwrap();
+        let Some(r) = review.as_mut() else {
+            return false;
+        };
+        if self.interactive
+            && p.mode == Mode::Remember
+            && r.epoch == p.epoch
+            && r.id == i.request_id
+            && r.challenge.as_deref() == Some(code)
+            && r.token.is_some()
+            && r.token == self.state.current()
+        {
+            r.remember = true;
+            r.challenge = None;
+            return true;
+        }
+        false
     }
 }
 
@@ -326,6 +556,7 @@ pub(super) struct Permissions {
     pub(super) epoch: Uuid,
     pub(super) delegated: BTreeMap<String, Review>,
     runner: Option<std::sync::Weak<dyn CommandRunner>>,
+    pending: Option<Pending>,
 }
 
 impl Permissions {
@@ -340,6 +571,7 @@ impl Permissions {
 
     fn change(&mut self, mode: Mode) {
         self.epoch = Uuid::new_v4();
+        self.pending = None;
         self.delegated.clear();
         self.grants.clear();
         self.mode = mode;
