@@ -1546,6 +1546,11 @@ impl RuntimeAgent {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    // Share only the resource table, never the foreground's tools, grants or mutable session.
+    pub(crate) fn independent_builder(&self, builder: crate::AgentBuilder) -> crate::AgentBuilder {
+        builder.with_shared_resource_locks(self.resource_locks.clone())
+    }
+
     // Independent admissions must reject registry or policy replacement during a queue wait.
     pub(crate) fn independent_binding(&self) -> (u64, u64) {
         (self.tools.version(), self.runtime_control().version())

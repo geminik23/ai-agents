@@ -9,6 +9,7 @@ const NAME: &str = "AGENTS.md";
 const MAX_TARGETS: usize = 32;
 
 pub(super) struct Selection {
+    pub selected_only: bool,
     pub instructions: bool,
     pub comparisons: Option<changes::Comparisons>,
     pub targets: Vec<PathBuf>,
@@ -27,6 +28,16 @@ impl Selection {
         root: &Path,
         targets: Vec<PathBuf>,
     ) -> ai_agents::Result<Option<Self>> {
+        Self::prepare_for(spec, root, targets, false).await
+    }
+
+    // A delegated selection bounds all discovery, not only instruction focus and comparison tools.
+    pub(super) async fn prepare_for(
+        spec: &ai_agents::spec::AgentSpec,
+        root: &Path,
+        targets: Vec<PathBuf>,
+        selected_only: bool,
+    ) -> ai_agents::Result<Option<Self>> {
         let instructions = matches!(
             spec.context.get(SOURCE),
             Some(ContextSource::Instructions {name}) if name==SOURCE
@@ -38,7 +49,8 @@ impl Selection {
             .map(|t| t.name())
             .filter(|id| changes::TOOLS.contains(id))
             .collect();
-        let selected = instructions || !inspections.is_empty();
+        let selected =
+            instructions || !inspections.is_empty() || (selected_only && !targets.is_empty());
         if targets.is_empty() && !selected {
             return Ok(None);
         }
@@ -66,6 +78,7 @@ impl Selection {
             }
         }
         let selection = Self {
+            selected_only,
             instructions,
             comparisons: (!inspections.is_empty()).then(Default::default),
             focus: Mutex::new(files.first().cloned()),

@@ -30,6 +30,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::sync::Mutex;
 mod changes;
+mod explore;
+pub use explore::{Investigation, InvestigationEvidence};
 #[path = "repository/command.rs"]
 mod command;
 #[path = "repository/evidence.rs"]
@@ -472,6 +474,13 @@ impl Tool for RepositoryTool {
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
         let id = self.id();
         let path = args["path"].as_str().map(Path::new);
+        if let Some(selection) = &self.state.selection
+            && selection.selected_only
+            && path
+                .is_none_or(|p| !selection.targets.iter().any(|target| target == p) || p.is_dir())
+        {
+            return ToolResult::error("Select an authorized investigation file");
+        }
         if path.is_some_and(|p| !tree::discoverable(&self.state.root, p)) {
             return ToolResult::error("Path is outside the visible repository");
         }
@@ -1265,6 +1274,15 @@ fn workspace_tools(
     state: &Arc<State>,
     grants: &std::collections::BTreeSet<&str>,
 ) -> Result<ToolRegistry> {
+    build_workspace_tools(state, grants, false)
+}
+
+// Use the same guarded readers, but never install a command or mutation binding for an investigation.
+fn build_workspace_tools(
+    state: &Arc<State>,
+    grants: &std::collections::BTreeSet<&str>,
+    investigation: bool,
+) -> Result<ToolRegistry> {
     let guard = WorkspaceGuard::new(state.root.clone(), WorkspaceScope::Root, Vec::new())?;
     let mut base = ToolRegistry::new();
     guard.install(&mut base)?;
@@ -1293,6 +1311,9 @@ fn workspace_tools(
         "file_write",
         "command",
     ] {
+        if investigation && (!grants.contains(id) || !explore::reader(id)) {
+            continue;
+        }
         let inner = match id {
             "file_list" => RepositoryImplementation::List(FileListTool::new()),
             "grep" if grants.contains(id) => {

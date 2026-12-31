@@ -177,6 +177,12 @@ impl IndependentWorkHost {
         })
     }
 
+    /// Attach a new worker builder to the foreground lock table before configuring any spawners.
+    /// This does not grant tools or protect against external writers.
+    pub fn worker_builder(&self, builder: crate::AgentBuilder) -> crate::AgentBuilder {
+        self.chat.independent_builder(builder)
+    }
+
     /// Use this same live account for additional foreground operations, including stream consumption.
     pub fn budget(&self) -> &SharedBudget {
         &self.budget
@@ -300,6 +306,11 @@ impl IndependentWorkHost {
             .ok_or_else(denied)
     }
 
+    /// Attribute a hook observation to the running attempt. This snapshot cannot grant access or prove completion.
+    pub fn current_work() -> Option<WorkStatus> {
+        CURRENT.try_with(|job| job.state.lock().status).ok()
+    }
+
     /// Observe control state without exposing task data or claiming a checkpoint.
     pub fn status(&self, id: WorkId) -> Result<WorkStatus> {
         Ok(self.job(id)?.state.lock().status)
@@ -358,25 +369,17 @@ impl IndependentWorkHost {
             return Err(denied());
         };
         let pending = result.run.pending.as_ref().ok_or_else(denied)?;
-        match &input {
-            TaskResumeInput::Continue
-                if matches!(pending.kind, super::TaskPendingKind::HostContinue) =>
-            {
-                ()
-            }
-            TaskResumeInput::Approval { request_id, .. }
-                if matches!(pending.kind, super::TaskPendingKind::Approval)
-                    && *request_id == pending.id =>
-            {
-                ()
-            }
-            TaskResumeInput::UserAnswer { request_id, .. }
-                if matches!(pending.kind, super::TaskPendingKind::UserQuestion)
-                    && *request_id == pending.id =>
-            {
-                ()
-            }
-            _ => return Err(denied()),
+        let matches = match (&pending.kind, &input) {
+            (super::TaskPendingKind::HostContinue, TaskResumeInput::Continue) => true,
+            (super::TaskPendingKind::Approval, TaskResumeInput::Approval { request_id, .. })
+            | (
+                super::TaskPendingKind::UserQuestion,
+                TaskResumeInput::UserAnswer { request_id, .. },
+            ) => request_id == &pending.id,
+            _ => false,
+        };
+        if !matches {
+            return Err(denied());
         }
         state.resume = Some(input);
         job.publish(&mut state, WorkPhase::Queued);

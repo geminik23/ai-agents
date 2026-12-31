@@ -1,0 +1,251 @@
+//! Linux repository investigation bindings for a trusted embedded host.
+use super::*;
+use ai_agents::autonomy::{IndependentWorkHost, WorkId, WorkOperation, WorkPhase, WorkStatus};
+use ai_agents::tools::ToolExecutionRecord;
+
+// A foreground command grant is never a reason to install its implementation in this registry.
+pub(super) fn reader(id: &str) -> bool {
+    matches!(id, "grep" | "glob" | "file_read" | "file_list") || changes::TOOLS.contains(&id)
+}
+
+/// Bounded, local observations from actual tool records, not a copy of the source or a model's assertions.
+#[derive(Clone, Default)]
+pub struct InvestigationEvidence {
+    pub target_revision: String,
+    pub reads: Vec<(String, PathBuf)>,
+    pub lines: Vec<(PathBuf, u64, u64)>,
+    pub incomplete: bool,
+}
+
+#[derive(Default)]
+struct Observations {
+    by_attempt: Mutex<Option<(WorkId, u64, InvestigationEvidence)>>,
+    #[cfg(test)]
+    gate: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+}
+
+impl InvestigationEvidence {
+    // Retain locations only. A partially observed page cannot establish that no other matches exist.
+    fn observe(&mut self, record: &ToolExecutionRecord) {
+        let id = record.canonical_id.as_str();
+        if !reader(id)
+            || !record.executed
+            || !record.success
+            || record.output_truncated
+            || self.reads.len() >= 128
+        {
+            self.incomplete = true;
+            return;
+        }
+        let Some(path) = record.executed_arguments["path"]
+            .as_str()
+            .map(PathBuf::from)
+        else {
+            self.incomplete = true;
+            return;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&record.output) else {
+            self.incomplete = true;
+            return;
+        };
+        self.reads.push((id.into(), path.clone()));
+        self.incomplete |= value["truncated"] == true || value["scan_complete"] == false;
+        if id == "file_read" {
+            if let (Some(start), Some(end)) =
+                (value["start_line"].as_u64(), value["end_line"].as_u64())
+                && start > 0
+                && end >= start
+                && self.lines.len() < 256
+            {
+                self.lines.push((path, start, end));
+            } else {
+                self.incomplete = true;
+            }
+        } else if id == "grep" {
+            for row in value["matches"].as_array().into_iter().flatten() {
+                if self.lines.len() >= 256 {
+                    self.incomplete = true;
+                    break;
+                }
+                if let (Some(file), Some(line)) = (row["path"].as_str(), row["line"].as_u64()) {
+                    self.lines.push((PathBuf::from(file), line, line));
+                } else {
+                    self.incomplete = true;
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ai_agents::AgentHooks for Observations {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents::LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        let Some(status) = IndependentWorkHost::current_work() else {
+            return;
+        };
+        {
+            let mut slot = self.by_attempt.lock().unwrap();
+            if slot
+                .as_ref()
+                .is_none_or(|(id, n, _)| *id != status.id || *n != status.attempt)
+            {
+                *slot = Some((status.id, status.attempt, InvestigationEvidence::default()));
+            }
+            if let Some((_, _, observed)) = slot.as_mut() {
+                observed.observe(record);
+            }
+        }
+        #[cfg(test)]
+        {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                entered.add_permits(1);
+                release.acquire().await.unwrap().forget();
+            }
+        }
+    }
+}
+
+/// A single dedicated repository binding. Keep this handle to inspect evidence and revoke disclosure.
+/// Empty targets authorize the visible workspace; nonempty targets allow only those relative files.
+/// Use a trusted, externally controlled root. File watches detect changes but cannot sandbox external writers.
+pub struct Investigation<'host> {
+    host: &'host IndependentWorkHost,
+    agent: Arc<ai_agents::RuntimeAgent>,
+    state: Arc<State>,
+    observations: Arc<Observations>,
+    readers: std::collections::BTreeSet<String>,
+}
+
+impl<'host> Investigation<'host> {
+    /// Build from a separate restricted repository declaration and an explicitly supplied provider.
+    /// No provider request is made by preparation. Selected comparison baselines can read local files.
+    pub async fn prepare(
+        host: &'host IndependentWorkHost,
+        yaml: &str,
+        workspace: &Path,
+        targets: Vec<PathBuf>,
+        provider: Arc<dyn ai_agents::LLMProvider>,
+    ) -> Result<Self> {
+        let root = workspace.canonicalize()?;
+        if !root.is_dir() || root.parent().is_none() {
+            return Err("expected a trusted workspace below filesystem root".into());
+        }
+        let prepared = declaration(yaml, &root, None)?;
+        let spec = prepared.spec();
+        let grants = spec
+            .tools
+            .iter()
+            .flatten()
+            .map(|t| t.name())
+            .collect::<std::collections::BTreeSet<_>>();
+        if grants.is_empty()
+            || grants.iter().any(|id| !reader(id))
+            || prepared.output_policy().enabled
+        {
+            return Err("use a read-only investigation declaration".into());
+        }
+        let selection = selection::Selection::prepare_for(spec, &root, targets, true).await?;
+        if selection.as_ref().is_some_and(|s| s.instructions) {
+            return Err("investigations do not forward workspace instructions".into());
+        }
+        let state = Arc::new(State {
+            selection,
+            local: None,
+            root,
+            watch: Default::default(),
+            review: Default::default(),
+            results: None,
+            tested: Default::default(),
+            awaiting_validation: Default::default(),
+        });
+        let registry = build_workspace_tools(&state, &grants, true)?;
+        let readers = grants.into_iter().map(str::to_owned).collect();
+        let security =
+            ai_agents::tool_security::ToolSecurityEngine::try_new(spec.tool_security.clone())?;
+        let observations = Arc::new(Observations::default());
+        let agent = host
+            .worker_builder(AgentBuilder::from_prepared_spec(prepared))
+            .tools(registry)
+            .hooks(observations.clone())
+            .llm(provider)
+            .auto_configure_features()?
+            .tool_security(security)
+            .task_interaction_delivery(true)
+            .build_task_host()
+            .await?;
+        let version = state.refresh()?;
+        if let Some(selection) = &state.selection {
+            selection.begin(&state.root);
+        }
+        if state.current() != Some(version) {
+            return Err("workspace changed during preparation".into());
+        }
+        Ok(Self {
+            host,
+            agent: Arc::new(agent),
+            state,
+            observations,
+            readers,
+        })
+    }
+
+    /// Run one declared reader without a model call. Paths in the arguments must be absolute.
+    pub fn lookup(&self, key: &str, tool: &str, arguments: Value) -> ai_agents::Result<WorkId> {
+        if !self.readers.contains(tool) {
+            return Err(ai_agents::AgentError::Config("reader not granted".into()));
+        }
+        self.host.submit(
+            key,
+            WorkOperation::Read {
+                agent: self.agent.clone(),
+                tool: tool.into(),
+                arguments,
+            },
+            self.state.clone(),
+        )
+    }
+
+    /// Run a configured task. Authorized source excerpts may reach the supplied model and incur charges.
+    pub fn investigate(&self, key: &str, objective: String) -> ai_agents::Result<WorkId> {
+        self.host.submit(
+            key,
+            WorkOperation::Task {
+                runner: self.agent.task_runner()?,
+                objective,
+            },
+            self.state.clone(),
+        )
+    }
+
+    /// Return only current terminal observations. A response without a successful read is insufficient.
+    pub fn evidence(&self, status: WorkStatus) -> ai_agents::Result<InvestigationEvidence> {
+        let missing = || ai_agents::AgentError::Config("no current investigation evidence".into());
+        if !matches!(status.phase, WorkPhase::Finished(_)) || status.correction_pending {
+            return Err(missing());
+        }
+        let mut evidence = self
+            .observations
+            .by_attempt
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(id, n, e)| *id == status.id && *n == status.attempt && !e.reads.is_empty())
+            .map(|(_, _, e)| e.clone())
+            .ok_or_else(missing)?;
+        evidence.target_revision = self.host.target_revision(status)?;
+        Ok(evidence)
+    }
+
+    /// Irreversibly invalidate this binding for new calls and result disclosure. Cancel separately to drain.
+    pub fn revoke(&self) {
+        self.state.watch.lock().unwrap().take();
+    }
+}
+
+#[cfg(test)]
+#[path = "explore_tests.rs"]
+mod tests;
