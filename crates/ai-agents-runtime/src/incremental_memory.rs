@@ -500,7 +500,7 @@ impl RuntimeAgent {
     }
 
     /// Drain outstanding automatic input for the current actor without re-extracting recent history.
-    /// This can call models and write storage. It is not an admission path into a managed run.
+    /// A new drain checks the current host's shared budget bindings; it does not enter a managed run.
     pub async fn flush_pending_memory(&self) -> Result<()> {
         let _gate = self
             .root_turn_gate
@@ -511,6 +511,7 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| invalid("runtime busy"))?;
         self.check_autonomy_operation()?;
+        self.check_shared_maintenance()?;
         let actor = self
             .effective_actor_id()
             .ok_or_else(|| invalid("actor required"))?;

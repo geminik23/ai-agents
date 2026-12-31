@@ -177,7 +177,23 @@ impl ai_agents_tools::QuestionHandler for OrdinaryHandler {
 async fn rs_public_paid_native_question_resume_preserves_money_and_exact_calls() {
     for &sqlite in backends() {
         let (endpoint,calls,server)=server(vec![json!({"role":"assistant","content":"","tool_calls":[{"id":"ask","type":"function","function":{"name":"ask_user","arguments":"{\"question\":\"work?\",\"options\":[\"yes\"]}"}}]}),json!({"role":"assistant","content":"done"})]).await;
-        let agent = agent(&endpoint, true);
+        // Discard most observations before resume; the live balance must not depend on them.
+        let mut reporting = ai_agents_observability::ObservabilityConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        reporting.aggregation.window_size = 1;
+        let manager = ai_agents_observability::ObservabilityManager::new(reporting);
+        let agent = Arc::new(
+            AgentBuilder::from_yaml("name: Resources\nsystem_prompt: work\ntools: [ask_user]\n")
+                .unwrap()
+                .llm(Arc::new(declared_provider(&endpoint)))
+                .observability(manager.clone())
+                .auto_configure_features()
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
         agent.set_question_handler(Some(Arc::new(OrdinaryHandler)));
         let store = store(&agent, sqlite).await;
         let (config, ceilings) = config(2);
@@ -197,6 +213,7 @@ async fn rs_public_paid_native_question_resume_preserves_money_and_exact_calls()
         })
         .unwrap();
         let paused = budget.scope(runner.run("work", None)).await.unwrap();
+        assert!(manager.provider_usage().observations_incomplete);
         assert_eq!(budget.snapshot().settled_micro_usd, 14);
         assert_eq!(
             paused.run.status,
@@ -206,17 +223,20 @@ async fn rs_public_paid_native_question_resume_preserves_money_and_exact_calls()
         );
         assert_eq!(paused.run.counters.charged_micro_usd, 14);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let answer = || TaskResumeInput::UserAnswer {
+            request_id: paused.run.pending.as_ref().unwrap().id.clone(),
+            answer: json!({"answered":true,"selected":["yes"]}),
+        };
         let done = runner
-            .resume(
-                &paused.run.key.run_id,
-                paused.run.revision,
-                TaskResumeInput::UserAnswer {
-                    request_id: paused.run.pending.unwrap().id,
-                    answer: json!({"answered":true,"selected":["yes"]}),
-                },
-            )
+            .resume(&paused.run.key.run_id, paused.run.revision, answer())
             .await
             .unwrap();
+        assert!(
+            runner
+                .resume(&paused.run.key.run_id, paused.run.revision, answer())
+                .await
+                .is_err()
+        );
         assert_eq!(
             done.run.status,
             TaskRunStatus::Completed,

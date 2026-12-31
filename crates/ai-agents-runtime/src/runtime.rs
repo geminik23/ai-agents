@@ -2408,6 +2408,17 @@ impl RuntimeAgent {
         Ok(providers)
     }
 
+    // Ordinary callers can inject raw extractors after builder preparation, including for explicit drains.
+    // Refuse unknown maintenance bindings under a shared limit rather than silently running outside it.
+    fn check_shared_maintenance(&self) -> Result<()> {
+        if !ai_agents_llm::BudgetScope::capture().is_empty()
+            && crate::autonomy::current_execution().is_none()
+        {
+            self.task_maintenance_providers()?;
+        }
+        Ok(())
+    }
+
     // Recheck provenance at use, including children registered before a priced scope existed.
     fn check_child_pricing(&self, priced: bool) -> Result<()> {
         if priced && self.child_local_pricing.get().is_some() {
@@ -3405,7 +3416,7 @@ impl RuntimeAgent {
         self.format_relationship_for_context().map(|(_, text)| text)
     }
 
-    /// Manually extract recent history without moving the automatic receipt or overtaking a pending write.
+    /// Manually extract recent history without bypassing shared admission, moving the automatic receipt or overtaking a pending write.
     pub async fn extract_facts(
         &self,
         last_n: usize,
@@ -3415,6 +3426,7 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        self.check_shared_maintenance()?;
         if let Some(actor) = self.effective_actor_id()
             && self.background_maintenance.has_pending_scope(&actor)
         {
@@ -13974,13 +13986,13 @@ Respond in JSON format:
         self.check_turn_timeout().await
     }
 
-    // Blocking root turn: readiness, lifecycle hooks, the shared disambiguation gate, then the internal loop.
-    //
+    // Validate scoped maintenance after storage initialization and before any ordinary receive hook.
     async fn run_loop(&self, input: &str) -> Result<AgentResponse> {
         //
         // Blocking execution must fail before a turn starts when required persistence is unavailable.
         //
         self.init_storage().await?;
+        self.check_shared_maintenance()?;
         self.begin_root_turn();
         let _root_cleanup = RootTurnCleanup::new(self);
         info!(input_len = input.len(), "Starting chat");
@@ -17636,6 +17648,11 @@ Respond in JSON format:
         terminal: RuntimeStreamTerminalSlot,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send + 'a>> {
         Box::pin(async_stream::stream! {
+            // The host may first poll the stream inside a shared account after creating it outside.
+            if let Err(error) = self.check_shared_maintenance() {
+                yield StreamChunk::error(error.to_string());
+                return;
+            }
             self.begin_root_turn();
             let _root_cleanup = RootTurnCleanup::new(self);
             self.hooks.on_message_received(input).await;

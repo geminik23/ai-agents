@@ -677,6 +677,49 @@ runtime:
 
 const UPDATE: &str = r#"{"changes":[{"dimension":"trust","perspective":"agent_to_actor","delta":0.1,"confidence":1.0}]}"#;
 
+// Raw evaluators injected after construction cannot promise that their provider respects shared limits.
+#[tokio::test]
+async fn shared_budget_requires_managed_relationship_bindings() {
+    use ai_agents_relationships::{RelationshipConfig, RelationshipEvaluator, RelationshipManager};
+    for managed in [false, true] {
+        let primary = model("main", "ok");
+        let raw = model("relations", UPDATE);
+        let helper: Arc<dyn LLMProvider> = if managed {
+            ai_agents_llm::managed_provider(raw.clone())
+        } else {
+            raw.clone()
+        };
+        let mut config = RelationshipConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.auto_update.enabled = true;
+        config.persistence.enabled = false;
+        let manager = RelationshipManager::from_config_with_evaluator(
+            config,
+            Some(Arc::new(RelationshipEvaluator::new(helper))),
+        )
+        .unwrap();
+        let agent = AgentBuilder::new()
+            .system_prompt("help")
+            .llm(primary.clone())
+            .build()
+            .unwrap()
+            .with_relationships(Arc::new(manager));
+        agent.set_actor_id("person").unwrap();
+        let budget = SharedBudget::new(SharedBudgetLimits {
+            max_llm_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let result = budget.scope(agent.chat("hello")).await;
+        assert_eq!(result.is_ok(), managed, "{result:?}");
+        assert_eq!(primary.call_count(), usize::from(managed));
+        assert_eq!(raw.call_count(), usize::from(managed));
+        assert_eq!(budget.snapshot().llm_calls, if managed { 2 } else { 0 });
+    }
+}
+
 #[tokio::test]
 async fn relationship_approval_controls_the_persisted_interaction() {
     let db = Arc::new(SqliteStorage::in_memory().await.unwrap());
