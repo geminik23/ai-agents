@@ -3,7 +3,7 @@
 use sdk::MAX_SSE_FRAME_BYTES;
 
 mod budget;
-pub use budget::{BudgetScope, BudgetSnapshot, SharedBudget, SharedBudgetLimits};
+pub use budget::{BudgetScope, BudgetSnapshot, SharedBudget, SharedBudgetLimits, ToolReservation};
 pub mod capability;
 mod invocation_bounds;
 mod managed;

@@ -130,7 +130,9 @@ pub(crate) fn check_dispatched_invocation() -> ai_agents_core::Result<()> {
     if super::current_execution().is_some_and(|execution| {
         ai_agents_core::autonomy::InvocationAdmission::execution_stopped(execution.as_ref())
     }) || current_invocation_bounds().is_some_and(|bounds| bounds.remaining().is_zero())
-        || ai_agents_llm::BudgetScope::capture().remaining().is_some_and(|time| time.is_zero())
+        || ai_agents_llm::BudgetScope::capture()
+            .remaining()
+            .is_some_and(|time| time.is_zero())
     {
         return Err(ai_agents_core::AgentError::Other(
             "invocation result exceeded its original authority".into(),

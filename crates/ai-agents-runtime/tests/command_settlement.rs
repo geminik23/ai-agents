@@ -43,6 +43,51 @@ impl CommandRunner for PendingCleanup {
     }
 }
 
+// Denying either ceiling must leave both counters unchanged and never enter the command host.
+#[tokio::test]
+async fn shared_budget_counts_commands_as_tools_before_dispatch() {
+    use ai_agents_core::{ToolCallSource, ToolExecutionRequest, ToolInvoker};
+    use ai_agents_runtime::{SharedBudget, SharedBudgetLimits};
+    let agent = AgentBuilder::from_yaml("name: Limits\nsystem_prompt: test\ntools: [command]\ntool_security:\n  enabled: true\n  tools:\n    command:\n      allow_without_confirmation: true\n      allowed_commands: [{argv: [probe]}]\n      working_dirs: [.]\n").unwrap()
+        .llm(Arc::new(MockLLMProvider::new("mock"))).auto_configure_features().unwrap().build().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    agent.set_command_runner(Arc::new(Host {
+        response: CommandResponse {
+            execution_state: CommandExecutionState::Finished,
+            success: true,
+            exit_code: Some(0),
+            termination: "exited".into(),
+            ..Default::default()
+        },
+        calls: calls.clone(),
+    }));
+    for (tools, commands) in [(1, 0), (0, 1), (1, 1)] {
+        let budget = SharedBudget::new(SharedBudgetLimits {
+            max_tool_calls: Some(tools),
+            max_command_calls: Some(commands),
+            ..Default::default()
+        })
+        .unwrap();
+        let allowed = tools.min(commands);
+        for n in 0..2 {
+            let request = ToolExecutionRequest::new(
+                format!("request-{tools}-{commands}-{n}"),
+                "command",
+                json!({"command":"probe"}),
+                ToolCallSource::Manual,
+            );
+            let record = budget.scope(agent.invoke_tool(request)).await.unwrap();
+            assert_eq!(record.executed, n < allowed, "{}", record.output);
+        }
+        let totals = budget.snapshot();
+        assert_eq!(
+            (totals.tool_calls, totals.command_calls),
+            (allowed, allowed)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst) as u64, allowed);
+    }
+}
+
 #[tokio::test]
 async fn cleanup_wait_cancel_and_drop_keep_original_task_custody() {
     for cancel in [false, true] {

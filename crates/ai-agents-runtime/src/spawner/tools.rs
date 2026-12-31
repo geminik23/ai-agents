@@ -126,7 +126,7 @@ impl Tool for GenerateAgentTool {
         generate_schema::<GenerateAgentInput>()
     }
 
-    // Keeps template bypass and one repair attempt while separating generation and repair providers.
+    // A standalone registry may contain raw handles, so both generation and repair need managed admission.
     async fn execute(&self, args: Value, _ctx: ai_agents_core::ToolExecutionContext) -> ToolResult {
         let description = match args.get("description").and_then(|v| v.as_str()) {
             Some(d) => d,
@@ -194,7 +194,7 @@ impl Tool for GenerateAgentTool {
 
         let yaml = match with_observation_purpose(
             ObservationPurpose::OrchestrationRouting,
-            llm.complete(&messages, None),
+            ai_agents_llm::managed_completion(llm.as_ref(), &messages, None),
         )
         .await
         {
@@ -236,7 +236,7 @@ impl Tool for GenerateAgentTool {
                 };
                 let retry_yaml = match with_observation_purpose(
                     ObservationPurpose::OrchestrationRouting,
-                    repair_llm.complete(&retry_messages, None),
+                    ai_agents_llm::managed_completion(repair_llm.as_ref(), &retry_messages, None),
                 )
                 .await
                 {
@@ -558,6 +558,38 @@ mod tests {
     use super::super::spawner::ResolvedTemplate;
     use super::*;
     use std::collections::HashMap;
+
+    // Malformed output requests repair, which must obtain its own model slot even on a raw registry.
+    #[tokio::test]
+    async fn shared_budget_checks_raw_generation_and_repair() {
+        for cap in 0..=2 {
+            let mut model = ai_agents_llm::mock::MockLLMProvider::new("raw");
+            model.set_response("[");
+            let model = Arc::new(model);
+            let mut models = LLMRegistry::new();
+            models.register("default", model.clone());
+            models.set_default("default");
+            let tool = GenerateAgentTool::new(
+                Arc::new(AgentSpawner::new()),
+                Arc::new(AgentRegistry::new()),
+                Arc::new(models),
+            );
+            let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+                max_llm_calls: Some(cap),
+                ..Default::default()
+            })
+            .unwrap();
+            let result = budget
+                .scope(tool.execute(
+                    json!({"name":"helper", "description":"test"}),
+                    ai_agents_core::ToolExecutionContext::test(tool.id()),
+                ))
+                .await;
+            assert!(!result.success);
+            assert_eq!(model.call_count() as u64, cap);
+            assert_eq!(budget.snapshot().llm_calls, cap);
+        }
+    }
 
     #[test]
     fn test_strip_code_fences_yaml() {

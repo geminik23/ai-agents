@@ -288,8 +288,11 @@ async fn rs_public_message_child_shares_resource_ledger_without_private_builder_
         )
         .unwrap();
         let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
-            max_llm_calls: Some(3), max_micro_usd: Some(10000), ..Default::default()
-        }).unwrap();
+            max_llm_calls: Some(3),
+            max_micro_usd: Some(10000),
+            ..Default::default()
+        })
+        .unwrap();
         let result = budget.scope(runner.run("work", None)).await.unwrap();
         assert_eq!(budget.snapshot().llm_calls, 3);
         assert_eq!(budget.snapshot().settled_micro_usd, 42);
@@ -438,9 +441,15 @@ async fn rs_public_generated_child_cannot_mint_a_free_pricing_contract() {
     let local = AgentSpawner::new();
     local.validate_explicit_child("injected", &spec).unwrap();
     let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
-        max_micro_usd: Some(1), ..Default::default()
-    }).unwrap();
-    budget.scope(async { assert!(local.validate_explicit_child("injected", &spec).is_err()); }).await;
+        max_micro_usd: Some(1),
+        ..Default::default()
+    })
+    .unwrap();
+    budget
+        .scope(async {
+            assert!(local.validate_explicit_child("injected", &spec).is_err());
+        })
+        .await;
     let mut registry = ai_agents_llm::LLMRegistry::new();
     registry.register(
         "default",
