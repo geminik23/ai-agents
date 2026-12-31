@@ -176,8 +176,15 @@ impl CostConfig {
             }
         }
         for (name, rate) in &rates {
+            if let Some(base) = name.strip_prefix(CACHE_CREATION_PREFIX)
+                && (reserved_price(base) || !rates.contains_key(base) || rate.output_per_1k != 0.0)
+            {
+                return Err(ObservabilityError::Config(
+                    "cache creation needs the same base key and zero output rate".into(),
+                ));
+            }
             if let Some(base) = name.strip_prefix(CACHED_INPUT_PREFIX)
-                && (base.starts_with(CACHED_INPUT_PREFIX)
+                && (reserved_price(base)
                     || rate.output_per_1k != 0.
                     || rates
                         .get(base)
@@ -191,6 +198,10 @@ impl CostConfig {
 }
 
 pub(crate) const CACHED_INPUT_PREFIX: &str = "@cached-input/";
+pub(crate) const CACHE_CREATION_PREFIX: &str = "@cache-creation-input/";
+pub(crate) fn reserved_price(key: &str) -> bool {
+    key.starts_with(CACHED_INPUT_PREFIX) || key.starts_with(CACHE_CREATION_PREFIX)
+}
 
 impl Default for CostConfig {
     fn default() -> Self {
