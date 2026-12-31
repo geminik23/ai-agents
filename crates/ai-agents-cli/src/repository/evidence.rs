@@ -350,7 +350,8 @@ fn unresolved_check_count_can_explain_a_failure_but_cannot_set_the_progress_base
 fn working_context_keeps_missing_checks_alongside_verified_exits() {
     let state = State {
         root: "/".into(),
-        local: None,
+        local: Default::default(),
+        permissions: Default::default(),
         selection: None,
         watch: Default::default(),
         review: Default::default(),
@@ -617,7 +618,7 @@ impl Evidence {
         let revision = self.state.current();
         let tested = self.state.tested.lock().unwrap();
         let mut checks = BTreeMap::new();
-        if let Some(policy) = &self.state.local {
+        if let Some(policy) = self.state.local.as_ref() {
             for c in &policy.checks {
                 checks.insert(c.id.clone(), json!({"id":c.id,"argv":c.argv}));
             }

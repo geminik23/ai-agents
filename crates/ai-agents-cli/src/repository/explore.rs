@@ -144,7 +144,8 @@ impl<'host> Investigation<'host> {
         }
         let state = Arc::new(State {
             selection,
-            local: None,
+            local: Default::default(),
+            permissions: Default::default(),
             root,
             watch: Default::default(),
             review: Default::default(),

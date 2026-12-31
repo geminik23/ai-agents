@@ -271,6 +271,8 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 pub(crate) struct FrontendSession {
     pub(crate) conversation_commands: bool,
     pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) permissions: Option<Arc<crate::repository::permissions::Controller>>,
     pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
@@ -378,6 +380,8 @@ impl FrontendSession {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            #[cfg(target_os = "linux")]
+            permissions: None,
             task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
@@ -412,6 +416,8 @@ impl FrontendSession {
                 ui_generation: 0,
                 conversation_commands: false,
                 endpoint: None,
+                #[cfg(target_os = "linux")]
+                permissions: None,
                 task_observer: None,
                 prompt_sequence: 0,
                 queued: VecDeque::new(),
@@ -2113,6 +2119,8 @@ mod tests {
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            #[cfg(target_os = "linux")]
+            permissions: None,
             task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),

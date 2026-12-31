@@ -1,6 +1,134 @@
 //! A grant belongs to one live repository frontend, never to a saved conversation or a tool name.
 use super::*;
+use ai_agents::{RuntimeAgent, tool_security::ToolSecurityEngine};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use uuid::Uuid;
+
+// Policy descriptions are borrowed by Tool. Pin one operator policy for the host lifetime;
+// a replacement file requires a fresh host rather than silently changing the effective environment.
+#[derive(Default)]
+pub(super) struct Binding {
+    policy: OnceLock<local::Policy>,
+    active: AtomicBool,
+    startup: bool,
+}
+
+impl Binding {
+    pub(super) fn new(policy: Option<local::Policy>) -> Self {
+        let startup = policy.is_some();
+        Self {
+            policy: policy.map(OnceLock::from).unwrap_or_default(),
+            active: AtomicBool::new(startup),
+            startup,
+        }
+    }
+    pub(super) fn as_ref(&self) -> Option<&local::Policy> {
+        if self.active.load(Ordering::Acquire) {
+            self.policy.get()
+        } else {
+            None
+        }
+    }
+    pub(super) fn is_some(&self) -> bool {
+        self.as_ref().is_some()
+    }
+    pub(super) fn is_none(&self) -> bool {
+        !self.is_some()
+    }
+}
+
+pub(crate) struct Controller {
+    pub(super) state: Arc<State>,
+    pub(super) initial: ToolSecurityEngine,
+    pub(super) cargo: Option<PathBuf>,
+    pub(super) yaml: String,
+}
+
+impl Controller {
+    // The frontend owns the only root input path. Never switch protocols while a task can still use one.
+    fn switch(
+        &self,
+        agent: &RuntimeAgent,
+        policy: Option<local::Policy>,
+        p: &mut Permissions,
+    ) -> anyhow::Result<()> {
+        let state = &self.state;
+        let on = policy.is_some();
+        let owner = p
+            .owner
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("unbound session"))?;
+        let toolchain = self
+            .cargo
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("restricted command binding unavailable"))?;
+        let (security, runner): (_, Arc<dyn CommandRunner>) = if let Some(policy) = policy {
+            let prepared = declaration(&self.yaml, &state.root, Some(&policy))
+                .map_err(|_| anyhow::anyhow!("incompatible local policy"))?;
+            let engine = ToolSecurityEngine::try_new(prepared.spec().tool_security.clone())?
+                .with_reviewed_workspace_argv();
+            if let Some(old) = state.local.policy.get() {
+                anyhow::ensure!(
+                    old.same_source(&policy),
+                    "operator policy changed; restart required"
+                );
+            } else {
+                state
+                    .local
+                    .policy
+                    .set(policy)
+                    .map_err(|_| anyhow::anyhow!("concurrent policy change"))?;
+            }
+            (engine, Arc::new(local::LocalRunner(state.clone())))
+        } else {
+            (
+                self.initial.clone(),
+                Arc::new(command::CargoRunner {
+                    root: state.root.clone(),
+                    toolchain: toolchain.clone(),
+                    state: state.clone(),
+                }),
+            )
+        };
+        let watch = Watch::for_workspace(&state.root, on)?;
+        anyhow::ensure!(
+            !on || state
+                .local
+                .policy
+                .get()
+                .is_some_and(local::Policy::is_current),
+            "operator policy changed"
+        );
+        owner.3 = agent
+            .runtime_control()
+            .replace_host_security(owner.3, security)?;
+        agent.set_command_runner(runner);
+        state.local.active.store(on, Ordering::Release);
+        *state.watch.lock().unwrap() = Some(watch);
+        state.tested.lock().unwrap().clear();
+        state.review.lock().unwrap().take();
+        Ok(())
+    }
+
+    // A downgrade first closes admission. A busy foreground keeps its original verifier until idle.
+    pub(crate) fn sync(&self, agent: &RuntimeAgent) -> anyhow::Result<()> {
+        let info = agent.session_info();
+        let mut p = self.state.permissions.lock().unwrap();
+        p.bind((
+            info.id,
+            info.generation,
+            agent.actor_id(),
+            agent.runtime_control().version(),
+        ));
+        if p.mode != Mode::Full && self.state.local.is_some() && !self.state.local.startup {
+            self.switch(agent, None, &mut p)?;
+        }
+        Ok(())
+    }
+}
 
 const MAX_GRANTS: usize = 64;
 
@@ -103,6 +231,23 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_policy_is_pinned_and_inactive_after_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("work");
+        fs::create_dir(&root).unwrap();
+        let path = dir.path().join("operator");
+        fs::write(&path, "{}").unwrap();
+        let binding = Binding::new(Some(local::Policy::load(&path, &root).unwrap()));
+        assert!(binding.as_ref().unwrap().is_current());
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::write(&path, "{}").unwrap();
+        let next = local::Policy::load(&path, &root).unwrap();
+        assert!(!binding.as_ref().unwrap().same_source(&next));
+        assert!(!binding.as_ref().unwrap().is_current());
+        binding.active.store(false, Ordering::Release);
+        assert!(binding.is_none());
+    }
     use super::*;
 
     #[test]

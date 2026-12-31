@@ -88,6 +88,12 @@ impl ToolSecurityEngine {
         self
     }
 
+    /// Retain this engine's live host choices and admission accounting under a new control generation.
+    pub fn with_policy_version(mut self, version: u64) -> Self {
+        self.policy_version = version;
+        self
+    }
+
     /// Revalidates the immutable configuration owned by this engine.
     pub fn validate(&self) -> Result<()> {
         self.config.validate()

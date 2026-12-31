@@ -39,7 +39,7 @@ mod evidence;
 #[path = "repository/local.rs"]
 mod local;
 mod outcomes;
-mod permissions;
+pub(crate) mod permissions;
 mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
@@ -60,9 +60,10 @@ struct CommandProof {
     operands: Value,
 }
 
-struct State {
+pub(crate) struct State {
     selection: Option<selection::Selection>,
-    local: Option<local::Policy>,
+    local: permissions::Binding,
+    permissions: Mutex<permissions::Permissions>,
     root: PathBuf,
     watch: Mutex<Option<Watch>>,
     review: Mutex<Option<Review>>,
@@ -149,7 +150,7 @@ impl HostRevisionSource for State {
             )
         })?;
         // Gate freshness includes external outputs without treating the build's own writes as source edits.
-        if let Some(policy) = &self.local {
+        if let Some(policy) = self.local.as_ref() {
             use sha2::{Digest, Sha256};
             let artifacts: Vec<_> = policy
                 .checks
@@ -389,7 +390,7 @@ impl Tool for RepositoryTool {
         } else if self.id() == "file_write" {
             "Create a new UTF-8 file. To change an existing file, read its current contents and use file_edit."
         } else if self.id() == "command"
-            && let Some(local) = &self.state.local
+            && let Some(local) = self.state.local.as_ref()
         {
             &local.description
         } else if self.id() == "command" {
@@ -1077,7 +1078,8 @@ pub(crate) async fn run_selected(
     }
     let state = Arc::new(State {
         selection,
-        local,
+        local: permissions::Binding::new(local),
+        permissions: Default::default(),
         root: root.clone(),
         watch: Mutex::default(),
         review: Mutex::default(),
@@ -1219,6 +1221,14 @@ pub(crate) async fn run_selected(
     } else {
         security
     };
+    if config.builtin_commands {
+        io.permissions = Some(Arc::new(permissions::Controller {
+            state: state.clone(),
+            initial: security.clone(),
+            cargo: cargo.clone(),
+            yaml: yaml.to_owned(),
+        }));
+    }
     let context_manager = state
         .selection
         .as_ref()

@@ -1005,6 +1005,22 @@ impl RuntimeControlHandle {
         Ok(generation)
     }
 
+    /// Install a trusted host's live policy for later calls, preserving non-serialized runner opt-ins.
+    /// The caller must exclude concurrent work while switching the associated runner and tool definitions.
+    /// A stale owner cannot replace a newer policy or reset its admission counters.
+    pub fn replace_host_security(&self, expected: u64, engine: ToolSecurityEngine) -> Result<u64> {
+        engine.validate()?;
+        let _guard = self.state.snapshot_guard.write();
+        if self.version() != expected {
+            return Err(AgentError::Config(
+                "Host policy changed during preparation".into(),
+            ));
+        }
+        let generation = self.bump();
+        *self.state.tool_security_override.write() = Some(engine.with_policy_version(generation));
+        Ok(generation)
+    }
+
     /// Clears the live tool security override.
     pub fn clear_tool_security_override(&self) -> u64 {
         let _guard = self.state.snapshot_guard.write();

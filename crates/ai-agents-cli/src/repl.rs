@@ -370,6 +370,10 @@ impl CliRepl {
         }
         loop {
             draft.sync(&self.agent);
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &io.permissions {
+                control.sync(&self.agent)?;
+            }
             let prompt_str = match self.config.prompt {
                 PromptStyle::Simple => "You > ".to_string(),
                 PromptStyle::WithState => {
