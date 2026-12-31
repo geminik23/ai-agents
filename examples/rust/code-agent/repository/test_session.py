@@ -60,10 +60,16 @@ def local_model(
                 in json.dumps(request["messages"][0])
             )
             resolving = "Interpret the objective" in json.dumps(request["messages"][0])
-            if not judging and not interpreting and not resolving and not replies:
+            first = request["messages"][0]
+            summarizing = (len(request["messages"]) == 1 and first["role"] == "user"
+                           and first["content"].startswith(("Summarize the following conversation", "Merge the following conversation")))
+            if not judging and not interpreting and not resolving and not summarizing and not replies:
                 self.send_error(400, "unexpected extra request")
                 return
-            if resolving:
+            if summarizing:
+                # Preserve only a marker the model actually received; never synthesize lost history.
+                reply = "preserve-marker" if "preserve-marker" in first["content"] else "prior"
+            elif resolving:
                 payload = json.loads(request["messages"][-1]["content"])
                 if "change_targets" in payload["context"]:
                     reply = json.dumps((outcomes or {}).get((payload["objective"], "changes"), {}))
@@ -2196,6 +2202,101 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(len(set(reviews)), 4)
         self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
         self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
+
+    @staticmethod
+    def long_recipe(spec):
+        model, = re.findall(r'^llm: .*', spec, flags=re.M)
+        recipe = YAML.with_name('repository-autonomous.yaml').read_text()
+        recipe, count = re.subn(r'^llm: .*', lambda _: model, recipe, flags=re.M)
+        if count != 1:
+            raise ValueError('missing recipe model binding')
+        # Lower only the pressure boundary and batch size for a small deterministic fixture.
+        return recipe.replace('compress_at_context_percent: 80',
+                              'compress_at_context_percent: 1, summarize_batch_size: 2')
+
+    def prime_history(self):
+        steps = [('Type retain', 'retain'), ('Type compact', 'compact'), ('Type explore', 'explore')]
+        replies = []
+        for label in ['preserve-marker', 'second', 'third', 'fourth']:
+            question = f'Discuss {label}: ' + 'context ' * 100 + 'end'
+            self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+            steps.append(('You > ', question))
+            replies.append(f'Discussed {label}.')
+        return steps, replies
+
+    def assert_compacted(self, requests, objective):
+        merges = [r for r in requests if r['messages'][0]['role'] == 'user'
+                  and r['messages'][0]['content'].startswith('Merge the following conversation')]
+        self.assertGreaterEqual(len(merges), 2)
+        self.assertIn('preserve-marker', json.dumps(merges[-1]))
+        relevant = [r for r in requests if r.get('tools') and objective in json.dumps(r['messages'])]
+        self.assertTrue(relevant)
+        self.assertIn('preserve-marker', json.dumps(relevant[0]['messages']))
+
+    def test_long_recipe_compaction(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        question = 'What is the active constraint?'
+        self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        events, requests = self.session(replies + ['Constraint retained.'], steps + [('You > ', question)],
+                                        targets=['src/lib.rs'], configure=self.long_recipe)
+        self.assert_compacted(requests, question)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertFalse(any(e['event'] in ('mutation', 'test', 'command') for e in events))
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires approved isolated Python processes and a disposable edit')
+    def test_long_recipe_repair_and_report(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        objective = 'Fix src/lib.rs, preserve the comment, pass the check and report its final exit.'
+        self.lib.write_text('// user change\n' + self.lib.read_text())
+        counter = self.work / 'invocations'
+        script = ("from pathlib import Path; import sys; "
+                  "p=Path(sys.argv[1]); p.open('a').write('x'); "
+                  "ok='last.1.max(end)' in Path('src/lib.rs').read_text(); "
+                  "print('checked' if ok else 'row\\n'*5000+'failure-here\\nrange-only-value\\n'+'row\\n'*4997); "
+                  "sys.exit(int(not ok))")
+        # Keep the answer out of echoed argv so only the retained page can supply it.
+        program = self.work / 'check.py'
+        program.write_text(script)
+        argv = [sys.executable, str(program), str(counter)]
+        policy = {'checks': [{'id': 'selected', 'argv': argv, 'evidence': {'type':'stdout_line','line':'checked'}}]}
+        command = ('command', {'argv':argv, 'cwd':str(self.root)})
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True, 'paths':['src/lib.rs'],
+                                                'contains': {'src/lib.rs':['last.1.max(end)']}}
+        self.outcomes[objective] = [{'kind':'check','id':'selected','count':1},
+                                    {'kind':'exit','argv':argv,'cwd':str(self.root),'count':1,'success':True,'report':True}]
+        refs = []
+        def find(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertTrue(result['preview_truncated'])
+            self.assertNotIn('range-only-value', json.dumps(result))
+            refs.append(result['output_ref'])
+            return 'search_output', {'ref':refs[0], 'stream':'stdout', 'query':'failure-here'}
+        def page(request):
+            location, = json.loads(request['messages'][-1]['content'].splitlines()[-1])['matches']
+            return 'read_output', {'ref':refs[0], 'stream':'stdout', 'start_line':location, 'limit':2}
+        def report(request):
+            self.assertIn('range-only-value', request['messages'][-1]['content'])
+            return 'Failed.'
+        # A definite mismatch exercises response-only rework, not an ambiguous missing value.
+        replies += [command, find, page, report, self.read, self.edit, command, 'Exit code 1.', 'Exit code 0.']
+        events, requests = self.session(replies, steps + [('You > ',objective)] + [('Reply > ','yes')]*3,
+                                        targets=['src/lib.rs'], trusted_policy=policy, configure=self.long_recipe)
+        self.assert_compacted(requests, objective)
+        self.assertEqual(counter.read_text(), 'xx')
+        self.assertTrue(self.lib.read_text().startswith('// user change\n'))
+        self.assertIn('last.1.max(end)', self.lib.read_text())
+        self.assertEqual([e['verified'] for e in events if e['event']=='test'], [False,True])
+        self.assertEqual([e['tool'] for e in events if e['event']=='tool' and e['executed']],
+                         ['command','search_output','read_output','file_read','file_edit','command'])
+        self.assertEqual([e['reason_code'] for e in events if e['event']=='validation'][-2:],
+                         ['exit_report_mismatch','satisfied'])
+        self.assertEqual(events[-1]['task']['status'], 'completed')
 
     def test_final_changes_does_not_trust_a_completion_claim(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
