@@ -791,6 +791,7 @@ fn declaration(
                     | "context"
                     | "tool_security"
                     | "tool_output"
+                    | "memory"
                     | "autonomy"
                     | "states"
                     | "max_iterations"
@@ -869,7 +870,32 @@ fn declaration(
     if !raw["llm"].is_object() {
         return Err("expected a direct provider configuration".into());
     }
+    // Allow only request compaction on the same direct model. Adding aliases, actor memory or
+    // storage here would silently add recipients or retention beyond the operator's consent.
+    if let Some(memory) = raw.get("memory")
+        && (memory["type"] != "compacting"
+            || memory.get("compress_at_context_percent").is_none()
+            || raw.get("llms").is_some()
+            || memory.as_object().is_none_or(|fields| {
+                fields.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "type"
+                            | "compress_at_context_percent"
+                            | "max_summary_length"
+                            | "summarize_batch_size"
+                            | "max_recent_messages"
+                            | "compress_threshold"
+                    )
+                })
+            }))
+    {
+        return Err("unsupported repository host setting: use compacting memory with a context percentage and one direct model".into());
+    }
     let prepared = PreparedAgentSpec::from_yaml_strict(yaml)?;
+    if raw.get("memory").is_some() && prepared.spec().llm.as_config().is_none() {
+        return Err("repository compaction requires a direct model".into());
+    }
     let output = prepared.output_policy();
     if output.enabled && output.storage.mode != ai_agents::OutputMode::Memory {
         return Err("repository output requires memory storage".into());
@@ -1143,6 +1169,30 @@ pub(crate) async fn run_selected(
         std::io::stdin().read_line(&mut answer)?;
         if answer.trim() != "yes" {
             return Err("workspace sharing declined".into());
+        }
+    }
+    if !check_only && prepared.spec().memory.is_compacting() {
+        let model = prepared
+            .spec()
+            .llm
+            .as_config()
+            .ok_or("missing summary destination")?;
+        let endpoint = model
+            .base_url
+            .as_deref()
+            .or_else(|| model.extra.get("base_url").and_then(Value::as_str))
+            .map(|s| url::Url::parse(s).map(|url| url.origin().ascii_serialization()))
+            .transpose()?
+            .unwrap_or_else(|| "provider default".into());
+        println!(
+            "Primary, summary and merge: {:?} / {:?} at {endpoint:?}. Eligible conversation and workspace history may be sent again for compaction at additional cost. Type compact to allow summary and merge requests:",
+            model.provider, model.model
+        );
+        std::io::stdout().flush()?;
+        let mut choice = String::new();
+        std::io::stdin().read_line(&mut choice)?;
+        if choice.trim() != "compact" {
+            return Err("repository compaction declined".into());
         }
     }
     if !check_only && let Some(dir) = &results {

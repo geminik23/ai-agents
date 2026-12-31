@@ -16,7 +16,7 @@
 - Private lookups: resume approval and capacity waits with the live task owner and keep native replay material out of saved history
 - Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions
 - Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
-- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests
+- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
 
 ### Changed
 - Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation

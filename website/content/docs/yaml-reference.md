@@ -1776,7 +1776,7 @@ Since 1.2, incomplete signed exchanges remain intact until they can be compacted
 
 #### Compact before the next request {#request-compaction}
 
-Development checkout only. This excerpt selects request-local compaction for both ordinary chat and autonomous tasks using built-in compacting memory. The specialized repository CLI does not accept a `memory` block.
+Development checkout only. This excerpt selects request-local compaction for both ordinary chat and autonomous tasks using built-in compacting memory. The development Linux [repository CLI](@/docs/cli.md#repository-compaction) accepts this subset with one direct model and separate consent.
 
 ```yaml
 max_context_tokens: 1000000

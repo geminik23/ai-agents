@@ -135,6 +135,7 @@ impl<'host> Investigation<'host> {
         if grants.is_empty()
             || grants.iter().any(|id| !reader(id))
             || prepared.output_policy().enabled
+            || spec.memory.is_compacting()
         {
             return Err("use a read-only investigation declaration".into());
         }

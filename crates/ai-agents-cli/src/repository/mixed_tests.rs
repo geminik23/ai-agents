@@ -300,6 +300,135 @@ states: {initial: work, states: {work: {}}}
     Ok(())
 }
 
+#[tokio::test]
+async fn repository_compaction_reaches_the_selected_model() -> Result<()> {
+    use ai_agents::Agent;
+    let dir = tempfile::tempdir()?;
+    let yaml = r#"name: History
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tools: []
+context: {workspace_root: {type: runtime, required: true}}
+tool_security: {enabled: true, fail_closed: true}
+states: {initial: work, states: {work: {}}}
+max_context_tokens: 10000
+memory: {type: compacting, compress_at_context_percent: 80, max_summary_length: 25000, summarize_batch_size: 2, max_recent_messages: 2}
+"#;
+    let mut model = MockLLMProvider::new("one-binding");
+    model.set_responses(
+        [
+            "a",
+            "b",
+            "c",
+            "d",
+            "first",
+            "second",
+            "combined",
+            "third",
+            "merged latest",
+            "answer",
+        ]
+        .map(String::from)
+        .to_vec(),
+        false,
+    );
+    let agent = AgentBuilder::from_prepared_spec(declaration(yaml, dir.path(), None)?)
+        .llm(Arc::new(model.clone()))
+        .build()?;
+    for marker in ["original", "correction", "recheck", "keep original"] {
+        agent
+            .chat(&format!("{marker} {}", "한".repeat(200)))
+            .await?;
+    }
+    assert_eq!(model.call_count(), 4);
+    model.set_input_token_limit(Some(900));
+    agent.chat("now?").await?;
+    let calls = model.call_history();
+    assert_eq!(calls.len(), 10);
+    for (request, expected) in
+        calls[4..9]
+            .iter()
+            .zip(["original", "correction", "second", "recheck", "combined"])
+    {
+        assert!(
+            request
+                .messages
+                .iter()
+                .any(|m| m.content.contains(expected))
+        );
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("keep original") || m.content.contains("now?"))
+        );
+    }
+    for expected in ["merged latest", "keep original", "now?"] {
+        assert!(
+            calls[9]
+                .messages
+                .iter()
+                .any(|m| m.content.contains(expected))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repository_compaction_is_explicit_and_provider_free_at_validation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let recipe = &fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/yaml/code-agent/repository.yaml"),
+    )?;
+    let compact =
+        "memory: {type: compacting, compress_at_context_percent: 70, max_summary_length: 25000}";
+    let yaml = format!("{recipe}\n{compact}\ntool_output: {{enabled: true}}\n");
+    let local = local::Policy::default();
+    for policy in [None, Some(&local)] {
+        let original = declaration(recipe, dir.path(), policy)?;
+        assert!(!original.spec().memory.is_compacting());
+        let prepared = declaration(&yaml, dir.path(), policy)?;
+        assert_eq!(prepared.compaction_policy().max_summary_length, Some(25000));
+        assert_eq!(
+            prepared.compaction_policy().compress_at_context_percent,
+            Some(70)
+        );
+        assert!(prepared.output_policy().enabled);
+        for suffix in [
+            "actor_memory: {}",
+            "facts: {}",
+            "relationships: {}",
+            "session: {}",
+            "summarizer_llm: private",
+            "token_budget: {}",
+        ] {
+            let invalid = yaml.replace("25000}", &format!("25000, {suffix}}}"));
+            assert!(
+                declaration(&invalid, dir.path(), policy).is_err(),
+                "{suffix}"
+            );
+        }
+        for invalid in [
+            yaml.replace(": 70,", ": 100,"),
+            yaml.replace("compacting", "in-memory"),
+            yaml.replace("25000", "0"),
+        ] {
+            assert!(declaration(&invalid, dir.path(), policy).is_err());
+        }
+    }
+    run(
+        &yaml,
+        dir.path(),
+        RepositoryOptions {
+            check_only: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 // Validate both repository modes without requesting operator consent or starting any process.
 #[test]
 fn output_grants_survive_repository_preparation_only_with_memory_policy() -> Result<()> {

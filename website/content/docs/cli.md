@@ -145,6 +145,12 @@ An ignored test with a free-form reason can make the whole report ambiguous, eve
 
 Use only trusted repositories with the standard Rust test harness. This channel separates normal output from results; it does not authenticate hostile code that writes directly to the result pipe. Custom harnesses are unsupported. The Rust harness marks `--logfile` deprecated; an incompatible toolchain may reject it. The host never falls back to grading stdout or running a second command.
 
+#### Compact repository history (development) {#repository-compaction}
+
+Use [request compaction](@/docs/yaml-reference.md#request-compaction) with one direct `llm` and no `llms` map. In this host, `memory` requires `type: compacting` and `compress_at_context_percent` (1–99). The only optional memory fields are `max_summary_length`, `max_recent_messages`, `summarize_batch_size` and `compress_threshold`. Leave `memory` out for the previous behavior. Actor memory, separate summary destinations, storage settings and investigation memory are not enabled by this option.
+
+`validate` does not construct a provider. At startup, check the primary destination and type `compact` only if the same model may also receive eligible history for summaries and merges. This can add calls and cost. Neither `--share-workspace` nor `retain` authorizes these calls. Declining ends startup. Retaining command output remains separate.
+
 #### Why a passing check may not finish the task
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
