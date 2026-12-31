@@ -39,6 +39,7 @@ mod evidence;
 #[path = "repository/local.rs"]
 mod local;
 mod outcomes;
+mod permissions;
 mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
