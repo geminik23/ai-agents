@@ -180,6 +180,71 @@ async fn explore_real_file_while_chatting() -> Result<()> {
     Ok(())
 }
 
+// Release the original reader only after the corrected result has reached its recipient.
+#[tokio::test]
+async fn corrected_investigation_keeps_the_new_line_when_the_old_scan_finishes_last() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("selected.txt");
+    fs::write(&file, "old\ncurrent\n")?;
+    let host = Arc::new(foreground()?);
+    let model = Arc::new(MockLLMProvider::new("unused"));
+    let prepare = || {
+        Investigation::prepare(
+            &host,
+            YAML,
+            dir.path(),
+            vec!["selected.txt".into()],
+            model.clone(),
+        )
+    };
+    let first = prepare().await?;
+    let second = prepare().await?;
+    let entered = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    *first
+        .state
+        .selection
+        .as_ref()
+        .unwrap()
+        .body_gate
+        .lock()
+        .unwrap() = Some((entered.clone(), release.clone()));
+    let args = |pattern| json!({"path":file,"pattern":pattern,"output_mode":"content"});
+    let expires = std::time::Instant::now() + Duration::from_secs(30);
+    let goal = host.delivery_goal(None, expires)?;
+    let endpoint =
+        host.connect_delivery(Arc::new(InvestigationRecipient(second.locations())), 1)?;
+    let old = first.lookup("first", "grep", args("old"))?;
+    host.bind_delivery(goal, old)?;
+    timeout(Duration::from_secs(10), async {
+        entered.acquire().await.unwrap().forget();
+        assert_eq!(host.chat("one").await.unwrap().content, "first");
+        assert_eq!(host.chat("two").await.unwrap().content, "second");
+        let next = host
+            .delivery_goal(Some((goal, Some(host.status(old).unwrap()))), expires)
+            .unwrap();
+        let new = second.lookup("second", "grep", args("current")).unwrap();
+        host.bind_delivery(next, new).unwrap();
+        let notice = endpoint.wait().await.unwrap();
+        assert_eq!(notice.work().id, new);
+        let (attempt, report) = endpoint.present(notice).unwrap();
+        assert!(report.contains("lines 2"));
+        endpoint.displayed(attempt).unwrap();
+        assert_eq!(host.status(old).unwrap().phase, WorkPhase::Running);
+        release.add_permits(1);
+        let late = host.wait(old).await.unwrap();
+        assert_eq!(first.evidence(late).unwrap().lines[0].1, 1);
+        assert!(endpoint.pending().unwrap().is_none());
+        assert_eq!(host.delivery_status(next).unwrap().unwrap().id, new);
+        assert_eq!(host.budget().snapshot().tool_calls, 2);
+        assert_eq!(model.call_count(), 0);
+        assert!(host.shutdown().await.is_empty());
+    })
+    .await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn explore_cancel_after_body_entry_never_replays() -> Result<()> {
     let dir = tempfile::tempdir()?;

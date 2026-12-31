@@ -2432,6 +2432,41 @@ class RepositorySession(unittest.TestCase):
         self.assertFalse(any(e['event']=='mutation' for e in events))
         self.assertNotEqual(events[-1]['task']['status'], 'completed')
 
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires a disposable file edit after explicit goal correction')
+    def test_long_recipe_corrected_goal_keeps_scoped_discovery_and_history(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        source = self.root / 'src' / 'locations.txt'
+        source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
+        self.assertGreater(source.stat().st_size, 1024 * 1024)
+        (self.root / 'src' / 'AGENTS.md').write_text('scoped-instruction-marker')
+        original = self.lib.read_text()
+        objective = 'Locate the definition and its caller.'
+        revised = 'Apply the correction to src/lib.rs. Preserve the prior constraint.'
+        self.outcomes[(objective, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        self.outcomes[(revised, 'changes')] = {'change': True, 'repair': True, 'paths': ['src/lib.rs'],
+                                               'contains': {'src/lib.rs': ['last.1.max(end)']}}
+        self.judgments.extend([1.0] * 4 + [0.0, 1.0])
+        grep = ('grep', {'path': str(source), 'pattern': 'found_here', 'output_mode': 'content'})
+        def after_search(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertEqual([row['line'] for row in result['matches']], [150001, 150002])
+            self.assertIn('scoped-instruction-marker', json.dumps(request))
+            return 'I have not yet answered.'
+        replies += [grep, after_search, self.read, self.edit, 'Applied the requested change.']
+        steps += [('You > ', objective), ('Question: Completion is not proven', self.revise_objective(revised)),
+                  ('Host continuation: enter continue', 'continue'), ('Reply > ', 'yes')]
+        events, requests = self.session(replies, steps, targets=['src/locations.txt', 'src/lib.rs'],
+                                        configure=lambda s: self.long_recipe(s, batch_size=4))
+        self.assert_compacted(requests, revised)
+        self.assertEqual(events[-1]['task']['objective_revision'], 1)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertEqual(sum(e['event']=='mutation' for e in events), 1)
+        self.assertEqual(sum(e['event']=='review' for e in events), 1)
+        self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);'))
+
     def test_final_changes_does_not_trust_a_completion_claim(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
             self.skipTest("requires standard CLI")
