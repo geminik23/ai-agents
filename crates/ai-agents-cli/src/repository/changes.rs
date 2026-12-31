@@ -206,15 +206,22 @@ impl Inspection {
                 out["read_current"] = Value::Null;
             }
             out["fresh_read_required"] = json!(out["read_current"] != true);
-            out["earlier_checks_invalidated"] =
-                json!(self.state.tested.lock().unwrap().values().any(|proof| {
-                    let check = self
-                        .state
-                        .local
-                        .as_ref()
-                        .and_then(|p| p.check(&proof.operands, root));
-                    proof.invalidation(version.as_deref(), check).is_some()
-                }));
+            out["earlier_checks_invalidated"] = json!(
+                self.state
+                    .tested
+                    .lock()
+                    .unwrap()
+                    .commands
+                    .values()
+                    .any(|proof| {
+                        let check = self
+                            .state
+                            .local
+                            .as_ref()
+                            .and_then(|p| p.check(&proof.operands, root));
+                        proof.invalidation(version.as_deref(), check).is_some()
+                    })
+            );
         } else {
             let git = GitStatusTool::new()
                 .read_file_versions(root, relative, MAX_BYTES)

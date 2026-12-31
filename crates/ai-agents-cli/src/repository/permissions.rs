@@ -128,7 +128,9 @@ impl Controller {
         agent.set_command_runner(runner);
         state.local.active.store(on, Ordering::Release);
         *state.watch.lock().unwrap() = Some(watch);
-        state.tested.lock().unwrap().clear();
+        let mut ledger = state.tested.lock().unwrap();
+        ledger.commands.clear();
+        ledger.interrupt();
         state.review.lock().unwrap().take();
         Ok(())
     }

@@ -164,7 +164,7 @@ completion: {validator_passed: work}
     }
     assert_eq!(result.run.status, TaskRunStatus::Completed);
     assert!(fs::read_to_string(source)?.contains("u32 = 9"));
-    assert_eq!(state.tested.lock().unwrap().len(), 1);
+    assert_eq!(state.tested.lock().unwrap().commands.len(), 1);
     let calls = provider.call_history();
     assert!(calls[1].messages.iter().any(|m| m.content == choices));
     let data: Value =

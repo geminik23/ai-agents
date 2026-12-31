@@ -40,6 +40,7 @@ mod evidence;
 mod local;
 mod outcomes;
 pub(crate) mod permissions;
+mod proof;
 mod selection;
 #[path = "repository/tree.rs"]
 mod tree;
@@ -60,6 +61,7 @@ struct CommandProof {
     verdict: outcomes::Receipt,
     process: Option<ai_agents::tools::output::ProcessEvidence>,
     artifact: Option<(u64, u64, i64, i64)>,
+    artifact_watch: Option<Watch>,
     operands: Value,
 }
 
@@ -72,7 +74,7 @@ pub(crate) struct State {
     review: Mutex<Option<Review>>,
     results: Option<PathBuf>,
     // Only the installed workspace tool can attest to the source revision and proof at execution.
-    tested: Mutex<BTreeMap<String, CommandProof>>,
+    tested: Mutex<proof::Ledger>,
     // After a failed test the controller must see that failure before any further effects.
     awaiting_validation: Mutex<bool>,
 }
@@ -82,6 +84,15 @@ impl State {
             return None;
         }
         if self.local.as_ref().is_some_and(|p| !p.is_current()) {
+            return None;
+        }
+        self.observed()
+    }
+    // Validation samples latched invalidations, never paths, file contents or diagnostic logs.
+    fn observed(&self) -> Option<String> {
+        if self.local.as_ref().is_some_and(|p| !p.observed())
+            || !self.tested.lock().unwrap().current()
+        {
             return None;
         }
         self.watch
@@ -119,6 +130,11 @@ impl State {
                 .create(true)
                 .append(true)
                 .open(dir.join("events.jsonl"))?;
+            let pending = std::mem::take(&mut self.tested.lock().unwrap().diagnostics);
+            for event in pending {
+                serde_json::to_writer(&mut file, &event)?;
+                file.write_all(b"\n")?;
+            }
             let mut bytes = serde_json::to_vec(&entry)?;
             bytes.push(b'\n');
             file.write_all(&bytes)?;
@@ -150,23 +166,22 @@ impl State {
 }
 impl HostRevisionSource for State {
     fn revision(&self) -> ai_agents::Result<String> {
-        let version = self.current().ok_or_else(|| {
+        let version = self.observed().ok_or_else(|| {
             ai_agents::AgentError::Config(
                 "repository changed; review the current inputs in a new task".into(),
             )
         })?;
         // Gate freshness includes external outputs without treating the build's own writes as source edits.
-        if let Some(policy) = self.local.as_ref() {
+        if self.local.is_some() {
             use sha2::{Digest, Sha256};
-            let artifacts: Vec<_> = policy
-                .checks
-                .iter()
-                .map(local::Check::artifact_version)
-                .collect();
-            return Ok(format!(
-                "{:x}",
-                Sha256::digest(json!([version, artifacts]).to_string())
-            ));
+            let mut digest = Sha256::new();
+            digest.update(version);
+            for proof in self.tested.lock().unwrap().commands.values() {
+                if let Some(watch) = &proof.artifact_watch {
+                    digest.update(watch.current().unwrap_or("invalid"));
+                }
+            }
+            return Ok(format!("{:x}", digest.finalize()));
         }
         Ok(version)
     }
@@ -197,6 +212,7 @@ impl CliTaskObserver for State {
     }
 
     fn starting_input(&self, input: &str) -> std::result::Result<(), String> {
+        self.tested.lock().unwrap().begin();
         let version = self.refresh().map_err(|e| e.to_string())?;
         if let Some(selection) = &self.selection {
             selection.begin(&self.root);
@@ -205,7 +221,6 @@ impl CliTaskObserver for State {
             }
         }
         self.record(json!({"event":"request","input":input}));
-        self.tested.lock().unwrap().clear();
         self.permissions.lock().unwrap().delegated.clear();
         *self.awaiting_validation.lock().unwrap() = false;
         self.review.lock().unwrap().take();
@@ -595,6 +610,7 @@ impl Tool for RepositoryTool {
             && self.state.current().is_none()
         {
             // Never renew an approval, a command proof or an independent worker by rereading a file.
+            self.state.tested.lock().unwrap().interrupt();
             versions.clear();
             if self.state.refresh().is_err() {
                 return ToolResult::error("Workspace unavailable for a fresh read");
@@ -676,6 +692,14 @@ impl Tool for RepositoryTool {
             && self.state.current() == version
         {
             // The same workspace watch must span the entire read. A later watch cannot endorse old bytes.
+            if let (RepositoryImplementation::ForegroundRead(_, versions), Some(path)) =
+                (&self.inner, path)
+                && let Some(file) = versions.get(path)
+                && serde_json::from_str::<Value>(&result.output)
+                    .is_ok_and(|out| out["version"]["sha256"] == file.sha256)
+            {
+                self.state.tested.lock().unwrap().read(path, file.sha256);
+            }
             result
                 .metadata
                 .get_or_insert_with(Default::default)
@@ -683,13 +707,33 @@ impl Tool for RepositoryTool {
         }
         if mutation && performed(&result.output) && result.success {
             let path = path.expect("guarded mutation returned a receipt without a path");
-            self.state.refresh().ok();
+            let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
+            // The old per-file watch is expected to expire for this operation alone.
+            let content = self.state.tested.lock().unwrap().check_content;
+            let digest = self.state.refresh().ok().and_then(|token| {
+                proof::verified_digest(path, &receipt, content).filter(|_| {
+                    self.state
+                        .watch
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(Watch::current)
+                        == Some(token.as_str())
+                })
+            });
+            self.state.tested.lock().unwrap().applied(
+                path,
+                &call,
+                receipt["created"] == true,
+                digest,
+            );
             if self.state.results.is_some() {
                 let after = fs::read_to_string(path).ok();
                 self.state.record(json!({"event":"mutation","call":call,"path":path.strip_prefix(&self.state.root).ok(),"before":before,"after":after}));
             }
         } else if id == "command" {
             let receipt = serde_json::from_str::<Value>(&result.output).unwrap_or_default();
+            let artifact_watch = check.and_then(local::Check::artifact_watch);
             let artifact = check.and_then(local::Check::artifact_version);
             use outcomes::Receipt;
             let verdict = if !result.success {
@@ -721,6 +765,7 @@ impl Tool for RepositoryTool {
                     .tested
                     .lock()
                     .unwrap()
+                    .commands
                     .entry(call.clone())
                     .and_modify(|proof| {
                         proof.verdict = Receipt::Unavailable;
@@ -732,6 +777,7 @@ impl Tool for RepositoryTool {
                         verdict,
                         process,
                         artifact,
+                        artifact_watch,
                         operands: args.clone(),
                     });
             }
@@ -1283,6 +1329,13 @@ pub(crate) async fn run_selected(
                 )
                 .into());
             }
+        }
+        if receipts[0]
+            .config
+            .as_ref()
+            .is_some_and(|v| v["final_changes"] == true)
+        {
+            state.tested.lock().unwrap().check_content = true;
         }
         ids.insert(receipts[0].id.clone());
         let tools: std::collections::BTreeSet<String> = spec

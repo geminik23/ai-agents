@@ -151,6 +151,14 @@ Use [request compaction](@/docs/yaml-reference.md#request-compaction) with one d
 
 `validate` does not construct a provider. At startup, check the primary destination and type `compact` only if the same model may also receive eligible history for summaries and merges. This can add calls and cost. Neither `--share-workspace` nor `retain` authorizes these calls. Declining ends startup. Retaining command output remains separate.
 
+#### Verify final changes (development) {#repository-final-changes}
+
+A successful edit is history, not proof it remains. The Linux repository host compares guarded writes with the first confirmed state under a continuous watch, including pre-existing user edits. A new foreground input starts a new baseline. It tracks up to 1,024 paths per input; a missing baseline is not an empty file. After an external interruption, previously unseen files cannot establish the initial state, and reverting to the reread state cannot claim someone else's change. Use canonical operator policy paths without symlinks.
+
+To require every resolved target, set `final_changes: true` alongside `criteria` in the required `repository.receipts` configuration. This adds a model request to interpret the objective, not one per file. The model can misinterpret requirements. For literal checks the host keeps changed UTF-8 text locally for the task (256 KiB per file, 4 MiB total); unavailable text cannot satisfy a required literal. Digests are independent of that limit. Model relevance still matters for semantic requirements. A check failure alone cannot authorize repair. Leave the setting out to avoid extra interpretation and local text retention.
+
+Command selection stays with the model within the host grants. A command can invalidate the workspace watch, even by changing metadata. A lost current proof does not mean the command never ran. Do not replay uncertain writes. File watches are not isolation: control external writers and dependencies. An exit alone cannot certify an external result.
+
 #### Why a passing check may not finish the task
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.

@@ -114,6 +114,8 @@ To compare requests, keep the same allowed continuation policy and ask for a doc
 
 The view uses counts, status and the checked cycle. It can also indicate whether a verified file range is still visible after compaction. It does not copy the file, expected text, command arguments or diagnostic log into these facts. Normal tool results remain subject to their own visibility and retention rules. See the [repository CLI](@/docs/cli.md#repository-evidence) for the difference between an unavailable check and a failed one.
 
+The same required `repository.receipts` check accepts `config.final_changes: true` in a Linux development build. This requests a managed interpretation of required changes and repair intent for the current objective, which can send eligible prior dialogue and add cost. It does not grant writes, run commands or require Git. The host compares resolved relative targets and any explicitly requested literal text with actual retained edits. A missing or ambiguous interpretation cannot prove completion. Omit the field to avoid this additional request. See [final changes](@/docs/cli.md#repository-final-changes).
+
 #### Rework after validation {#validation-rework}
 
 `premature_finish.rework` optionally overrides `action` for work classified by a required host validator. Each field accepts `continue`, `ask_user`, `summarize_and_stop` or `fail`. Omitted fields inherit independently from the surrounding profile and then fall back to `action` (default `continue`). A validator that supplies no classification keeps the existing behavior. Do not combine a rework map with enabled `validation_feedback`.

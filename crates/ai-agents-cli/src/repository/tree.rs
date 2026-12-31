@@ -123,8 +123,36 @@ impl Watch {
         }
         Ok(self)
     }
+    // An ancestor rename replaces the path even when the file inode is unchanged. Ignore sibling activity.
+    fn pin_ancestors(&self, path: &Path) -> std::io::Result<()> {
+        for parent in path.ancestors().skip(1) {
+            inotify::add_watch(
+                &self.fd,
+                parent,
+                WatchFlags::MOVE_SELF
+                    | WatchFlags::DELETE_SELF
+                    | WatchFlags::DONT_FOLLOW
+                    | WatchFlags::ONLYDIR,
+            )?;
+        }
+        Ok(())
+    }
+    // Pin existing operator inputs, or the parent that would publish a missing artifact.
+    pub(super) fn external(path: &Path) -> std::io::Result<Self> {
+        let watch = Self::new()?;
+        watch.pin_ancestors(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() && m.nlink() == 1 => watch.observe(path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                watch.observe(path.parent().ok_or(e)?)?
+            }
+            _ => return Err(std::io::Error::other("unavailable external target")),
+        }
+        watch.ready()
+    }
     pub fn for_workspace(root: &Path, watch_all: bool) -> std::io::Result<Self> {
         let watch = Self::new()?;
+        watch.pin_ancestors(root)?;
         walk_inner(
             root,
             &mut |_| Ok(()),
@@ -198,6 +226,21 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ancestor_replacement_invalidates_existing_and_missing_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("results");
+        fs::create_dir(&parent).unwrap();
+        let file = parent.join("artifact");
+        fs::write(&file, "done").unwrap();
+        let present = Watch::external(&file).unwrap();
+        let missing = Watch::external(&parent.join("other")).unwrap();
+        fs::rename(&parent, dir.path().join("old")).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::write(file, "done").unwrap();
+        assert!(present.current().is_none() && missing.current().is_none());
+    }
 
     #[test]
     fn nested_workspace_is_not_copied_and_removing_its_boundary_expires_the_watch() {

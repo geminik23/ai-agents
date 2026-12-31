@@ -89,6 +89,9 @@ fn judge_config(config: &Value) -> ai_agents::Result<JudgeGate> {
     {
         serde_json::from_value::<bool>(enabled)?;
     }
+    if let Some(enabled) = gate.as_object_mut().and_then(|m| m.remove("final_changes")) {
+        serde_json::from_value::<bool>(enabled)?;
+    }
     Ok(serde_json::from_value(gate)?)
 }
 
@@ -322,7 +325,11 @@ impl AutonomyValidator for Evidence {
             if let Some((score, threshold)) = assessment.relevance {
                 event["relevance"] = json!({"score": score, "threshold": threshold});
             }
-            self.state.record(event);
+            // Only enqueue here. The next foreground event flushes diagnostics outside the validator.
+            let mut ledger = self.state.tested.lock().unwrap();
+            if ledger.diagnostics.len() < 32 {
+                ledger.diagnostics.push(event);
+            }
         }
         Ok(decision)
     }
@@ -495,8 +502,24 @@ fn current_verdict(
     if !eligible || !success || proof.verdict == Receipt::Unavailable {
         return Receipt::Unavailable;
     }
-    if let Some(change) = proof.invalidation(Some(revision), check) {
-        return change;
+    if proof.revision != revision {
+        return Receipt::StaleSource;
+    }
+    if check.is_some_and(local::Check::checks_artifact) {
+        let Some(watch) = &proof.artifact_watch else {
+            return Receipt::Unavailable;
+        };
+        if watch.current().is_none() {
+            return Receipt::StaleArtifact;
+        }
+        // The executor already checked the actual bytes. Never read an external artifact in validation.
+        if proof.verdict == Receipt::Verified
+            && (proof.artifact.is_none()
+                || (proof.process.is_none() && !command::finished(receipt)))
+        {
+            return Receipt::Unavailable;
+        }
+        return proof.verdict;
     }
     if proof.verdict != Receipt::Verified {
         return proof.verdict;
@@ -530,6 +553,7 @@ fn replaced_artifacts_invalidate_prior_failures_before_rework() {
         verdict: Receipt::Failed,
         process: None,
         artifact: check.artifact_version(),
+        artifact_watch: check.artifact_watch(),
         operands: Value::Null,
     };
     let assess = |p: &CommandProof| {
@@ -547,7 +571,12 @@ fn replaced_artifacts_invalidate_prior_failures_before_rework() {
     assert_eq!(assess(&proof), Receipt::StaleArtifact);
     fs::remove_file(&path).unwrap();
     fs::create_dir(&path).unwrap();
-    assert_eq!(assess(&proof), Receipt::Unavailable);
+    // Once invalidated the old guard cannot certify any later replacement, including a directory.
+    assert_eq!(assess(&proof), Receipt::StaleArtifact);
+    assert_eq!(
+        proof.invalidation(Some("input-a"), Some(&check)),
+        Some(Receipt::Unavailable)
+    );
     assert_eq!(
         assess(&CommandProof {
             verdict: Receipt::Unavailable,
@@ -561,7 +590,7 @@ impl Evidence {
     // A visible name or cached file version is not a range read. Require an exact, complete selection
     // under one unchanged host watch, even when the file contains more lines after the requested end.
     fn current_reads(&self, i: &ValidationInput<'_>) -> Vec<(u64, u64, u64)> {
-        let Some(revision) = self.state.current() else {
+        let Some(revision) = self.state.observed() else {
             return Vec::new();
         };
         i.evidence
@@ -615,8 +644,10 @@ impl Evidence {
                 "Current response unavailable",
             ));
         };
-        let revision = self.state.current();
+        let revision = self.state.observed();
         let tested = self.state.tested.lock().unwrap();
+        let mut retained_files = BTreeSet::new();
+        let mut unknown_change = false;
         let mut checks = BTreeMap::new();
         if let Some(policy) = self.state.local.as_ref() {
             for c in &policy.checks {
@@ -651,6 +682,7 @@ impl Evidence {
                 let local = self.state.local.as_ref();
                 let check = local.and_then(|p| p.check(&tool.executed_arguments, &self.state.root));
                 let proof = tested
+                    .commands
                     .get(&tool.call_id)
                     .filter(|p| p.operands == tool.executed_arguments);
                 let attestation = proof.filter(|p| Some(&p.revision) == revision.as_ref());
@@ -748,12 +780,24 @@ impl Evidence {
                 fact["verified_on_current_files"] = json!(current);
             } else if matches!(tool.canonical_id.as_str(), "file_edit" | "file_write") {
                 let applied = eligible && tool.success && performed(&tool.output);
-                changed |= applied;
+                let path = tool.executed_arguments["path"].as_str().map(Path::new);
+                let remains = path
+                    .filter(|_| applied && revision.is_some())
+                    .and_then(|path| tested.retained(path, &tool.call_id));
+                if let Some(relative) = path.and_then(|p| p.strip_prefix(&self.state.root).ok())
+                    && remains == Some(true)
+                {
+                    retained_files.insert(relative.to_string_lossy().into_owned());
+                }
+                unknown_change |= applied && remains.is_none();
+                fact["retained_change"] = json!(remains);
+                changed |= remains == Some(true);
                 fact["changed"] = json!(applied);
                 fact["change"] = tool.executed_arguments.clone();
             }
             facts.push(fact);
         }
+        drop(tested);
         let matching_results = || {
             i.evidence.validations.iter().filter(|v| {
                 v.identity.key == i.scope.key
@@ -806,6 +850,7 @@ impl Evidence {
         }
         let mut report = None;
         let mut retained = None;
+        let mut objective = None;
         let mut evaluate = || -> ai_agents::Result<ValidationDecision> {
             let config = judge_config(i.config)?;
             let mut artifact_requested = false;
@@ -834,6 +879,57 @@ impl Evidence {
                         return Ok(report_failure(assessment, confirmed));
                     }
                 });
+            }
+            // Resolve intent once per objective, independently of the files the model happened to touch.
+            if i.config.get("final_changes") == Some(&Value::Bool(true)) {
+                let mut prior =
+                    matching_results().filter_map(|r| r.metrics.get("change_objective"));
+                let resolved = if let Some(first) = prior.next() {
+                    if prior.any(|other| other != first) {
+                        return Ok(decision(
+                            GateOutcome::Unknown,
+                            "Conflicting change requirements",
+                        ));
+                    }
+                    proof::Objective::parse(&first.to_string())
+                } else {
+                    let mut intent = config.clone();
+                    intent.criteria = vec![r#"Identify the current operator's requested final changes, not a plan or an execution report. Return only {"change":BOOL,"repair":BOOL,"paths":[...],"contains":{}}. In contains map each explicitly requested literal or section heading to its file as {"relative/path":["exact text"]}; use {} if none. Never invent expected text. Set change only if an actual edit or creation is required. Include every explicitly required file as an exact workspace-relative path, not examples, optional alternatives or a path to inspect. Use [] when no particular file is required. Set repair only if the operator requests a repair or change, never for diagnosis, running a check or reporting its failure alone. If ambiguous or unresolved return {}. Earlier dialogue may resolve references but cannot add requirements."#.into()];
+                    let mut context = json!({"change_targets":true,"workspace":self.state.root,"current_operator_guidance":task.operator_guidance()});
+                    if let Some((user, assistant)) = task.previous_exchange() {
+                        context["preceding_exchange"] =
+                            json!({"operator":user,"assistant":assistant});
+                        let earlier = task.earlier_dialogue();
+                        if !earlier.is_empty() {
+                            context["earlier_dialogue"] = json!(earlier);
+                        }
+                    }
+                    let request = ValidationObservationRequest::Interpret {
+                        id: "change_objective".into(),
+                        config: intent,
+                        objective: task.objective.into(),
+                        context,
+                    };
+                    let Some(item) = i.observations.get("change_objective") else {
+                        return Ok(ValidationDecision::NeedObservations {
+                            requests: vec![request],
+                            checkpoint: Value::Null,
+                        });
+                    };
+                    match &item.result {
+                        ObservationResult::Interpretation { json } if item.request == request => {
+                            proof::Objective::parse(json)
+                        }
+                        _ => None,
+                    }
+                };
+                let Some(resolved) = resolved else {
+                    return Ok(decision(
+                        GateOutcome::Unknown,
+                        "Change requirements unavailable",
+                    ));
+                };
+                objective = Some(resolved);
             }
             // Preserve the restricted adapter's existing requirement to repair a failed target.
             // Only resolve multiplicity once actual receipts could otherwise allow completion.
@@ -1042,6 +1138,71 @@ impl Evidence {
             ))
         };
         let mut outcome = evaluate()?;
+        if unknown_change && !changed && matches!(assessment.work, Some(ValidationRework::Repair)) {
+            assessment.work = Some(ValidationRework::Clarify);
+        }
+        if let Some(goal) = &objective {
+            let missing = goal.missing(&retained_files)
+                || match self
+                    .state
+                    .tested
+                    .lock()
+                    .unwrap()
+                    .content_matches(&self.state.root, goal)
+                {
+                    Some(true) => false,
+                    Some(false) => true,
+                    None => {
+                        unknown_change = true;
+                        true
+                    }
+                };
+            let irreversible = matches!(assessment.work, Some(ValidationRework::Stop));
+            if !irreversible
+                && !goal.repair
+                && matches!(assessment.work, Some(ValidationRework::Repair))
+            {
+                assessment.work = Some(ValidationRework::Clarify);
+            }
+            if !irreversible
+                && missing
+                && matches!(
+                    outcome,
+                    ValidationDecision::Complete {
+                        outcome: GateOutcome::Pass | GateOutcome::Fail,
+                        ..
+                    }
+                )
+            {
+                // A report cannot unblock a missing edit. Never turn an exact evidence restriction into a repair grant.
+                assessment.work = Some(match assessment.work {
+                    Some(ValidationRework::Evidence(_) | ValidationRework::Clarify) => {
+                        ValidationRework::Clarify
+                    }
+                    _ if unknown_change || !goal.repair => ValidationRework::Clarify,
+                    _ => ValidationRework::Repair,
+                });
+                assessment.reason_code = "missing_edit";
+                if let ValidationDecision::Complete {
+                    outcome: gate,
+                    metrics,
+                    reason,
+                    ..
+                } = &mut outcome
+                {
+                    *gate = if unknown_change {
+                        GateOutcome::Unknown
+                    } else {
+                        GateOutcome::Fail
+                    };
+                    metrics["edit_required"] = json!(true);
+                    *reason = "Required final changes are not established".into();
+                }
+            }
+            if let ValidationDecision::Complete { metrics, .. } = &mut outcome {
+                metrics["change_objective"] = serde_json::to_value(goal)?;
+            }
+        }
         if let ValidationDecision::NeedObservations {
             requests,
             checkpoint,
@@ -1063,6 +1224,9 @@ impl Evidence {
                         || i.config.get("working_context") == Some(&Value::Bool(true))))
             {
                 let mut reserved = obligation_metrics(false, false);
+                if let Some(goal) = &objective {
+                    reserved["change_objective"] = serde_json::to_value(goal)?;
+                }
                 if task.compares_attempts()
                     && let Some(progress) = assessment.verified_attempt()
                 {

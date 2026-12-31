@@ -65,7 +65,9 @@ def local_model(
                 return
             if resolving:
                 payload = json.loads(request["messages"][-1]["content"])
-                if "failed_checks" in payload["context"]:
+                if "change_targets" in payload["context"]:
+                    reply = json.dumps((outcomes or {}).get((payload["objective"], "changes"), {}))
+                elif "failed_checks" in payload["context"]:
                     reports = {"No report.": "missing", "Ambiguous.": "unknown"}
                     reply = json.dumps({"report": reports.get(payload["context"]["turn_reply"], "reported")})
                 elif "artifact_reply" in payload["context"]:
@@ -2194,6 +2196,48 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(len(set(reviews)), 4)
         self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
         self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
+
+    def test_final_changes_does_not_trust_a_completion_claim(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        for change, expected in [(True, "failed"), (False, "completed")]:
+            objective = "Edit guide." if change else "Discuss the guide."
+            self.outcomes[(objective, "changes")] = {"change": change, "repair": change,
+                "paths": ["guide"] if change else [], "contains": {}}
+            events, requests = self.session(["Done."], [("You > ", objective)],
+                label=f"claim-{change}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertFalse(any(e["event"] in ("test", "mutation", "command") for e in events))
+            self.assertEqual(sum("change_targets" in json.dumps(q) for q in requests), 1)
+
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_final_changes_require_both_files_and_requested_text(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Update both files and include the heading Required in B."
+        self.outcomes[(objective, "changes")] = {"change": True, "repair": True,
+            "paths": ["A", "B"], "contains": {"B": ["Required"]}}
+        def read(path):
+            return ("file_read", {"path": str(self.root / path)})
+        def edit(path, old, new):
+            return ("file_edit", {"path": str(self.root / path), "old_text": old, "new_text": new})
+        for revert, text, expected in [(True, "Required", "failed"), (False, "Other", "failed"), (False, "Required", "completed")]:
+            for name in ["A", "B"]:
+                (self.root / name).write_text("user\nold\n")
+            replies = [read("A"), edit("A", "old", "new"), read("B"), edit("B", "old", text)]
+            if revert:
+                replies += [read("A"), edit("A", "new", "old")]
+            events, _ = self.session(replies + ["All done."],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (2 + int(revert)),
+                label=f"both-{revert}-{text}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read", "file_edit"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertEqual((self.root / "A").read_text(), "user\nold\n" if revert else "user\nnew\n")
+            self.assertEqual((self.root / "B").read_text(), f"user\n{text}\n")
 
     def test_review_and_changed_approval(self):
         original = self.lib.read_bytes()

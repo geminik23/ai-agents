@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Repository completion: distinguish retained changes from reverted edits and optionally check all resolved file targets and required text
 - Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
 - Independent work: keep chatting during bounded read-only tasks in a Rust host, control individual jobs and inspect current repository evidence on Linux
 - Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
@@ -19,6 +20,7 @@
 - Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
 
 ### Changed
+- Workspace policies: use a canonical local policy path without symbolic links so replacement invalidates validation
 - Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
 - Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
