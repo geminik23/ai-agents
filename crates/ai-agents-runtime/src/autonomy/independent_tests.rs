@@ -729,6 +729,50 @@ async fn delivery_conversation_actor_and_expiry() {
     }
 }
 
+// A completion that races a foreground turn must remain eligible without another user input.
+#[tokio::test]
+async fn delivery_wait_survives_busy_foreground() {
+    timeout(Duration::from_secs(10), async {
+        let p = RecordingProvider::gated();
+        let (chat, _, _) = fixture(p.clone(), 4);
+        let h = Arc::new(
+            IndependentWorkHost::new(chat, SharedBudget::new(Default::default()).unwrap(), 1, 1)
+                .unwrap(),
+        );
+        let s = h
+            .connect_delivery(Arc::new(Recipient::default()), 1)
+            .unwrap();
+        let goal = h
+            .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        let id = h
+            .submit(
+                "work",
+                operation(RecordingProvider::new(&["done"])),
+                Arc::new(Target::default()),
+            )
+            .unwrap();
+        h.bind_delivery(goal, id).unwrap();
+        let turn = tokio::spawn({
+            let h = h.clone();
+            async move { h.chat("unrelated").await }
+        });
+        entered(&p).await;
+        h.wait(id).await.unwrap();
+        let wait = s.wait();
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        p.release.as_ref().unwrap().add_permits(1);
+        turn.await.unwrap().unwrap();
+        let notice = wait.await.unwrap();
+        assert_eq!(notice.goal(), goal);
+        assert_eq!(notice.work().id, id);
+        assert!(h.shutdown().await.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 // Closing an empty registry must wake a receiver even without any worker to cancel.
 #[tokio::test]
 async fn delivery_shutdown_wakes_empty_host() {

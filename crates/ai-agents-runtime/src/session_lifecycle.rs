@@ -54,9 +54,28 @@ impl RuntimeAgent {
     // Serialize the short output decision with turns, actor changes and restore, never with device I/O.
     // The last committed identity remains visible during uncertain recovery and cannot authorize disclosure.
     pub(crate) fn admit_idle_delivery<T>(&self, decide: impl FnOnce() -> Result<T>) -> Result<T> {
-        let busy = |_| AgentError::Other("conversation not idle".into());
-        let _root = self.root_turn_gate.try_lock().map_err(busy)?;
-        let _mutation = self.autonomy_mutations.try_write().map_err(busy)?;
+        self.try_idle_delivery(decide)
+            .ok_or_else(|| AgentError::Other("conversation not idle".into()))?
+    }
+
+    // Distinguish transient contention from a session that must reject disclosure, including failed recovery.
+    pub(crate) fn try_idle_delivery<T>(
+        &self,
+        decide: impl FnOnce() -> Result<T>,
+    ) -> Option<Result<T>> {
+        let _root = self.root_turn_gate.try_lock().ok()?;
+        let _mutation = self.autonomy_mutations.try_write().ok()?;
+        Some(self.check_delivery_input().and_then(|_| decide()))
+    }
+
+    // Wait for contention to clear without holding one lock while awaiting the other. Recheck both at admission.
+    pub(crate) async fn delivery_boundary(&self) {
+        drop(self.root_turn_gate.lock().await);
+        drop(self.autonomy_mutations.write().await);
+    }
+
+    // Pending questions are input owners even when they do not hold a root turn.
+    fn check_delivery_input(&self) -> Result<()> {
         self.check_autonomy_access()?;
         if self.pending_automatic_input.read().is_some()
             || self.pending_skill_id.read().is_some()
@@ -69,7 +88,7 @@ impl RuntimeAgent {
         {
             return Err(AgentError::Other("conversation awaiting input".into()));
         }
-        decide()
+        Ok(())
     }
 
     /// Start an empty conversation without inheriting runtime-injected context or deleting a stored session.

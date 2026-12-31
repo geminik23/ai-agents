@@ -2878,16 +2878,24 @@ mod tests {
             until: Instant::now(),
             displayed: false,
         };
-        for (w, h, fits) in [(3, 4, false), (80, 20, true)] {
+        let too_long = super::super::Overlay {
+            attempt,
+            text: "long".repeat(200),
+            until: Instant::now(),
+            displayed: false,
+        };
+        let mut overlays = [too_long, overlay];
+        for (w, h, fits) in [(3, 4, false), (80, 7, true)] {
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
             terminal
                 .draw(|f| {
                     app.render(f);
-                    assert_eq!(overlay.draw(f), fits);
+                    assert_eq!(super::super::draw_notices(f, &mut overlays), fits);
                 })
                 .unwrap();
             if fits {
+                assert!(overlays[0].text.contains("Execution:"));
                 session.displayed(attempt).unwrap();
             }
         }

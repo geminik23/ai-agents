@@ -165,6 +165,17 @@ impl Overlay {
     }
 }
 
+// One bounded projection per admitted result. A clipped report stays eligible on resize without
+// preventing a shorter one from being displayed first.
+fn draw_notices(frame: &mut ratatui::Frame, overlays: &mut [Overlay]) -> bool {
+    if let Some(index) = overlays.iter().position(|o| o.draw(frame)) {
+        overlays.swap(0, index);
+        true
+    } else {
+        false
+    }
+}
+
 async fn render_session(
     agent: Arc<RuntimeAgent>,
     config: CliReplConfig,
@@ -209,13 +220,15 @@ async fn render_session(
     let mut input_open = true;
     let mut draw_error = None;
     let mut incoming: Option<DeliveryNotice> = None;
-    let mut overlay: Option<Overlay> = None;
+    let mut overlays = Vec::<Overlay>::new();
     loop {
         if !stopping {
             app.refresh_memory().await;
         }
         let idle = !stopping && input_open && app.accepts_notice();
         let mut painted = false;
+        // Acquire output before authorization, not between constructing and flushing a private frame.
+        let stdout = delivery.filter(|_| idle).map(|_| io::stdout().lock());
         if draw_error.is_none()
             && let Err(error) = terminal.draw(|frame| {
                 app.render(frame);
@@ -224,25 +237,21 @@ async fn render_session(
                     if !idle {
                         return;
                     }
-                    if overlay.as_ref().is_some_and(|o| {
-                        (o.displayed && o.until <= std::time::Instant::now())
-                            || !session.visible(o.attempt)
-                    }) {
-                        overlay = None;
-                    }
+                    overlays.retain(|o| {
+                        (!o.displayed || o.until > std::time::Instant::now())
+                            && session.visible(o.attempt)
+                    });
                     if let Some(notice) = incoming.take()
                         && let Ok((attempt, text)) = session.present(notice)
                     {
-                        overlay = Some(Overlay {
+                        overlays.push(Overlay {
                             attempt,
                             text,
                             until: std::time::Instant::now(),
                             displayed: false,
                         });
                     }
-                    if let Some(o) = &overlay {
-                        painted = o.draw(frame);
-                    }
+                    painted = draw_notices(frame, &mut overlays);
                 }
             })
         {
@@ -252,19 +261,20 @@ async fn render_session(
             output.close();
             let _ = endpoint.send(Endpoint::Shutdown);
         }
+        drop(stdout);
         if painted
             && draw_error.is_none()
-            && let (Some(session), Some(o)) = (delivery, &mut overlay)
+            && let (Some(session), Some(o)) = (delivery, overlays.first_mut())
             && !o.displayed
         {
             o.displayed = session.displayed(o.attempt).is_ok();
             o.until = std::time::Instant::now() + Duration::from_secs(6);
             if !o.displayed {
-                overlay = None;
+                overlays.remove(0);
             }
         }
         tokio::select! {
-            Ok(notice) = async {delivery.unwrap().wait().await}, if delivery.is_some() && idle && overlay.is_none() && incoming.is_none() => {incoming=Some(notice);}
+            Ok(notice) = async {delivery.unwrap().wait().await}, if delivery.is_some() && idle && !overlays.iter().any(|o| o.displayed) && incoming.is_none() => {incoming=Some(notice);}
             result=&mut driver => {
                 // The original driver has returned an actual result or protected error; drain its bounded suffix first.
                 while let Ok(event)=output.try_recv() {app.host_output(event);}

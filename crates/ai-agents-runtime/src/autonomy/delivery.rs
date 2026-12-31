@@ -326,34 +326,45 @@ impl DeliverySession {
 
     /// Return a current reference only at an idle boundary. Rescan all slots after coalescing or a gap.
     pub fn pending(&self) -> Result<Option<DeliveryNotice>> {
-        self.host.chat.admit_idle_delivery(|| {
-            let book = self.host.delivery.lock();
-            self.check(&book, None)?;
-            for selection in book.slots.values() {
-                let Some(job) = &selection.job else { continue };
-                let notice = DeliveryNotice {
-                    goal: selection.goal,
-                    connection: self.connection,
-                    work: job.state.lock().status,
-                };
-                if selection.progress.next(notice, book.max_attempts).is_some()
-                    && self.resolve(&book, notice).is_ok()
-                {
-                    return Ok(Some(notice));
-                }
-            }
-            Ok(None)
-        })
+        self.host.chat.admit_idle_delivery(|| self.scan())
     }
 
-    /// Poll only while the foreground is idle. Drop this wait on input, then subscribe again after the turn.
+    // The caller holds foreground admission, so one scan sees no interleaved conversation mutation.
+    fn scan(&self) -> Result<Option<DeliveryNotice>> {
+        let book = self.host.delivery.lock();
+        self.check(&book, None)?;
+        for selection in book.slots.values() {
+            let Some(job) = &selection.job else { continue };
+            let notice = DeliveryNotice {
+                goal: selection.goal,
+                connection: self.connection,
+                work: job.state.lock().status,
+            };
+            if selection.progress.next(notice, book.max_attempts).is_some()
+                && self.resolve(&book, notice).is_ok()
+            {
+                return Ok(Some(notice));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Poll outside foreground callbacks. Drop this wait on input, then subscribe again after the turn.
     pub async fn wait(&self) -> Result<DeliveryNotice> {
         let mut changes = self.host.delivery_changes();
         loop {
-            if let Some(notice) = self.pending()? {
-                return Ok(notice);
+            match self.host.chat.try_idle_delivery(|| self.scan()) {
+                Some(Ok(None)) => changes.changed().await.map_err(|_| denied())?,
+                Some(Ok(Some(notice))) => return Ok(notice),
+                Some(Err(error)) => return Err(error),
+                None => {
+                    self.check(&self.host.delivery.lock(), None)?;
+                    tokio::select! {
+                        _ = self.host.chat.delivery_boundary() => (),
+                        change = changes.changed() => change.map_err(|_| denied())?,
+                    }
+                }
             }
-            changes.changed().await.map_err(|_| denied())?;
         }
     }
 
