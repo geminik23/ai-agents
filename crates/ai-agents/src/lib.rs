@@ -194,7 +194,7 @@ pub mod llm {
         NativeProviderState, NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice,
         ToolSelection,
     };
-    pub use ai_agents_llm::LLMRegistry;
+    pub use ai_agents_llm::{BudgetSnapshot, LLMRegistry, SharedBudget, SharedBudgetLimits};
     pub use ai_agents_llm::multi::MultiLLMRouter;
     pub use ai_agents_llm::routing::*;
 

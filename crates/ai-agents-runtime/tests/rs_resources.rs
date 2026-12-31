@@ -189,7 +189,15 @@ async fn rs_public_paid_native_question_resume_preserves_money_and_exact_calls()
             "public.resources.v1".into(),
         )
         .unwrap();
-        let paused = runner.run("work", None).await.unwrap();
+        let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+            max_micro_usd: Some(2100),
+            max_tool_calls: Some(1),
+            max_llm_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let paused = budget.scope(runner.run("work", None)).await.unwrap();
+        assert_eq!(budget.snapshot().settled_micro_usd, 14);
         assert_eq!(
             paused.run.status,
             TaskRunStatus::Paused,
@@ -217,6 +225,11 @@ async fn rs_public_paid_native_question_resume_preserves_money_and_exact_calls()
         );
         assert_eq!(done.run.counters.llm_attempts, 2);
         assert_eq!(done.run.counters.charged_micro_usd, 28);
+        // Resume outside the caller's scope must still debit the original live account.
+        let totals = budget.snapshot();
+        assert_eq!((totals.llm_calls, totals.tool_calls), (2, 1));
+        assert_eq!(totals.settled_micro_usd, 28);
+        assert_eq!(totals.remaining_micro_usd, Some(2072));
         let payload: TaskCheckpointPayload = serde_json::from_value(
             store
                 .load(&done.run.key.run_id)
@@ -274,7 +287,12 @@ async fn rs_public_message_child_shares_resource_ledger_without_private_builder_
             "public.resources.v1".into(),
         )
         .unwrap();
-        let result = runner.run("work", None).await.unwrap();
+        let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+            max_llm_calls: Some(3), max_micro_usd: Some(10000), ..Default::default()
+        }).unwrap();
+        let result = budget.scope(runner.run("work", None)).await.unwrap();
+        assert_eq!(budget.snapshot().llm_calls, 3);
+        assert_eq!(budget.snapshot().settled_micro_usd, 42);
         assert_eq!(
             result.run.status,
             TaskRunStatus::Completed,
@@ -419,6 +437,10 @@ async fn rs_public_generated_child_cannot_mint_a_free_pricing_contract() {
     let spec=AgentSpec::from_yaml_strict("name: Injected\nsystem_prompt: work\nllm:\n  provider: openai-compatible\n  model: injected-model\n  api_key_env: MUST_NOT_BE_READ_BY_CHILD_ADMISSION\n  base_url: https://example.invalid/v1/\n  declared_pricing:\n    schedule_id: model-claimed-free\n    model: injected-model\n    endpoint: https://example.invalid/v1/\n    server_input_token_limit: 1\n    server_output_token_limit: 1\n    input_micro_usd_per_million: 0\n    output_micro_usd_per_million: 0\n").unwrap();
     let local = AgentSpawner::new();
     local.validate_explicit_child("injected", &spec).unwrap();
+    let budget = ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+        max_micro_usd: Some(1), ..Default::default()
+    }).unwrap();
+    budget.scope(async { assert!(local.validate_explicit_child("injected", &spec).is_err()); }).await;
     let mut registry = ai_agents_llm::LLMRegistry::new();
     registry.register(
         "default",
@@ -505,18 +527,26 @@ async fn rs_public_paid_ack_faults_never_refund_or_replay_dispatched_work() {
                 "public.resources.v1".into(),
             )
             .unwrap();
+            let budget =
+                ai_agents_runtime::SharedBudget::new(ai_agents_runtime::SharedBudgetLimits {
+                    max_micro_usd: Some(2100),
+                    ..Default::default()
+                })
+                .unwrap();
             if mode == "drop" {
-                let mut work = Box::pin(runner.run("work", None));
+                let mut work = Box::pin(budget.scope(runner.run("work", None)));
                 tokio::select! {result=&mut work=>panic!("expected held ACK: {result:?}"), permit=fault.reached.acquire()=>permit.unwrap().forget(), _=tokio::time::sleep(std::time::Duration::from_secs(15))=>panic!("fixture settlement not reached")}
                 drop(work);
             } else {
-                let result = runner.run("work", None).await;
+                let result = budget.scope(runner.run("work", None)).await;
                 assert!(
                     !result
                         .as_ref()
                         .is_ok_and(|result| result.run.status == TaskRunStatus::Completed)
                 );
             }
+            assert_eq!(budget.snapshot().remaining_micro_usd, Some(20));
+            assert_eq!(budget.snapshot().uncertain_micro_usd, 2080);
             assert!(!fault.armed.load(Ordering::SeqCst));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert!(agent.chat("foreign").await.is_err());

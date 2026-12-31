@@ -1251,7 +1251,7 @@ impl RunExecution {
         Ok(())
     }
 
-    /// Intersects only actual active, wall and inherited composition limits; None never suppresses accounting or a live restriction.
+    /// Intersect live shared, task and inherited clocks without exporting an active budget as a permanent wall deadline.
     /// Local composition time does not replace the coordinating run's independent aggregate clock.
     pub(crate) fn remaining_duration(&self) -> Option<std::time::Duration> {
         let consumed = match self.consumed_active_millis() {
@@ -1267,6 +1267,7 @@ impl RunExecution {
         });
         [
             active,
+            self.owner.budgets.remaining(),
             self.expiry_projection
                 .map(|expiry| expiry.saturating_duration_since(Instant::now())),
             super::composition::current_composition_deadline()
@@ -1565,6 +1566,10 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     fn reject_priced_request(&self) {
         self.stop("priced_capability_missing");
     }
+    // This host ceiling cannot be raised by a task-only limit revision.
+    fn reject_shared_budget(&self) {
+        self.stop("shared_budget");
+    }
     /// Frozen wrappers request billing proof only for hard-priced runs.
     fn requires_priced_llm(&self) -> bool {
         self.limits.max_micro_usd.is_some()
@@ -1657,6 +1662,8 @@ pub(crate) async fn scope_execution<F: std::future::Future>(
         *execution.owner.events.write() = Some(sink.clone());
         sink.execution(&execution);
     }
+    // Resume reinstalls the original live accounts, intersecting any narrower caller scope.
+    let budgets = execution.owner.budgets.clone();
     let todos = execution.task_todos();
     let run_id = execution.run_id.clone();
     let snapshot = execution.acknowledged_snapshot();
@@ -1689,6 +1696,7 @@ pub(crate) async fn scope_execution<F: std::future::Future>(
             ),
         ),
     );
+    let scoped = Box::pin(budgets.scope(scoped));
     if let Some((store, binding)) = todos {
         ai_agents_tools::scope_task_todos(store, binding, scoped).await
     } else {

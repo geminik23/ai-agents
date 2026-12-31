@@ -15,6 +15,7 @@ pub mod orchestration;
 pub mod spawner;
 pub mod spec;
 
+pub use ai_agents_llm::{BudgetSnapshot, SharedBudget, SharedBudgetLimits};
 pub use builder::AgentBuilder;
 pub use optimization::{
     AwaitBeforeNextTurn, BackgroundOverflowPolicy, MainResponseDraft, MaintenanceMode,

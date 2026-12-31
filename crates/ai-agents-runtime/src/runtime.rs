@@ -7610,6 +7610,7 @@ impl RuntimeAgent {
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
     /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
+    /// A shared tool hold is consumed only at actual dispatch, not on review, local refusal or resumed message delivery.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
@@ -7674,6 +7675,15 @@ impl RuntimeAgent {
                 ));
             }
         }
+        let budgets = ai_agents_llm::BudgetScope::capture();
+        let shared = budgets
+            .tool(ctx.canonical_id == "command")
+            .map_err(|error| {
+                if let Some(run) = &execution {
+                    run.stop("shared_budget");
+                }
+                AgentError::Tool(error.to_string())
+            })?;
         // Retain the real host implementation through admission and execution so a slot swap cannot reuse a dead pointer's receipt.
         let mut footprint_binding = None;
         let mut admitted_footprint = None;
@@ -7710,6 +7720,9 @@ impl RuntimeAgent {
         let timer_duration = bounds.map_or(timer_duration, |bounds| {
             timer_duration.min(bounds.remaining())
         });
+        let timer_duration = budgets
+            .remaining()
+            .map_or(timer_duration, |time| time.min(timer_duration));
         let invocation_deadline = crate::autonomy::invocation_clock::now()
             .checked_add(timer_duration)
             .ok_or_else(|| AgentError::Config("tool deadline overflow".into()))?;
@@ -7811,6 +7824,7 @@ impl RuntimeAgent {
                         )
                     })
                     || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
+                    || budgets.remaining().is_some_and(|time| time.is_zero())
                     || (managed && crate::autonomy::invocation_clock::now() >= invocation_deadline)
                 {
                     return Ok(ToolResult::error(
@@ -7822,6 +7836,7 @@ impl RuntimeAgent {
                 if let Some(custody) = &custody_for_future {
                     custody.store(true, Ordering::SeqCst);
                 }
+                shared.dispatch();
                 invoked_by_future.store(true, Ordering::SeqCst);
                 if !ctx.classification.read_only {
                     crate::autonomy::invocation::start_observation_mutation(
