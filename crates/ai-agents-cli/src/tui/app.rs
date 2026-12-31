@@ -287,6 +287,8 @@ pub struct App {
     host_busy: bool,
     #[cfg(target_os = "linux")]
     pub(super) permissions: Option<Arc<crate::repository::permissions::Controller>>,
+    #[cfg(target_os = "linux")]
+    pub(super) repository_host: bool,
     host_generation: u64,
     hidden_modal: Option<ModalState>,
     host_prompt: Option<(u64, String, Option<QuestionRequest>)>,
@@ -491,6 +493,17 @@ impl App {
             }
             Output::Flush(ack) => {
                 let _ = ack.send(());
+            }
+            #[cfg(target_os = "linux")]
+            Output::Control {
+                generation,
+                message,
+            } => {
+                if generation == self.host_generation {
+                    self.host_busy = false;
+                    self.is_thinking = false;
+                    self.add_system_message(&message);
+                }
             }
             Output::Rejected {
                 generation,
@@ -811,6 +824,8 @@ impl App {
             host_busy: false,
             #[cfg(target_os = "linux")]
             permissions: None,
+            #[cfg(target_os = "linux")]
+            repository_host: false,
             host_generation: 0,
             hidden_modal: None,
             host_prompt: None,
@@ -1349,11 +1364,20 @@ impl App {
                     return UpdateResult::Continue;
                 }
             }
-            if command && prepared.is_none() && !text.starts_with("/task ") {
+            #[cfg(target_os = "linux")]
+            let explore =
+                self.repository_host && crate::repository::investigations::reserved(&text);
+            #[cfg(not(target_os = "linux"))]
+            let explore = false;
+            if explore && (!command || self.host_busy || self.host_prompt.is_some()) {
+                self.add_toast("Type Explore controls explicitly when idle");
+                return UpdateResult::Continue;
+            }
+            if command && !explore && prepared.is_none() && !text.starts_with("/task ") {
                 self.input = TextArea::default();
                 return self.handle_slash_command(&text).await;
             }
-            let control = command && prepared.is_none() && text.starts_with("/task ");
+            let control = command && prepared.is_none() && (explore || text.starts_with("/task "));
             if !control && prepared.is_none() {
                 if self.host_busy || !self.commands.is_empty() {
                     self.add_toast("Wait for the current operation");
@@ -1437,7 +1461,7 @@ impl App {
                     self.chat_start = Some(Instant::now());
                     self.is_thinking = true;
                     self.observed_tool_names.clear();
-                    if control {
+                    if control && !explore {
                         self.add_system_message(&format!("You: {text}"));
                     }
                 }

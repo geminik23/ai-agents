@@ -145,6 +145,31 @@ An ignored test with a free-form reason can make the whole report ambiguous, eve
 
 Use only trusted repositories with the standard Rust test harness. This channel separates normal output from results; it does not authenticate hostile code that writes directly to the result pipe. Custom harnesses are unsupported. The Rust harness marks `--logfile` deprecated; an incompatible toolchain may reject it. The host never falls back to grading stdout or running a second command.
 
+#### Investigate a file while chatting (development, Linux) {#repository-explore}
+
+From a trusted disposable project containing `README.md`, use the development CLI and the long-running example. Validation is provider-free. Running can send history, instructions, file contents and tool results to the configured model, incur charges and modify reviewed files. Set `OPENAI_API_KEY` for the example only when authorized. The restricted test runner requires rustup, bubblewrap and cached dependencies.
+
+```sh
+ai-agents-cli validate /absolute/path/to/repository-autonomous.yaml --workspace-target README.md
+ai-agents-cli run /absolute/path/to/repository-autonomous.yaml --workspace-target README.md --plain
+```
+
+Omit `--plain` for the TUI. Review each separate startup choice: output retention, workspace sharing, compaction and investigation. Declining stops startup. Number the distinct `--workspace-target` files from 1 in argument order. Each investigation gets one file, a separate read-only runtime and no command, write, instruction injection, retained output or standing approvals. The foreground still has its own grants. Use only on a private terminal and keep external writers under control.
+
+| Typed when idle | Result |
+|---|---|
+| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. Inspect the new job number. |
+| `/explore ask 1 Locate the installation instructions` | Allow the primary model to select reads and searches of target 1. This sends the request and may send file text and incur charges. |
+| `/explore status 1` or `/explore wait 1` | Inspect job 1 and its current revision, or wait for up to two seconds. Waiting does not cancel it. |
+| `/explore correct 1 REV TEXT` | Replace `REV` with the observed revision. For a direct search this retires the old selection before a new search of the same file. For model work this requests a correction; check status for application or a missed correction. |
+| `/explore continue 1 REV` | Continue a managed investigation only at an acknowledged Continue pause. |
+| `/explore cancel 1 REV` or `/explore revoke 1 REV` | Request cancellation or revoke the result binding. Revocation is not cancellation. Check status; shutdown waits for worker cleanup and reports unresolved work. |
+| `/explore budget` | Show shared model, tool and command admission counts including outstanding calls. These are not prices. |
+
+Ask another question before the investigation finishes. When idle, the terminal can show the current job and target numbers, observed line ranges (up to eight) and coverage without another prompt. This is evidence of what was read, not a model answer or proof that a search was exhaustive. No source excerpts are printed in the notice. A changed target, replaced conversation, expired selection or revoked binding cannot deliver the old report. A display is not a receipt. Replacing the conversation invalidates the investigation connection; restart the CLI to enable a fresh one. Restarting does not resume investigations. If delivery fails after acceptance, use the reported job number to inspect status rather than resubmitting. If shutdown reports unresolved work, do not retry or remove the workspace. An embedding caller can retain the original owner and unresolved IDs by downcasting the error to `ai_agents_cli::repository::InvestigationRecovery`. An exited CLI process cannot provide in-process recovery.
+
+To opt in, use the example's `metadata.repository_explore` map with built-in commands, one direct model, selected files, and `file_read` and `grep` in every active state. All six fields are required: `parallel` is the maximum active jobs, `capacity` counts all accepted jobs including finished jobs (1 ≤ parallel ≤ capacity ≤ 64). `max_llm_calls`, `max_tool_calls`, `max_command_calls` are shared counts; zero prevents admission. Commands consume a tool call too. `max_wall_seconds` is a positive deadline measured from account creation including human waits. Task limits still apply. Each model investigation is limited to four turns and eight model calls. Omitting the map leaves the existing foreground behavior unchanged.
+
 #### Compact repository history (development) {#repository-compaction}
 
 Use [request compaction](@/docs/yaml-reference.md#request-compaction) with one direct `llm` and no `llms` map. In this host, `memory` requires `type: compacting` and `compress_at_context_percent` (1–99). The only optional memory fields are `max_summary_length`, `max_recent_messages`, `summarize_batch_size` and `compress_threshold`. Leave `memory` out for the previous behavior. Actor memory, separate summary destinations, storage settings and investigation memory are not enabled by this option.
@@ -325,7 +350,7 @@ Ordinary composing parents can wait for independently hosted child tasks. Their 
 
 ### Embedded idle notifications (development) {#embedded-delivery}
 
-A Rust application can supply the original `Arc<RuntimeAgent>` and a [live delivery session](@/docs/rust-api.md#idle-delivery) to `ai_agents_cli::CliRepl::with_delivery(agent, session)?.run()` or `ai_agents_cli::tui::run_tui_with_delivery(agent, config, theme, session)`. The application must install appropriate approval handling, authenticate the terminal operator and keep the independent work host alive through shutdown. Ordinary `run` and YAML alone do not create that host.
+A Rust application can supply the original `Arc<RuntimeAgent>` and a [live delivery session](@/docs/rust-api.md#idle-delivery) to `ai_agents_cli::CliRepl::with_delivery(agent, session)?.run()` or `ai_agents_cli::tui::run_tui_with_delivery(agent, config, theme, session)`. The application must install appropriate approval handling, authenticate the terminal operator and keep the independent work host alive through shutdown. Ordinary `run` does not create that host. The [Linux repository option](#repository-explore) additionally requires operator-selected targets and consent.
 
 A plain `[Work]` notice can arrive without another line of input. The TUI shows a temporary overlay outside the conversation transcript; resize if it cannot fit. A pending prompt retains its reply, and the overlay does not select a task or clear the editor. A successful write or complete draw records presentation, **not** an authenticated receipt. Protect terminal scrollback and redirects. Reconnecting the same live host may show an unconfirmed result again; starting another CLI process does not reconnect it.
 

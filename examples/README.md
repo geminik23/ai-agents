@@ -666,12 +666,13 @@ The helper's fixed host marker selects that Rust application only where adapters
 | File | Description |
 |------|-------------|
 | `repository.yaml` | Discuss and implement work in one repository session, with reviewed edits, isolated Cargo tests or explicitly trusted local commands |
+| `repository-autonomous.yaml` | Development Linux CLI: opt into shared limits, read-only investigation, compaction, output lookup and final-change checks with explicit workspace targets |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
 | `workspace-root.yaml` | Host-bound task over a whole workspace root with protected checker inputs and a trusted external checker |
 
-The standard CLI owns the `repository.yaml` host; the example binary also exposes a compatibility wrapper. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
+The standard CLI owns both repository recipes; the example binary also exposes a compatibility wrapper for `repository.yaml`. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
 
 ## Rust Examples
 

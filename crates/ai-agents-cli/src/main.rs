@@ -21,7 +21,7 @@ async fn async_main() -> anyhow::Result<()> {
         .action(ArgAction::Append)
         .value_name("RELATIVE_FILE")
         .value_parser(clap::value_parser!(std::path::PathBuf))
-        .help("Select a repository file for declared instructions or read-only comparisons. Repeat for additional files")
+        .help("Select a repository file for instructions, comparisons or opt-in /explore. Repeat in target number order")
     };
     let matches = Cli::command()
         .mut_subcommand("run", |cmd| {

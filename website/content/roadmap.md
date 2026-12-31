@@ -42,7 +42,7 @@ This patch addresses Rust API documentation builds, rejects invalid [parallel to
 
 [Session permissions](@/docs/cli.md#session-permissions) let Linux repository operators choose individual review, remember exact commands or explicitly switch to trusted local access in either terminal interface.
 
-[Repository discovery](@/docs/cli.md#repository-discovery) lets you search a trusted workspace without local command execution, load instructions for selected files and inspect changes since the task began.
+[Repository discovery](@/docs/cli.md#repository-discovery) lets you search a trusted workspace without local command execution, load instructions for selected files and inspect changes since the task began. The [long-running Linux CLI recipe](@/docs/cli.md#repository-explore) connects independent reads and idle results with shared limits, optional compaction and final change checks.
 
 [Task recovery](@/docs/yaml-reference.md#verified-attempts) can compare verified attempts, explain a failed check and use the existing bounded replan policy.
 

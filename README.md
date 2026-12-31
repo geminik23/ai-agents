@@ -102,7 +102,7 @@ The runtime also reuses capacity in [independent tool batches](website/content/d
 
 Rust hosts can [keep chatting during a read-only investigation](website/content/docs/rust-api.md#independent-work) in a development checkout. Try the offline `independent-work` example to finish two turns before a seat lookup returns.
 
-In a development checkout, the [Linux repository host](website/content/docs/cli.md#repository-discovery) can search files without a command grant and compare selected paths with their task-start, staged and committed versions.
+In a development checkout, the [Linux repository host](website/content/docs/cli.md#repository-discovery) can search files without a command grant and compare selected paths with their task-start, staged and committed versions. Use the [long-running recipe](examples/yaml/code-agent/repository-autonomous.yaml) to [investigate a selected file while chatting](website/content/docs/cli.md#repository-explore) under shared limits.
 
 The development [usage report](website/content/docs/yaml-reference.md#usage-fields) separates provider counts, text estimates and unknown values. It also shows which model calls have prices.
 

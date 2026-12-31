@@ -5,7 +5,7 @@
 ### Added
 - Repository completion: distinguish retained changes from reverted edits and optionally check all resolved file targets and required text
 - Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
-- Independent work: keep chatting during bounded read-only tasks in a Rust host, control individual jobs and inspect current repository evidence on Linux
+- Independent work: keep chatting during bounded read-only tasks in a Rust host or opt into selected-file investigations with shared limits and idle results in the Linux repository CLI
 - Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
 - Shared budgets: limit model, tool and command calls, time and verified provider costs across chat and tasks in one Rust host, with separate usage warnings
 - Usage reports: inspect the source of each token count, role-specific totals, simulated calls and partial cost estimates with optional cache creation rates

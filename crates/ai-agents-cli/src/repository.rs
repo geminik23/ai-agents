@@ -31,6 +31,7 @@ use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 mod changes;
 mod explore;
+pub(crate) mod investigations;
 pub use explore::{Investigation, InvestigationEvidence};
 #[path = "repository/command.rs"]
 mod command;
@@ -1263,6 +1264,7 @@ pub(crate) async fn run_selected(
         tested: Mutex::default(),
         awaiting_validation: Mutex::default(),
     });
+    let explore = investigations::Setup::prepare(yaml, &state, config.builtin_commands)?;
     let mut extensions = AutonomyExtensions::builtins();
     let spec = prepared.spec();
     let states = spec.states.as_ref().ok_or("missing conversation state")?;
@@ -1354,6 +1356,11 @@ pub(crate) async fn run_selected(
                 "selected workspace context requires file_read in every active profile".into(),
             );
         }
+        if explore.is_some() && !(tools.contains("grep") && tools.contains("file_read")) {
+            return Err(
+                "repository_explore requires file_read and grep in every foreground state".into(),
+            );
+        }
         command_enabled |= tools.contains("command");
         profiles.push((resolved, tools));
     }
@@ -1373,6 +1380,17 @@ pub(crate) async fn run_selected(
     if check_only {
         println!("Configuration ready for {root:?}");
         return Ok(());
+    }
+    if explore.is_some() {
+        println!(
+            "Explore is limited to numbered selected files. Type explore to enable /explore find (local) and /explore ask (sends selected text to the primary model and may add costs):"
+        );
+        std::io::stdout().flush()?;
+        let mut choice = String::new();
+        std::io::stdin().read_line(&mut choice)?;
+        if choice.trim() != "explore" {
+            return Err("repository investigation declined".into());
+        }
     }
     state.refresh()?;
     let cargo = (command_enabled && state.local.is_none())
@@ -1404,6 +1422,7 @@ pub(crate) async fn run_selected(
         let (session, input, output) = crate::session::FrontendSession::embedded();
         (session, Some((input, output)))
     };
+    io.repository_host = true;
     io.task_observer = Some(state.clone());
     let security =
         ai_agents::tool_security::ToolSecurityEngine::try_new(spec.tool_security.clone())?;
@@ -1475,20 +1494,70 @@ pub(crate) async fn run_selected(
         agent.set_context(&key, value)?;
     }
     agent.set_question_handler(Some(io.bridge()));
-    match ui {
-        Some((input, output)) => {
-            crate::tui::run_prepared(agent, config, theme, io, input, output).await?
+    if let Some(setup) = explore {
+        let agent = Arc::new(agent);
+        let (desk, delivery) = setup.connect(agent.clone(), state.clone())?;
+        io.investigations = Some(desk.clone());
+        let result = match ui {
+            Some((input, output)) => {
+                io.delivery = Some(Arc::new(delivery));
+                crate::tui::run_prepared_shared(agent, config, theme, io, input, output, None).await
+            }
+            None => {
+                CliRepl::with_delivery(agent, delivery)?
+                    .with_config(config)
+                    .task_observer(state)
+                    .run_with_io(io)
+                    .await
+            }
+        };
+        // A renderer or transport error still leaves the original host responsible for all workers.
+        let unresolved = desk.host.shutdown().await;
+        if !unresolved.is_empty() {
+            return Err(Box::new(InvestigationRecovery {
+                host: desk.host.clone(),
+                unresolved,
+            }));
         }
-        None => {
-            CliRepl::new(agent)
-                .with_config(config)
-                .task_observer(state)
-                .run_with_io(io)
-                .await?
+        result?;
+    } else {
+        match ui {
+            Some((input, output)) => {
+                crate::tui::run_prepared(agent, config, theme, io, input, output).await?
+            }
+            None => {
+                CliRepl::new(agent)
+                    .with_config(config)
+                    .task_observer(state)
+                    .run_with_io(io)
+                    .await?
+            }
         }
     }
     Ok(())
 }
+
+/// Live recovery handoff for an embedding application. Keep the owner until cleanup is independently confirmed.
+/// Neither the IDs nor an error message can recreate the host in another process.
+pub struct InvestigationRecovery {
+    pub host: Arc<ai_agents::autonomy::IndependentWorkHost>,
+    pub unresolved: Vec<ai_agents::autonomy::WorkId>,
+}
+impl std::fmt::Display for InvestigationRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} investigations need recovery; cleanup not confirmed. Do not retry or remove the workspace.",
+            self.unresolved.len()
+        )
+    }
+}
+impl std::fmt::Debug for InvestigationRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::error::Error for InvestigationRecovery {}
 
 fn workspace_tools(
     state: &Arc<State>,

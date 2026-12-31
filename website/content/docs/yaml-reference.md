@@ -96,6 +96,8 @@ The optional validation shortcuts are `required`, `commands: [string]`, `diagnos
 
 #### Working context for repository checks (development) {#repository-working-context}
 
+The development Linux CLI can also opt into [selected-file investigation and shared limits](@/docs/cli.md#repository-explore) with `metadata.repository_explore`. This is a host option, not a general tool grant.
+
 The Linux repository host can show the next primary model which checks still need evidence. In a development checkout, add the boolean `working_context` to the `config` of the existing required `repository.receipts` check. Keep the original criteria and all other settings. This excerpt shows the placement inside `validation.checks`.
 
 ```yaml
