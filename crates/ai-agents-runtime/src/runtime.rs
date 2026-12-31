@@ -24588,6 +24588,7 @@ streaming:
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    // An authorized retry needs a new shared slot, not a second logical policy approval.
     #[tokio::test]
     async fn safely_retryable_tool_receives_a_fresh_deadline_per_attempt() {
         use ai_agents_recovery::{ErrorRecoveryConfig, ToolRecoveryConfig, ToolRetryConfig};
@@ -24619,15 +24620,21 @@ streaming:
             .build()
             .unwrap();
 
-        let record = agent
-            .invoke_tool(ToolExecutionRequest::new(
+        let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let record = budget
+            .scope(agent.invoke_tool(ToolExecutionRequest::new(
                 "retry-deadline-call",
                 "retry_deadline",
                 serde_json::json!({}),
                 ToolCallSource::Manual,
-            ))
+            )))
             .await
             .unwrap();
+        assert_eq!(budget.snapshot().tool_calls, 2);
 
         assert!(record.executed);
         assert!(record.success);

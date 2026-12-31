@@ -465,8 +465,10 @@ async fn shared_budget_holds_the_last_slot_across_chat_and_tasks() {
         _ = entered.notified() => (),
         _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no provider entry"),
     }
-    let denied = shared.scope(runner.run("objective", None)).await;
-    assert!(!denied.is_ok_and(|r| r.run.status == TaskRunStatus::Completed));
+    let denied = shared.scope(runner.run("objective", None)).await.unwrap();
+    assert_eq!(denied.run.stop_reason.as_deref(), Some("shared_budget"));
+    assert_eq!(denied.run.status, TaskRunStatus::LimitReached);
+    assert_eq!(denied.run.counters.llm_attempts, 0);
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     assert_eq!(shared.snapshot().reserved_micro_usd, 600_000);
     gate.add_permits(1);
@@ -478,6 +480,46 @@ async fn shared_budget_holds_the_last_slot_across_chat_and_tasks() {
     assert_eq!(done.run.counters.charged_micro_usd, 400_000);
     assert_eq!(shared.snapshot().settled_micro_usd, 600_000);
     assert_eq!(shared.snapshot().llm_calls, 3);
+}
+
+// A shared-only price must not change an unpriced journal or turn an uncertain request into a refund.
+#[tokio::test]
+async fn shared_budget_prices_independent_unpriced_runs_without_refunding_unknown_usage() {
+    use crate::{SharedBudget, SharedBudgetLimits};
+    for charge in [None, Some(200_000)] {
+        let shared = SharedBudget::new(SharedBudgetLimits {
+            max_micro_usd: Some(1_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+        let (provider, base, _) = priced_fixture(charge, false);
+        let agent = base.runtime().clone();
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "shared".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent,
+            super::runner_tests::config(4),
+            Default::default(),
+            store,
+            "shared".into(),
+        )
+        .unwrap();
+        let result = shared.scope(runner.run("objective", None)).await.unwrap();
+        let totals = shared.snapshot();
+        assert_eq!(result.run.counters.charged_micro_usd, 0);
+        assert_eq!(totals.reserved_micro_usd, 0);
+        if charge.is_some() {
+            assert_eq!(result.run.status, TaskRunStatus::Completed);
+            assert_eq!(totals.settled_micro_usd, 400_000);
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert_ne!(result.run.status, TaskRunStatus::Completed);
+            assert_eq!(totals.uncertain_micro_usd, 600_000);
+            assert_eq!(totals.remaining_micro_usd, Some(400_000));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 #[tokio::test]
