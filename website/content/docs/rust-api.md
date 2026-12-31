@@ -1557,6 +1557,41 @@ let agent = AgentBuilder::new()
     .build()?;
 ```
 
+### Shared budgets across chat and tasks {#shared-budgets}
+
+**Development checkout, same-process Rust hosts.** Create one `ai_agents::llm::SharedBudget` and use the same handle or a clone for every operation that should share capacity. The host chooses which conversations and tasks share an account. Sharing an actor, provider, session name or YAML definition does not connect balances. A budget grants no tool access and cannot override a task's own limits.
+
+This excerpt assumes an existing `RuntimeAgent` named `chat` and a separate `AutonomyRunner` named `runner`. Both use trusted, priced provider bindings. These calls can send input and incur charges. Inspect each result separately; a refused optional maintenance call need not invalidate a completed reply.
+
+```rust
+use ai_agents_runtime::{Agent, SharedBudget, SharedBudgetLimits};
+
+let account = SharedBudget::new(SharedBudgetLimits {
+    max_llm_calls: Some(12),
+    max_tool_calls: Some(4),
+    max_command_calls: Some(0),
+    max_micro_usd: Some(1_000_000),
+    max_active_seconds: Some(60),
+    max_wall_seconds: Some(300),
+})?;
+let (reply, work) = tokio::join!(
+    account.scope(chat.chat("Explain the current status")),
+    account.scope(runner.run("Review the document", None)),
+);
+let balance = account.snapshot();
+```
+
+- Omit the scope to preserve existing behavior. Each `None` is unbounded for this account; `Some(0)` permits no consumption of that resource. A command consumes both a command and a tool slot. Retries that actually enter a tool count again. Reading a retained result is a new tool invocation, not a repeat of the producer.
+- Scope the **whole future**, including stream polling and any explicit drains. Wrap independently spawned host futures individually. Nested scopes intersect and the same handle is counted once. Active time counts elapsed time with at least one active scope, not the sum across overlapping workers. End the scope while waiting for human input if the active clock should pause. Wall time starts at account creation and continues during waits. Limits are cooperative, not forced termination.
+- `max_micro_usd` is a hard limit on verified provider commitments, in millionths of a US dollar. It requires [request-specific pricing](@/docs/providers.md#declared-priced-task-capabilities-development-only). For a count-only limit, leave it `None`. Unpriced requests, including unsupported image and choice operations, cannot spend a strict budget. Tool service charges are not covered. Host code must supply trusted providers and rates; generated children cannot certify their own prices.
+- `snapshot()` reports admitted counts, including outstanding attempts. For a priced account, `remaining_micro_usd` excludes `reserved_micro_usd`, `settled_micro_usd` and `uncertain_micro_usd`. A denied pre-dispatch attempt releases its unused hold. A missing or mismatched receipt, dropped stream or lost settlement acknowledgement cannot free an uncertain amount. Do not add local task counters to the shared debit, or treat the maximum held as an invoice.
+
+**Check the boundary.** With a limit of 1,000,000 and two requests each bounded at 600,000, hold the first open. Only one provider should enter. If the first settles at 200,000, a new 600,000 request fits. Without a confirmed settlement it does not. Admission rejects rather than queues the competing request. A task-only limit increase cannot replenish this account.
+
+Same-process task pauses retain the live account. A new chat, reset or loss of telemetry does not refill it. Restart preparation cannot serialize this handle; see [compatibility](@/docs/compatibility.md#shared-budget-scope). Use managed providers for hooks, storage and memory work; ordinary scoped turns and explicit drains reject undeclared or unmanaged maintenance bindings. Custom providers that claim to manage admission must delegate each billable attempt to the managed boundary. Direct SDK calls and hidden host I/O are not intercepted.
+
+For **warnings only**, use `manager.provider_usage().warnings(Some(10_000), Some(500_000))` with an observability manager. The thresholds are visible tokens and estimated micro-USD respectively. Either can be disabled with `None`. The `tokens` and `cost` flags indicate thresholds reached in the retained provider window, excluding mocks and replay. Check `incomplete` even if neither flag is set. Visible partial fields can warn; estimates and missing events never change the account.
+
 ### Host limits for ordinary calls {#host-call-limits}
 
 **Development checkout.** A Rust host can supply an `Arc<dyn ai_agents_core::autonomy::InvocationAdmission>` for an ordinary call tree. Keep the scope open through the work you want to authorize. For streaming, poll the stream inside the scope. The following example uses an idle, exclusively owned `RuntimeAgent` with automatic facts enabled and a host implementation that records each decision.

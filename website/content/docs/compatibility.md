@@ -40,6 +40,10 @@ Keep the original process alive through these waits. Restart preparation refuses
 
 Increasing the model limit does not renew the output lifetime. If the source expires while waiting for approval or model capacity, the host cannot use that pause to retrieve or send the result. Cancel the paused task at its current revision instead of retrying the approval or running the producer again. Protect the [local review channel](@/docs/rust-api.md#output-host), ordinary producer previews, user-visible answers and any traffic your host captures separately.
 
+## Shared budgets in development {#shared-budget-scope}
+
+A [shared budget](@/docs/rust-api.md#shared-budgets) belongs to a live Rust host, not a saved session. Existing callers need no migration. Use the same account across operations that share a ceiling. Scoped tasks can pause and resume in the same process, but not opt into automatic persistent restart. Explicit restart preparation refuses a live shared account without consuming the original pause. Keep the owner available for resume or cancellation. An exported balance is not a recovery credential.
+
 ## Task support boundaries
 
 The 1.3 support contract includes the task APIs and behaviors listed below as supported framework functionality, including configured prepared-pause restart on Linux and macOS. Runtime prerequisites such as durable storage, current authorization and synchronized time are enforced admission requirements. Application-specific tools, validators and service state use supported Rust extension points; the application supplies their implementation and recovery binding.

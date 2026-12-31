@@ -142,6 +142,8 @@ Text deltas are provisional. Function calls become available only on verified co
 
 ## Reading provider usage {#reading-provider-usage-development}
 
+In a development checkout, [shared host budgets](@/docs/rust-api.md#shared-budgets) reserve the maximum before a managed request starts. A provider call can include multiple HTTP attempts. The last attempt's usage alone cannot release the earlier bound. Reporting a partial cost or reaching an advisory threshold does not change the amount available to spend.
+
 The [usage report](@/docs/evaluation.md#observability-results) records the selected alias and provider separately from the request model. `llms.default` does not require a redundant top-level selector for reporting. A shared child uses the inherited binding; a fallback produces its own row. Custom providers without fixed model metadata remain unpriced rather than inheriting an unrelated YAML model.
 
 For Chat and Responses, compare `requested_model`, `reported_model`, `model_mismatch` and `pricing_key`. A server can report a versioned name or omit the ID. The framework does not strip suffixes or substitute a server-reported name for the configured price. Missing or conflicting evidence cannot prove what a gateway billed. Cache reads and reasoning counts, when present, are already included in the totals. A stream needs a terminal usage frame and normal EOF for a final reported count. Earlier cumulative frames, errors and dropped streams cannot prove a complete receipt.
