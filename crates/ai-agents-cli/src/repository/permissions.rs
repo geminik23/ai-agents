@@ -105,6 +105,7 @@ impl Controller {
         owner.3 = agent
             .runtime_control()
             .replace_host_security(owner.3, security)?;
+        p.runner = Some(Arc::downgrade(&runner));
         agent.set_command_runner(runner);
         state.local.active.store(on, Ordering::Release);
         *state.watch.lock().unwrap() = Some(watch);
@@ -127,6 +128,156 @@ impl Controller {
             self.switch(agent, None, &mut p)?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct Installed {
+    tools: Vec<Arc<dyn Tool>>,
+    runners: ai_agents::tools::CommandRunnerSlot,
+}
+
+impl Installed {
+    pub(super) fn capture(registry: &ToolRegistry) -> Self {
+        Self {
+            tools: ["command", "file_edit", "file_write"]
+                .into_iter()
+                .filter_map(|id| registry.get(id))
+                .collect(),
+            runners: registry.command_runner_slot(),
+        }
+    }
+}
+
+impl Controller {
+    pub(super) fn install(
+        self: &Arc<Self>,
+        agent: &RuntimeAgent,
+        installed: Installed,
+    ) -> ai_agents::Result<()> {
+        let control = Arc::downgrade(self);
+        self.state.permissions.lock().unwrap().runner =
+            Some(Arc::downgrade(&installed.runners.read()));
+        agent.install_host_confirmation(move |agent, tool, call, args| {
+            let control = control.upgrade()?;
+            let state = &control.state;
+            let info = agent.session_info();
+            let mut p = state.permissions.lock().unwrap();
+            if p.owner
+                != Some((
+                    info.id,
+                    info.generation,
+                    agent.actor_id(),
+                    agent.runtime_control().version(),
+                ))
+                || !installed
+                    .tools
+                    .iter()
+                    .any(|actual| Arc::ptr_eq(actual, tool))
+                || p.runner
+                    .as_ref()
+                    .and_then(|r| r.upgrade())
+                    .is_none_or(|r| !Arc::ptr_eq(&r, &installed.runners.read()))
+                || p.delegated.len() >= MAX_GRANTS
+                || p.delegated.contains_key(call)
+                || (p.mode == Mode::Full && state.local.is_none())
+            {
+                return None;
+            }
+            let reason = p.decision(&state.root, tool.id(), args)?;
+            let token = state.current()?;
+            let epoch = p.epoch;
+            p.delegated.insert(
+                call.to_owned(),
+                Review {
+                    id: call.into(),
+                    tool: tool.id().into(),
+                    args: args.clone(),
+                    token: Some(token),
+                    epoch,
+                    remember: false,
+                    challenge: None,
+                },
+            );
+            Some(reason)
+        })
+    }
+}
+
+tokio::task_local! { pub(super) static ENTRY: Review; }
+
+impl State {
+    pub(super) fn exact_review(
+        &self,
+        id: &str,
+        args: &Value,
+        ctx: &ToolExecutionContext,
+    ) -> Option<Review> {
+        use ai_agents::tools::ToolApprovalStatus;
+        let mut p = self.permissions.lock().unwrap();
+        let approval = ctx.approval.as_ref()?;
+        let r = match approval.status {
+            ToolApprovalStatus::NotRequired if approval.reason.is_some() => {
+                p.delegated.remove(&ctx.call_id)?
+            }
+            ToolApprovalStatus::Approved | ToolApprovalStatus::Modified => {
+                self.review.lock().unwrap().take()?
+            }
+            _ => return None,
+        };
+        (r.tool == id
+            && r.args == *args
+            && r.epoch == p.epoch
+            && r.token.is_some()
+            && r.token == self.current())
+        .then_some(r)
+    }
+
+    // Hold the same short lock as revocation through the first irreversible operation, never the child wait.
+    pub(super) fn enter(
+        &self,
+        p: &mut Permissions,
+        r: &Review,
+        ctx: &ToolExecutionContext,
+    ) -> bool {
+        if r.epoch != p.epoch
+            || r.token.is_none()
+            || r.token != self.current()
+            || ctx.cancellation.is_cancelled()
+            || p.owner
+                .as_ref()
+                .is_some_and(|o| o.3 != ctx.runtime_control_version)
+            || (self.local.is_some() && !self.local.startup && p.mode != Mode::Full)
+        {
+            return false;
+        }
+        !r.remember || Command::exact(&self.root, &r.args).is_some_and(|c| p.remember(c))
+    }
+
+    pub(super) async fn spawn_checked(
+        &self,
+        req: CommandRequest,
+        ctx: ToolExecutionContext,
+    ) -> CommandResponse {
+        let mut process = ProcessCommandRunner.run_command(req, ctx.clone());
+        let mut entered = false;
+        std::future::poll_fn(|cx| {
+            if entered {
+                return process.as_mut().poll(cx);
+            }
+            let mut p = self.permissions.lock().unwrap();
+            if !ENTRY
+                .try_with(|r| self.enter(&mut p, r, &ctx))
+                .unwrap_or(false)
+            {
+                return std::task::Poll::Ready(command::unavailable(
+                    "Command permission expired before entry",
+                ));
+            }
+            // ProcessCommandRunner spawns synchronously on its first poll, before the first pipe or wait await.
+            entered = true;
+            process.as_mut().poll(cx)
+        })
+        .await
     }
 }
 
@@ -172,7 +323,9 @@ pub(super) struct Permissions {
     mode: Mode,
     grants: BTreeMap<Uuid, Command>,
     // An old decision stays invalid even if the operator immediately selects the same mode again.
-    epoch: Uuid,
+    pub(super) epoch: Uuid,
+    pub(super) delegated: BTreeMap<String, Review>,
+    runner: Option<std::sync::Weak<dyn CommandRunner>>,
 }
 
 impl Permissions {
@@ -187,6 +340,7 @@ impl Permissions {
 
     fn change(&mut self, mode: Mode) {
         self.epoch = Uuid::new_v4();
+        self.delegated.clear();
         self.grants.clear();
         self.mode = mode;
     }
@@ -231,6 +385,58 @@ impl Permissions {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn permission_revoke_after_review_denies_the_unstarted_operation() {
+        use ai_agents::tools::{ToolApprovalRecord, ToolApprovalStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let s = State {
+            root: dir.path().into(),
+            local: Default::default(),
+            permissions: Default::default(),
+            selection: None,
+            watch: Default::default(),
+            review: Default::default(),
+            results: None,
+            tested: Default::default(),
+            awaiting_validation: Default::default(),
+        };
+        let version = s.refresh().unwrap();
+        let mut ctx = ToolExecutionContext::test("command");
+        ctx.approval = Some(ToolApprovalRecord {
+            status: ToolApprovalStatus::NotRequired,
+            reason: Some("remembered_command".into()),
+            modified_arguments: None,
+        });
+        let args = json!({"argv":["check"],"cwd":s.root});
+        let mut p = s.permissions.lock().unwrap();
+        p.bind((Uuid::new_v4(), 0, None, ctx.runtime_control_version));
+        p.change(Mode::Remember);
+        assert!(p.remember(Command::exact(&s.root, &args).unwrap()));
+        let epoch = p.epoch;
+        let grant = *p.grants.keys().next().unwrap();
+        p.delegated.insert(
+            ctx.call_id.clone(),
+            Review {
+                id: ctx.call_id.clone(),
+                tool: "command".into(),
+                args: args.clone(),
+                token: Some(version),
+                epoch,
+                remember: false,
+                challenge: None,
+            },
+        );
+        drop(p);
+        let review = s.exact_review("command", &args, &ctx).unwrap();
+        assert!(s.exact_review("command", &args, &ctx).is_none());
+        let mut p = s.permissions.lock().unwrap();
+        assert!(s.enter(&mut p, &review, &ctx));
+        assert!(p.revoke(grant));
+        assert!(!s.enter(&mut p, &review, &ctx));
+        assert!(p.remember(Command::exact(&s.root, &args).unwrap()));
+        assert!(!s.enter(&mut p, &review, &ctx));
+    }
+
     #[test]
     fn permission_policy_is_pinned_and_inactive_after_downgrade() {
         let dir = tempfile::tempdir().unwrap();

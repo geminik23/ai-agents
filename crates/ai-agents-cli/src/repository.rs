@@ -49,6 +49,9 @@ struct Review {
     tool: String,
     args: Value,
     token: Option<String>,
+    epoch: uuid::Uuid,
+    remember: bool,
+    challenge: Option<String>,
 }
 
 // The foreground owns a single review at a time. The transcript is evidence, never a grant.
@@ -136,11 +139,6 @@ impl State {
         entry["kind"] = json!(kind);
         self.record(entry);
     }
-    fn exact_review(&self, id: &str, args: &Value) -> bool {
-        let mut review = self.review.lock().unwrap();
-        let Some(r) = review.take() else { return false };
-        r.tool == id && r.args == *args && r.token.is_some() && r.token == self.current()
-    }
 }
 impl HostRevisionSource for State {
     fn revision(&self) -> ai_agents::Result<String> {
@@ -199,6 +197,7 @@ impl CliTaskObserver for State {
         }
         self.record(json!({"event":"request","input":input}));
         self.tested.lock().unwrap().clear();
+        self.permissions.lock().unwrap().delegated.clear();
         *self.awaiting_validation.lock().unwrap() = false;
         self.review.lock().unwrap().take();
         Ok(())
@@ -229,6 +228,7 @@ impl CliTaskObserver for State {
         });
 
         if let TaskHostPrompt::Approval { trigger, .. } = &i.prompt {
+            let epoch = self.permissions.lock().unwrap().epoch;
             let mut review = self.review.lock().unwrap();
             if review.as_ref().is_some_and(|r| r.id == i.request_id) {
                 return;
@@ -236,6 +236,9 @@ impl CliTaskObserver for State {
             let token = self.current();
             *review = Some(Review {
                 id: i.request_id.clone(),
+                epoch,
+                remember: false,
+                challenge: None,
                 tool: trigger["name"].as_str().unwrap_or("").into(),
                 args: trigger["args"].clone(),
                 token,
@@ -557,11 +560,16 @@ impl Tool for RepositoryTool {
         if (mutation || id == "command") && *self.state.awaiting_validation.lock().unwrap() {
             return ToolResult::error(RETURN_TO_CONTROLLER);
         }
-        if (mutation || id == "command") && !self.state.exact_review(id, &args) {
-            return ToolResult::error(
-                "Reviewed operands or repository revision changed; request fresh approval",
-            );
-        }
+        let entry = if mutation || id == "command" {
+            let Some(entry) = self.state.exact_review(id, &args, &ctx) else {
+                return ToolResult::error(
+                    "Reviewed operands or repository revision changed; request fresh approval",
+                );
+            };
+            Some(entry)
+        } else {
+            None
+        };
         let before = if mutation && self.state.results.is_some() {
             path.and_then(|p| fs::read_to_string(p).ok())
         } else {
@@ -585,23 +593,39 @@ impl Tool for RepositoryTool {
             .and_then(|p| p.check(&args, &self.state.root));
         let fresh = check.is_some_and(local::Check::ready);
         let observe = id == "command" && ai_agents::tools::output::participating(&ctx);
+        let invoke = async {
+            if mutation {
+                // The guarded file tools perform the write synchronously. Recheck on every poll, never lock across a yield.
+                let mut work = self.inner.execute(operands, ctx.clone());
+                return std::future::poll_fn(|cx| {
+                    let mut p = self.state.permissions.lock().unwrap();
+                    if !self.state.enter(&mut p, entry.as_ref().unwrap(), &ctx) {
+                        return std::task::Poll::Ready(ToolResult::error(
+                            "File permission expired before entry",
+                        ));
+                    }
+                    work.as_mut().poll(cx)
+                })
+                .await;
+            }
+            let work = self.inner.execute(operands, ctx.clone());
+            if let Some(entry) = entry {
+                permissions::ENTRY.scope(entry, work).await
+            } else {
+                work.await
+            }
+        };
         let (mut result, process, cargo) = if id == "command" && self.state.local.is_none() {
             let name = args["expected_test"].as_str().unwrap_or_default();
-            let (result, verdict) =
-                command::observe_cargo(&self.state, &call, name, self.inner.execute(operands, ctx))
-                    .await;
+            let (result, verdict) = command::observe_cargo(&self.state, &call, name, invoke).await;
             (result, None, Some(verdict))
         } else if observe {
             let line = check.and_then(local::Check::stdout_target);
-            let (result, proof) = ai_agents::tools::output::observe_process(
-                &ctx,
-                line,
-                self.inner.execute(operands, ctx.clone()),
-            )
-            .await;
+            let (result, proof) =
+                ai_agents::tools::output::observe_process(&ctx, line, invoke).await;
             (result, proof, None)
         } else {
-            (self.inner.execute(operands, ctx).await, None, None)
+            (invoke.await, None, None)
         };
         if id == "file_read"
             && result.success
@@ -1253,6 +1277,7 @@ pub(crate) async fn run_selected(
                 .with_revision(move || target.current()),
         );
     }
+    let bindings = permissions::Installed::capture(&registry);
     let agent = builder
         .tools(registry)
         .hooks(state.clone())
@@ -1275,6 +1300,9 @@ pub(crate) async fn run_selected(
         }));
     }
 
+    if let Some(control) = &io.permissions {
+        control.install(&agent, bindings)?;
+    }
     for (key, value) in context {
         agent.set_context(&key, value)?;
     }

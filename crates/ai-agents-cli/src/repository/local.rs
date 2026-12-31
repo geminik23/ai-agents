@@ -229,6 +229,6 @@ impl CommandRunner for LocalRunner {
             );
         }
         req.env.clone_from(&policy.env);
-        ProcessCommandRunner.run_command(req, ctx).await
+        state.spawn_checked(req, ctx).await
     }
 }

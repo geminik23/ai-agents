@@ -261,9 +261,7 @@ impl CommandRunner for CargoRunner {
         isolated.extend(["--logfile".into(), REPORT_PATH.into()]);
         req.argv = isolated;
         let call = ctx.call_id.clone();
-        let (mut response, log) = report
-            .collect(ProcessCommandRunner.run_command(req, ctx))
-            .await;
+        let (mut response, log) = report.collect(self.state.spawn_checked(req, ctx)).await;
         let _ = CHECK.try_with(|check| {
             if !Arc::ptr_eq(&check.state, &self.state) || check.call != call {
                 return;
