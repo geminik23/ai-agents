@@ -850,6 +850,77 @@ states: {initial: work, states: {work: {}}}
         assert!(!s.enter(&mut p, &review, &ctx));
     }
 
+    // Stop after review consumption but before polling the real runner, then compare a fresh call.
+    #[tokio::test]
+    #[ignore = "runs an explicitly authorized local process in a disposable workspace"]
+    async fn permission_downgrade_before_spawn_blocks_old_call() -> Result<()> {
+        use ai_agents::tools::{CommandExecutionState, ToolApprovalRecord, ToolApprovalStatus};
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("work");
+        fs::create_dir(&root)?;
+        let policy = dir.path().join("policy");
+        fs::write(&policy, "{}")?;
+        let local = Binding::new(&root, Some(local::Policy::load(&policy, &root)?))?;
+        let state = Arc::new(State {
+            root,
+            local,
+            permissions: Default::default(),
+            selection: None,
+            watch: Default::default(),
+            review: Default::default(),
+            results: None,
+            tested: Default::default(),
+            awaiting_validation: Default::default(),
+        });
+        let marker = dir.path().join("spawned");
+        let args = json!({"argv":["/usr/bin/touch",marker],"cwd":state.root});
+        let runner = local::LocalRunner(state.clone());
+        for stale in [true, false] {
+            let mut ctx = ToolExecutionContext::test("command");
+            ctx.approval = Some(ToolApprovalRecord {
+                status: ToolApprovalStatus::NotRequired,
+                reason: Some("full_access".into()),
+                modified_arguments: None,
+            });
+            let token = state.refresh()?;
+            {
+                let mut p = state.permissions.lock().unwrap();
+                p.bind((Uuid::new_v4(), 0, None, ctx.runtime_control_version));
+                p.change(Mode::Full);
+                let epoch = p.epoch;
+                p.delegated.insert(
+                    ctx.call_id.clone(),
+                    Review {
+                        id: ctx.call_id.clone(),
+                        tool: "command".into(),
+                        args: args.clone(),
+                        token: Some(token),
+                        epoch,
+                        remember: false,
+                        challenge: None,
+                    },
+                );
+            }
+            let entry = state.exact_review("command", &args, &ctx).unwrap();
+            let request = serde_json::from_value(args.clone())?;
+            let work = ENTRY.scope(entry, runner.run_command(request, ctx));
+            if stale {
+                state.permissions.lock().unwrap().change(Mode::Ask);
+            }
+            let response = work.await;
+            assert_eq!(marker.exists(), !stale);
+            assert_eq!(
+                response.execution_state,
+                if stale {
+                    CommandExecutionState::NotStarted
+                } else {
+                    CommandExecutionState::Finished
+                }
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn permission_policy_is_pinned_and_inactive_after_downgrade() {
         let dir = tempfile::tempdir().unwrap();

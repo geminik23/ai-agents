@@ -68,7 +68,7 @@ def exercise(binary, workspace, tui, scenario):
     args = [binary, 'run', str(root.parent / 'agent.yaml'), '--share-workspace', '--results', str(root.parent / 'results')]
     if not tui:
         args.append('--plain')
-    if scenario in ('review', 'denied', 'ask', 'remember'):
+    if scenario in ('review', 'denied', 'ask', 'remember', 'failed'):
         args.extend(['--trusted-workspace', policy])
     env = {key: os.environ[key] for key in ('PATH', 'HOME')}
     env.update(OPENAI_API_KEY='offline-test', RUST_LOG='off', TERM='xterm-256color')
@@ -78,37 +78,48 @@ def exercise(binary, workspace, tui, scenario):
         tty = Terminal(master, tui)
         try:
             tty.wait(r'Ask \| 0 remembered')
-            if scenario in ('ask', 'remember'):
-                if scenario == 'remember':
+            if scenario in ('ask', 'remember', 'failed'):
+                if scenario != 'ask':
                     tty.mode('remember', r'Remember \| 0 remembered')
                 tty.send('First check.')
-                if scenario == 'remember':
+                if scenario != 'ask':
                     code = tty.wait(r'remember ([a-f0-9]{10})', fresh=True)[1]
                     tty.send('remember ' + code)
                 else:
                     tty.wait('DECISION' if tui else 'Reply >')
                     tty.send('yes')
                 tty.wait('First result')
-                if scenario == 'remember':
+                if scenario != 'ask':
                     (root / 'input.txt').write_text('B')
                 tty.send('Second check.')
                 if scenario == 'ask':
                     tty.wait('DECISION' if tui else 'Reply >')
                     tty.send('yes')
-                tty.wait('Second result')
+                if scenario == 'failed':
+                    tty.wait('Completion is not proven')
+                    tty.send('stop')
+                else:
+                    tty.wait('Second result')
                 if scenario == 'remember':
                     tty.send('/permissions list')
                     grant = tty.wait(r'([a-f0-9-]{36}) "python[^" ]*"')[1]
                     tty.send('/permissions revoke ' + grant)
                     tty.wait(r'Remember \| 0 remembered')
-                tty.send('Third check.')
-                tty.wait('DECISION' if tui else 'Reply >')
-                tty.send('no')
+                if scenario != 'failed':
+                    tty.send('Third check.')
+                    tty.wait('DECISION' if tui else 'Reply >')
+                    tty.send('no')
                 tty.wait('Type a message' if tui else 'You >')
             elif scenario == 'full':
                 tty.mode('full ' + policy, r'Trusted Local \| FULL ACCESS')
                 tty.send('Run and edit.')
                 tty.wait('Both finished')
+                tty.send('/permissions ask')
+                tty.wait(r'Restricted \| Ask')
+                tty.send('Review another edit.')
+                tty.wait('DECISION' if tui else 'Reply >')
+                tty.send('no')
+                tty.wait('Type a message' if tui else 'You >')
             elif scenario == 'denied':
                 tty.mode('full', r'Trusted Local \| FULL ACCESS')
                 tty.send('Check the policy.')
@@ -214,7 +225,7 @@ class SessionPermissions(unittest.TestCase):
     def test_disposable_effects(self):
         binary = str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve())
         for tui in (False, True):
-            for scenario in ('ask', 'remember', 'full'):
+            for scenario in ('ask', 'remember', 'failed', 'full'):
                 with self.subTest(tui=tui, scenario=scenario), tempfile.TemporaryDirectory() as folder:
                     base = Path(folder)
                     root = base / 'project'
@@ -236,9 +247,21 @@ class SessionPermissions(unittest.TestCase):
                                 'count': 1, 'success': True, 'report': False}]
                     if scenario == 'full':
                         outcomes = {'Run and edit.': outcome}
-                        replies = [action, ('file_read', {'path': str(source)}),
+                        # Run on the edited revision: a subsequent edit invalidates evidence of a prior exit.
+                        replies = [('file_read', {'path': str(source)}),
                                    ('file_edit', {'path': str(source), 'old_text': 'A', 'new_text': 'B'}),
-                                   'Both finished.']
+                                   action, 'Both finished.', ('file_read', {'path': str(source)}),
+                                   ('file_edit', {'path': str(source), 'old_text': 'B', 'new_text': 'C'})]
+                    elif scenario == 'failed':
+                        with (root / 'probe.py').open('a') as probe:
+                            probe.write("if Path('input.txt').read_text() != 'A': raise SystemExit(1)\nprint('case passed')\n")
+                        (base / 'operator.json').write_text(json.dumps({'checks': [{
+                            'id': 'probe', 'argv': argv,
+                            'evidence': {'type': 'stdout_line', 'line': 'case passed'},
+                        }]}))
+                        check = [{'kind': 'check', 'id': 'probe', 'count': 1}]
+                        outcomes = {'First check.': check, 'Second check.': check}
+                        replies = [action, 'First result.', action, 'The earlier test passed.']
                     else:
                         outcomes = {'First check.': outcome, 'Second check.': outcome}
                         replies = [action, 'First result.', action, 'Second result.', action]
@@ -247,9 +270,27 @@ class SessionPermissions(unittest.TestCase):
                         run_in_supervisor(exercise, binary, str(root), tui, scenario)
                     self.assertFalse(replies)
                     events = [json.loads(row) for row in (base / 'results/events.jsonl').read_text().splitlines()]
-                    # Both repeated-command scenarios include a final explicit rejection.
                     reviews = [e for e in events if e['event'] == 'review']
-                    self.assertEqual(len(reviews), {'ask': 3, 'remember': 2, 'full': 0}[scenario])
+                    if scenario == 'failed':
+                        self.assertEqual(len(reviews), 1)
+                        self.assertEqual(marker.read_text(), 'AB')
+                        checks = [e for e in events if e['event'] == 'test']
+                        self.assertEqual([e['verified'] for e in checks], [True, False])
+                        self.assertEqual([json.loads(e['output'])['exit_code'] for e in checks], [0, 1])
+                        self.assertNotEqual(events[-1]['task']['status'], 'completed')
+                        continue
+                    # Each sequence ends with a separately rejected operation.
+                    self.assertEqual(len(reviews), {'ask': 3, 'remember': 2, 'full': 1}[scenario])
+                    if scenario == 'full':
+                        first = next(e for e in events if e['event'] == 'answer')
+                        self.assertEqual(first['task']['status'], 'completed')
+                        self.assertEqual(reviews[0]['proposal']['name'], 'file_edit')
+                        self.assertEqual(reviews[0]['proposal']['args']['new_text'], 'C')
+                    decisions = [e['host_confirmation'] for e in events
+                                 if e['event'] == 'tool' and e['executed']
+                                 and e['tool'] in ('file_edit', 'command')]
+                    self.assertEqual(decisions, {'ask': [None, None], 'remember': [None, 'remembered_command'],
+                                                 'full': ['full_access', 'full_access']}[scenario])
                     commands = [e for e in events if e['event'] == 'command']
                     self.assertEqual(len(commands), 1 if scenario == 'full' else 2)
                     self.assertTrue(all(e['success'] for e in commands))
