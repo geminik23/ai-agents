@@ -3839,6 +3839,25 @@ scenarios:
                     assert_eq!(success.observability.as_ref().unwrap().summary.total_llm_calls,1);
                     assert!(!success.summary_json().unwrap().contains("criteria_scores"));
 
+                    // An interaction can retain the same span as its turn. Conflicting redeliveries indicate loss.
+                    let mut repeated = success.clone();
+                    let mut duplicate = repeated.scenarios[0].attempts[0].turns[0].evidence
+                        .observability.as_ref().unwrap().events.iter()
+                        .find(|event| matches!(event.event_type, ai_agents_observability::EventType::LlmCall { .. }))
+                        .unwrap().clone();
+                    repeated.scenarios[0].attempts[0].turns[0].evidence.observability.as_mut()
+                        .unwrap().events.push(duplicate.clone());
+                    let same = repeated.provider_usage().unwrap();
+                    assert_eq!(same.total.calls, 2);
+                    assert_eq!(same.simulation.calls, 2);
+                    assert!(!same.observations_incomplete);
+                    duplicate.duration_ms += 1;
+                    repeated.scenarios[0].attempts[0].turns[0].evidence.observability.as_mut()
+                        .unwrap().events.push(duplicate);
+                    let conflicting = repeated.provider_usage().unwrap();
+                    assert_eq!(conflicting.total.calls, 2);
+                    assert!(conflicting.observations_incomplete && conflicting.total.partial);
+
                     let fenced_yaml = format!(
                         r#"
 name: Strict Judge Failure
