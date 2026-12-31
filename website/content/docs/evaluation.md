@@ -370,6 +370,12 @@ When suite-level `observability:` or CLI `--observability` is enabled, `summary.
 - `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
 - Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
 
+**Development reporting.** The `provider` and `simulation` rows are another partition of the calls. Provider includes recorded runs. Simulation contains mock and replay runs. A provider row can include a failed attempt with no proof of a charge. Use `by_purpose` to inspect individual roles. A task's `validation_judge` belongs to the agent. An assertion judge is counted under `evaluation_judge`.
+
+The [per-field view](@/docs/yaml-reference.md#usage-fields) keeps measured and estimated input and output separate. A call with both sources counts once as reported and also contributes to the `mixed` subset. Each of `cached_input`, `cache_creation_input` and `reasoning_output` has its own reporting call count and optional token sum. Missing data stays unknown. If prices cover four calls out of five, interpret the amount as a partial estimate. Check `observations_incomplete` before drawing conclusions about an entire run.
+
+An Eval scenario with a cost ceiling cannot assume a cache discount at admission. If a creation premium is configured and the split is unknown, the scenario estimator uses the higher of the ordinary and creation rates for input. Its token and cost estimates serve the existing scenario limits. A partial report never releases a strict task reservation.
+
 For [Rust image turns](@/docs/rust-api.md#image-turns), reported input tokens already include any image tokens counted by the provider. A missing receipt remains missing, not an estimate from the text alone. A tool follow-up or retry can send the images again. Strict evaluation token/cost budgets reject these requests without an audited bound. Text cassettes and YAML scenario inputs do not support image replay or recording.
 
 Use it to answer questions such as:

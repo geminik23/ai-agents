@@ -3,6 +3,7 @@
 ## 1.4.0 - Unreleased
 
 ### Added
+- Usage reports: inspect the source of each token count, role-specific totals, simulated calls and partial cost estimates with optional cache creation rates
 - Repository discovery: search in either Linux repository mode and opt into scoped instructions, task change ranges and file-specific Git comparisons
 - Task recovery: compare verified attempts and show selected failure reasons while retaining the existing repair and replanning limits
 - Task working context: share selected verification facts and source visibility with the next primary request through a Rust validator or the Linux repository host
@@ -19,6 +20,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
 - Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
 - Repository visibility: exclude nested repositories from direct reads, listings, discovery and restricted test inputs
 - Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one

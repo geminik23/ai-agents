@@ -2210,6 +2210,24 @@ for call in usage.calls {
 }
 ```
 
+In a development build, `call.details.fields` contains optional `UsageCount` values for `input`, `output` and `total`. Each carries a `CountSource`. An adapter can expose a partial observation while returning `None` for the provider receipt. See [protocol normalization](@/docs/providers.md#reading-provider-usage-development) and [cost coverage](@/docs/yaml-reference.md#usage-fields).
+
+```rust
+use ai_agents::observability::{CountSource, ProviderUsage};
+
+fn reported_inputs(usage: &ProviderUsage) -> Vec<u64> {
+    usage.calls.iter()
+        .filter_map(|call| call.details.fields.input)
+        .filter(|count| count.source == CountSource::Reported)
+        .map(|count| count.value)
+        .collect()
+}
+```
+
+For a custom protocol, call `ai_agents_core::usage::observe` inside the observed provider future with one normalized `UsageFields` sample and optional read, creation and reasoning counts. Pass `None` for an absent field. Do not populate a complete `TokenUsage` from partial evidence. A streaming provider can use `ai_agents_core::usage::provisional` for cumulative samples. The capture belongs to the polled call. A detached task needs its own explicit ownership and observation context.
+
+The report includes `summarization`, `summary_merge`, `validation_interpretation` and `validation_judge` when those paths dispatch. A retained summary does not create another invocation. The initial and final observation scopes can differ when the rolling event window advances.
+
 Custom `LLMProvider` implementations can return `Some(model)` from `configured_model()` when the binding has a fixed request model. The default is `None`, not a guessed alias. Forward `configured_model()` and `usage_origin()` in transparent wrappers. The observer does not interpret a generic `LLMResponse.model` as proof of a server report. Existing `TokenUsage`, `LLMChunk` and `AgentResponse` literals do not need new fields.
 
 `ObservabilityManager::render_prometheus()` returns Prometheus text exposition format as a string. The framework does not start a scrape server for you yet. To connect Prometheus in a Rust host, expose that string from your own `/metrics` HTTP route or write it to a `.prom` file for the node_exporter textfile collector.

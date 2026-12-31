@@ -710,6 +710,11 @@ scenarios:
         assert_eq!(call["requested_model"], "gpt-6.1-terra");
         assert_eq!(call["reported_model"], "server-snapshot");
         assert_eq!(call["model_mismatch"], true);
+        assert!(call["subtotal_usd"].is_null());
+        let markdown = std::fs::read_to_string(fixture.dir.join("out/summary.md")).unwrap();
+        assert!(markdown.contains("Known components USD") && markdown.contains("| Provider | 1 |"));
+        assert!(markdown.contains("| Simulation | 0 |"));
+        assert_eq!(report["provider_usage"]["provider"]["calls"], 1);
         assert_eq!(report["provider_usage"]["total"]["reported_tokens"], 32);
         assert_eq!(
             report,
@@ -744,6 +749,123 @@ scenarios:
     assert_eq!(call["reasoning_output"], 1);
     assert_eq!(call["reported_model"], "server-snapshot");
     assert_eq!(fixture.calls.load(Ordering::SeqCst), 5);
+}
+
+// Exercise both real protocol decoders and the exported observation window against a loopback provider.
+#[test]
+fn provider_usage_preserves_one_sided_receipts_and_explicit_zero() {
+    for responses in [false, true] {
+        for stream in [false, true] {
+            let fixture = Fixture::serve(
+                &[],
+                |_| {},
+                move |body, n, _| {
+                    assert_eq!(body["stream"] == true, stream);
+                    let usage = match (n, responses) {
+                        (0, true) => {
+                            json!({"input_tokens":10000,"input_tokens_details":{"cached_tokens":8000}})
+                        }
+                        (0, false) => {
+                            json!({"prompt_tokens":10000,"prompt_tokens_details":{"cached_tokens":8000}})
+                        }
+                        (1, true) => json!({"output_tokens":300}),
+                        (1, false) => json!({"completion_tokens":300}),
+                        (2, true) => json!({"output_tokens":0}),
+                        (2, false) => json!({"completion_tokens":0}),
+                        (3, _) => json!({"total_tokens":400}),
+                        (4, true) => json!({"input_tokens":12,"output_tokens":5,"total_tokens":2}),
+                        (4, false) => {
+                            json!({"prompt_tokens":12,"completion_tokens":5,"total_tokens":2})
+                        }
+                        (_, true) => json!({"input_tokens":12,"output_tokens":5}),
+                        (_, false) => json!({"prompt_tokens":12,"completion_tokens":5}),
+                    };
+                    if responses {
+                        let r = json!({"id":"r","model":"gpt-6.1-terra","status":"completed","output":[{"type":"message","id":"m","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":usage});
+                        if stream {
+                            let start = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m"}});
+                            let text = json!({"type":"response.output_text.delta","item_id":"m","output_index":0,"content_index":0,"delta":"done"});
+                            let end = json!({"type":"response.completed","response":r});
+                            Some((
+                                "text/event-stream",
+                                format!("data: {start}\n\ndata: {text}\n\ndata: {end}\n\n"),
+                            ))
+                        } else {
+                            Some(("application/json", r.to_string()))
+                        }
+                    } else if stream {
+                        let text = json!({"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]});
+                        let end = json!({"model":"gpt-6.1-terra","choices":[],"usage":usage});
+                        Some((
+                            "text/event-stream",
+                            format!("data: {text}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                        ))
+                    } else {
+                        Some(("application/json",json!({"model":"gpt-6.1-terra","choices":[{"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":usage}).to_string()))
+                    }
+                },
+            );
+            let provider = if responses {
+                "openai\n  protocol: responses\n  reasoning_effort: low"
+            } else {
+                "openai-compatible"
+            };
+            let spec = format!(
+                r#"name: Counters
+system_prompt: Test
+llm:
+  provider: {provider}
+  model: gpt-6.1-terra
+  base_url: {}
+  api_key_env: TASK_FIXTURE_TOKEN
+observability:
+  enabled: true
+  tokens: {{estimate_when_missing: false}}
+  cost:
+    pricing:
+      gpt-6.1-terra: {{input_per_1k: 0.001, output_per_1k: 0.005}}
+      "@cached-input/gpt-6.1-terra": {{input_per_1k: 0.0001, output_per_1k: 0}}
+  export: {{formats: [json], path: ./stats/, write_report: true}}
+"#,
+                fixture.url
+            );
+            std::fs::write(fixture.dir.join("agent.yaml"), spec).unwrap();
+            let mut args = vec!["run", "agent.yaml", "--plain"];
+            if stream {
+                args.push("--stream");
+            }
+            let output = fixture.run(&args, "one\ntwo\nthree\nfour\nfive\nsix\n");
+            assert_exit(&output, 0);
+            let report: Value = serde_json::from_slice(
+                &std::fs::read(fixture.dir.join("stats/report.json")).unwrap(),
+            )
+            .unwrap();
+            let usage = &report["provider_usage"];
+            assert_eq!(fixture.calls.load(Ordering::SeqCst), 6);
+            assert_eq!(usage["total"]["calls"], 6);
+            let calls = &usage["calls"];
+            assert_eq!(calls[0]["fields"]["input"]["value"], 10000);
+            assert!(calls[0]["fields"]["output"].is_null());
+            assert_eq!(calls[0]["cached_input"], 8000);
+            assert!((calls[0]["subtotal_usd"].as_f64().unwrap() - 0.0028).abs() < 1e-12);
+            assert!(calls[0]["estimated_usd"].is_null());
+            assert_eq!(calls[1]["fields"]["output"]["value"], 300);
+            assert_eq!(
+                calls[2]["fields"]["output"],
+                json!({"value":0,"source":"reported"})
+            );
+            assert_eq!(calls[3]["fields"]["total"]["value"], 400);
+            assert!(calls[3]["subtotal_usd"].is_null());
+            assert!(calls[4]["invalid_usage"].as_bool().unwrap());
+            assert!(calls[4]["fields"]["total"].is_null());
+            assert!(calls[4]["subtotal_usd"].is_null());
+            assert_eq!(
+                calls[5]["fields"]["total"],
+                json!({"value":17,"source":"derived"})
+            );
+            assert!(calls[5]["tokens"].is_null());
+        }
+    }
 }
 
 #[test]

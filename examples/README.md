@@ -833,7 +833,7 @@ cargo run --bin sqlite-persistence
 
 ### `rust/observability/`
 
-Programmatic observability access from a Rust host.
+The development example compares reported token fields, missing usage and estimates for the registered model. It sends two prompts with the configured provider and writes a private local report. Set `OPENAI_API_KEY` before running. The known component subtotal can overlap the full-call estimate.
 
 | Binary | Description |
 |--------|-------------|

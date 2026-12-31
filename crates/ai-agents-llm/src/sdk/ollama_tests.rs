@@ -198,3 +198,14 @@ fn ollama_local_native_option_types_and_extensions() {
         );
     }
 }
+
+#[test]
+fn invalid_ollama_counts_cannot_erase_provisional_input_or_complete_a_response() {
+    let mut details = ai_agents_core::usage::UsageDetails::default();
+    let result = details.during(|| {
+        serde_json::from_str::<Record>(r#"{"prompt_eval_count":100,"eval_count":-1,"done":true}"#)
+    });
+    assert!(result.is_err());
+    assert_eq!(details.provisional.unwrap().input.unwrap().value, 100);
+    assert!(!details.fields.has_counts());
+}

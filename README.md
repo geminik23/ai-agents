@@ -102,6 +102,8 @@ The runtime also reuses capacity in [independent tool batches](website/content/d
 
 In a development checkout, the [Linux repository host](website/content/docs/cli.md#repository-discovery) can search files without a command grant and compare selected paths with their task-start, staged and committed versions.
 
+The development [usage report](website/content/docs/yaml-reference.md#usage-fields) separates provider counts, text estimates and unknown values. It also shows which model calls have prices.
+
 ## Documentation
 
 [Getting started](https://ai-agents.rs/docs/getting-started/) · [CLI guide](https://ai-agents.rs/docs/cli/) · [YAML reference](https://ai-agents.rs/docs/yaml-reference/) · [Rust API docs](https://docs.rs/ai-agents) · [Examples](https://ai-agents.rs/examples/) · [Roadmap](https://ai-agents.rs/roadmap/)

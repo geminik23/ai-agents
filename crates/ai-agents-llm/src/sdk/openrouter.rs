@@ -331,6 +331,7 @@ impl OpenRouterClient {
             while let Some(frame) = frames.next().await {
                 let frame = frame?;
                 if frame == "[DONE]" {
+                    super::transport::require_eof(&mut frames).await?;
                     let calls = assembly.assistant_calls();
                     let Event::Finished { reason, tool_calls, usage } = assembly.finish()? else {
                         unreachable!("stream assembly finishes with a terminal event")
@@ -432,6 +433,9 @@ impl Metadata {
         message: Value,
         decoded: super::Completion,
     ) -> Completion {
+        if let Some(model) = &self.model {
+            ai_agents_core::usage::reported_model(model);
+        }
         Completion {
             id: self.id,
             model: self.model.clone(),

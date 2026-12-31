@@ -487,6 +487,14 @@ async fn validate_spec(
     }
     if !repository {
         let base = path.parent().unwrap_or_else(|| Path::new("."));
+        // Resolve the same inline overrides and relative price file as the runtime, without constructing a provider.
+        if spec.observability.enabled {
+            spec.observability
+                .clone()
+                .with_pricing_file_loaded(Some(base))
+                .context("cannot load or validate the observability price table")?
+                .validate()?;
+        }
         spec.validate_standalone_spawner(|child| {
             ai_agents::spec::PreparedAgentSpec::read_child_yaml(base, child).map(Some)
         })?;
@@ -749,6 +757,43 @@ pub fn resolve_cli_config(spec: &AgentSpec, metadata: &ResolvedCliMetadata) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn validate_resolves_price_companions_without_a_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("agent.yaml");
+        let prefix = "name: Test\nsystem_prompt: test\nobservability:\n  enabled: true\n  cost:\n";
+        let companion = "    pricing:\n      '@cache-creation-input/test/model': {input_per_1k: 2, output_per_1k: 0}\n";
+        fs::write(&path, format!("{prefix}{companion}")).unwrap();
+        assert!(
+            validate_agent(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cache creation")
+        );
+        fs::write(
+            &path,
+            format!("{prefix}    pricing_file: rates.yaml\n{companion}"),
+        )
+        .unwrap();
+        assert!(validate_agent(&path).await.is_err());
+        fs::write(
+            directory.path().join("rates.yaml"),
+            "test/model: {input_per_1k: 1, output_per_1k: 3}\n",
+        )
+        .unwrap();
+        validate_agent(&path).await.unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{prefix}    pricing_file: rates.yaml\n{}",
+                companion.replace("output_per_1k: 0", "output_per_1k: 1")
+            ),
+        )
+        .unwrap();
+        assert!(validate_agent(&path).await.is_err());
+    }
 
     #[tokio::test]
     async fn validate_rejects_zero_parallel_tools_limit_without_a_provider() {

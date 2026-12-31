@@ -56,6 +56,39 @@ impl Redactor {
                 *value = self.redact_text_to_string(value);
             }
         }
+        // Model selection was already priced. Expose the same bounded identifiers on every event surface.
+        if let EventType::LlmCall {
+            provider,
+            model,
+            alias,
+            ..
+        } = &mut event.event_type
+        {
+            use ai_agents_core::usage::is_model_id;
+            if !is_model_id(provider) {
+                *provider = "unknown".into();
+            }
+            if !is_model_id(model) {
+                model.clear();
+            }
+            if alias.as_deref().is_some_and(|s| !is_model_id(s)) {
+                *alias = None;
+            }
+            event.dimensions.insert("provider".into(), provider.clone());
+            event.dimensions.insert(
+                "model".into(),
+                if model.is_empty() {
+                    "unknown".into()
+                } else {
+                    model.clone()
+                },
+            );
+            if let Some(name) = alias {
+                event.dimensions.insert("alias".into(), name.clone());
+            } else {
+                event.dimensions.remove("alias");
+            }
+        }
         if let EventType::HitlApproval { trigger } = &mut event.event_type {
             *trigger = self.redact_text_to_string(trigger);
         }

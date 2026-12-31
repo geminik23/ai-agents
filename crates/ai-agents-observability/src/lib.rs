@@ -11,8 +11,11 @@ pub mod report;
 pub mod span;
 mod usage;
 pub mod wrappers;
-pub use ai_agents_core::usage::{UsageDetails, UsageOrigin};
-pub use usage::{ProviderCall, ProviderUsage, UsageTotals};
+pub use ai_agents_core::usage::{
+    CountSource, UsageCount, UsageDetails, UsageField, UsageFields, UsageOrigin,
+};
+pub use cost::UsagePricing;
+pub use usage::{KnownSubset, ProviderCall, ProviderUsage, UsageTotals};
 
 pub use aggregator::{AggregatedMetrics, CostStats, LatencyStats, MetricsAggregator, TokenStats};
 pub use config::{

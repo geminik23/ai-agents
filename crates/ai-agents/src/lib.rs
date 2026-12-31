@@ -483,16 +483,17 @@ pub mod relationships {
 pub mod observability {
     pub use ai_agents_observability::{
         AggregatedMetrics, AggregationConfig, AggregationDimension, BufferConfig, CostBreakdown,
-        CostConfig, CostEstimate, CostEstimator, CostSource, CostStats, EventStatus, EventType,
-        ExportConfig, ExportFormat, ExportResult, LanguageConfig, LatencyConfig, LatencyStats,
-        ModelPricing, ObservabilityConfig, ObservabilityHooks, ObservabilityManager,
-        ObservabilityReport, ObservationError, ObservationEvent, ObservationPurpose,
-        ObservationTokenUsage, ObservedLLMProvider, ObservedTool, PrivacyConfig, ProviderCall,
-        ProviderUsage, RawEventsFormat, Redactor, ReportSummary, SpanContext, SpanGuard,
-        TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource, UnknownPricePolicy,
-        UsageDetails, UsageOrigin, UsageTotals, current_observation_context,
-        resolve_language_from_context, stable_hash, truncate_chars, with_observation_context,
-        with_observation_purpose, with_updated_observation_context,
+        CostConfig, CostEstimate, CostEstimator, CostSource, CostStats, CountSource, EventStatus,
+        EventType, ExportConfig, ExportFormat, ExportResult, KnownSubset, LanguageConfig,
+        LatencyConfig, LatencyStats, ModelPricing, ObservabilityConfig, ObservabilityHooks,
+        ObservabilityManager, ObservabilityReport, ObservationError, ObservationEvent,
+        ObservationPurpose, ObservationTokenUsage, ObservedLLMProvider, ObservedTool,
+        PrivacyConfig, ProviderCall, ProviderUsage, RawEventsFormat, Redactor, ReportSummary,
+        SpanContext, SpanGuard, TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource,
+        UnknownPricePolicy, UsageCount, UsageDetails, UsageField, UsageFields, UsageOrigin,
+        UsagePricing, UsageTotals, current_observation_context, resolve_language_from_context,
+        stable_hash, truncate_chars, with_observation_context, with_observation_purpose,
+        with_updated_observation_context,
     };
 }
 

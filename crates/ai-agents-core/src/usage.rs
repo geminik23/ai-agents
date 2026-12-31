@@ -14,10 +14,139 @@ pub enum UsageOrigin {
     Record,
 }
 
+/// Where one visible token count came from. Derived values never qualify as settlement receipts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountSource {
+    Reported,
+    Derived,
+    Estimated,
+}
+
+/// A present field may be zero. An absent field carries no numeric value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageCount {
+    pub value: u64,
+    pub source: CountSource,
+}
+
+impl UsageCount {
+    /// A count explicitly supplied by the protocol or a compatible provider.
+    pub fn reported(value: u64) -> Self {
+        Self {
+            value,
+            source: CountSource::Reported,
+        }
+    }
+    /// A structural sum of known protocol fields.
+    pub fn derived(value: u64) -> Self {
+        Self {
+            value,
+            source: CountSource::Derived,
+        }
+    }
+    /// An optional approximation of visible text only.
+    pub fn estimated(value: u64) -> Self {
+        Self {
+            value,
+            source: CountSource::Estimated,
+        }
+    }
+}
+
+/// Invalid fields are identified without retaining untrusted diagnostic text or malformed payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageField {
+    Input,
+    Output,
+    Total,
+    CachedInput,
+    CacheCreationInput,
+    ReasoningOutput,
+}
+
+/// Independent observations within a single cumulative receipt. Never merge unrelated frames.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct UsageFields {
+    pub input: Option<UsageCount>,
+    pub output: Option<UsageCount>,
+    pub total: Option<UsageCount>,
+    /// Independently reported components when a protocol uses disjoint classes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncached_input: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_output: Option<u32>,
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub invalid: std::collections::BTreeSet<UsageField>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflicting_total: Option<u64>,
+}
+
+impl UsageFields {
+    /// Preserve the independent sides on overflow or disagreement. A total alone cannot reveal the split.
+    pub fn reported(input: Option<u32>, output: Option<u32>, total: Option<u32>) -> Self {
+        let field = |n: u32| UsageCount::reported(n.into());
+        let mut fields = Self {
+            input: input.map(field),
+            output: output.map(field),
+            total: total.map(field),
+            ..Self::default()
+        };
+        if let (Some(a), Some(b)) = (input, output) {
+            match (a.checked_add(b), total) {
+                (Some(sum), None) => fields.total = Some(UsageCount::derived(sum.into())),
+                (Some(sum), Some(t)) if sum == t => (),
+                _ => {
+                    fields.invalid.insert(UsageField::Total);
+                    fields.conflicting_total = total.map(u64::from);
+                    fields.total = None;
+                }
+            }
+        } else if total.is_some_and(|sum| input.or(output).is_some_and(|side| side > sum)) {
+            fields.invalid.insert(UsageField::Total);
+            fields.conflicting_total = total.map(u64::from);
+            fields.total = None;
+        }
+        fields
+    }
+
+    /// A legacy total-only constructor uses zero placeholders for the absent split.
+    pub fn from_usage(usage: crate::TokenUsage) -> Self {
+        let only_total =
+            usage.total_tokens != 0 && usage.prompt_tokens == 0 && usage.completion_tokens == 0;
+        Self::reported(
+            (!only_total).then_some(usage.prompt_tokens),
+            (!only_total).then_some(usage.completion_tokens),
+            Some(usage.total_tokens),
+        )
+    }
+
+    pub fn has_counts(&self) -> bool {
+        self.input.is_some()
+            || self.output.is_some()
+            || self.total.is_some()
+            || self.uncached_input.is_some()
+            || self.candidate_output.is_some()
+    }
+}
+
 /// Bounded facts from the selected protocol, not a copy of the provider payload.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct UsageDetails {
+    /// Per-field provenance survives a missing or incomplete settlement receipt.
+    #[serde(default)]
+    pub fields: UsageFields,
+    /// Latest non-final sample. This is never summed or priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provisional: Option<UsageFields>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_terminal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_eof: Option<bool>,
     pub origin: UsageOrigin,
     /// Sends started by an instrumented generation transport, not acknowledged requests.
     pub http_attempts: Option<u64>,
@@ -65,9 +194,57 @@ fn update(f: impl FnOnce(&mut UsageDetails)) {
     }
 }
 
+/// Observe a protocol's terminal candidate without constructing or altering the provider receipt.
+pub fn observe(
+    fields: UsageFields,
+    cached: Option<u32>,
+    creation: Option<u32>,
+    reasoning: Option<u32>,
+) {
+    update(|d| {
+        d.fields = fields;
+        d.cached_input = cached;
+        d.cache_creation_input = creation;
+        d.reasoning_output = reasoning;
+    });
+}
+
+/// Keep only the last cumulative sample; a clean terminal candidate is handled separately.
+pub fn provisional(fields: UsageFields) {
+    update(|d| d.provisional = Some(fields));
+}
+
+/// A cumulative protocol frame preceded the terminal candidate. Do not mix its breakdown with a later receipt.
+pub fn demote_sample() {
+    update(|d| {
+        d.provisional = Some(std::mem::take(&mut d.fields));
+        d.cached_input = None;
+        d.cache_creation_input = None;
+        d.reasoning_output = None;
+    });
+}
+
 /// Called immediately before an instrumented generation POST, including retries.
 pub fn http_attempt() {
-    update(|d| d.http_attempts = Some(d.http_attempts.unwrap_or_default().saturating_add(1)));
+    update(|d| {
+        let n = d.http_attempts.unwrap_or_default();
+        if n > 0 {
+            // Discard the previous attempt's candidate counts, never its model attribution or conflict.
+            let prior = if d.fields.has_counts() {
+                Some(std::mem::take(&mut d.fields))
+            } else {
+                d.provisional.take()
+            };
+            *d = UsageDetails {
+                origin: d.origin,
+                reported_model: d.reported_model.take(),
+                model_conflict: d.model_conflict,
+                provisional: prior,
+                ..Default::default()
+            };
+        }
+        d.http_attempts = Some(n.saturating_add(1));
+    });
 }
 
 /// Keep only a bounded model identifier. Conflicting frames cannot establish a single identity.
@@ -132,6 +309,12 @@ mod tests {
                 a.capture(async {
                     http_attempt();
                     reported_model("first");
+                    observe(
+                        UsageFields::reported(Some(17), None, None),
+                        Some(7),
+                        None,
+                        None,
+                    );
                     rx.await.unwrap();
                     nested.during(|| reported_model("nested"));
                     http_attempt();
@@ -145,6 +328,9 @@ mod tests {
         });
         assert_eq!((a.http_attempts, b.http_attempts), (Some(2), Some(1)));
         assert_eq!(a.reported_model.as_deref(), Some("first"));
+        assert!(a.cached_input.is_none() && !a.fields.has_counts());
+        assert_eq!(a.provisional.as_ref().unwrap().input.unwrap().value, 17);
+        assert!(b.provisional.is_none() && !b.fields.has_counts());
         assert_eq!(b.reported_model.as_deref(), Some("second"));
         assert_eq!(nested.reported_model.as_deref(), Some("nested"));
         a.during(|| reported_model("another"));
