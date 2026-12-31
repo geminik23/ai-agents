@@ -198,6 +198,108 @@ completion: {validator_passed: work}
     Ok(())
 }
 
+#[tokio::test]
+async fn edit_diagnostics_reread_requires_a_new_decision() -> Result<()> {
+    use ai_agents::tools::{ToolApprovalRecord, ToolApprovalStatus};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes");
+    fs::write(&path, "draft\n")?;
+    let state = Arc::new(State {
+        root: dir.path().into(),
+        local: Default::default(),
+        selection: None,
+        permissions: Default::default(),
+        watch: Default::default(),
+        review: Default::default(),
+        results: None,
+        tested: Default::default(),
+        awaiting_validation: Default::default(),
+    });
+    let tools = workspace_tools(&state, &Default::default())?;
+    let input = json!({"path":path});
+    let read = || tools.get("file_read").unwrap();
+    let ctx = ToolExecutionContext::test("file_read");
+    let old = state.refresh()?;
+    assert!(read().execute(input.clone(), ctx.clone()).await.success);
+    let args = json!({"path":path,"old_text":"draft","new_text":"done","dry_run":true});
+    let propose = |version| {
+        let epoch = state.permissions.lock().unwrap().epoch;
+        *state.review.lock().unwrap() = Some(Review {
+            id: "review".into(),
+            tool: "file_edit".into(),
+            args: args.clone(),
+            epoch,
+            token: Some(version),
+            remember: false,
+            challenge: None,
+        });
+    };
+    propose(old.clone());
+    fs::write(&path, "draft\ndraft\n")?;
+    let mut edit_ctx = ToolExecutionContext::test("file_edit");
+    edit_ctx.policy_snapshot = json!({"read_paths":[dir.path()], "write_paths":[dir.path()], "require_read_before_write":true});
+    edit_ctx.approval = Some(ToolApprovalRecord {
+        status: ToolApprovalStatus::Approved,
+        reason: None,
+        modified_arguments: None,
+    });
+    let edit = tools.get("file_edit").unwrap();
+    let stale = edit.execute(args.clone(), edit_ctx.clone()).await;
+    assert!(!stale.success && stale.output.contains("fresh approval"));
+    let result = read().execute(input, ctx).await;
+    assert!(result.success);
+    let new = state.current().unwrap();
+    assert_ne!(new, old);
+    assert_eq!(result.metadata.unwrap()["_workspace_read"], new);
+    assert!(!edit.execute(args.clone(), edit_ctx.clone()).await.success);
+    propose(new);
+    let hint = edit.execute(args.clone(), edit_ctx).await;
+    assert!(
+        !hint.success && hint.output.contains("lines [1, 2]"),
+        "{}",
+        hint.output
+    );
+    assert_eq!(fs::read_to_string(path)?, "draft\ndraft\n");
+    Ok(())
+}
+
+#[test]
+fn edit_diagnostics_never_expand_the_read_grant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let yaml = r#"name: Edits
+system_prompt: Inspect.
+llm: {provider: openai, model: fixture}
+tools: [file_read, file_edit]
+context: {workspace_root: {type: runtime, required: true}}
+tool_security:
+  enabled: true
+  fail_closed: true
+  tools:
+    file_read: {blocked_paths: [private]}
+    file_edit: {blocked_paths: [readonly]}
+states: {initial: work, states: {work: {}}}
+"#;
+    let policy = local::Policy::default();
+    for local in [None, Some(&policy)] {
+        let prepared = declaration(yaml, dir.path(), local)?;
+        let edit = &prepared.spec().tool_security.tools["file_edit"];
+        for name in ["private", "readonly"] {
+            assert!(
+                edit.blocked_paths
+                    .contains(&dir.path().join(name).display().to_string())
+            );
+        }
+        let narrow = yaml.replace("work: {}", "work: {tools: [file_edit]}");
+        let prepared = declaration(&narrow, dir.path(), local)?;
+        assert!(
+            prepared.spec().tool_security.tools["file_edit"]
+                .read_paths
+                .is_empty()
+        );
+    }
+    Ok(())
+}
+
 // Validate both repository modes without requesting operator consent or starting any process.
 #[test]
 fn output_grants_survive_repository_preparation_only_with_memory_policy() -> Result<()> {

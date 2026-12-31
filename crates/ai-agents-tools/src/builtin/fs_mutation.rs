@@ -457,6 +457,14 @@ impl Tool for FileEditTool {
             Ok(content) => content,
             Err(error) => return ToolResult::error(format!("Read error: {}", error)),
         };
+        // Do not turn a stale edit into a read of the replacement. Keep the separate pre-write check below.
+        if !input.dry_run
+            && policy.require_read_before_write
+            && !file_version_evidence(&path, original.as_bytes())
+                .is_ok_and(|v| self.versions.matches(&v))
+        {
+            return ToolResult::error(STALE_WRITE);
+        }
         let show_file_context = edit_context_is_readable(&path, &policy);
         let mut matches = original.match_indices(&input.old_text);
         let first_match = matches.next();
@@ -1447,6 +1455,9 @@ fn ensure_not_write_root(path: &Path, policy: &MutationPolicySnapshot) -> Result
     Ok(())
 }
 
+const STALE_WRITE: &str =
+    "file must be read with file_read before mutation and must not change before write";
+
 fn enforce_read_before_write(
     versions: &FileVersionStore,
     path: &Path,
@@ -1462,10 +1473,7 @@ fn enforce_read_before_write(
     if versions.matches(&current) {
         Ok(())
     } else {
-        Err(
-            "file must be read with file_read before mutation and must not change before write"
-                .to_string(),
-        )
+        Err(STALE_WRITE.into())
     }
 }
 
@@ -4288,6 +4296,35 @@ mod tests {
         let output = result_json(&result);
         assert_eq!(output["truncated"], true);
         assert!(output["diff_summary"].as_str().unwrap().contains("omitted"));
+    }
+
+    #[tokio::test]
+    async fn edit_diagnostics_require_current_input_before_matching() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("review.txt");
+        let latest = "status=private\nstatus=private\n";
+        fs::write(&path, latest).unwrap();
+        let mut ctx = mutation_context("file_edit", dir.path());
+        ctx.policy_snapshot["require_read_before_write"] = Value::Bool(true);
+        let versions = FileVersionStore::default();
+        versions.record(file_version_evidence(&path, b"status=old").unwrap());
+        let edit = FileEditTool::with_version_store(versions.clone());
+        for old in ["status=old", "status=private"] {
+            let args = serde_json::json!({"path":path,"old_text":old,"new_text":"done"});
+            let result = edit.execute(args, ctx.clone()).await;
+            assert!(!result.success);
+            assert!(result.output.contains("must not change before write"));
+            assert!(!result.output.contains("private") && !result.output.contains("lines"));
+        }
+        versions.record(file_version_evidence(&path, latest.as_bytes()).unwrap());
+        let duplicate = edit
+            .execute(
+                serde_json::json!({"path":path,"old_text":"status=private","new_text":"done"}),
+                ctx,
+            )
+            .await;
+        assert!(duplicate.output.contains("multiple times"));
+        assert_eq!(fs::read_to_string(path).unwrap(), latest);
     }
 
     #[tokio::test]

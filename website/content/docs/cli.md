@@ -87,6 +87,8 @@ In a Linux development build, you can search a trusted workspace without enablin
 
 The repository host requires absolute search paths. Both execution modes exclude hidden entries, `target`, links and nested repositories with their own `.git` entry. The restricted Cargo projection excludes those entries too. `file_list` lists one visible directory at a time. Additional blocked paths on file reads and listings also constrain discovery. If directory search is refused, use an allowed file as the `grep` path. See [page limits and incomplete searches](@/docs/yaml-reference.md#discovery-pages).
 
+**Editing after a change.** A file read exclusion also blocks edits to that path. If any editing state omits `file_read`, the shared edit policy omits nearby text and line hints. After a source change, request a fresh foreground `file_read`, narrow the exact match and propose a new edit. A new read does not renew prior approvals, check results or independent investigations. Comparisons do not count as reads for editing.
+
 **Optional file context.** To add applicable instructions, compare versions and search files up to 2 MiB, replace the same three top-level sections in your copy with the following. The rest of the recipe stays in place.
 
 ```yaml

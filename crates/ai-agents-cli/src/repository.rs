@@ -324,6 +324,8 @@ impl CliTaskObserver for State {
 }
 enum RepositoryImplementation {
     Tool(Arc<dyn Tool>),
+    // Only an explicit foreground read may establish a new workspace generation.
+    ForegroundRead(Arc<dyn Tool>, ai_agents::tools::FileVersionStore),
     Grep(ai_agents::tools::GrepTool),
     Glob(ai_agents::tools::GlobTool),
     List(FileListTool),
@@ -333,7 +335,7 @@ impl std::ops::Deref for RepositoryImplementation {
     type Target = dyn Tool;
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Tool(tool) => tool.as_ref(),
+            Self::Tool(tool) | Self::ForegroundRead(tool, _) => tool.as_ref(),
             Self::Grep(tool) => tool,
             Self::Glob(tool) => tool,
             Self::List(tool) => tool,
@@ -589,6 +591,15 @@ impl Tool for RepositoryTool {
         if id == "command" {
             operands.as_object_mut().unwrap().remove("expected_test");
         }
+        if let RepositoryImplementation::ForegroundRead(_, versions) = &self.inner
+            && self.state.current().is_none()
+        {
+            // Never renew an approval, a command proof or an independent worker by rereading a file.
+            versions.clear();
+            if self.state.refresh().is_err() {
+                return ToolResult::error("Workspace unavailable for a fresh read");
+            }
+        }
         let version = self.state.current();
         let reading = if id == "file_read" && self.state.selection.is_some() {
             path.and_then(|p| Watch::for_file(&self.state.root, p).ok())
@@ -636,6 +647,18 @@ impl Tool for RepositoryTool {
         } else {
             (invoke.await, None, None)
         };
+        if let RepositoryImplementation::ForegroundRead(_, versions) = &self.inner
+            && (version.is_none() || self.state.current() != version)
+        {
+            versions.clear();
+            return ToolResult::error(
+                "Workspace changed during file_read; read the current file again",
+            );
+        }
+        if id == "file_edit" && !result.success && self.state.current() != version {
+            // Preserve executor evidence for any uncertain effect; discard only stale advisory text.
+            result.output = "Workspace changed during file_edit; inspect the current file before proposing a new edit".into();
+        }
         if id == "file_read"
             && result.success
             && let (Some(selection), Some(path)) = (&self.state.selection, path)
@@ -873,6 +896,24 @@ fn declaration(
         .flat_map(|policy| policy.blocked_paths.iter())
         .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
         .collect();
+    // The tool policy is shared by all states. Only expose advisory text if every editing state can read.
+    let edit_hints = tools.contains(&json!("file_read"))
+        && spec.states.as_ref().is_some_and(|states| {
+            states.states.values().all(|st| {
+                st.tools.as_ref().is_none_or(|ts| {
+                    !ts.iter().any(|t| t.id() == "file_edit")
+                        || ts.iter().any(|t| t.id() == "file_read")
+                })
+            })
+        });
+    let edit_blocks: Vec<_> = spec
+        .tool_security
+        .tools
+        .get("file_read")
+        .into_iter()
+        .flat_map(|p| &p.blocked_paths)
+        .map(|path| Path::new(root).join(path).to_string_lossy().into_owned())
+        .collect();
     for (id, config) in [
         (
             "grep",
@@ -935,6 +976,12 @@ fn declaration(
         }
         if matches!(id, "grep" | "glob" | "file_list") {
             effective.blocked_paths.extend(read_blocks.iter().cloned());
+        }
+        if id == "file_edit" {
+            effective.blocked_paths.extend(edit_blocks.iter().cloned());
+            if !edit_hints {
+                effective.read_paths.clear();
+            }
         }
         spec.tool_security.tools.insert(id.into(), effective);
     }
@@ -1385,6 +1432,10 @@ fn build_workspace_tools(
             continue;
         }
         let inner = match id {
+            "file_read" if !investigation => RepositoryImplementation::ForegroundRead(
+                base.get(id).ok_or("workspace reader missing")?,
+                base.file_version_store(),
+            ),
             "file_list" => RepositoryImplementation::List(FileListTool::new()),
             "grep" if grants.contains(id) => {
                 RepositoryImplementation::Grep(ai_agents::tools::GrepTool::new())

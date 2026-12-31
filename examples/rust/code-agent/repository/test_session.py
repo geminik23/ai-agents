@@ -2169,6 +2169,32 @@ class RepositorySession(unittest.TestCase):
             any(e["event"] == "tool" for e in events[starts[1] : starts[2]])
         )
 
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_failed_edit_recovers_with_new_reviews(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        self.lib.write_text("draft one\ndraft two\n")
+        def edit(old):
+            return ("file_edit", {"path": str(self.lib), "old_text": old, "new_text": "ready"})
+        def replace():
+            self.lib.write_text("user edit\ndraft one\ndraft two\n")
+            return "yes"
+        events, requests = self.session(
+            [self.read, edit("draft none"), edit("draft"), edit("draft two"),
+             self.read, edit("draft two"), "Updated the second draft."],
+            [("You > ", "Change only draft two to ready."), ("Reply > ", "yes"),
+             ("Reply > ", "yes"), ("Reply > ", replace), ("Reply > ", "yes")],
+            action="fail", configure=lambda spec: self.repository_tools(spec, ["file_read", "file_edit"]),
+        )
+        bodies = [q["messages"][-1].get("content") for q in requests if q["messages"][-1]["role"] == "tool"]
+        for hint in ("re-read", "lines [1, 2]", "fresh approval", "user edit"):
+            self.assertTrue(any(hint in str(body) for body in bodies), hint)
+        reviews = [e["request"] for e in events if e["event"] == "review"]
+        self.assertEqual(len(set(reviews)), 4)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
+
     def test_review_and_changed_approval(self):
         original = self.lib.read_bytes()
         actions = [self.read, self.edit]
