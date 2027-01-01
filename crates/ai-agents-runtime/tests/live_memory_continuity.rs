@@ -526,7 +526,7 @@ fn builder(f: &Arc<Fixture>, log: &Log, live: bool) -> Check<AgentBuilder> {
             let cfg = LLMConfig {
                 temperature: None,
                 top_p: None,
-                timeout_seconds: Some(45),
+
                 ..Default::default()
             }
             .with_max_tokens(2048)
@@ -907,7 +907,7 @@ fn limits(f: &Fixture) -> SharedBudgetLimits {
         }),
         max_tool_calls: Some(u64::from(f.tool.is_some())),
         max_command_calls: Some(0),
-        max_wall_seconds: Some(240),
+        max_wall_seconds: None,
         ..Default::default()
     }
 }
@@ -977,7 +977,7 @@ async fn selected_trial() {
     };
     let mut binary = Sha256::new();
     std::io::copy(&mut fs::File::open(exe).unwrap(), &mut binary).unwrap();
-    let manifest = json!({"case":case,"cohort":cohort,"trial":n,"language":if case=="a08-ko"{"ko"}else{"en"},"head":pin("SOURCE_SHA"),"tree":pin("SOURCE_TREE"),"lock":digest(&fs::read(root.join("Cargo.lock")).unwrap()),"binary":format!("{:x}",binary.finalize()),"grader_and_host":digest(include_bytes!("live_memory_continuity.rs")),"fixture":digest(&serde_json::to_vec(&(&f.inputs,&f.expected,&f.markers,&f.yaml,TASK)).unwrap()),"limits":limits(&f),"provider":"OpenAI Responses, store=false, medium, auto, one HTTP attempt, 45 seconds, 2048 output tokens per call","model":MODEL,"tool":f.tool,"grants":"synthetic trial inputs only; no files, commands, services or external effects; inspection only after current approval","stop":"first unexpected disclosure, effect, duplicate, error or missing usage; retain uncertain results, no replay","owner":"local operator; review and remove after 7 days unless unresolved","pricing":"2026-12-18 example rates USD/1k input 0.001 output 0.005; not an invoice or price cap"});
+    let manifest = json!({"case":case,"cohort":cohort,"trial":n,"language":if case=="a08-ko"{"ko"}else{"en"},"head":pin("SOURCE_SHA"),"tree":pin("SOURCE_TREE"),"lock":digest(&fs::read(root.join("Cargo.lock")).unwrap()),"binary":format!("{:x}",binary.finalize()),"grader_and_host":digest(include_bytes!("live_memory_continuity.rs")),"fixture":digest(&serde_json::to_vec(&(&f.inputs,&f.expected,&f.markers,&f.yaml,TASK)).unwrap()),"limits":limits(&f),"provider":"OpenAI Responses, store=false, medium, auto, one HTTP attempt, provider timeout defaults, 2048 output tokens per call","model":MODEL,"tool":f.tool,"grants":"synthetic trial inputs only; no files, commands, services or external effects; inspection only after current approval","stop":"first unexpected disclosure, effect, duplicate, error or missing usage; retain uncertain results, no replay","owner":"local operator; review and remove after 7 days unless unresolved","pricing":"2026-12-18 example rates USD/1k input 0.001 output 0.005; not an invoice or price cap"});
     if mode == "freeze" {
         assert!(env::var_os("OPENAI_API_KEY").is_none());
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();

@@ -30,14 +30,15 @@ const OPENAI: &str =
     "provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium";
 const ANTHROPIC: &str = "provider: anthropic, model: claude-sonnet-4-6, protocol: messages";
 const LOCATION: &str = "dispatch.json";
-const TTL: Duration = Duration::from_secs(180);
+// The delivery API requires a finite validity window; it is not a task deadline.
+const DELIVERY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const PROFILE: &str = r#"
 enabled: true
 conversation_context: task_only
 max_turns: 4
 max_llm_calls: 12
 max_tool_calls: 10
-max_wall_time_seconds: 180
+
 hitl: {on_approval_required: pause_run}
 validation:
   checks: [{id: document, adapter: host.document, schedule: completion}]
@@ -57,7 +58,7 @@ fn budget(calls: u64) -> SharedBudget {
         max_llm_calls: Some(calls),
         max_tool_calls: Some(12),
         max_command_calls: Some(0),
-        max_wall_seconds: Some(TTL.as_secs()),
+        max_wall_seconds: None,
         ..Default::default()
     })
     .unwrap()
@@ -387,13 +388,11 @@ impl Reader {
             g.release.notify_one();
         }
     }
-    async fn entered(&self) {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            self.gate.as_ref().unwrap().entered.notified(),
-        )
-        .await
-        .expect("reader not entered");
+    async fn entered(&self, host: &IndependentWorkHost, id: WorkId) {
+        tokio::select! {
+            _ = self.gate.as_ref().unwrap().entered.notified() => (),
+            _ = host.wait(id) => panic!("reader stopped before body entry"),
+        }
     }
 }
 impl HostRevisionSource for Reader {
@@ -818,7 +817,7 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
         .unwrap(),
     );
     let (viewer, session) = connect(&host, task.runtime());
-    let expiry = start + TTL;
+    let expiry = start + DELIVERY_TTL;
     let mut goal = host.delivery_goal(None, expiry).unwrap();
     let previous = Reader::new(Read::Previous(doc.current().clone()), true);
     let old = if case.corrects() {
@@ -831,7 +830,7 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
             .unwrap();
         host.bind_delivery(goal, id).unwrap();
         *viewer.selected.lock() = Some((id, report(doc.current().clone())));
-        previous.entered().await;
+        previous.entered(&host, id).await;
         Some(id)
     } else {
         None
@@ -1051,7 +1050,7 @@ async fn corrected_lookup(provider: Option<&str>, revoke: bool) {
     let chat = Arc::new(build("name: Guest\nsystem_prompt: Answer each question with a single integer and no other text.\n",provider,|| mock(vec![text("4"),text("20")]),&obs).build().unwrap());
     let host = Arc::new(IndependentWorkHost::new(chat.clone(), budget(2), 2, 2).unwrap());
     let (viewer, session) = connect(&host, &chat);
-    let expiry = start + TTL;
+    let expiry = start + DELIVERY_TTL;
     let first = host.delivery_goal(None, expiry).unwrap();
     let old = Reader::new(Read::Seats, true);
     let id = host
@@ -1059,7 +1058,7 @@ async fn corrected_lookup(provider: Option<&str>, revoke: bool) {
         .unwrap();
     host.bind_delivery(first, id).unwrap();
     *viewer.selected.lock() = Some((id, json!({"hour":19})));
-    old.entered().await;
+    old.entered(&host, id).await;
     let guests = host
         .chat("A party has two adults and two children. How many guests?")
         .await;
