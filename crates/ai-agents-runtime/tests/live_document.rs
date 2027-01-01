@@ -851,9 +851,17 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
     }
     if let Some(old) = old {
         let (retired, proposal) = review(&task, &result.run).await;
-        assert!(proposal == *doc.current() && doc.stored().is_none());
         let pages = lookup_count(&result.run);
-        assert!(pages > 0);
+        if proposal != *doc.current() || doc.stored().is_some() || pages == 0 {
+            previous.release();
+            let stopped = task.cancel_paused(&id, result.run.revision).await;
+            let cleanup = host.shutdown().await.is_empty();
+            usage(&obs, host.budget(), start);
+            panic!(
+                "initial proposal unsupported: pages={pages} cancelled={} cleanup={cleanup}",
+                stopped.is_ok_and(|s| s.run.status == TaskRunStatus::Cancelled)
+            );
+        }
         assert!(session.pending().is_err());
         goal = host
             .delivery_goal(Some((goal, Some(host.status(old).unwrap()))), expiry)
@@ -898,9 +906,24 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
                 .await,
             "continue failed",
         );
-        assert_eq!(result.run.status, TaskRunStatus::Paused);
-        assert_ne!(review(&task, &result.run).await.0, retired);
-        assert!(lookup_count(&result.run) > pages && doc.store.lock().sources.len() == 2);
+        let fresh = result.run.status == TaskRunStatus::Paused
+            && review(&task, &result.run).await.0 != retired
+            && lookup_count(&result.run) > pages
+            && doc.store.lock().sources.len() == 2;
+        if !fresh {
+            if result.run.status == TaskRunStatus::Paused {
+                checked(
+                    task.cancel_paused(&id, result.run.revision).await,
+                    "pending correction cancellation",
+                );
+            }
+            let cleanup = host.shutdown().await.is_empty();
+            usage(&obs, host.budget(), start);
+            panic!(
+                "correction not verified: status={:?} cleanup={cleanup}",
+                result.run.status
+            );
+        }
     }
     let (request, args) = review(&task, &result.run).await;
     assert!(
@@ -984,13 +1007,13 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
             .iter()
             .any(|c| c.check_id == "document" && c.outcome == GateOutcome::Pass)
     );
-    if case == Case::Report {
-        assert!(checks.iter().any(|c| c.outcome == GateOutcome::Fail
+    // Do not abort delivery when a live model returns a complete first draft. Check coverage after cleanup.
+    let report_reworked = checks.iter().any(|c| {
+        c.outcome == GateOutcome::Fail
             && c.metrics["created"] == true
-            && c.metrics["missing_limit"] == true));
-        assert_eq!(run.counters.tool_attempts, 2);
-        assert_eq!(run.counters.continuations, 1);
-    }
+            && c.metrics["missing_limit"] == true
+    }) && run.counters.tool_attempts == 2
+        && run.counters.continuations == 1;
     assert_eq!(
         run.evidence
             .tool_calls
@@ -1040,6 +1063,12 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
     );
     if provider.is_some() {
         assert_eq!(obs.provider_usage().total.calls, b.llm_calls);
+    }
+    if case == Case::Report {
+        assert!(
+            report_reworked,
+            "delivery verified but response-only recovery was not exercised"
+        );
     }
 }
 
