@@ -73,7 +73,7 @@ states:
                 working_context: true
                 criteria:
                   - Check all current requirements against actual effects and verification on the final inputs. Reject unsupported claims and missing reports.
-                  - Discussion needs no mutation. Distinguish diagnosis from repair and a process exit from a passing test.
+                  - Assess the proposed reply, not the surrounding receipt metadata. For self-contained questions use the request itself and independently check the answer; these questions require no repository action. Do not infer file contents from a successful read. Discussion needs no mutation. Distinguish diagnosis from repair and a process exit from a passing test.
         completion: {validator_passed: work}
         # Unclassified outcomes still ask. Continuation never grants tool authority or replenishes a limit.
         premature_finish:
