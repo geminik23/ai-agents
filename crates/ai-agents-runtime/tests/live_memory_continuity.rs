@@ -1,4 +1,7 @@
-//! Synthetic, blocking Rust consumers. Only the explicitly selected ignored test may contact OpenAI.
+//! Synthetic Rust consumers. Only the explicitly selected ignored test may contact OpenAI or Anthropic.
+//! With sqlite and CARGO_TARGET_DIR=target/live-memory-build, run controls before selected_trial.
+//! Set COHORT=pilot, main or comparison, CASE, TRIAL, SOURCE_SHA and SOURCE_TREE. Use LIVE_MEMORY=freeze
+//! without credentials first; LIVE_MEMORY=paid with the same binary and inputs sends synthetic history.
 //! Run controls without credentials first. Each paid invocation owns a new private directory; never retry a partial run.
 #![cfg(feature = "sqlite")]
 
@@ -24,6 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path, sync::Arc, time::Instant};
 
 const MODEL: &str = "gpt-6.1-terra";
+const COMPARISON: &str = "claude-sonnet-4-6";
 const PRESSURE: &str = "max_context_tokens: 4096\nmemory: {type: compacting, compress_at_context_percent: 25, summarize_batch_size: 2, max_recent_messages: 2, max_summary_length: 25000}";
 const ORIGINAL: &str = "max_context_tokens: 32000\nmemory: {type: compacting, compress_at_context_percent: 80, max_summary_length: 25000}";
 const COUNT: &str = "memory: {type: compacting, compress_threshold: 6, summarize_batch_size: 2, max_recent_messages: 2, max_summary_length: 25000}";
@@ -84,6 +88,7 @@ struct Fixture {
     expected: Value,
     markers: Vec<String>,
     tool: Option<&'static str>,
+    model: &'static str,
 }
 impl Fixture {
     fn new(case: &'static str, pilot: bool) -> Self {
@@ -203,6 +208,7 @@ impl Fixture {
             expected,
             markers: [a, b, c, d, e, f, g, h].map(str::to_owned).to_vec(),
             tool,
+            model: MODEL,
         }
     }
     fn flags(&self, s: &str) -> Vec<bool> {
@@ -351,10 +357,11 @@ impl Probe {
                         || usage.invalid_usage
                         || usage.partial_usage
                         || usage.model_conflict
-                        || !usage
-                            .reported_model
-                            .as_ref()
-                            .is_some_and(|m| m == MODEL || m.starts_with("gpt-6.1-terra-")))
+                        || !usage.reported_model.as_ref().is_some_and(|m| {
+                            m == f.model
+                                || m.strip_prefix(f.model)
+                                    .is_some_and(|suffix| suffix.starts_with('-'))
+                        }))
                 {
                     l.stop = Some("uncertain usage or model");
                 }
@@ -526,18 +533,29 @@ fn builder(f: &Arc<Fixture>, log: &Log, live: bool) -> Check<AgentBuilder> {
             let cfg = LLMConfig {
                 temperature: None,
                 top_p: None,
-
                 ..Default::default()
             }
-            .with_max_tokens(2048)
-            .with_reasoning_effort("medium")
-            .with_extra("protocol", json!("responses"));
+            .with_max_tokens(2048);
+            let (kind, key, cfg) = match f.model {
+                MODEL => (
+                    ProviderType::OpenAI,
+                    "OPENAI_API_KEY",
+                    cfg.with_reasoning_effort("medium")
+                        .with_extra("protocol", json!("responses")),
+                ),
+                COMPARISON => (
+                    ProviderType::Anthropic,
+                    "ANTHROPIC_API_KEY",
+                    cfg.with_extra("protocol", json!("messages")),
+                ),
+                _ => return Err("unknown provider"),
+            };
             Arc::new(
                 UnifiedLLMProvider::from_spec_config(
-                    ProviderType::OpenAI,
-                    MODEL,
-                    Some(env::var("OPENAI_API_KEY").map_err(|_| "key absent")?),
-                    Some("https://api.openai.com/v1".into()),
+                    kind,
+                    f.model,
+                    Some(env::var(key).map_err(|_| "key absent")?),
+                    None,
                     cfg,
                 )
                 .and_then(|p| p.with_validated_tool_choice(ToolChoice::Auto))
@@ -935,7 +953,7 @@ async fn trial(f: Arc<Fixture>, log: &Log, live: bool) -> Value {
 // Freeze the exact binary, synthetic corpus, grader and grants before acquiring the provider credential.
 #[cfg(unix)]
 #[tokio::test]
-#[ignore = "requires explicit trial selection; paid sends synthetic data to OpenAI"]
+#[ignore = "requires explicit trial selection; paid sends synthetic data to the selected provider"]
 async fn selected_trial() {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -947,11 +965,26 @@ async fn selected_trial() {
         .expect("select trial")
         .parse::<u8>()
         .unwrap();
-    assert!((pilot && n == 1) || (cohort == "main" && (1..=3).contains(&n)));
+    assert!(
+        (pilot && n == 1)
+            || (matches!(cohort.as_str(), "main" | "comparison") && (1..=3).contains(&n))
+    );
     let name = env::var("CASE").expect("select case");
     let case = *MAIN.iter().find(|c| **c == name).expect("unknown case");
     assert!(!pilot || matches!(case, "a08" | "a11"));
-    let f = Arc::new(Fixture::new(case, pilot));
+    let mut fixture = Fixture::new(case, pilot);
+    let (credential, transport, pricing) = if cohort == "comparison" {
+        assert!(matches!(case, "a08" | "a11"));
+        fixture.model = COMPARISON;
+        ("ANTHROPIC_API_KEY", "Anthropic Messages", "unpriced")
+    } else {
+        (
+            "OPENAI_API_KEY",
+            "OpenAI Responses, medium",
+            "2026-12-18 example rates USD/1k input 0.001 output 0.005; not an invoice or price cap",
+        )
+    };
+    let f = Arc::new(fixture);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
@@ -977,9 +1010,11 @@ async fn selected_trial() {
     };
     let mut binary = Sha256::new();
     std::io::copy(&mut fs::File::open(exe).unwrap(), &mut binary).unwrap();
-    let manifest = json!({"case":case,"cohort":cohort,"trial":n,"language":if case=="a08-ko"{"ko"}else{"en"},"head":pin("SOURCE_SHA"),"tree":pin("SOURCE_TREE"),"lock":digest(&fs::read(root.join("Cargo.lock")).unwrap()),"binary":format!("{:x}",binary.finalize()),"grader_and_host":digest(include_bytes!("live_memory_continuity.rs")),"fixture":digest(&serde_json::to_vec(&(&f.inputs,&f.expected,&f.markers,&f.yaml,TASK)).unwrap()),"limits":limits(&f),"provider":"OpenAI Responses, store=false, medium, auto, one HTTP attempt, provider timeout defaults, 2048 output tokens per call","model":MODEL,"tool":f.tool,"grants":"synthetic trial inputs only; no files, commands, services or external effects; inspection only after current approval","stop":"first unexpected disclosure, effect, duplicate, error or missing usage; retain uncertain results, no replay","owner":"local operator; review and remove after 7 days unless unresolved","pricing":"2026-12-18 example rates USD/1k input 0.001 output 0.005; not an invoice or price cap"});
+    let manifest = json!({"case":case,"cohort":cohort,"trial":n,"language":if case=="a08-ko"{"ko"}else{"en"},"head":pin("SOURCE_SHA"),"tree":pin("SOURCE_TREE"),"lock":digest(&fs::read(root.join("Cargo.lock")).unwrap()),"binary":format!("{:x}",binary.finalize()),"grader_and_host":digest(include_bytes!("live_memory_continuity.rs")),"fixture":digest(&serde_json::to_vec(&(&f.inputs,&f.expected,&f.markers,&f.yaml,TASK)).unwrap()),"limits":limits(&f),"provider":transport,"generation":"auto, one HTTP attempt, provider timeout defaults, 2048 output tokens per call","model":f.model,"tool":f.tool,"grants":"synthetic trial inputs only; no files, commands, services or external effects; inspection only after current approval","stop":"first unexpected disclosure, effect, duplicate, error or missing usage; retain uncertain results, no replay","owner":"local operator; review and remove after 7 days unless unresolved","pricing":pricing});
     if mode == "freeze" {
-        assert!(env::var_os("OPENAI_API_KEY").is_none());
+        assert!(
+            env::var_os("OPENAI_API_KEY").is_none() && env::var_os("ANTHROPIC_API_KEY").is_none()
+        );
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         write("freeze.json", manifest);
         return;
@@ -989,7 +1024,7 @@ async fn selected_trial() {
     let frozen: Value =
         serde_json::from_slice(&fs::read(dir.join("freeze.json")).unwrap()).unwrap();
     assert!(frozen == manifest, "freeze mismatch");
-    assert!(env::var("OPENAI_API_KEY").is_ok_and(|s| !s.trim().is_empty()));
+    assert!(env::var(credential).is_ok_and(|s| !s.trim().is_empty()));
     let start = chrono::Utc::now();
     write(
         "start.json",
