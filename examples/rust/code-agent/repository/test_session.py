@@ -2310,7 +2310,6 @@ class RepositorySession(unittest.TestCase):
         targets = ['src/lib.rs']
         if revise:
             # Preserve the old verdict as history, but require a different check on the revised goal.
-
             source = self.root / 'src/locations.txt'
             source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
             targets.append('src/locations.txt')
@@ -2962,6 +2961,35 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(revised["objective"], "Run the repository tests now.")
         self.assertEqual(json.loads(revised["response"])["objective_revision"], 1)
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_request_classification_does_not_certify_a_read_answer(self):
+        objective = 'Report the heading from guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        guide.write_text('# Calendar\nPrivate fixture body\n')
+        for label, effect, score in [('unclear', 0.5, None), ('weak', 0, 0.2), ('accepted', 0, 1)]:
+            self.requirements[:] = [effect]
+            self.judgments[:] = [] if score is None else [score]
+            steps = [('You > ', objective)]
+            if label != 'accepted':
+                steps.append(('Question: Completion is not proven', 'stop'))
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), 'The heading is Calendar.'],
+                steps, label=label,
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            predicate, *relevance = judge_inputs(requests)
+            self.assertEqual(json.loads(predicate['response'])['observation'], 'effect_requirement')
+            self.assertIn('Classify the current request, not the answer or the evidence', predicate['criteria'][0])
+            self.assertNotIn('Calendar', json.dumps(predicate))
+            self.assertNotIn('Private fixture body', json.dumps([predicate, *relevance]))
+            if relevance:
+                self.assertIn('Calendar', json.loads(relevance[0]['response'])['reply'])
+            self.assertEqual(len(relevance), int(score is not None))
+            verdict, = [e for e in events if e['event'] == 'validation']
+            self.assertEqual(verdict['reason_code'], {'unclear': 'unresolved', 'weak': 'insufficient_relevance',
+                                                       'accepted': 'satisfied'}[label])
+            self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
 
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])

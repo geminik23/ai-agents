@@ -186,6 +186,10 @@ Command selection stays with the model within the host grants. A command can inv
 
 #### Why a passing check may not finish the task
 
+The repository host asks two different questions: what did you request, and does the answer meet that request? For example, asking for the heading of a named file does not by itself require an edit or a test. Asking for “the other one” may require earlier dialogue to identify the file. If the target remains unclear, the host cannot infer permission to proceed.
+
+A successful read does not certify the answer. The final relevance check receives the proposed reply and a receipt for the read, not a separate copy of the file contents. It can still reject a reply or lack enough evidence to confirm it. Compare the reported values with the current source before relying on them.
+
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
 
 | `reason_code` | What to inspect |

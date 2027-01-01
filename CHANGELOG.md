@@ -29,6 +29,7 @@
 ### Fixed
 - Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
 - Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
+- Repository requests: distinguish unclear instructions from missing file contents when deciding whether an edit or test is required
 - Repository visibility: exclude nested repositories from direct reads, listings, discovery and restricted test inputs
 - Edit recovery: respect repository read exclusions in edit diagnostics and allow a fresh foreground read without renewing stale approvals or checks
 - Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one
