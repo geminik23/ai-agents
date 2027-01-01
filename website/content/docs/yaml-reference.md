@@ -85,7 +85,7 @@ Built-in adapter configuration is strict:
 |---|---|---|
 | `builtin.command` | required `command`; optional `cwd`, `host_binding`, positive `timeout_ms`; `expected_exit: 0` | Exact authorized command result; approved replacement argv/cwd/env or configured timeout cannot validate the original command |
 | `builtin.diagnostics` | optional `path`, `severity`, `host_binding`; severity is `error`, `warning`, `info`, `hint` or `all` | Original path, canonical all-severity observation, completeness and freshness; unavailable capability is not an empty diagnostic result |
-| `builtin.judge` | required nonempty `criteria`; optional `llm`, `pass_threshold` | Managed semantic quality; declared alias and all calls share actual admission |
+| `builtin.judge` | required nonempty `criteria`; optional `llm`, `pass_threshold` | Managed semantic quality; declared alias and all calls share actual admission. Managed judgments and interpretations require a complete text response without tool calls. A length-limited reply cannot establish a result even if its JSON parses. |
 | `builtin.evidence` | required `assertion` path matcher; optional upstream `validator` | Pure current context or eligible upstream metrics; no ambient I/O |
 | `builtin.artifact` | required `path`; optional `host_binding` | Authorized `file_info` observation; existence alone does not validate content |
 | Custom named adapter | installed implementation's validated config | Versioned pure callback returning results, managed observation requests or a typed external wait |
