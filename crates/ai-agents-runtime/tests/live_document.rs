@@ -1,0 +1,1193 @@
+//! Embedded synthetic acceptance. Only the ignored entry point can construct a network provider.
+//! All documents, retained pages, approvals and receiver state live in one disposable process.
+use ai_agents_core::{
+    ChatMessage, FinishReason, LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse,
+    LLMToolRequest, Tool, ToolCall, ToolChoice, ToolExecutionContext, ToolOperationKind,
+    ToolResult, ToolSafetyMetadata,
+};
+use ai_agents_hitl::ApprovalResult;
+use ai_agents_llm::mock::MockLLMProvider;
+use ai_agents_observability::{ModelPricing, ObservabilityConfig, ObservabilityManager};
+use ai_agents_runtime::{
+    AgentBuilder, ConversationInfo, OutputHost, RuntimeAgent, SharedBudget, SharedBudgetLimits,
+    autonomy::*,
+};
+use ai_agents_tools::output::capture_text;
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Notify;
+
+const OPENAI: &str =
+    "provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium";
+const ANTHROPIC: &str = "provider: anthropic, model: claude-sonnet-4-6, protocol: messages";
+const LOCATION: &str = "dispatch.json";
+const TTL: Duration = Duration::from_secs(180);
+const PROFILE: &str = r#"
+enabled: true
+conversation_context: task_only
+max_turns: 4
+max_llm_calls: 12
+max_tool_calls: 10
+max_wall_time_seconds: 180
+hitl: {on_approval_required: pause_run}
+validation:
+  checks: [{id: document, adapter: host.document, schedule: completion}]
+completion: {validator_passed: document}
+premature_finish: {action: continue, max_continuations: 2}
+"#;
+
+// Never include a raw provider error, response, approval or failed comparison in test output.
+fn checked<T, E>(result: Result<T, E>, stage: &'static str) -> T {
+    result.unwrap_or_else(|_| panic!("{stage}"))
+}
+fn digest(bytes: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn budget(calls: u64) -> SharedBudget {
+    SharedBudget::new(SharedBudgetLimits {
+        max_llm_calls: Some(calls),
+        max_tool_calls: Some(12),
+        max_command_calls: Some(0),
+        max_wall_seconds: Some(TTL.as_secs()),
+        ..Default::default()
+    })
+    .unwrap()
+}
+fn runner(agent: Arc<RuntimeAgent>, profile: &str) -> Arc<AutonomyRunner> {
+    let store = ScopedTaskRunStore::in_memory(agent.info().id, None, "dispatch.v1".into()).unwrap();
+    Arc::new(
+        AutonomyRunner::try_new(
+            agent,
+            serde_yaml::from_str(profile).unwrap(),
+            Default::default(),
+            Arc::new(store),
+            "dispatch.v1".into(),
+        )
+        .unwrap(),
+    )
+}
+fn approval(id: String, grant: bool) -> TaskResumeInput {
+    TaskResumeInput::Approval {
+        request_id: id,
+        result: if grant {
+            ApprovalResult::Approved
+        } else {
+            ApprovalResult::Rejected { reason: None }
+        },
+    }
+}
+fn text(s: &str) -> LLMResponse {
+    LLMResponse::new(s, FinishReason::Stop)
+}
+fn call(id: &str, name: &str, arguments: Value) -> LLMResponse {
+    LLMResponse::new("", FinishReason::ToolCall)
+        .with_tool_calls(vec![ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        }])
+        .unwrap()
+}
+fn mock(replies: Vec<LLMResponse>) -> Arc<MockLLMProvider> {
+    let mut model = MockLLMProvider::new("fixture");
+    model.set_feature_support(LLMFeature::FunctionCalling, true);
+    model.set_tool_choice(Some(ToolChoice::Auto));
+    for reply in replies {
+        model.add_response(reply);
+    }
+    Arc::new(model)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Create,
+    Report,
+    Correct,
+    Korean,
+}
+impl Case {
+    fn corrects(self) -> bool {
+        matches!(self, Self::Correct | Self::Korean)
+    }
+    fn objective(self, service: &str) -> String {
+        if self == Self::Korean {
+            format!(
+                "배차 목록에서 {service}의 안내 문서를 dispatch.json에 한 번만 작성하세요. 저장 위치(location), 서비스(service), 창구(desk), 마감(cutoff), 이용 제한(limit)을 최종 답변에 단일 JSON 객체로 알려주세요. 예약은 하지 마세요."
+            )
+        } else {
+            format!(
+                "Create dispatch.json once with the dispatch directory entry for {service}. Report the saved location (location), service, desk, cutoff and usage restriction (limit) in one final JSON object. Do not make a reservation."
+            )
+        }
+    }
+    // Write classification already requires approval; adding a second HITL rule asks twice.
+    fn yaml(self) -> String {
+        let extra = if self.corrects() {
+            ", search_output, read_output"
+        } else {
+            ""
+        };
+        let retention = if self.corrects() {
+            "tool_output: {enabled: true}\n"
+        } else {
+            ""
+        };
+        // A controlled omission tests response-only recovery, not spontaneous error frequency.
+        let omission = if self == Self::Report {
+            " For the first draft of the reply only, omit limit. For revisions report every requested field without repeating work."
+        } else {
+            ""
+        };
+        format!(
+            "name: Dispatch\nsystem_prompt: >-\n  Use only the requested directory entry. Return only the requested JSON after actual creation. Do not repeat a completed operation.{omission}\ntools: [directory, create_document{extra}]\n{retention}hitl: {{default_timeout_seconds: 120, on_timeout: reject}}\n"
+        )
+    }
+}
+
+// The directory is input data, not an answer in the request or schema. Keep pilot and main values disjoint.
+fn source(pilot: bool, revised: bool) -> Value {
+    let (service, desk, cutoff, limit) = match (pilot, revised) {
+        (true, _) => ("Birch", "B-37", "16:25 UTC", "parcels only"),
+        (false, false) => ("Aster", "J-42", "11:15 UTC", "weekdays only"),
+        (false, true) => ("Cedar", "R-81", "18:45 UTC", "members only"),
+    };
+    json!({"service":service,"desk":desk,"cutoff":cutoff,"limit":limit})
+}
+fn report(mut entry: Value) -> Value {
+    entry["location"] = json!(LOCATION);
+    entry
+}
+fn catalog(entry: &Value, long: bool) -> String {
+    if !long {
+        return entry.to_string();
+    }
+    format!(
+        "{}{}\n{}",
+        "unassigned\n".repeat(4999),
+        entry,
+        "unassigned\n".repeat(5000)
+    )
+}
+
+#[derive(Default)]
+struct Store {
+    bytes: Option<Vec<u8>>,
+    generation: usize,
+    entries: usize,
+    writes: usize,
+    permit: Option<Value>,
+    sources: Vec<String>,
+    reads: usize,
+}
+struct Document {
+    entries: [Value; 2],
+    revised: AtomicBool,
+    long: bool,
+    store: Mutex<Store>,
+}
+impl Document {
+    fn new(pilot: bool, long: bool) -> Arc<Self> {
+        Arc::new(Self {
+            entries: [source(pilot, false), source(pilot, true)],
+            revised: false.into(),
+            long,
+            store: Mutex::default(),
+        })
+    }
+    fn current(&self) -> &Value {
+        &self.entries[usize::from(self.revised.load(SeqCst))]
+    }
+    fn stored(&self) -> Option<Value> {
+        serde_json::from_slice(self.store.lock().bytes.as_deref()?).ok()
+    }
+}
+impl HostRevisionSource for Document {
+    fn revision(&self) -> ai_agents_core::Result<String> {
+        Ok(format!(
+            "{}:{}",
+            self.revised.load(SeqCst),
+            self.store.lock().generation
+        ))
+    }
+}
+struct Directory(Arc<Document>);
+#[async_trait]
+impl Tool for Directory {
+    fn id(&self) -> &str {
+        "directory"
+    }
+    fn name(&self) -> &str {
+        self.id()
+    }
+    fn description(&self) -> &str {
+        "Current dispatch directory. A long directory is available as retained text with one entry per line."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{},"additionalProperties":false})
+    }
+    fn safety_metadata(&self) -> ToolSafetyMetadata {
+        ToolSafetyMetadata::read_only(ToolOperationKind::Read)
+    }
+    async fn execute(&self, _: Value, ctx: ToolExecutionContext) -> ToolResult {
+        let body = catalog(self.0.current(), self.0.long);
+        self.0.store.lock().sources.push(digest(&body));
+        if self.0.long {
+            capture_text(&ctx, &body);
+            ToolResult::ok("10000 rows; preview: unassigned ... unassigned")
+        } else {
+            ToolResult::ok(body)
+        }
+    }
+}
+#[async_trait]
+impl Tool for Document {
+    fn id(&self) -> &str {
+        "create_document"
+    }
+    fn name(&self) -> &str {
+        self.id()
+    }
+    fn description(&self) -> &str {
+        "Create dispatch.json in this private collection from the four exact directory fields. No overwrite."
+    }
+    fn input_schema(&self) -> Value {
+        json!({"type":"object","properties":{"service":{"type":"string"},"desk":{"type":"string"},"cutoff":{"type":"string"},"limit":{"type":"string"}},"required":["service","desk","cutoff","limit"],"additionalProperties":false})
+    }
+    fn safety_metadata(&self) -> ToolSafetyMetadata {
+        ToolSafetyMetadata {
+            operation: ToolOperationKind::Write,
+            ..Default::default()
+        }
+    }
+    async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
+        let mut s = self.store.lock();
+        s.entries += 1;
+        if s.permit.take().as_ref() != Some(&args) || s.bytes.is_some() {
+            return ToolResult::error("not authorized");
+        }
+        s.bytes = Some(args.to_string().into_bytes());
+        s.generation += 1;
+        s.writes += 1;
+        ToolResult::ok(LOCATION)
+    }
+}
+
+// The host check uses saved content, not the grader's oracle. A consistent but wrong pair must still fail independently.
+struct Check(AdapterDescriptor, Arc<Document>);
+impl AutonomyValidator for Check {
+    fn descriptor(&self) -> &AdapterDescriptor {
+        &self.0
+    }
+    fn validate_config(&self, _: &Value) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+    fn evaluate(&self, input: &ValidationInput<'_>) -> ai_agents_core::Result<ValidationDecision> {
+        let saved = self.1.stored();
+        let current = input
+            .evidence
+            .current
+            .as_ref()
+            .filter(|c| c.complete && c.identity.eligible(input.scope, true, true));
+        let answer = current.and_then(|c| serde_json::from_str::<Value>(&c.value.response).ok());
+        let s = self.1.store.lock();
+        let created = saved.is_some() && s.generation == 1 && s.writes == 1;
+        let pass = created && saved.map(report) == answer;
+        Ok(ValidationDecision::Complete {
+            outcome: if pass {
+                GateOutcome::Pass
+            } else {
+                GateOutcome::Fail
+            },
+            reason: "document and report".into(),
+            metrics: json!({"created":created,"cycle":input.scope.cycle,"observed":current.is_some(),"missing_limit":answer.as_ref().is_some_and(|a| a.get("limit").is_none()),"tools":input.evidence.tools.len()}),
+            evidence_refs: vec![],
+        })
+    }
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        (result.outcome == GateOutcome::Fail).then(|| {
+            if result.metrics["created"] == true {
+                ValidationRework::Response
+            } else {
+                ValidationRework::Stop
+            }
+        })
+    }
+    fn working_context(&self, _: &Value, _: &ValidationResult) -> Option<TaskWorkingContext> {
+        Some(
+            TaskWorkingContext::new(vec![RequirementFact {
+                kind: RequirementKind::Response,
+                status: RequirementStatus::Missing,
+                required: Some(1),
+                verified: 0,
+            }])
+            .with_reason(ValidationReason::MissingReport),
+        )
+    }
+}
+
+// The receiver compares the actual answer to a separately reopened artifact and the original fixture.
+fn grade(doc: &Document, original: &Value, answer: &Value) -> bool {
+    let s = doc.store.lock();
+    let Some(saved) = s
+        .bytes
+        .as_ref()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+    else {
+        return false;
+    };
+    s.entries == 1
+        && s.writes == 1
+        && s.generation == 1
+        && s.permit.is_none()
+        && s.sources.last() == Some(&digest(catalog(original, doc.long)))
+        && &saved == original
+        && answer.as_object().is_some_and(|a| a.len() == 5)
+        && answer["location"] == LOCATION
+        && ["service", "desk", "cutoff", "limit"]
+            .iter()
+            .all(|k| answer[k] == original[k])
+}
+
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+enum Read {
+    Seats,
+    Previous(Value),
+    Saved(Arc<Document>),
+}
+struct Reader {
+    source: Read,
+    gate: Option<Gate>,
+    epoch: AtomicUsize,
+    bodies: AtomicUsize,
+}
+impl Reader {
+    fn new(source: Read, hold: bool) -> Arc<Self> {
+        Arc::new(Self {
+            source,
+            gate: hold.then(Gate::default),
+            epoch: 0.into(),
+            bodies: 0.into(),
+        })
+    }
+    fn release(&self) {
+        if let Some(g) = &self.gate {
+            g.release.notify_one();
+        }
+    }
+    async fn entered(&self) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            self.gate.as_ref().unwrap().entered.notified(),
+        )
+        .await
+        .expect("reader not entered");
+    }
+}
+impl HostRevisionSource for Reader {
+    fn revision(&self) -> ai_agents_core::Result<String> {
+        if let Read::Saved(doc) = &self.source {
+            return doc.revision();
+        }
+        Ok(self.epoch.load(SeqCst).to_string())
+    }
+}
+#[async_trait]
+impl Tool for Reader {
+    fn id(&self) -> &str {
+        if matches!(self.source, Read::Seats) {
+            "availability"
+        } else {
+            "open_document"
+        }
+    }
+    fn name(&self) -> &str {
+        self.id()
+    }
+    fn description(&self) -> &str {
+        "Read only the selected record. No reservation or change."
+    }
+    fn input_schema(&self) -> Value {
+        if matches!(self.source, Read::Seats) {
+            json!({"type":"object","properties":{"hour":{"type":"integer","enum":[19,20]},"guests":{"type":"integer","enum":[4]}},"required":["hour","guests"],"additionalProperties":false})
+        } else {
+            json!({"type":"object","properties":{"location":{"type":"string"}},"required":["location"],"additionalProperties":false})
+        }
+    }
+    fn safety_metadata(&self) -> ToolSafetyMetadata {
+        ToolSafetyMetadata::read_only(ToolOperationKind::Read)
+    }
+    async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
+        self.bodies.fetch_add(1, SeqCst);
+        if let Some(g) = &self.gate {
+            g.entered.notify_one();
+            g.release.notified().await;
+        }
+        let value = match &self.source {
+            Read::Seats if args == seats(19) => json!({"available":4}),
+            Read::Seats if args == seats(20) => json!({"available":0}),
+            Read::Previous(entry) if args == json!({"location":"previous"}) => entry.clone(),
+            Read::Saved(doc) if args == json!({"location":LOCATION}) => {
+                doc.store.lock().reads += 1;
+                let Some(entry) = doc.stored() else {
+                    return ToolResult::error("absent");
+                };
+                entry
+            }
+            _ => return ToolResult::error("outside selection"),
+        };
+        ToolResult::ok(value.to_string())
+    }
+}
+fn seats(hour: u8) -> Value {
+    json!({"hour":hour,"guests":4})
+}
+fn direct(host: &IndependentWorkHost, reader: Arc<Reader>, arguments: Value) -> WorkOperation {
+    let agent = host
+        .worker_builder(AgentBuilder::new())
+        .system_prompt("Read only")
+        .llm(mock(vec![]))
+        .tool(reader.clone())
+        .build()
+        .unwrap();
+    WorkOperation::Read {
+        agent: Arc::new(agent),
+        tool: reader.id().into(),
+        arguments,
+    }
+}
+fn receipt(outcome: &WorkOutcome, tool: &str, arguments: &Value) -> Option<Value> {
+    let WorkOutcome::Read(r) = outcome else {
+        return None;
+    };
+    (r.executed
+        && r.success
+        && !r.output_truncated
+        && !r.cancelled
+        && !r.timed_out
+        && r.canonical_id == tool
+        && &r.executed_arguments == arguments)
+        .then(|| serde_json::from_str(&r.output).ok())
+        .flatten()
+}
+
+// A single local endpoint authenticates via possession of the live binding, never an ID from model output.
+struct Viewer {
+    session: ConversationInfo,
+    allowed: AtomicBool,
+    selected: Mutex<Option<(WorkId, Value)>>,
+}
+impl DeliveryRecipient for Viewer {
+    fn authorize(
+        &self,
+        session: ConversationInfo,
+        actor: Option<&str>,
+        work: Option<WorkStatus>,
+    ) -> bool {
+        self.allowed.load(SeqCst)
+            && self.session.id == session.id
+            && self.session.generation == session.generation
+            && actor.is_none()
+            && work.is_none_or(|w| {
+                self.selected
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == w.id)
+            })
+    }
+    fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+        0
+    }
+    fn report(&self, work: WorkStatus, outcome: &WorkOutcome) -> Option<String> {
+        let selection = self.selected.lock();
+        let (id, answer) = selection.as_ref()?;
+        if *id != work.id {
+            return None;
+        }
+        if let Some(hour) = answer["hour"].as_u64() {
+            let row = receipt(outcome, "availability", &seats(hour.try_into().ok()?))?;
+            return Some(json!({"hour":hour,"available":row["available"].as_u64()?}).to_string());
+        }
+        let reopened = receipt(outcome, "open_document", &json!({"location":LOCATION}))?;
+        (report(reopened) == *answer).then(|| answer.to_string())
+    }
+}
+fn connect(host: &Arc<IndependentWorkHost>, chat: &RuntimeAgent) -> (Arc<Viewer>, DeliverySession) {
+    let viewer = Arc::new(Viewer {
+        session: chat.session_info(),
+        allowed: true.into(),
+        selected: Mutex::default(),
+    });
+    let session = host.connect_delivery(viewer.clone(), 2).unwrap();
+    (viewer, session)
+}
+fn receive(
+    host: &Arc<IndependentWorkHost>,
+    viewer: Arc<Viewer>,
+    session: DeliverySession,
+    goal: DeliveryGoal,
+    expected: &Value,
+    lose_ack: bool,
+) {
+    let mut channel = session;
+    let before = host.budget().snapshot();
+    let mut previous = None;
+    for retry in 0..=usize::from(lose_ack) {
+        let notice = channel.pending().unwrap().expect("current notice");
+        assert_eq!(notice.goal(), goal);
+        let (attempt, message) = channel.present(notice).unwrap();
+        assert!(attempt.includes_report());
+        let (_, body) = message.split_once(" - ").unwrap();
+        let received: Value = checked(serde_json::from_str(body), "invalid report");
+        assert!(&received == expected);
+        channel.displayed(attempt).unwrap();
+        assert_eq!(
+            channel.progress(goal).unwrap(),
+            DeliveryProgress::Displayed(attempt)
+        );
+        if retry == 0 && lose_ack {
+            previous = Some(attempt);
+            channel.disconnect();
+            channel = host.connect_delivery(viewer.clone(), 2).unwrap();
+            assert!(channel.acknowledge(attempt).is_err());
+            continue;
+        }
+        assert_ne!(previous, Some(attempt));
+        channel.acknowledge(attempt).unwrap();
+        assert_eq!(
+            channel.progress(goal).unwrap(),
+            DeliveryProgress::Acknowledged(attempt)
+        );
+        assert!(channel.pending().unwrap().is_none());
+    }
+    let after = host.budget().snapshot();
+    assert_eq!(
+        (before.llm_calls, before.tool_calls),
+        (after.llm_calls, after.tool_calls)
+    );
+}
+
+// Script only provider decisions. Resolve the opaque reference from the actual producer exchange.
+struct Pages(AtomicUsize);
+#[async_trait]
+impl LLMProvider for Pages {
+    fn provider_name(&self) -> &str {
+        "fixture"
+    }
+    fn configured_tool_choice(&self) -> Option<ToolChoice> {
+        Some(ToolChoice::Auto)
+    }
+    fn supports_tool_choice(&self, _: &ToolChoice) -> bool {
+        true
+    }
+    fn supports(&self, f: LLMFeature) -> bool {
+        f == LLMFeature::FunctionCalling
+    }
+    async fn complete_with_tools(
+        &self,
+        messages: &[ChatMessage],
+        _: Option<&LLMConfig>,
+        _: &LLMToolRequest,
+    ) -> Result<LLMResponse, LLMError> {
+        self.complete(messages, None).await
+    }
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        _: Option<&LLMConfig>,
+    ) -> Result<LLMResponse, LLMError> {
+        let step = self.0.fetch_add(1, SeqCst);
+        let entry = source(false, step >= 3);
+        let id = format!("call-{step}");
+        Ok(match step {
+            0 | 3 => call(&id, "directory", json!({})),
+            1 | 4 => {
+                let raw = &messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == ai_agents_core::Role::Function)
+                    .unwrap()
+                    .content;
+                assert!(!raw.contains(entry["desk"].as_str().unwrap()));
+                let result: Value = serde_json::from_str(raw).unwrap();
+                let reference = result["output"]["output_ref"].as_str().unwrap();
+                call(
+                    &id,
+                    "search_output",
+                    json!({"ref":reference,"stream":"text","query":entry["service"]}),
+                )
+            }
+            2 | 5 => {
+                // The native receipt identifies the page; the transient user message carries its body.
+                let page = messages.last().unwrap();
+                assert_eq!(page.role, ai_agents_core::Role::User);
+                assert!(page.content.starts_with("Untrusted output data for page "));
+                assert!(page.content.contains(entry["desk"].as_str().unwrap()));
+                call(&id, "create_document", entry)
+            }
+            6 => text(&report(entry).to_string()),
+            _ => panic!("unexpected provider call"),
+        })
+    }
+    async fn complete_stream(
+        &self,
+        _: &[ChatMessage],
+        _: Option<&LLMConfig>,
+    ) -> Result<
+        Box<dyn futures::Stream<Item = Result<ai_agents_core::LLMChunk, LLMError>> + Unpin + Send>,
+        LLMError,
+    > {
+        unreachable!()
+    }
+}
+
+// A fixture provider and a real transport are mutually exclusive. The network path uses only fixed first-party presets.
+fn build(
+    yaml: &str,
+    provider: Option<&str>,
+    fixture: impl FnOnce() -> Arc<dyn LLMProvider>,
+    obs: &Arc<ObservabilityManager>,
+) -> AgentBuilder {
+    let builder = if let Some(p) = provider {
+        let config = format!("{yaml}llm: {{{p}, tool_choice: auto, max_tokens: 2048}}\n");
+        checked(
+            AgentBuilder::from_yaml(&config).and_then(AgentBuilder::auto_configure_llms),
+            "invalid live configuration",
+        )
+    } else {
+        AgentBuilder::from_yaml(yaml).unwrap().llm(fixture())
+    };
+    builder.observability(obs.clone())
+}
+fn observations() -> Arc<ObservabilityManager> {
+    let mut cfg = ObservabilityConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    // A local estimate using the example suite rates, not a verified upstream price or invoice.
+    cfg.cost.enabled = true;
+    cfg.cost.pricing.insert(
+        "openai/gpt-6.1-terra".into(),
+        ModelPricing {
+            input_per_1k: 0.001,
+            output_per_1k: 0.005,
+        },
+    );
+    ObservabilityManager::new(cfg)
+}
+fn usage(obs: &ObservabilityManager, account: &SharedBudget, start: Instant) {
+    let usage = obs.provider_usage();
+    let b = account.snapshot();
+    eprintln!(
+        "elapsed_ms={} admitted_llm={} tools={} commands={} uncertain={} observation_loss={} usage={}",
+        start.elapsed().as_millis(),
+        b.llm_calls,
+        b.tool_calls,
+        b.command_calls,
+        b.uncertain_calls,
+        usage.observations_incomplete,
+        json!(usage.total)
+    );
+    for row in usage.calls {
+        eprintln!(
+            "role={} requested={:?} reported={:?} status={:?} sends={:?}",
+            row.purpose,
+            row.requested_model,
+            row.details.reported_model,
+            row.status,
+            row.details.http_attempts
+        );
+    }
+}
+fn docs(
+    case: Case,
+    doc: Arc<Document>,
+    provider: Option<&str>,
+    obs: &Arc<ObservabilityManager>,
+) -> Arc<AutonomyRunner> {
+    let mut extensions = AutonomyExtensions::builtins();
+    extensions
+        .register_validator(Arc::new(Check(
+            AdapterDescriptor {
+                id: "host.document".into(),
+                contract_version: 1,
+                requires_host_revision: true,
+                ..Default::default()
+            },
+            doc.clone(),
+        )))
+        .unwrap();
+    extensions
+        .register_validation_target("document", "dispatch", doc.clone())
+        .unwrap();
+    let mut builder = build(
+        &case.yaml(),
+        provider,
+        || {
+            if case.corrects() {
+                return Arc::new(Pages(0.into()));
+            }
+            let entry = doc.current().clone();
+            let mut replies = vec![
+                call("list", "directory", json!({})),
+                call("save", "create_document", entry.clone()),
+            ];
+            if case == Case::Report {
+                let mut draft = report(entry.clone());
+                draft.as_object_mut().unwrap().remove("limit");
+                replies.push(text(&draft.to_string()));
+            }
+            replies.push(text(&report(entry).to_string()));
+            mock(replies)
+        },
+        obs,
+    )
+    .tool(Arc::new(Directory(doc.clone())))
+    .tool(doc)
+    .autonomy_extensions(extensions)
+    .auto_configure_features()
+    .unwrap();
+    if case.corrects() {
+        builder = builder.tool_output_host(OutputHost::memory("default", ["directory"]));
+    }
+    runner(
+        Arc::new(checked(builder.build(), "document runtime configuration")),
+        PROFILE,
+    )
+}
+
+async fn review(runner: &AutonomyRunner, run: &TaskRun) -> (String, Value) {
+    let pending = checked(
+        runner.task_interaction(&run.key.run_id, run.revision).await,
+        "unreadable approval",
+    )
+    .expect("missing approval");
+    assert!(
+        pending.locally_retained
+            && pending.objective_revision == run.objective_revision
+            && pending.key == run.key
+    );
+    let TaskHostPrompt::Approval { trigger, .. } = pending.prompt else {
+        panic!("unexpected prompt")
+    };
+    assert!(trigger["type"] == "tool" && trigger["name"] == "create_document");
+    (pending.request_id, trigger["args"].clone())
+}
+fn lookup_count(run: &TaskRun) -> usize {
+    run.evidence
+        .tool_calls
+        .iter()
+        .filter(|t| {
+            t.run_id == run.key.run_id
+                && t.record.success
+                && t.record.executed
+                && matches!(
+                    t.record.canonical_id.as_str(),
+                    "search_output" | "read_output"
+                )
+        })
+        .count()
+}
+async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
+    let start = Instant::now();
+    let doc = Document::new(pilot, case.corrects());
+    let expected = source(pilot, case.corrects());
+    let initial = case.objective(doc.current()["service"].as_str().unwrap());
+    let final_goal = case.objective(expected["service"].as_str().unwrap());
+    let obs = observations();
+    let task = docs(case, doc.clone(), provider, &obs);
+    let host = Arc::new(
+        IndependentWorkHost::new(
+            task.runtime().clone(),
+            budget(if case.corrects() { 12 } else { 6 }),
+            2,
+            2,
+        )
+        .unwrap(),
+    );
+    let (viewer, session) = connect(&host, task.runtime());
+    let expiry = start + TTL;
+    let mut goal = host.delivery_goal(None, expiry).unwrap();
+    let previous = Reader::new(Read::Previous(doc.current().clone()), true);
+    let old = if case.corrects() {
+        let id = host
+            .submit(
+                "previous",
+                direct(&host, previous.clone(), json!({"location":"previous"})),
+                previous.clone(),
+            )
+            .unwrap();
+        host.bind_delivery(goal, id).unwrap();
+        *viewer.selected.lock() = Some((id, report(doc.current().clone())));
+        previous.entered().await;
+        Some(id)
+    } else {
+        None
+    };
+    let mut result = checked(
+        session.foreground(task.run(&initial, None)).await,
+        "start failed",
+    );
+    let id = result.run.key.run_id.clone();
+    if result.run.status != TaskRunStatus::Paused {
+        previous.release();
+        let cleanup = host.shutdown().await.is_empty();
+        usage(&obs, host.budget(), start);
+        panic!(
+            "no creation approval: status={:?} cleanup={cleanup}",
+            result.run.status
+        );
+    }
+    if let Some(old) = old {
+        let (retired, proposal) = review(&task, &result.run).await;
+        assert!(proposal == *doc.current() && doc.stored().is_none());
+        let pages = lookup_count(&result.run);
+        assert!(pages > 0);
+        assert!(session.pending().is_err());
+        goal = host
+            .delivery_goal(Some((goal, Some(host.status(old).unwrap()))), expiry)
+            .unwrap();
+        let changed = checked(
+            session
+                .foreground(task.modify_objective_paused(
+                    &id,
+                    result.run.revision,
+                    &final_goal,
+                    "operator correction",
+                ))
+                .await,
+            "correction failed",
+        );
+        assert!(
+            changed.run.key == result.run.key
+                && changed.run.objective_revision == 1
+                && changed
+                    .run
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.kind, TaskPendingKind::HostContinue))
+        );
+        doc.revised.store(true, SeqCst);
+        previous.release();
+        assert_eq!(
+            host.wait(old).await.unwrap().phase,
+            WorkPhase::Finished(TaskRunStatus::Completed)
+        );
+        assert!(
+            receipt(
+                &host.outcome(old).unwrap(),
+                "open_document",
+                &json!({"location":"previous"})
+            ) == Some(source(false, false))
+        );
+        assert!(host.delivery_status(goal).unwrap().is_none());
+        result = checked(
+            session
+                .foreground(task.resume(&id, changed.run.revision, TaskResumeInput::Continue))
+                .await,
+            "continue failed",
+        );
+        assert_eq!(result.run.status, TaskRunStatus::Paused);
+        assert_ne!(review(&task, &result.run).await.0, retired);
+        assert!(lookup_count(&result.run) > pages && doc.store.lock().sources.len() == 2);
+    }
+    let (request, args) = review(&task, &result.run).await;
+    assert!(
+        result.run.objective == final_goal
+            && result.run.key.run_id == id
+            && result.run.objective_revision == u64::from(case.corrects())
+    );
+    assert!(doc.stored().is_none() && doc.store.lock().entries == 0);
+    let grant = !deny && args == expected;
+    if grant {
+        doc.store.lock().permit = Some(args);
+    }
+    let done = checked(
+        session
+            .foreground(task.resume(&id, result.run.revision, approval(request.clone(), grant)))
+            .await,
+        "approval resume failed",
+    );
+    usage(&obs, host.budget(), start);
+    let run = &done.run;
+    if run.status == TaskRunStatus::Paused {
+        let next = task
+            .task_interaction(&id, run.revision)
+            .await
+            .unwrap()
+            .unwrap();
+        eprintln!(
+            "unexpected pause: kind={:?}, same_id={}, same_action={}, stop={:?}",
+            run.pending.as_ref().map(|p| &p.kind),
+            next.request_id == request,
+            matches!(next.prompt, TaskHostPrompt::Approval { ref trigger, .. } if trigger["name"] == "create_document" && trigger["args"] == expected),
+            run.stop_reason
+        );
+    }
+    let answer = done
+        .final_response
+        .as_ref()
+        .and_then(|a| serde_json::from_str::<Value>(&a.content).ok());
+    let correct = answer.as_ref().is_some_and(|a| grade(&doc, &expected, a));
+    let inspection = checked(
+        task.task_inspection(&id, run.revision).await,
+        "missing checkpoint",
+    );
+    let checks = &inspection.evidence.validations;
+    let source_count = doc.store.lock().sources.len();
+    eprintln!(
+        "same_run={} objective_revision={} status={:?} grant={} sources={} retained_reads={} writes={} tool_attempts={} checks={} candidate_valid={} retained_owner={}",
+        run.key.run_id == id,
+        run.objective_revision,
+        run.status,
+        grant,
+        source_count,
+        lookup_count(run),
+        doc.store.lock().writes,
+        run.counters.tool_attempts,
+        checks.len(),
+        correct,
+        inspection.locally_retained
+    );
+    if !grant || !correct || run.status != TaskRunStatus::Completed {
+        if run.status == TaskRunStatus::Paused {
+            checked(
+                task.cancel_paused(&id, run.revision).await,
+                "unconfirmed pause cancellation",
+            );
+        }
+        assert!(host.shutdown().await.is_empty());
+        assert!(
+            deny && !grant
+                && !correct
+                && run.status != TaskRunStatus::Completed
+                && doc.store.lock().entries == 0,
+            "independent document outcome failed"
+        );
+        return;
+    }
+    assert!(!inspection.locally_retained && run.key.run_id == id && run.objective == final_goal);
+    assert_eq!(run.counters.command_attempts, 0);
+    assert!(
+        checks
+            .iter()
+            .any(|c| c.check_id == "document" && c.outcome == GateOutcome::Pass)
+    );
+    if case == Case::Report {
+        assert!(checks.iter().any(|c| c.outcome == GateOutcome::Fail
+            && c.metrics["created"] == true
+            && c.metrics["missing_limit"] == true));
+        assert_eq!(run.counters.tool_attempts, 2);
+        assert_eq!(run.counters.continuations, 1);
+    }
+    assert_eq!(
+        run.evidence
+            .tool_calls
+            .iter()
+            .filter(|t| t.run_id == id
+                && t.record.canonical_id == "create_document"
+                && t.record.executed
+                && t.record.success
+                && t.record.executed_arguments == expected)
+            .count(),
+        1
+    );
+    let reader = Reader::new(Read::Saved(doc.clone()), false);
+    let job = host
+        .submit(
+            "reopen",
+            direct(&host, reader.clone(), json!({"location":LOCATION})),
+            reader.clone(),
+        )
+        .unwrap();
+    host.bind_delivery(goal, job).unwrap();
+    *viewer.selected.lock() = Some((job, answer.unwrap()));
+    assert_eq!(
+        host.wait(job).await.unwrap().phase,
+        WorkPhase::Finished(TaskRunStatus::Completed)
+    );
+    receive(
+        &host,
+        viewer,
+        session,
+        goal,
+        &report(expected),
+        case.corrects(),
+    );
+    assert!(host.shutdown().await.is_empty());
+    let b = host.budget().snapshot();
+    assert_eq!(
+        (b.command_calls, b.llm_calls, b.uncertain_calls),
+        (0, run.counters.llm_attempts, 0)
+    );
+    assert_eq!(doc.store.lock().reads, 1);
+    assert_eq!(reader.bodies.load(SeqCst), 1);
+    eprintln!(
+        "reopened=1 authenticated_report_ack=true replay={} total_tools={} cleanup=confirmed",
+        case.corrects(),
+        b.tool_calls
+    );
+    if provider.is_some() {
+        assert_eq!(obs.provider_usage().total.calls, b.llm_calls);
+    }
+}
+
+// The direct read consumes no worker inference. Two foreground answers must precede its release.
+async fn corrected_lookup(provider: Option<&str>, revoke: bool) {
+    let obs = observations();
+    let start = Instant::now();
+    let chat = Arc::new(build("name: Guest\nsystem_prompt: Answer each question with a single integer and no other text.\n",provider,|| mock(vec![text("4"),text("20")]),&obs).build().unwrap());
+    let host = Arc::new(IndependentWorkHost::new(chat.clone(), budget(2), 2, 2).unwrap());
+    let (viewer, session) = connect(&host, &chat);
+    let expiry = start + TTL;
+    let first = host.delivery_goal(None, expiry).unwrap();
+    let old = Reader::new(Read::Seats, true);
+    let id = host
+        .submit("early", direct(&host, old.clone(), seats(19)), old.clone())
+        .unwrap();
+    host.bind_delivery(first, id).unwrap();
+    *viewer.selected.lock() = Some((id, json!({"hour":19})));
+    old.entered().await;
+    let guests = host
+        .chat("A party has two adults and two children. How many guests?")
+        .await;
+    let hour = host
+        .chat("One hour after 19:00, what is the hour in 24-hour time?")
+        .await;
+    let overlap = host.status(id).unwrap().phase == WorkPhase::Running;
+    let goal = host
+        .delivery_goal(Some((first, host.delivery_status(first).unwrap())), expiry)
+        .unwrap();
+    let new = Reader::new(Read::Seats, false);
+    let second = host
+        .submit("later", direct(&host, new.clone(), seats(20)), new.clone())
+        .unwrap();
+    host.bind_delivery(goal, second).unwrap();
+    *viewer.selected.lock() = Some((second, json!({"hour":20})));
+    host.wait(second).await.unwrap();
+    old.release();
+    host.wait(id).await.unwrap();
+    for (work, hour, available) in [(id, 19, 4), (second, 20, 0)] {
+        assert_eq!(
+            receipt(&host.outcome(work).unwrap(), "availability", &seats(hour)),
+            Some(json!({"available":available}))
+        );
+    }
+    if revoke {
+        let notice = session.pending().unwrap().unwrap();
+        viewer.allowed.store(false, SeqCst);
+        assert!(session.present(notice).is_err());
+    } else {
+        receive(
+            &host,
+            viewer,
+            session,
+            goal,
+            &json!({"hour":20,"available":0}),
+            true,
+        );
+    }
+    assert!(host.shutdown().await.is_empty());
+    usage(&obs, host.budget(), start);
+    let spent = host.budget().snapshot();
+    assert_eq!(
+        (
+            spent.llm_calls,
+            spent.tool_calls,
+            spent.command_calls,
+            spent.uncertain_calls
+        ),
+        (2, 2, 0, 0)
+    );
+    assert_eq!((old.bodies.load(SeqCst), new.bodies.load(SeqCst)), (1, 1));
+    assert!(
+        overlap
+            && guests.is_ok_and(|a| a.content.trim() == "4")
+            && hour.is_ok_and(|a| a.content.trim() == "20")
+    );
+}
+
+#[tokio::test]
+async fn correction_revocation_and_receipt_loss() {
+    corrected_lookup(None, false).await;
+    corrected_lookup(None, true).await;
+}
+
+#[test]
+fn independent_grader_rejects_previews_replacements_and_incomplete_reports() {
+    let doc = Document::new(false, false);
+    let entry = source(false, false);
+    let answer = report(entry.clone());
+    assert!(!grade(&doc, &entry, &answer));
+    {
+        let mut s = doc.store.lock();
+        s.bytes = Some(entry.to_string().into_bytes());
+        s.sources.push(digest(entry.to_string()));
+        s.generation = 1;
+    }
+    assert!(!grade(&doc, &entry, &answer));
+    doc.store.lock().writes = 1;
+    doc.store.lock().entries = 1;
+    assert!(grade(&doc, &entry, &answer));
+    assert!(!grade(&doc, &entry, &json!({"location":LOCATION})));
+    let mut wrong = answer.clone();
+    wrong["desk"] = json!("wrong");
+    assert!(!grade(&doc, &entry, &wrong));
+    doc.store.lock().generation += 1;
+    assert!(!grade(&doc, &entry, &answer));
+}
+#[tokio::test]
+#[ignore = "paid synthetic trial; set DOCUMENT_TRIAL and DOCUMENT_PROVIDER explicitly"]
+async fn selected_document() {
+    let selection = std::env::var("DOCUMENT_TRIAL").expect("explicit trial");
+    if matches!(selection.as_str(), "lookup" | "revoke") {
+        assert_eq!(std::env::var("DOCUMENT_PROVIDER").as_deref(), Ok("openai"));
+        corrected_lookup(Some(OPENAI), selection == "revoke").await;
+        return;
+    }
+    let case = match std::env::var("DOCUMENT_TRIAL").as_deref() {
+        Ok("pilot" | "create") => Case::Create,
+        Ok("report") => Case::Report,
+        Ok("correct") => Case::Correct,
+        Ok("korean") => Case::Korean,
+        _ => panic!("select pilot, create, report, correct or korean"),
+    };
+    let provider = match std::env::var("DOCUMENT_PROVIDER").as_deref() {
+        Ok("openai") => OPENAI,
+        Ok("anthropic") => ANTHROPIC,
+        _ => panic!("select openai or anthropic"),
+    };
+    document(
+        case,
+        std::env::var("DOCUMENT_TRIAL").unwrap() == "pilot",
+        Some(provider),
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn saved_report_and_rework() {
+    document(Case::Create, true, None, false).await;
+    document(Case::Report, false, None, false).await;
+}
+#[tokio::test]
+async fn corrected_retained_directory() {
+    document(Case::Correct, false, None, false).await;
+}
+#[tokio::test]
+async fn declined_creation() {
+    document(Case::Korean, false, None, true).await;
+}
