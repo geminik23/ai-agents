@@ -55,8 +55,66 @@ type Check<T> = Result<T, &'static str>;
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+// The oracle has flat scalar fields. Reject duplicates before a map can discard an earlier answer.
+struct UniqueFields;
+impl<'de> serde::de::Visitor<'de> for UniqueFields {
+    type Value = Option<Value>;
+    fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.write_str("an answer object")
+    }
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut fields = serde_json::Map::new();
+        let mut duplicate = false;
+        while let Some((key, value)) = map.next_entry::<String, Value>()? {
+            duplicate |= fields.insert(key, value).is_some();
+        }
+        Ok((!duplicate).then_some(Value::Object(fields)))
+    }
+}
+
+// Keep only error categories and counts, never untrusted field names or response text.
+fn assessment(answer: &str, reference: &Value) -> &'static str {
+    use serde::Deserializer;
+    let mut decoder = serde_json::Deserializer::from_str(answer);
+    let Ok(parsed) = decoder.deserialize_map(UniqueFields) else {
+        return if serde_json::from_str::<Value>(answer).is_ok() {
+            "not_object"
+        } else {
+            "invalid_json"
+        };
+    };
+    if decoder.end().is_err() {
+        return "invalid_json";
+    }
+    let Some(value) = parsed else {
+        return "duplicate_key";
+    };
+    let expected = reference.as_object().unwrap();
+    if expected.keys().any(|key| value.get(key).is_none()) {
+        return "missing_field";
+    }
+    if value.as_object().unwrap().len() != expected.len() {
+        return "extra_field";
+    }
+    if &value == reference {
+        return "exact";
+    }
+    if expected
+        .iter()
+        .any(|(k, v)| value[k] != *v && expected.values().any(|other| *other == value[k]))
+    {
+        return "misplaced_value";
+    }
+    if expected
+        .iter()
+        .any(|(k, v)| std::mem::discriminant(&value[k]) != std::mem::discriminant(v))
+    {
+        return "wrong_type";
+    }
+    "wrong_value"
+}
 fn exact(answer: &str, reference: &Value) -> bool {
-    serde_json::from_str::<Value>(answer).is_ok_and(|v| v == *reference)
+    assessment(answer, reference) == "exact"
 }
 fn text(s: &str) -> LLMResponse {
     LLMResponse::new(s, FinishReason::Stop)
@@ -398,6 +456,8 @@ impl Probe {
                 .and_then(|s| s.split_once('\n'))
                 .and_then(|(_, s)| serde_json::from_str::<Value>(s).ok())
         });
+        let contract = (response.is_ok() && role == "main" && proposed == 0)
+            .then(|| assessment(&output, &f.expected));
         let evidence = json!({
             "role":role,"alias":self.alias,"actor_slot":actor,"input_flags":flags,
             "output_flags":f.flags(&output),"parents":parents,"proposals":proposed,
@@ -405,7 +465,8 @@ impl Probe {
             "usage":usage,"current_question":input.contains(f.inputs.last().unwrap()),
             "revised_controller":controller.map(|v|v["objective"]==*f.inputs.last().unwrap()),
             "protected":f.case=="a11" && input.contains(&f.inputs[1]),
-            "candidate_match":(response.is_ok() && role=="main" && proposed==0).then(||exact(&output,&f.expected))
+            "candidate_match":contract.map(|outcome|outcome=="exact"),
+            "candidate_contract":contract
         });
         l.calls.push(Call {
             role,
@@ -441,6 +502,9 @@ impl LLMProvider for Probe {
     }
     fn configured_tool_choice(&self) -> Option<ToolChoice> {
         self.inner.configured_tool_choice()
+    }
+    fn auxiliary_config(&self, max_tokens: u32) -> LLMConfig {
+        self.inner.auxiliary_config(max_tokens)
     }
     fn allows_prompt_tools(&self) -> bool {
         false
@@ -1102,8 +1166,27 @@ fn independent_grader() {
             assert!(!exact(&v.to_string(), &f.expected));
         }
         assert!(!exact("success", &f.expected));
+        let key = f.expected.as_object().unwrap().keys().next().unwrap();
+        let duplicate = format!("{{\"{key}\":\"obsolete\", {}", &f.expected.to_string()[1..]);
+        assert_eq!(assessment(&duplicate, &f.expected), "duplicate_key");
     }
 }
+#[test]
+fn distinguish_shape_from_value_association() {
+    let fields = json!({"route":"A", "slot":"B"});
+    for (answer, expected) in [
+        (r#"{"route":"B","slot":"A"}"#, "misplaced_value"),
+        (r#"{"route":"A","slot":1}"#, "wrong_type"),
+        (r#"{"route":"A","slot":"C"}"#, "wrong_value"),
+        (r#"{"route":"A"}"#, "missing_field"),
+        (r#"{"route":"A","slot":"B","x":true}"#, "extra_field"),
+        (r#"{"route":"A","slot":"B"} done"#, "invalid_json"),
+        ("[]", "not_object"),
+    ] {
+        assert_eq!(assessment(answer, &fields), expected);
+    }
+}
+
 #[tokio::test]
 async fn duplicate_prefix_guard() {
     let log = Log::default();
