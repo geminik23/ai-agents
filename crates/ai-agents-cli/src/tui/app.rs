@@ -550,7 +550,7 @@ impl App {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title("TASK - F10 hides; Ctrl+P pending decision"),
+                    .title("TASK - F10 hides; Ctrl+P pending decision; Ctrl+Up/Down select; Ctrl+PgUp/PgDn scroll"),
             )
             .render(area, frame.buffer_mut());
     }

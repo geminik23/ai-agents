@@ -266,9 +266,28 @@ impl DeliveryProgress {
 pub struct WorkObservation {
     pub work: WorkStatus,
     pub goal_revision: u64,
+    /// Rotates when an independent attempt is replaced; never authorize another attempt by work ID alone.
+    pub usage_scope: Uuid,
+    disclosure: u64,
     pub receipt: ReceiptState,
+    /// Only acknowledged managed pauses have a typed input request. No payload is included.
+    pub pending: Option<crate::autonomy::TaskPendingKind>,
+    pub active_millis: Option<u64>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub includes_report: Option<bool>,
     pub remaining: std::time::Duration,
+}
+
+impl WorkObservation {
+    /// Compare independently authorized samples without treating decreasing time remaining as a new goal.
+    pub fn same_projection(&self, other: &Self) -> bool {
+        self.work == other.work
+            && self.goal_revision == other.goal_revision
+            && self.disclosure == other.disclosure
+            && self.receipt == other.receipt
+            && self.includes_report == other.includes_report
+            && self.usage_scope == other.usage_scope
+    }
 }
 
 /// Waiting for a worker is distinct from an unpresented terminal notice.
@@ -414,9 +433,25 @@ impl DeliverySession {
             } else {
                 (ReceiptState::NotReady, None)
             };
+            let acknowledged = match &state.outcome {
+                Some(WorkOutcome::Task(result))
+                    if matches!(work.phase, WorkPhase::Paused | WorkPhase::Finished(_))
+                        && result.run.objective_revision == work.objective_revision =>
+                {
+                    Some(&result.run)
+                }
+                _ => None,
+            };
             rows.push(WorkObservation {
+                pending: acknowledged
+                    .filter(|_| work.phase == WorkPhase::Paused)
+                    .and_then(|r| r.pending.as_ref().map(|p| p.kind)),
+                active_millis: acknowledged.map(|r| r.clocks.active_millis),
+                expires_at: acknowledged.and_then(|r| r.clocks.expires_at),
                 work,
                 goal_revision: slot.goal.revision,
+                usage_scope: state.usage_scope,
+                disclosure,
                 receipt,
                 includes_report,
                 remaining,

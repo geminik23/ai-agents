@@ -567,8 +567,13 @@ impl RunExecution {
     }
 
     /// Installs the controller's immutable capture identity before dispatching this cycle.
+    /// Seed the inventory fence on reconstructed owners as well as on first entry.
     /// Stage attribution changes only for subsequent spans; already dispatched provider/background spans keep their captured labels.
     pub(crate) fn set_scope(&self, scope: &EvaluationScope) {
+        self.owner.observed_goal.fetch_max(
+            scope.objective_revision,
+            std::sync::atomic::Ordering::Release,
+        );
         ai_agents_observability::context::update_observation_tags(std::collections::HashMap::from(
             [(
                 "custom:task_stage".into(),
@@ -1339,7 +1344,13 @@ impl RunExecution {
     }
 
     /// Journal successors update the same acknowledged snapshot used to recognize cancellation-only revisions.
+    /// Withdraw old goal inventory before publishing the new snapshot, including while waiting for Continue.
     pub(crate) fn acknowledge_snapshot(&self, snapshot: &TaskRunSnapshot) {
+        if let Some(goal) = snapshot.payload["objective_revision"].as_u64() {
+            self.owner
+                .observed_goal
+                .fetch_max(goal, std::sync::atomic::Ordering::Release);
+        }
         *self.acknowledged.write() = snapshot.clone();
     }
 

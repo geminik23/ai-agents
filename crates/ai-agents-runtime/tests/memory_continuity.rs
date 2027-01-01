@@ -691,6 +691,11 @@ async fn pressure_merges_old_batches_without_losing_the_tail() {
     let mut change = (*main).clone();
     change.set_input_token_limit(Some(900));
     agent.chat("now?").await.unwrap();
+    let pressure = agent.last_request_pressure().unwrap();
+    assert_eq!(pressure.provider_limit, Some(900));
+    assert_eq!(pressure.effective_limit, 900);
+    assert!(pressure.pressure && pressure.before > pressure.after && pressure.after <= 900);
+    assert!(pressure.summarized_messages >= 6);
     let history = summary.call_history();
     assert_eq!(history.len(), 5);
     for (call, marker) in history.iter().zip([
@@ -707,6 +712,8 @@ async fn pressure_merges_old_batches_without_losing_the_tail() {
     for marker in ["merged latest", "keep original", "now?"] {
         assert!(request.messages.iter().any(|m| m.content.contains(marker)));
     }
+    agent.start_new_session().await.unwrap();
+    assert!(agent.last_request_pressure().is_none());
 }
 
 // Exercise the real text consumer before the provider's termination signal is lost.

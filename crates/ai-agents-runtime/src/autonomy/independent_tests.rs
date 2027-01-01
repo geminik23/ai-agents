@@ -869,13 +869,21 @@ async fn independent_capacity_and_selective_wait() {
 #[tokio::test]
 async fn independent_correction_requires_explicit_continue() {
     timeout(Duration::from_secs(10), async {
-        let host = host(1, 2);
+        let host = Arc::new(host(1, 2));
+        let recipient = Arc::new(Recipient::default());
+        let connection = host.connect_delivery(recipient.clone(), 1).unwrap();
+        let goal = host
+            .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+            .unwrap();
         let p = RecordingProvider::gated();
         let id = host
             .submit("a", operation(p.clone()), Arc::new(Target::default()))
             .unwrap();
         entered(&p).await;
         let old = host.status(id).unwrap();
+        host.bind_delivery(goal, id).unwrap();
+        let first = connection.observations().unwrap()[0];
+        assert_eq!(first.work, old);
         host.correct(old, "check seats at 20:00".into()).unwrap();
         assert!(host.status(id).unwrap().correction_pending);
         assert!(host.cancel(old).is_err());
@@ -883,6 +891,12 @@ async fn independent_correction_requires_explicit_continue() {
         let pause = host.wait(id).await.unwrap();
         assert_eq!(pause.phase, WorkPhase::Paused);
         assert_eq!((pause.objective_revision, pause.attempt), (1, 1));
+        let changed = connection.observations().unwrap()[0];
+        assert_ne!(first.usage_scope, changed.usage_scope);
+        assert!(!first.same_projection(&changed));
+        recipient.0.store(6, Ordering::SeqCst);
+        assert!(connection.observations().unwrap().is_empty());
+        recipient.0.store(0, Ordering::SeqCst);
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
         let other = host
             .submit(

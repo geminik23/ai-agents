@@ -41,6 +41,8 @@ pub(crate) struct RunOwner {
     pub(crate) skill_finishing: parking_lot::Mutex<
         std::collections::BTreeMap<String, Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>,
     >,
+    // Monotone display fence only. A goal revision supplied by a terminal cannot revive an older output inventory.
+    pub(crate) observed_goal: std::sync::atomic::AtomicU64,
     pub(crate) interaction_delivery: AtomicBool,
     abandoned: AtomicBool,
     retained_effect_guards: parking_lot::Mutex<Vec<Box<dyn Send>>>,
@@ -85,6 +87,7 @@ impl RunOwner {
             responses: Default::default(),
             output_pauses: Default::default(),
             skill_finishing: Default::default(),
+            observed_goal: Default::default(),
             interaction_delivery: AtomicBool::new(true),
             abandoned: AtomicBool::new(false),
             retained_effect_guards: parking_lot::Mutex::new(Vec::new()),

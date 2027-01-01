@@ -372,6 +372,16 @@ impl AutonomyRunner {
         let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload.clone())?;
         payload.validate(&snapshot, &self.config_identity)?;
 
+        self.project_display(run_id, &snapshot, &payload)
+    }
+
+    // Both panel and standalone reads use the same local custody and restoration checks.
+    fn project_display(
+        &self,
+        run_id: &str,
+        snapshot: &TaskRunSnapshot,
+        payload: &TaskCheckpointPayload,
+    ) -> Result<TaskRunDisplay> {
         // Inspection also supports terminal or recovery data, where no executable paused cursor may exist.
         let restoration_review_required = if snapshot.status.is_terminal() {
             Some(false)
@@ -384,8 +394,8 @@ impl AutonomyRunner {
             })
         };
         TaskRunDisplay::project(
-            &snapshot,
-            &payload,
+            snapshot,
+            payload,
             self.agent
                 .captured_task_owner()
                 .is_some_and(|o| o.run_id == run_id),
@@ -440,100 +450,189 @@ impl AutonomyRunner {
             .ok_or(TaskRunStorageError::NotFound)?;
         let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload.clone())?;
         payload.validate(&snapshot, &self.config_identity)?;
-        let mut lines = vec![
-            format!("Objective: {}", payload.objective),
-            format!(
-                "Profile: {}",
-                payload.profile.as_deref().unwrap_or("default")
-            ),
-            format!("Stage: {}", payload.stage.as_deref().unwrap_or("none")),
-            format!(
-                "Progress observations: {}; stagnant cycles: {}; replans: {}",
-                payload.progress.observation_sequence,
-                payload.progress.cycles_without_progress,
-                payload.progress.replans
-            ),
-        ];
-        if let Some(todos) = &payload.todos {
-            lines.extend(
-                todos
-                    .items
-                    .iter()
-                    .map(|item| format!("Todo {:?}: {}", item.status, item.content)),
-            );
-        } else {
-            lines.push("Todos: not configured".into());
+        Self::panel_details(&snapshot, &payload, true)
+    }
+
+    /// Read one acknowledged checkpoint for a live terminal. No second store read may delay prompt routing.
+    /// Only trusted local operators may request labels. Optional projection failure cannot cancel a task.
+    pub async fn task_panel(
+        &self,
+        run_id: &str,
+        local_labels: bool,
+    ) -> Result<Option<(TaskRunDisplay, Option<(u64, TaskHostDetails)>)>> {
+        let Some(snapshot) = self.store.load(run_id).await? else {
+            return Ok(None);
+        };
+        let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload.clone())?;
+        payload.validate(&snapshot, &self.config_identity)?;
+        let display = self.project_display(run_id, &snapshot, &payload)?;
+        let details = Self::panel_details(&snapshot, &payload, local_labels)
+            .ok()
+            .map(|d| (payload.objective_revision, d));
+        Ok(Some((display, details)))
+    }
+
+    // Restrict summaries to structural controller facts. Domain labels stay in the authenticated local view.
+    fn panel_details(
+        snapshot: &TaskRunSnapshot,
+        payload: &TaskCheckpointPayload,
+        local_labels: bool,
+    ) -> Result<TaskHostDetails> {
+        let mut lines = vec![format!(
+            "Objective revision {} | stage {} | replans {} | stagnant cycles {}",
+            payload.objective_revision,
+            if payload.stage.is_some() {
+                "assigned"
+            } else {
+                "none"
+            },
+            payload.progress.replans,
+            payload.progress.cycles_without_progress
+        )];
+        let records = &payload.evidence.records;
+        let mut repairs = 0;
+        let mut last = None;
+        for record in records.iter().filter(|r| {
+            r.origin == "controller"
+                && r.data["scope"]["objective_revision"] == payload.objective_revision
+        }) {
+            last = match record.data["rework"]["work"].as_str() {
+                Some("repair") => {
+                    repairs += 1;
+                    Some("repair")
+                }
+                Some("response") => Some("response only"),
+                Some("clarify") => Some("clarify"),
+                Some("stop") => Some("stop"),
+                _ if record.data["rework"]["work"].get("evidence").is_some() => Some("evidence"),
+                _ => None,
+            };
         }
-        let evidence: Option<EvaluationEvidence> = payload
+        lines.push(format!(
+            "Last recorded rework: {} | repair decisions: {repairs}",
+            last.unwrap_or("none recorded")
+        ));
+        if let Some(controller) = payload
             .adapters
             .iter()
             .find(|a| a.id == "runtime.controller")
-            .and_then(|a| a.state.get("evidence"))
-            .map(|v| serde_json::from_value(v.clone()))
-            .transpose()?;
-        if let Some(evidence) = evidence {
-            for result in evidence.validations.iter().rev().take(32) {
-                lines.push(format!(
+            && let (Ok(scope), Ok(evidence)) = (
+                serde_json::from_value::<EvaluationScope>(controller.state["scope"].clone()),
+                serde_json::from_value::<EvaluationEvidence>(controller.state["evidence"].clone()),
+            )
+            && scope.key == snapshot.key
+            && scope.objective_revision == payload.objective_revision
+        {
+            let mut counts = [0usize; 4];
+            for check in &evidence.required_checks {
+                let index = match latest_validation(&evidence.validations, check, &scope)
+                    .map(|v| v.outcome)
+                {
+                    Some(GateOutcome::Pass) => 0,
+                    Some(GateOutcome::Fail) => 1,
+                    None if evidence.validations.iter().any(|v| v.check_id == *check) => 2,
+                    _ => 3,
+                };
+                counts[index] += 1;
+            }
+            lines.push(format!("Required checks at checkpoint (not live proof): {} passed, {} failed, {} invalidated, {} unknown | mutation generation {}",counts[0],counts[1],counts[2],counts[3],scope.mutation_generation));
+        }
+        if local_labels {
+            lines.extend([
+                format!("Objective: {}", payload.objective),
+                format!(
+                    "Profile: {}",
+                    payload.profile.as_deref().unwrap_or("default")
+                ),
+                format!("Stage: {}", payload.stage.as_deref().unwrap_or("none")),
+                format!(
+                    "Progress observations: {}; stagnant cycles: {}; replans: {}",
+                    payload.progress.observation_sequence,
+                    payload.progress.cycles_without_progress,
+                    payload.progress.replans
+                ),
+            ]);
+            if let Some(todos) = &payload.todos {
+                lines.extend(
+                    todos
+                        .items
+                        .iter()
+                        .map(|item| format!("Todo {:?}: {}", item.status, item.content)),
+                );
+            } else {
+                lines.push("Todos: not configured".into());
+            }
+            let evidence: Option<EvaluationEvidence> = payload
+                .adapters
+                .iter()
+                .find(|a| a.id == "runtime.controller")
+                .and_then(|a| a.state.get("evidence"))
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?;
+            if let Some(evidence) = evidence {
+                for result in evidence.validations.iter().rev().take(32) {
+                    lines.push(format!(
                     "Validation {}: {:?} (observed cycle {}, objective revision {}; historical)",
                     result.check_id,
                     result.outcome,
                     result.identity.cycle,
                     result.identity.objective_revision
                 ));
-            }
-            for check in &evidence.required_checks {
-                if !evidence.validations.iter().any(|r| &r.check_id == check) {
-                    lines.push(format!("Validation {check}: Unknown (not observed)"));
+                }
+                for check in &evidence.required_checks {
+                    if !evidence.validations.iter().any(|r| &r.check_id == check) {
+                        lines.push(format!("Validation {check}: Unknown (not observed)"));
+                    }
+                }
+                for artifact in evidence.artifacts.iter().rev().take(32) {
+                    lines.push(format!(
+                        "Artifact reference: {}; exists: {} (observed cycle {}; historical)",
+                        artifact.value.path, artifact.value.exists, artifact.identity.cycle
+                    ));
                 }
             }
-            for artifact in evidence.artifacts.iter().rev().take(32) {
+            // Domain keys are local presentation only; no raw adapter state or executable cursor crosses this boundary.
+            if let Ok(state) =
+                serde_json::from_value::<ProgressState>(payload.progress.high_water_marks.clone())
+            {
                 lines.push(format!(
-                    "Artifact reference: {}; exists: {} (observed cycle {}; historical)",
-                    artifact.value.path, artifact.value.exists, artifact.identity.cycle
+                    "Progress delta: {:?} (historical observation {:?})",
+                    state.last_delta, state.last_cycle
                 ));
             }
-        }
-        // Domain keys are local presentation only; no raw adapter state or executable cursor crosses this boundary.
-        if let Ok(state) =
-            serde_json::from_value::<ProgressState>(payload.progress.high_water_marks.clone())
-        {
-            lines.push(format!(
-                "Progress delta: {:?} (historical observation {:?})",
-                state.last_delta, state.last_cycle
-            ));
-        }
-        if let Some(values) = payload
-            .progress
-            .high_water_marks
-            .get("signals")
-            .and_then(Value::as_object)
-        {
-            for (name, value) in values.iter().take(32) {
+            if let Some(values) = payload
+                .progress
+                .high_water_marks
+                .get("signals")
+                .and_then(Value::as_object)
+            {
+                for (name, value) in values.iter().take(32) {
+                    lines.push(format!(
+                        "Progress {name}: high={}; previous={} (historical)",
+                        value.get("high").unwrap_or(&Value::Null),
+                        value.get("previous").unwrap_or(&Value::Null)
+                    ));
+                }
+            }
+            for record in payload
+                .evidence
+                .records
+                .iter()
+                .rev()
+                .filter(|r| r.origin == "controller")
+                .take(16)
+            {
                 lines.push(format!(
-                    "Progress {name}: high={}; previous={} (historical)",
-                    value.get("high").unwrap_or(&Value::Null),
-                    value.get("previous").unwrap_or(&Value::Null)
+                    "Decision at cycle {}: progress={}; intervention={} (historical)",
+                    record.sequence,
+                    record.data.get("progress").unwrap_or(&Value::Null),
+                    record
+                        .data
+                        .get("decision")
+                        .and_then(|d| d.get("action"))
+                        .unwrap_or(&Value::Null)
                 ));
             }
-        }
-        for record in payload
-            .evidence
-            .records
-            .iter()
-            .rev()
-            .filter(|r| r.origin == "controller")
-            .take(16)
-        {
-            lines.push(format!(
-                "Decision at cycle {}: progress={}; intervention={} (historical)",
-                record.sequence,
-                record.data.get("progress").unwrap_or(&Value::Null),
-                record
-                    .data
-                    .get("decision")
-                    .and_then(|d| d.get("action"))
-                    .unwrap_or(&Value::Null)
-            ));
         }
         let mut remaining = MAX_TASK_DISPLAY_BYTES;
         let mut truncated = lines.len() > 128;

@@ -654,7 +654,8 @@ pub use tools::{
 pub use ai_agents_runtime::{
     ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
     ImageSessionLimits, ImageStore, OutputHost, OutputMode, OutputPreview, OutputRetrieval,
-    OutputStorage, PersistentLimits, StoreName, ToolOutputPolicy, TurnInput, ValidatedImage,
+    OutputStorage, PersistentLimits, RequestPressure, StoreName, ToolOutputPolicy, TurnInput,
+    ValidatedImage,
 };
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,

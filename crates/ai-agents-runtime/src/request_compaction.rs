@@ -17,6 +17,22 @@ pub(crate) struct RequestCompaction {
     // One verified, bounded optimization for committed chat only. Never a conversation or task snapshot.
     chat: parking_lot::Mutex<Option<ChatPrefix>>,
     summarizer: Arc<LLMSummarizer>,
+    last: parking_lot::Mutex<Option<(u64, Option<String>, RequestPressure)>>,
+}
+
+/// Last successfully prepared main input, not provider usage or a prediction for an unassembled turn.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub struct RequestPressure {
+    pub configured_limit: u32,
+    pub provider_limit: Option<u32>,
+    pub effective_limit: u32,
+    pub before: u64,
+    pub after: u64,
+    pub summarized_messages: usize,
+    pub trigger_percent: u8,
+    pub pressure: bool,
+    pub count_due: bool,
 }
 
 impl RequestCompaction {
@@ -32,6 +48,7 @@ impl RequestCompaction {
             recent: config.max_recent_messages.unwrap_or(0),
             batch: config.summarize_batch_size.unwrap_or(10),
             chat: Default::default(),
+            last: Default::default(),
             summarizer,
         }
     }
@@ -167,10 +184,20 @@ impl RuntimeAgent {
         self.compaction
     }
 
+    /// Observe only the active actor and generation without reading memory or recomputing an input.
+    pub fn last_request_pressure(&self) -> Option<RequestPressure> {
+        let session = self.inspection_session().ok()?;
+        let actor = self.effective_actor_id();
+        let last = self.request_compaction.as_ref()?.last.lock();
+        let (generation, owner, pressure) = last.as_ref()?;
+        (*generation == session.generation && owner == &actor).then_some(*pressure)
+    }
+
     // Release derived text on reset, replacement or restoration, even when the same source is later restored.
     pub(super) fn clear_chat_prefix(&self) {
         if let Some(policy) = &self.request_compaction {
             policy.chat.lock().take();
+            policy.last.lock().take();
         }
     }
 
@@ -253,6 +280,8 @@ impl RuntimeAgent {
         let Some(policy) = &self.request_compaction else {
             return Ok(rendered);
         };
+        let generation = self.conversation.read().generation;
+        let actor = self.effective_actor_id();
         let bound = provider.input_token_limit();
         let limit = self.max_context_tokens.min(bound.unwrap_or(u32::MAX));
         let ceiling = u64::from(limit);
@@ -513,6 +542,22 @@ impl RuntimeAgent {
             return Err(self.work_request_budget_error("Context overflow after request compaction"));
         }
         self.validate_active_native_history(&rendered, true)?;
+        // Capture the exact final estimate, including fixed overhead and any overflow recovery.
+        *policy.last.lock() = Some((
+            generation,
+            actor,
+            RequestPressure {
+                configured_limit: self.max_context_tokens,
+                provider_limit: bound,
+                effective_limit: limit,
+                before: original,
+                after: final_cost,
+                summarized_messages: consumed,
+                trigger_percent: policy.percent,
+                pressure,
+                count_due,
+            },
+        ));
         Ok(rendered)
     }
 }

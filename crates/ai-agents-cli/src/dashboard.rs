@@ -67,7 +67,7 @@ fn usage_lines(title: &str, usage: ProviderUsage) -> Vec<String> {
     }
     lines
 }
-type Row = (TaskRunDisplay, Option<TaskHostDetails>);
+type Row = (TaskRunDisplay, Option<(u64, TaskHostDetails)>);
 #[derive(Default)]
 struct History {
     scope: Option<Scope>,
@@ -155,7 +155,11 @@ impl Dashboard {
         }
         history
     }
-    pub(crate) fn record(&self, display: TaskRunDisplay, details: Option<TaskHostDetails>) -> bool {
+    pub(crate) fn record(
+        &self,
+        display: TaskRunDisplay,
+        details: Option<(u64, TaskHostDetails)>,
+    ) -> bool {
         let mut history = self.history();
         if !history
             .scope
@@ -207,15 +211,17 @@ impl Dashboard {
             .observations()
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|row| {
-                #[cfg(target_os = "linux")]
-                if let Some(desk) = &self.desk {
-                    return Some((format!("#{}", desk.upgrade()?.number(row.work.id)?), row));
-                }
-                Some((format!("work:{}", row.work.id.observation_id()), row))
-            })
+            .filter_map(|row| self.work_label(row.work.id).map(|id| (id, row)))
             .collect()
     }
+    fn work_label(&self, id: ai_agents::autonomy::WorkId) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(desk) = &self.desk {
+            return Some(format!("#{}", desk.upgrade()?.number(id)?));
+        }
+        Some(format!("work:{}", id.observation_id()))
+    }
+
     pub(crate) fn window(&self) -> Option<String> {
         self.since.map(|_| self.history().window.clone())
     }
@@ -231,7 +237,7 @@ impl Dashboard {
         let workers: Vec<_> = self
             .workers()
             .values()
-            .map(|w| w.work.id.observation_id().to_string())
+            .map(|w| w.usage_scope.to_string())
             .collect();
         let (_, events, complete) = manager.checkpoint_since(cursor);
         let incomplete = !complete || !manager.config().latency.track_llm;
@@ -333,8 +339,30 @@ impl Dashboard {
             "Task views: {} | observed in this conversation",
             summary.len()
         ));
+        let mut local = Vec::new();
+        let mut output_goal = None;
         if let Some((view, details)) = row {
-            task_lines(&mut lines, &view, details.as_ref());
+            task_lines(&mut lines, &view);
+            if let Some((goal, detail)) =
+                details.filter(|(_, d)| d.revision == view.summary.revision)
+            {
+                #[cfg(target_os = "linux")]
+                if let Some(controller) = self.permissions.as_ref().and_then(Weak::upgrade)
+                    && let Some(text) = controller.assessment(&view.summary.key.run_id, goal)
+                {
+                    lines.push(text);
+                }
+                output_goal = Some((view.summary.key.run_id.clone(), goal));
+                local.extend(
+                    detail
+                        .lines
+                        .iter()
+                        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>()),
+                );
+                if detail.truncated {
+                    local.push("[local details truncated; exact result unchanged]".into());
+                }
+            }
         } else if let Some(id) = key {
             if let Some(item) = workers.get(id) {
                 let w = item.work;
@@ -342,6 +370,19 @@ impl Dashboard {
                     "Independent {id} revision {}: {:?} | read-only | attempt {}",
                     w.revision, w.phase, w.attempt
                 ));
+                if let Some(kind) = item.pending {
+                    lines.push(format!("Waiting for {kind:?}"));
+                }
+                if let Some(ms) = item.active_millis {
+                    lines.push(format!(
+                        "Last acknowledged active time: {ms} ms | task expiry: {:?}",
+                        item.expires_at
+                    ));
+                }
+                if item.goal_revision > 0 || w.objective_revision > 0 {
+                    lines
+                        .push("Previous goal superseded; earlier success does not transfer".into());
+                }
                 lines.push(format!(
                     "Goal {} | objective revision {} | correction pending: {} missed: {}",
                     item.goal_revision,
@@ -402,9 +443,11 @@ impl Dashboard {
         if let Some(window) = self.window() {
             let usage = self.usage.lock().unwrap();
             if usage.window == window
-                && usage.workers.iter().cloned().eq(workers
-                    .values()
-                    .map(|w| w.work.id.observation_id().to_string()))
+                && usage
+                    .workers
+                    .iter()
+                    .cloned()
+                    .eq(workers.values().map(|w| w.usage_scope.to_string()))
             {
                 lines.extend(usage.lines.iter().cloned());
                 if let Some(id) =
@@ -412,7 +455,7 @@ impl Dashboard {
                 {
                     let label = workers.get(id).map_or_else(
                         || format!("run:{id}"),
-                        |w| format!("worker:{}", w.work.id.observation_id()),
+                        |w| format!("worker:{}", w.usage_scope),
                     );
                     if let Some(detail) = usage.by_id.get(&label) {
                         lines.extend(detail.iter().cloned());
@@ -426,8 +469,45 @@ impl Dashboard {
         } else {
             lines.push("Provider usage: not configured".into());
         }
+        if !agent.tool_output_policy().enabled {
+            lines.push("Tool output retention: not configured".into());
+        } else if key.is_none() || output_goal.is_some() {
+            let selected = output_goal
+                .as_ref()
+                .map(|(run, goal)| (run.as_str(), *goal));
+            match agent.output_inventory(selected) {
+                Some((available,expired,incomplete)) => lines.push(format!("Output sources available: {available} | expired markers: {expired} | incomplete capture observed: {incomplete}")),
+                None => lines.push("Output sources: unavailable or revoked".into()),
+            }
+        }
+        if let Some(p) = agent.last_request_pressure() {
+            let provider = p
+                .provider_limit
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            let percent = p.after as f64 * 100.0 / f64::from(p.effective_limit);
+            lines.push(format!("Last prepared input: ~{} -> ~{} / {} tokens ({percent:.1}%) | configured {} provider {provider}", p.before,p.after,p.effective_limit,p.configured_limit));
+            let applied = if p.summarized_messages == 0 {
+                "not applied".into()
+            } else {
+                format!("{} messages summarized", p.summarized_messages)
+            };
+            lines.push(format!(
+                "Request compaction: {applied} | pressure {} at {}% | count trigger {}",
+                p.pressure, p.trigger_percent, p.count_due
+            ));
+        } else {
+            lines.push("Request pressure: not measured".into());
+        }
         lines.extend(summary);
-        if self.scope() != Some(scope) {
+        lines.extend(local);
+        // Never keep even a count derived from a withdrawn row. Recheck after formatting,
+        // including when the work ID survived an attempt change or output backpressure.
+        let current = self.workers();
+        if self.scope() != Some(scope)
+            || workers
+                .iter()
+                .any(|(id, row)| !current.get(id).is_some_and(|new| row.same_projection(new)))
+        {
             return unavailable();
         }
         lines
@@ -440,11 +520,7 @@ fn count(used: u64, limit: Option<u32>) -> String {
         limit.map_or_else(|| "unlimited".into(), |v| v.to_string())
     )
 }
-fn task_lines(
-    lines: &mut Vec<String>,
-    display: &TaskRunDisplay,
-    details: Option<&TaskHostDetails>,
-) {
+fn task_lines(lines: &mut Vec<String>, display: &TaskRunDisplay) {
     let s = &display.summary;
     let c = &display.counters;
     let l = &display.limits;
@@ -477,15 +553,4 @@ fn task_lines(
         "Last gate: {:?} (historical cycle {:?}, objective revision {:?})",
         display.last_gate, display.last_gate_cycle, display.last_gate_objective_revision
     ));
-    if let Some(details) = details.filter(|d| d.revision == s.revision) {
-        lines.extend(
-            details
-                .lines
-                .iter()
-                .map(|line| line.chars().filter(|c| !c.is_control()).collect()),
-        );
-        if details.truncated {
-            lines.push("[local details truncated; exact result unchanged]".into());
-        }
-    }
 }

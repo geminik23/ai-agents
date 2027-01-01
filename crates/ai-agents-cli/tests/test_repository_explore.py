@@ -17,11 +17,13 @@ from tui_pty import assert_terminal_restored, run_in_supervisor, terminal_sessio
 RECIPE = fixture.YAML.with_name('repository-autonomous.yaml')
 
 
-def exercise(binary, folder, tui):
+def exercise(binary, folder, tui, review=False):
     base = Path(folder)
     args = [binary, 'run', str(base / 'agent.yaml'), '--share-workspace', '--workspace-target', 'notes.md']
     if not tui:
         args.append('--plain')
+    if review:
+        args.extend(['--trusted-workspace', str(base / 'operator.json'), '--results', str(base / 'results')])
     env = {key: os.environ[key] for key in ('PATH', 'HOME')}
     env.update(OPENAI_API_KEY='offline-test', RUST_LOG='off', TERM='xterm-256color')
     with terminal_session() as (master, slave, setup):
@@ -48,7 +50,35 @@ def exercise(binary, folder, tui):
                 tty.wait(reply)
             tty.send('/explore status 1')
             tty.wait('Running')
-            (base / 'release').touch()
+            if review:
+                tty.send('Review only.')
+                decision = tty.wait(r'DECISION (\d+)' if tui else 'Reply >')
+                if tui:
+                    os.write(master, b'n')
+                    os.write(master, b'\x1b')
+                    tty.wait('Ctrl\\+P pending')
+                tty.send('/task dashboard #1')
+                tty.wait(r'(?s)Independent #1 revision \d+: Running.*Selected observed window: provider calls 1\b')
+                (base / 'release').touch()
+                if not tui:
+                    limit = time.monotonic() + 8
+                    while time.monotonic() < limit:
+                        tty.send('/task dashboard #1')
+                        state = tty.wait(r'Delivery: (NotReady|Pending)')[1]
+                        if state == 'Pending':
+                            break
+                    assert state == 'Pending'
+                else:
+                    tty.wait('Delivery: Pending')
+                assert '#1 target 1:' not in tty.stream
+                if tui:
+                    os.write(master, b'\x10')
+                    tty.wait('DECISION ' + decision[1])
+                    tty.send('o')  # The hidden draft already contains n.
+                else:
+                    tty.send('no')
+            else:
+                (base / 'release').touch()
             tty.wait(r'#1 target 1: 1 reads; lines 1-2')
             assert 'private-marker' not in tty.stream
             tty.send('/explore budget')
@@ -69,7 +99,7 @@ def exercise(binary, folder, tui):
 
 @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('AI_AGENTS_CLI_BIN'), 'requires Linux CLI')
 class RepositoryExplore(unittest.TestCase):
-    def run_terminal(self, tui):
+    def run_terminal(self, tui, review=False):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             project = base / 'project'
@@ -87,6 +117,9 @@ class RepositoryExplore(unittest.TestCase):
                     time.sleep(0.02)
                 return 'Untrusted worker answer'
             replies = [('file_read', {'path': str(target)}), after_read, 'First answer', 'Second answer']
+            if review:
+                (base / 'operator.json').write_text('{}')
+                replies.append(('command', {'argv': ['review-only-fixture'], 'cwd': str(project)}))
             goals = {(q, 'changes'): {'change': False, 'repair': False, 'paths': [], 'contains': {}}
                      for q in ('Question one', 'Question two')}
             with fixture.local_model(replies, requests, [], [], [], [], [], goals) as url:
@@ -94,8 +127,15 @@ class RepositoryExplore(unittest.TestCase):
                          'function_calling': True, 'tool_choice': 'auto'}
                 source, n = re.subn(r'^llm: .*', 'llm: ' + json.dumps(model), RECIPE.read_text(), flags=re.M)
                 self.assertEqual(n, 1)
+                if review:
+                    source += '\nobservability: {enabled: true}\n'
                 (base / 'agent.yaml').write_text(source)
-                run_in_supervisor(exercise, str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve()), folder, tui)
+                run_in_supervisor(exercise, str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve()), folder, tui, review)
+            if review:
+                events = [json.loads(line) for line in (base / 'results/events.jsonl').read_text().splitlines()]
+                self.assertEqual(sum(e['event'] == 'review' for e in events), 1)
+                self.assertFalse(any(e['event'] in ('command', 'test', 'mutation') for e in events))
+                self.assertNotIn('/task dashboard', json.dumps(requests))
             self.assertFalse(replies)
             self.assertEqual({t['function']['name'] for t in requests[0]['tools']}, {'file_read', 'grep'})
             self.assertNotIn('private-marker', json.dumps(requests[2:]))
@@ -117,6 +157,12 @@ class RepositoryExplore(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('Not enabled; no input sent', result.stdout)
                 self.assertFalse(requests)
+
+    def test_dashboard_plain(self):
+        self.run_terminal(False, True)
+
+    def test_dashboard_tui(self):
+        self.run_terminal(True, True)
 
     def test_plain(self):
         self.run_terminal(False)

@@ -47,6 +47,7 @@ mod request_compaction;
 #[path = "tool_output.rs"]
 pub(crate) mod tool_output;
 use request_compaction::MainPrompt;
+pub use request_compaction::RequestPressure;
 pub(crate) use request_compaction::{PreparedCompaction, RequestCompaction};
 
 #[path = "incremental_memory.rs"]

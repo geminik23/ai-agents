@@ -57,7 +57,7 @@ pub(crate) enum Output {
     PromptClosed(u64),
     View {
         display: Box<TaskRunDisplay>,
-        details: Option<ai_agents::TaskHostDetails>,
+        details: Option<(u64, ai_agents::TaskHostDetails)>,
     },
     Result {
         generation: u64,
@@ -267,7 +267,7 @@ enum Prompt {
 }
 struct View {
     restart_prepared: bool,
-    details: Option<ai_agents::TaskHostDetails>,
+    details: Option<(u64, ai_agents::TaskHostDetails)>,
     run: TaskHostRun,
     display: TaskRunDisplay,
     interaction: Option<TaskHostInteraction>,
@@ -1242,16 +1242,9 @@ async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
     let mut views = vec![];
     for run in session.runs() {
         // Admission can publish its handle before initial storage setup; no missing row is treated as execution success.
-        if run
-            .runner
-            .task_store()
-            .load(&run.key.run_id)
-            .await?
-            .is_none()
-        {
+        let Some((display, details)) = run.runner.task_panel(&run.key.run_id, ui).await? else {
             continue;
-        }
-        let display = run.runner.task_display(&run.key.run_id).await?;
+        };
         let interaction = if display.summary.status == TaskRunStatus::Paused
             && run.published_revision() == Some(display.summary.revision)
         {
@@ -1269,11 +1262,7 @@ async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
         } else {
             None
         };
-        let details = if ui {
-            Some(run.runner.task_host_details(&run.key.run_id).await?)
-        } else {
-            None
-        };
+
         views.push(View {
             restart_prepared: if display.summary.status == TaskRunStatus::Paused
                 && run.published_revision() == Some(display.summary.revision)

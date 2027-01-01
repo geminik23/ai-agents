@@ -120,6 +120,7 @@ pub enum WorkOutcome {
 
 struct State {
     status: WorkStatus,
+    usage_scope: Uuid,
     outcome: Option<WorkOutcome>,
     resume: Option<TaskResumeInput>,
     correction: Option<String>,
@@ -303,6 +304,7 @@ impl IndependentWorkHost {
             ordinal: registry.jobs.len(),
             signal: Notify::new(),
             state: Mutex::new(State {
+                usage_scope: Uuid::new_v4(),
                 status: WorkStatus {
                     id,
                     revision: 0,
@@ -324,16 +326,8 @@ impl IndependentWorkHost {
         let inherited = InvocationScope::independent();
         let budget = self.budget.clone();
         registry.jobs.insert(key.to_owned(), job);
-        let observed = self.chat.observability().is_some();
         handle.spawn(Box::pin(async move {
-            let work = owner.0.drive(slots, inherited, budget);
-            if observed {
-                let context = ai_agents_observability::SpanContext::new_root("independent")
-                    .with_tag("independent_work", id.observation_id().to_string());
-                ai_agents_observability::with_observation_context(context, Box::pin(work)).await;
-            } else {
-                work.await;
-            }
+            owner.0.drive(slots, inherited, budget).await;
             drop(owner);
         }));
         Ok(id)
@@ -666,6 +660,7 @@ impl Job {
 
     // Waits and human pauses do not consume active budget. A queued resume still owns the old pause.
     // A wall expiry can interrupt queueing, never the original in-flight operation or its mandatory cleanup.
+    // Attribute calls to one attempt; a confirmed correction rotates the label before publishing the next pause.
     async fn drive(
         self: &Arc<Self>,
         slots: Arc<Semaphore>,
@@ -737,10 +732,15 @@ impl Job {
                 vec![guard],
                 CURRENT.scope(self.clone(), operation),
             );
-            let result = inherited
-                .clone()
-                .scope(budget.scope(Box::pin(scoped)))
-                .await;
+            let drive = inherited.clone().scope(budget.scope(Box::pin(scoped)));
+            let result = if self.foreground.observability().is_some() {
+                let label = self.state.lock().usage_scope.to_string();
+                let context = ai_agents_observability::SpanContext::new_root("independent")
+                    .with_tag("independent_work", label);
+                ai_agents_observability::with_observation_context(context, Box::pin(drive)).await
+            } else {
+                drive.await
+            };
             drop(permit);
             let Ok(outcome) = result else {
                 return;
@@ -757,6 +757,7 @@ impl Job {
                     } else {
                         if state.status.objective_revision != task.run.objective_revision {
                             state.status.attempt += 1;
+                            state.usage_scope = Uuid::new_v4();
                         }
                         state.status.objective_revision = task.run.objective_revision;
                         state.status.correction_pending = false;

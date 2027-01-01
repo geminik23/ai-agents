@@ -17,6 +17,12 @@ pub(super) struct Ledger {
     pub check_content: bool,
     pub origin: Option<Arc<tree::Inputs>>,
     wrote: bool,
+    pub assessment: Option<(
+        String,
+        u64,
+        Option<ai_agents::autonomy::ValidationReason>,
+        usize,
+    )>,
     interrupted: bool,
     pub diagnostics: Vec<Value>,
 }
@@ -25,6 +31,7 @@ impl Ledger {
     pub fn begin(&mut self) {
         self.origin = None;
         self.wrote = false;
+        self.assessment = None;
         self.commands.clear();
         self.start.clear();
         self.after_interruption.clear();
@@ -36,6 +43,7 @@ impl Ledger {
     // An external change breaks the chain for previously unseen paths. Never rebase the objective on it.
     pub fn interrupt(&mut self) {
         self.interrupted = true;
+        self.assessment = None;
         // An interruption on B must not make a later restoration of an external version of A count as our edit.
         for (path, digest) in std::mem::take(&mut self.after_interruption) {
             let earlier = self.prior_inputs.entry(path.clone()).or_default();
@@ -66,6 +74,7 @@ impl Ledger {
 
     pub fn applied(&mut self, path: &Path, call: &str, created: bool, digest: Option<Verified>) {
         self.latest.remove(path);
+        self.assessment = None;
         if created
             && !self.interrupted
             && self.start.len() < MAX_FILES
@@ -106,6 +115,17 @@ impl Ledger {
                     .prior_inputs
                     .get(path)
                     .is_some_and(|set| set.contains(&digest.hash)),
+        )
+    }
+
+    // Only compare prepared witnesses. Missing coverage cannot be presented as no changes.
+    pub fn changes(&self) -> (bool, usize) {
+        (
+            self.wrote,
+            self.latest
+                .iter()
+                .filter(|(path, (call, _))| self.retained(path, call) == Some(true))
+                .count(),
         )
     }
 
