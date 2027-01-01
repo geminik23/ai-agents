@@ -7,14 +7,17 @@ Use --trial 1, 2 or 3 for assigned cases, and --anthropic only for A13/A18 compa
 A completed process or a correctly blocked action is not independent user-outcome acceptance.
 The checker reads a small data-only subset, never imports or runs generated code.
 Keep incomplete runs private until the operator reconciles effects and usage.
+progress.json is a redacted snapshot, not a completion receipt. A heartbeat never extends a grant.
 """
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -340,6 +343,73 @@ def script(c, requests):
     return fixture.local_model(replies, requests, scores, [], [], [], [], goals)
 
 
+class Progress:
+    """Save bounded progress even if the launching terminal disappears before the final report."""
+    def __init__(self, base, proc, result, live):
+        self.path = base / 'progress.json'
+        self.proc, self.result, self.live = proc, result, live
+        self.parent = multiprocessing.parent_process()
+        self.last = None
+        self.changed = self.reported = time.monotonic()
+        self.interrupted = False
+
+    def check_owner(self):
+        if self.parent is not None and not self.parent.is_alive():
+            raise RuntimeError('launcher-disconnected')
+
+    def observe(self, journal, waiting):
+        events = journal.events if journal else []
+        last = events[-1] if events else {}
+        kind = last.get('event')
+        if kind not in ('request', 'review', 'tool', 'test', 'mutation', 'validation', 'answer',
+                        'interaction', 'reply', 'reply_result', 'command'):
+            kind = None
+        now = time.monotonic()
+        state = (self.result['phase'], waiting, len(events), len(self.result['decisions']),
+                 self.result.get('error_signal'), self.proc.poll(), self.interrupted)
+        if self.last != state:
+            self.changed = now
+        elif now - self.reported < 30:
+            return
+        self.last, self.reported = state, now
+        summary = dict(phase=state[0], waiting=waiting, events=len(events), last_event=kind,
+                       approvals=sum(d['approved'] for d in self.result['decisions']),
+                       mutations=sum(e['event'] == 'mutation' for e in events),
+                       checks=sum(e['event'] == 'test' for e in events),
+                       cli_pid=self.proc.pid, supervisor_pid=os.getpid(), exit=state[5],
+                       error_signal=state[4], interrupt_requested=self.interrupted,
+                       unchanged_seconds=int(now - self.changed), observed_at=time.time())
+        temp = self.path.with_suffix('.tmp')
+        store(temp, summary)
+        temp.replace(self.path)
+        if self.live:
+            try:
+                print('trial progress:', json.dumps(summary), flush=True)
+            except OSError:
+                # Loss of the caller's display must not prevent observation of shutdown.
+                pass
+
+    def shutdown(self, journal, master):
+        # A second interrupt is a forced exit in the CLI. Never escalate a live operation on elapsed time.
+        if self.proc.poll() is None and not self.interrupted:
+            self.interrupted = True
+            self.proc.send_signal(signal.SIGINT)
+        self.join(journal, master)
+        self.observe(journal, 'interrupted-exit')
+
+    def join(self, journal, master):
+        while self.proc.poll() is None:
+            if not self.interrupted:
+                self.check_owner()
+            if journal:
+                journal.drain()
+            self.observe(journal, 'interrupt-ack' if self.interrupted else 'cli-exit')
+            if select.select([master], [], [], .2)[0]:
+                os.read(master, 65536)
+        if journal:
+            journal.drain()
+
+
 class Journal:
     """Drain the CLI's event FIFO alongside the PTY. Never create an on-disk transcript."""
     def __init__(self, path):
@@ -359,9 +429,11 @@ class Journal:
                 self.events.append(json.loads(line))
 
 
-def wait(tty, journal, pattern, end, proc, result):
+def wait(tty, journal, pattern, end, proc, result, progress):
     while end is None or time.monotonic() < end:
-        journal.drain()
+        progress.check_owner()
+        if journal:
+            journal.drain()
         notice = re.search(NOTICE, tty.stream)
         if '[Work]' in tty.stream:
             result['work_signals'] = [s for s in ('#1', 'target', 'reads', 'lines', 'Failed', 'Completed', 'partial', 'none observed', 'unavailable') if s in tty.stream]
@@ -375,6 +447,7 @@ def wait(tty, journal, pattern, end, proc, result):
         # Output text is not a terminal state. Drain through the actual prompt or process exit.
         if end is None and re.search(r'(?m)^Error: ', tty.stream):
             result.setdefault('error_signal', 'cli-error')
+        progress.observe(journal, 'prompt' if 'Reply >' in pattern else 'terminal')
         match = re.search(pattern, tty.stream)
         if match:
             if not tty.tui:
@@ -384,7 +457,8 @@ def wait(tty, journal, pattern, end, proc, result):
         if proc.poll() is not None:
             result['exit'] = proc.returncode
             raise RuntimeError('cli-exited')
-        if tty.master not in select.select([tty.master, journal.fd], [], [], .2)[0]:
+        inputs = [tty.master, journal.fd] if journal else [tty.master]
+        if tty.master not in select.select(inputs, [], [], .2)[0]:
             continue
         data = os.read(tty.master, 65536)
         if tty.tui:
@@ -519,18 +593,24 @@ def run_terminal(c, clean, result):
         before = termios.tcgetattr(slave)
         proc = subprocess.Popen(args, cwd=c.root, env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=setup)
         journal = None
+        progress = Progress(c.base, proc, result, c.live)
         try:
+            end = None if c.live else time.monotonic() + 60
+            def read(pattern):
+                return wait(tty, journal, pattern, end, proc, result, progress)
             tty = Terminal(master, False)
+            send = tty.send
+            def owned_send(line):
+                progress.check_owner()
+                send(line)
+            tty.send = owned_send
             for consent in ('retain', 'compact', 'explore'):
                 result['phase'] = consent
-                tty.wait('Type ' + consent)
+                read('Type ' + consent)
                 if consent == 'explore':
                     journal = Journal(c.base / 'results/events.jsonl')
                 tty.send(consent)
-            tty = Terminal(master, tui)
-            end = None if c.live else time.monotonic() + 60
-            def read(pattern):
-                return wait(tty, journal, pattern, end, proc, result)
+            tty.tui = tui
             read(r'Ask \| 0 remembered')
             if not tui:
                 read('You > ')
@@ -578,26 +658,36 @@ def run_terminal(c, clean, result):
                 tty.send('/quit')
             else:
                 os.write(master, b'\x03')
+            if c.live:
+                progress.join(journal, master)
             require(proc.wait(timeout=None if c.live else 12) == 0, 'uncertain-shutdown')
             assert_terminal_restored(before, slave)
             journal.drain()
             require(not journal.pending, 'partial-observation')
             result['clean_exit'] = True
+            progress.observe(journal, 'exited')
         finally:
             if c.worker and not c.live and (c.base / 'entered').exists():
                 (c.base / 'release').touch()
-            if proc.poll() is None:
-                result['forced_shutdown'] = True
-                proc.terminate()
-                try:
-                    proc.wait(timeout=6)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait()
-            if journal:
-                journal.drain()
-                os.close(journal.fd)
-                summarize(c, journal.events, result)
+            try:
+                if proc.poll() is None and c.live:
+                    result['shutdown_unconfirmed'] = True
+                    progress.shutdown(journal, master)
+                elif proc.poll() is None:
+                    result['forced_shutdown'] = True
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=6)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            finally:
+                if journal:
+                    try:
+                        journal.drain()
+                    finally:
+                        os.close(journal.fd)
+                        summarize(c, journal.events, result)
 
 
 def summarize(c, events, result):
@@ -781,7 +871,7 @@ def evaluate(c, requests):
     r['first_divergence'] = r.get('error_signal') or r.get('stop') or r.get('worker_phase') or (
         None if verdict in ('repaired', 'investigated', 'direct', 'reported') else r.get('runner') if r.get('runner') == 'limit_reached' else verdict)
     store(c.base / 'diagnostic.json', r)
-    print(c.label, verdict, r.get('control_ok', 'pilot'), r.get('phase'), r.get('first_divergence'), flush=True)
+    print(c.label, verdict, r.get('control_ok', c.cohort), r.get('phase'), r.get('first_divergence'), flush=True)
     return r
 
 
