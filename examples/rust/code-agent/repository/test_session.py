@@ -2991,6 +2991,42 @@ class RepositorySession(unittest.TestCase):
                                                        'accepted': 'satisfied'}[label])
             self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
 
+    def test_current_source_ranges_are_bound_to_actual_foreground_calls(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.md'
+        path.write_text('private first\nneedle second\nprivate last\n')
+        read = {'path': str(path), 'start_line': 1, 'end_line': 1}
+        search = {'path': str(path), 'pattern': 'needle', 'output_mode': 'content'}
+        events, requests = self.session(
+            [('file_read', read), ('grep', search), ('grep', dict(search, output_mode='count')), 'Done.'],
+            [('You > ', 'Check the guide.')],
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        self.assertEqual([e['tool'] for e in tools], ['file_read', 'grep', 'grep'])
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertCountEqual(decision['current_ranges'], [
+            {'call': tools[0]['call'], 'start': 1, 'end': 1},
+            {'call': tools[1]['call'], 'start': 2, 'end': 2},
+        ])
+        self.assertNotIn('private first', json.dumps(decision))
+        self.assertNotIn('current_ranges', json.dumps(judge_inputs(requests)))
+
+        def replace(_):
+            path.write_text('replacement\n')
+            return 'file_read', {'path': str(path)}
+
+        events, _ = self.session(
+            [('file_read', read), ('grep', search), replace, 'Checked again.'],
+            [('You > ', 'Check the guide.')], label='changed', action='fail',
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertFalse(decision['ranges_omitted'])
+        self.assertEqual(decision['current_ranges'], [{'call': tools[-1]['call'], 'start': 1, 'end': 1}])
+
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])
         self.test_requirements.append(1)

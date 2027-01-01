@@ -331,6 +331,16 @@ impl AutonomyValidator for Evidence {
                     GateOutcome::Unknown => None,
                 },
             });
+            // Locations describe the validation snapshot, never a claim about model input or task completion.
+            let mut ranges = self.current_ranges(i, true).take(257).collect::<Vec<_>>();
+            event["ranges_omitted"] = json!(ranges.len() > 256);
+            ranges.truncate(256);
+            event["current_ranges"] = Value::Array(
+                ranges
+                    .into_iter()
+                    .map(|(_, call, start, end)| json!({"call":call,"start":start,"end":end}))
+                    .collect(),
+            );
             if let Some((score, threshold)) = assessment.relevance {
                 event["relevance"] = json!({"score": score, "threshold": threshold});
             }
@@ -599,28 +609,65 @@ impl Evidence {
     // A visible name or cached file version is not a range read. Require an exact, complete selection
     // under one unchanged host watch, even when the file contains more lines after the requested end.
     fn current_reads(&self, i: &ValidationInput<'_>) -> Vec<(u64, u64, u64)> {
-        let Some(revision) = self.state.observed() else {
-            return Vec::new();
-        };
+        self.current_ranges(i, false)
+            .take(8)
+            .map(|(seq, _, first, last)| (seq, first, last))
+            .collect()
+    }
+
+    // Keep search rows out of the controller's file-read hints. Only complete content rows count, never names or hit counts.
+    fn current_ranges<'a>(
+        &self,
+        i: &'a ValidationInput<'_>,
+        searches: bool,
+    ) -> impl Iterator<Item = (u64, &'a str, u64, u64)> {
+        let revision = self.state.observed();
         i.evidence
             .tools
             .iter()
             .rev()
-            .filter_map(|obs| {
+            .filter_map(move |obs| {
                 let rec = &obs.value;
+                let key = match rec.canonical_id.as_str() {
+                    "file_read" => "_workspace_read",
+                    "grep" if searches => "_workspace_search",
+                    _ => return None,
+                };
                 if !obs.complete
                     || !obs.identity.eligible(i.scope, false, true)
-                    || rec.canonical_id != "file_read"
                     || !rec.success
                     || rec.output_truncated
                     || !ai_agents::autonomy::tool_record_eligible(rec)
-                    || rec.metadata.get("_workspace_read")?.as_str()? != revision
+                    || rec.metadata.get(key)?.as_str()? != revision.as_deref()?
                 {
                     return None;
                 }
                 let args = &rec.executed_arguments;
                 let result: Value = serde_json::from_str(&rec.output).ok()?;
                 let path = args["path"].as_str()?;
+                let range =
+                    |first, last| (obs.identity.sequence, rec.call_id.as_str(), first, last);
+                if rec.canonical_id == "grep" {
+                    if result["scan_complete"] != true || result["truncated"] != false {
+                        return None;
+                    }
+                    let name = Path::new(path).file_name()?.to_str()?;
+                    return Some(
+                        result["matches"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|row| {
+                                let line = row["line"].as_u64()?;
+                                (row["path"] == name
+                                    && line > 0
+                                    && row["text"].is_string()
+                                    && row["text_truncated"] != true)
+                                    .then(|| range(line, line))
+                            })
+                            .take(257)
+                            .collect::<Vec<_>>(),
+                    );
+                }
                 let first = args["start_line"].as_u64().unwrap_or(1).max(1);
                 let last = result["end_line"].as_u64()?;
                 (result["path"] == path
@@ -630,10 +677,9 @@ impl Evidence {
                         .as_u64()
                         .map_or(result["truncated"] == false, |requested| requested == last)
                     && !result["content"].as_str()?.is_empty())
-                .then_some((obs.identity.sequence, first, last))
+                .then(|| vec![range(first, last)])
             })
-            .take(8)
-            .collect()
+            .flatten()
     }
 
     fn assess(

@@ -4,7 +4,7 @@
 
 ### Added
 - Task dashboard: inspect progress, independent work, context, output and optional usage warnings in either terminal without answering a pending decision
-- Repository completion: distinguish retained changes from reverted edits and optionally check all resolved file targets and required text
+- Repository completion: distinguish retained changes from reverted edits, optionally check all resolved file targets and required text, and inspect current source ranges in validation results
 - Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
 - Independent work: keep chatting during bounded read-only tasks in a Rust host or opt into selected-file investigations with shared limits and idle results in the Linux repository CLI
 - Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work

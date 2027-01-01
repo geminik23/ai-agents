@@ -192,6 +192,8 @@ A successful read does not certify the answer. The final relevance check receive
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
 
+For a file question, join each `current_ranges[].call` to its matching `tool` event to check the full path. `start` and `end` are inclusive line numbers from complete file reads or complete content matches on a single file under the current workspace watch. Directory scans and count-only searches supply no ranges. `ranges_omitted: true` means more than 256 ranges qualified; only the first 256 are shown, newest calls first. Missing locations do not prove that a file was never read. These diagnostics include no excerpts, do not establish what a model saw and do not authorize another read.
+
 | `reason_code` | What to inspect |
 |---|---|
 | `missing_execution`, `stale_source`, `stale_artifact`, `latest_failed`, `unverified_execution` | Check the requested target, current inputs and actual execution receipt. A previous pass cannot cover a later failure. |
