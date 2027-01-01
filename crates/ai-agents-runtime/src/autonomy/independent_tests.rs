@@ -319,15 +319,20 @@ async fn independent_approval_isolated_across_turns() {
         let goal = host
             .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
             .unwrap();
+        let other = RecordingProvider::gated();
         let b = host
             .submit(
                 "other",
-                operation(RecordingProvider::new(&["done"])),
+                operation(other.clone()),
                 Arc::new(Target::default()),
             )
             .unwrap();
         host.bind_delivery(goal, b).unwrap();
+        entered(&other).await;
         assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
+        assert_eq!(host.status(id).unwrap(), paused);
+        assert_eq!(endpoint.pending().unwrap(), None);
+        other.release.as_ref().unwrap().add_permits(1);
         assert_eq!(
             host.wait(b).await.unwrap().phase,
             WorkPhase::Finished(TaskRunStatus::Completed)
@@ -352,8 +357,11 @@ async fn independent_approval_isolated_across_turns() {
         };
         assert!(host.resume(verify, approve(&new)).is_err());
         host.resume(verify, approve(&final_review)).unwrap();
+        assert_eq!(notice.work().id, b);
         let (attempt, _) = endpoint.present(notice).unwrap();
         endpoint.displayed(attempt).unwrap();
+        endpoint.acknowledge(attempt).unwrap();
+        assert_eq!(other.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             host.wait(id).await.unwrap().phase,
             WorkPhase::Finished(TaskRunStatus::Completed)
@@ -628,8 +636,15 @@ async fn delivery_during_compaction_and_managed_correction() {
         let mut summary = MockLLMProvider::new("summary");
         summary.set_response("19:00 succeeded");
         let yaml = "name: Merge\nsystem_prompt: base\nmax_context_tokens: 10000\nmemory: {type: compacting, summarizer_llm: summary, compress_at_context_percent: 80, summarize_batch_size: 2, max_recent_messages: 2}\n";
+        let mut config = ai_agents_observability::ObservabilityConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.aggregation.window_size = 1;
+        let observations = ai_agents_observability::ObservabilityManager::new(config);
         let chat = crate::AgentBuilder::from_yaml(yaml)
             .unwrap()
+            .observability(observations.clone())
             .llm_alias("default", Arc::new(main.clone()))
             .llm_alias("summary", Arc::new(summary.clone()))
             .build()
@@ -637,15 +652,19 @@ async fn delivery_during_compaction_and_managed_correction() {
         let h = Arc::new(
             IndependentWorkHost::new(
                 Arc::new(chat),
-                SharedBudget::new(Default::default()).unwrap(),
+                // Five replies, three summaries, two merges and both attempts share one account.
+                SharedBudget::new(SharedBudgetLimits {
+                    max_llm_calls: Some(12),
+                    ..Default::default()
+                })
+                .unwrap(),
                 1,
                 2,
             )
             .unwrap(),
         );
-        let s = h
-            .connect_delivery(Arc::new(Recipient::default()), 2)
-            .unwrap();
+        let recipient = Arc::new(Recipient::default());
+        let s = h.connect_delivery(recipient.clone(), 2).unwrap();
         let expiry = std::time::Instant::now() + Duration::from_secs(45);
         let goal = h.delivery_goal(None, expiry).unwrap();
         let p = RecordingProvider::gated();
@@ -679,8 +698,22 @@ async fn delivery_during_compaction_and_managed_correction() {
         h.resume(pause, TaskResumeInput::Continue).unwrap();
         p.release.as_ref().unwrap().add_permits(1);
         let notice = s.wait().await.unwrap();
-        let (_, text) = s.present(notice).unwrap();
+        let (attempt, text) = s.present(notice).unwrap();
         assert!(!text.contains("19:00"));
+        s.displayed(attempt).unwrap();
+        assert!(observations.provider_usage().observations_incomplete);
+        assert_eq!(h.budget().snapshot().llm_calls, 12);
+        s.disconnect();
+        let retry = h.connect_delivery(recipient, 2).unwrap();
+        assert!(retry.acknowledge(attempt).is_err());
+        let (again, replay) = retry.present(retry.wait().await.unwrap()).unwrap();
+        assert_eq!(replay, text);
+        retry.displayed(again).unwrap();
+        retry.acknowledge(again).unwrap();
+        assert!(h.chat("another question").await.is_err());
+        assert_eq!(h.budget().snapshot().llm_calls, 12);
+        assert_eq!(main.call_count(), 5);
+        assert_eq!(summary.call_count(), 5);
         assert_eq!(h.delivery_status(goal).unwrap().unwrap().attempt, 1);
         assert_eq!(p.calls.load(Ordering::SeqCst), 2);
         assert!(h.shutdown().await.is_empty());
