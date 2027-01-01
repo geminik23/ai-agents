@@ -144,6 +144,14 @@ struct Slot {
 #[derive(Default)]
 struct Recipient(Mutex<Vec<Slot>>);
 impl DeliveryRecipient for Recipient {
+    fn allow_budget_inspection(&self) -> bool {
+        // The authenticated local operator already owns the same account via /explore budget.
+        true
+    }
+    fn allow_inspection(&self, _: WorkStatus) -> bool {
+        // authorize still requires this exact live slot; never expose the search or source text.
+        true
+    }
     fn authorize(
         &self,
         _: ai_agents::ConversationInfo,
@@ -194,6 +202,22 @@ pub(crate) fn reserved(line: &str) -> bool {
 const USAGE: &str = "/explore find TARGET PATTERN | ask TARGET QUESTION | status ID | wait ID | cancel ID REV | revoke ID REV | correct ID REV TEXT | continue ID REV | budget";
 
 impl Desk {
+    // Resolve an already authorized observation, never enumerate inactive slots for the UI.
+    pub(crate) fn number(&self, id: WorkId) -> Option<usize> {
+        self.recipient
+            .0
+            .lock()
+            .ok()?
+            .iter()
+            .position(|s| s.active && s.id == id)
+            .map(|n| n + 1)
+    }
+
+    pub(crate) fn limits(&self) -> [u64; 3] {
+        let l = &self.setup.limits;
+        [l.max_llm_calls, l.max_tool_calls, l.max_command_calls]
+    }
+
     pub(crate) async fn command(&self, line: &str) -> String {
         match self.apply(line).await {
             Ok(message)=>message,
@@ -422,6 +446,10 @@ states: {initial: work, states: {work: {}}}
         let first = desk.recipient.0.lock().unwrap()[0].id;
         let old = desk.host.wait(first).await?;
         let old_notice = delivery.pending()?.unwrap();
+        let observed = delivery.observations()?;
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].work, old);
+        assert_eq!(delivery.pending()?, Some(old_notice));
         assert!(
             desk.apply(&format!("/explore correct 1 {} new", old.revision + 1))
                 .await
@@ -449,6 +477,7 @@ states: {initial: work, states: {work: {}}}
         desk.apply(&format!("/explore revoke 2 {}", new.revision))
             .await?;
         assert!(!delivery.visible(attempt));
+        assert!(delivery.observations()?.is_empty());
         assert!(desk.host.outcome(second).is_err());
         desk.apply("/explore find 1 private").await?;
         let third = desk.recipient.0.lock().unwrap()[2].id;

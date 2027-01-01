@@ -29,8 +29,8 @@ pub(crate) mod host_session;
 pub(crate) mod independent;
 pub use independent::{
     DeliveryAttempt, DeliveryGoal, DeliveryNotice, DeliveryProgress, DeliveryRecipient,
-    DeliverySession, IndependentWorkHost, WorkId, WorkOperation, WorkOutcome, WorkPhase,
-    WorkStatus,
+    DeliverySession, IndependentWorkHost, ReceiptState, WorkId, WorkObservation, WorkOperation,
+    WorkOutcome, WorkPhase, WorkStatus,
 };
 #[cfg(test)]
 mod host_session_tests;

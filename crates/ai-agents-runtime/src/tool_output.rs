@@ -392,6 +392,7 @@ struct State {
     pending: HashMap<String, Arc<Page>>,
     replay: Vec<Arc<Replay>>,
     expired_page: bool,
+    incomplete: Option<Owner>,
     expired: std::collections::VecDeque<(String, Owner)>,
 }
 pub(crate) struct Store {
@@ -467,6 +468,7 @@ impl Store {
                 pending: HashMap::new(),
                 replay: Vec::new(),
                 expired_page: false,
+                incomplete: None,
                 expired: Default::default(),
             }),
             used: Default::default(),
@@ -507,6 +509,7 @@ impl Store {
         state.replay.clear();
         state.expired_page = false;
         state.entries.clear();
+        state.incomplete = None;
         state.expired.clear();
     }
     // The blocking worker owns the charge across both writes, even if the caller disappears between streams.
@@ -691,6 +694,59 @@ impl RuntimeAgent {
             .map_or_else(Default::default, |s| s.policy)
     }
 
+    /// Sample available sources, retained expiry markers and incomplete capture for a trusted local host.
+    /// The selected acknowledged goal only narrows the live root owner. No child output, bytes, paths or reader capability are returned.
+    /// None means absent or unavailable, not an empty inventory. Actual readers must still pass normal admission.
+    pub fn output_inventory(&self, selected: Option<(&str, u64)>) -> Option<(usize, usize, bool)> {
+        let _access = self.session_read().ok()?;
+        let store = self.output_store.as_ref()?;
+        let mut owner = self.output_owner()?;
+        let live = self.captured_task_owner();
+        match (selected, live.as_ref()) {
+            (Some((id, revision)), Some(run))
+                if !run.is_abandoned()
+                    && run.run_id == id
+                    && run.observed_goal.load(Ordering::Acquire) == revision
+                    && run.actor_id == owner.actor.actor_id =>
+            {
+                if owner.task.is_some() {
+                    return None;
+                }
+                owner.task = Some((Arc::downgrade(run), revision, None));
+            }
+            (None, None) if owner.task.is_none() => (),
+            _ => return None,
+        }
+        let state = store.state.try_lock()?;
+        let mut expired = state
+            .expired
+            .iter()
+            .filter(|(_, old)| old.same(&owner))
+            .count();
+        let mut available = 0;
+        for entry in state.entries.values().filter(|e| e.owner.same(&owner)) {
+            if entry.expires <= Instant::now() {
+                expired += 1;
+            } else if entry.source_current(self) {
+                available += 1;
+            }
+        }
+        let incomplete = state.incomplete.as_ref().is_some_and(|o| o.same(&owner));
+        drop(state);
+        if !owner.current_host() {
+            return None;
+        }
+        match (live, self.captured_task_owner(), selected) {
+            (Some(before), Some(now), Some((_, goal)))
+                if Arc::ptr_eq(&before, &now)
+                    && !now.is_abandoned()
+                    && now.observed_goal.load(Ordering::Acquire) == goal => {}
+            (None, None, None) => {}
+            _ => return None,
+        }
+        Some((available, expired, incomplete))
+    }
+
     // Terminal release must not keep an unsent page reachable by another run on this runtime.
     pub(super) fn retire_private_output(&self, owner: &Arc<crate::autonomy::RunOwner>) {
         *owner.output_pauses.lock() = Default::default();
@@ -821,7 +877,11 @@ impl RuntimeAgent {
             && !cancelled
             && self.output_owner().is_some_and(|now| owner.same(&now))
         {
-            let mut receipt = store.save(owner, runner, output, reservation).await;
+            // Retain at most one content-free failed capture marker, never a second output or a reader grant.
+            let mut receipt = store.save(owner.clone(), runner, output, reservation).await;
+            if receipt.get("output_ref").is_none() {
+                store.state.lock().incomplete = Some(owner);
+            }
             if let Some(cap) = ctx.limits.max_output_chars {
                 receipt["limit"] = json!(cap);
             }
@@ -1881,6 +1941,8 @@ mod tests {
             .await;
         let id = value["output_ref"].as_str().unwrap();
         let reader = store.state.lock().entries[id].clone();
+        assert_eq!(agent.output_inventory(None), Some((1, 0, false)));
+        assert!(agent.output_inventory(Some(("other", 0))).is_none());
         let q = || serde_json::from_value(json!({"ref":id,"stream":"text"})).unwrap();
         tokio::time::timeout(Duration::from_secs(5), async {
             while store.state.lock().entries.contains_key(id) {
@@ -1890,6 +1952,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!agent.readable(&reader));
+        assert_eq!(agent.output_inventory(None), Some((0, 1, false)));
         assert_eq!(host.used_bytes(), 4);
         assert!(
             agent

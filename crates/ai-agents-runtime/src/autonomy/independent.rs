@@ -25,6 +25,13 @@ pub use delivery::*;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WorkId(Uuid);
 
+impl WorkId {
+    /// Opaque correlation label for numeric observations only. It cannot reconstruct a work handle.
+    pub fn observation_id(self) -> Uuid {
+        self.0
+    }
+}
+
 /// A trusted host supplies a dedicated, exclusively owned runtime with only authorized read bindings.
 /// The direct path uses the shared executor without requesting a model turn.
 #[derive(Clone)]
@@ -113,6 +120,7 @@ pub enum WorkOutcome {
 
 struct State {
     status: WorkStatus,
+    usage_scope: Uuid,
     outcome: Option<WorkOutcome>,
     resume: Option<TaskResumeInput>,
     correction: Option<String>,
@@ -232,6 +240,7 @@ impl IndependentWorkHost {
     }
 
     /// Capture owned input and a non-reusable target generation before publishing a receipt.
+    /// An observed foreground provider shared with a worker can attribute calls without importing foreground context.
     /// Submit from the trusted host, not from inside managed work or a fixed-operation invocation.
     pub fn submit(
         &self,
@@ -295,6 +304,7 @@ impl IndependentWorkHost {
             ordinal: registry.jobs.len(),
             signal: Notify::new(),
             state: Mutex::new(State {
+                usage_scope: Uuid::new_v4(),
                 status: WorkStatus {
                     id,
                     revision: 0,
@@ -650,6 +660,7 @@ impl Job {
 
     // Waits and human pauses do not consume active budget. A queued resume still owns the old pause.
     // A wall expiry can interrupt queueing, never the original in-flight operation or its mandatory cleanup.
+    // Attribute calls to one attempt; a confirmed correction rotates the label before publishing the next pause.
     async fn drive(
         self: &Arc<Self>,
         slots: Arc<Semaphore>,
@@ -721,10 +732,15 @@ impl Job {
                 vec![guard],
                 CURRENT.scope(self.clone(), operation),
             );
-            let result = inherited
-                .clone()
-                .scope(budget.scope(Box::pin(scoped)))
-                .await;
+            let drive = inherited.clone().scope(budget.scope(Box::pin(scoped)));
+            let result = if self.foreground.observability().is_some() {
+                let label = self.state.lock().usage_scope.to_string();
+                let context = ai_agents_observability::SpanContext::new_root("independent")
+                    .with_tag("independent_work", label);
+                ai_agents_observability::with_observation_context(context, Box::pin(drive)).await
+            } else {
+                drive.await
+            };
             drop(permit);
             let Ok(outcome) = result else {
                 return;
@@ -741,6 +757,7 @@ impl Job {
                     } else {
                         if state.status.objective_revision != task.run.objective_revision {
                             state.status.attempt += 1;
+                            state.usage_scope = Uuid::new_v4();
                         }
                         state.status.objective_revision = task.run.objective_revision;
                         state.status.correction_pending = false;

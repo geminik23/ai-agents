@@ -42,6 +42,7 @@ pub(crate) enum Input {
     Error,
 }
 pub(crate) enum Output {
+    Dashboard(crate::dashboard::Request),
     // Never put an already disclosed report in the bounded terminal queue.
     Notice(
         std::sync::Weak<ai_agents::autonomy::DeliverySession>,
@@ -56,7 +57,7 @@ pub(crate) enum Output {
     PromptClosed(u64),
     View {
         display: Box<TaskRunDisplay>,
-        details: Option<ai_agents::TaskHostDetails>,
+        details: Option<(u64, ai_agents::TaskHostDetails)>,
     },
     Result {
         generation: u64,
@@ -266,7 +267,7 @@ enum Prompt {
 }
 struct View {
     restart_prepared: bool,
-    details: Option<ai_agents::TaskHostDetails>,
+    details: Option<(u64, ai_agents::TaskHostDetails)>,
     run: TaskHostRun,
     display: TaskRunDisplay,
     interaction: Option<TaskHostInteraction>,
@@ -276,6 +277,8 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) dashboard: Option<Arc<crate::dashboard::Dashboard>>,
+    pub(crate) usage_warning: crate::dashboard::Warnings,
     pub(crate) conversation_commands: bool,
     pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
@@ -395,6 +398,20 @@ impl FrontendSession {
             let stdout = io::stdout();
             while let Some(message) = writes.blocking_recv() {
                 let text = match message {
+                    Output::Dashboard(request) => {
+                        request.refresh();
+                        let mut writer = stdout.lock();
+                        if let Some(text) = request.text()
+                            && writer
+                                .write_all(text.as_bytes())
+                                .and_then(|_| writer.flush())
+                                .is_err()
+                        {
+                            let _ = failed_tx.blocking_send(());
+                            break;
+                        }
+                        continue;
+                    }
                     Output::Notice(endpoint, notice) => {
                         let mut writer = stdout.lock();
                         if write_notice(&mut writer, endpoint, notice).is_err() {
@@ -444,6 +461,8 @@ impl FrontendSession {
         let (callback_tx, callbacks) = mpsc::channel(32);
         Self {
             input,
+            usage_warning: Default::default(),
+            dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
             investigations: None,
@@ -484,6 +503,8 @@ impl FrontendSession {
             Self {
                 input,
                 ui: true,
+                usage_warning: Default::default(),
+                dashboard: None,
                 delivery: None,
                 ui_generation: 0,
                 conversation_commands: false,
@@ -719,13 +740,38 @@ impl FrontendSession {
     where
         F: Future<Output = Result<OperationResult>> + Send,
     {
-        // Do not charge idle input time or move the entire REPL through nested budget futures.
-        if let Some(delivery) = self.delivery.clone() {
-            return delivery
-                .foreground(Box::pin(self.drive_inner(work, events, None)))
-                .await;
+        self.drive_observed(work, events, None).await
+    }
+
+    async fn drive_observed<F>(
+        &mut self,
+        work: F,
+        events: mpsc::Receiver<String>,
+        restored: Option<RestoredTask>,
+    ) -> Result<SessionResult>
+    where
+        F: Future<Output = Result<OperationResult>> + Send,
+    {
+        // The opaque attribution tag is not a control or storage identity. Include callbacks and resumes.
+        let window = self.dashboard.as_ref().and_then(|board| board.window());
+        let delivery = self.delivery.clone();
+        let operation = Box::pin(self.drive_inner(work, events, restored));
+        let drive = async move {
+            if let Some(delivery) = delivery {
+                delivery.foreground(operation).await
+            } else {
+                operation.await
+            }
+        };
+        if let Some(window) = window {
+            ai_agents::observability::with_updated_observation_context(
+                |ctx| ctx.with_tag("runtime.usage_scope", window),
+                Box::pin(drive),
+            )
+            .await
+        } else {
+            drive.await
         }
-        self.drive_inner(work, events, None).await
     }
 
     // Startup uses the same foreground loop and exact controls; the restored runner remains an actual live owner throughout delivery.
@@ -733,7 +779,7 @@ impl FrontendSession {
         let initial = restored.1.clone();
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
-        self.drive_inner(
+        self.drive_observed(
             async { Ok(OperationResult::Task(Box::new(initial))) },
             rx,
             Some(restored),
@@ -794,6 +840,7 @@ impl FrontendSession {
         #[cfg(not(target_os = "linux"))]
         let permission_input = false;
         let mut permission_notice = None::<Output>;
+        let mut inspection_reply = None::<Output>;
         let mut stopping = false;
         let mut quit = false;
         let mut output_lost = false;
@@ -922,6 +969,18 @@ impl FrontendSession {
                     visible_prompt = Some(self.prompt_sequence);
                     presented = Some(prompt);
                 }
+                if !self.ui
+                    && !stopping
+                    && let Some(board) = &self.dashboard
+                {
+                    for view in &views {
+                        let id = &view.run.key.run_id;
+                        if sent_views.get(id) != Some(&view.display.summary.revision) {
+                            board.record(view.display.clone(), view.details.clone());
+                            sent_views.insert(id.clone(), view.display.summary.revision);
+                        }
+                    }
+                }
                 if self.ui
                     && pending_output.is_none()
                     && !stopping
@@ -963,7 +1022,7 @@ impl FrontendSession {
             }
             // Buffered plain replies wait for a real prompt; input read-ahead is bounded and never creates speculative chat turns.
             if pending_output.is_none() && !stopping {
-                pending_output = permission_notice.take();
+                pending_output = permission_notice.take().or_else(|| inspection_reply.take());
             }
             if presented.is_some()
                 && (!permission_input || pending_output.is_none())
@@ -1057,7 +1116,9 @@ impl FrontendSession {
                         Some(Input::Submit{generation,..}) => { pending_output=Some(Output::Rejected{generation,message:"Foreground already occupied; draft not submitted".into()}); }
                         Some(Input::UiLine { generation, line }) => {
                             if generation != self.ui_generation {pending_output=Some(Output::Diagnostic("stale operation input was not submitted\n".into()));}
-                            else if line.starts_with("/task ") {
+                            else if let Some(reply) = inspect_line(&line, &views, self.json) {
+                                inspection_reply = Some(reply);
+                            } else if line.starts_with("/task ") {
                                 match command(&line,&host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                     Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                     Err(error)=>pending_output=Some(Output::Diagnostic(format!("[control rejected] {error}\n"))),
@@ -1090,6 +1151,13 @@ impl FrontendSession {
                             permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && crate::dashboard::command(&line).is_some() => {
+                            inspection_reply = self.dashboard.as_ref().and_then(|d|d.request(&line)).map(Output::Dashboard).or_else(|| Some(diagnostic("Dashboard unavailable\n".into(),self.json)));
+                        }
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && is_inspection(&line) => {
+                            // Never take the prompt or mark its run busy for a read. Callback text remains literal.
+                            inspection_reply = inspect_line(&line, &views, self.json);
+                        }
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
                             match command(&line, &host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                 Ok((id,control))=>{busy.insert(id);controls.push(control);},
@@ -1152,20 +1220,46 @@ impl FrontendSession {
     }
 }
 
+fn is_inspection(line: &str) -> bool {
+    matches!(line.split_once(' '), Some(("/task", rest)) if matches!(rest.split(' ').next(), Some("list" | "show")))
+}
+
+// The driver's last completed read is bounded to actual participants. Inspection must not
+// contend with control futures, acquire a second owner or turn a read failure into shutdown.
+fn inspect_line(line: &str, views: &[View], json_mode: bool) -> Option<Output> {
+    if !is_inspection(line) {
+        return None;
+    }
+    let mut text = String::new();
+    if line == "/task list" {
+        for view in views {
+            text.push_str(&serde_json::to_string(&view.display.summary).ok()?);
+            text.push('\n');
+        }
+    } else if let Some(id) = line.strip_prefix("/task show ")
+        && let Some(view) = views.iter().find(|v| v.run.key.run_id == id)
+    {
+        if !json_mode {
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(&view.display).ok()?);
+        text.push('\n');
+    } else {
+        return Some(diagnostic(
+            "No matching observed foreground run\n".into(),
+            json_mode,
+        ));
+    }
+    Some(Output::Text(text))
+}
+
 async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
     let mut views = vec![];
     for run in session.runs() {
         // Admission can publish its handle before initial storage setup; no missing row is treated as execution success.
-        if run
-            .runner
-            .task_store()
-            .load(&run.key.run_id)
-            .await?
-            .is_none()
-        {
+        let Some((display, details)) = run.runner.task_panel(&run.key.run_id, ui).await? else {
             continue;
-        }
-        let display = run.runner.task_display(&run.key.run_id).await?;
+        };
         let interaction = if display.summary.status == TaskRunStatus::Paused
             && run.published_revision() == Some(display.summary.revision)
         {
@@ -1183,11 +1277,7 @@ async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
         } else {
             None
         };
-        let details = if ui {
-            Some(run.runner.task_host_details(&run.key.run_id).await?)
-        } else {
-            None
-        };
+
         views.push(View {
             restart_prepared: if display.summary.status == TaskRunStatus::Paused
                 && run.published_revision() == Some(display.summary.revision)
@@ -1681,60 +1771,14 @@ fn command(
     let action = words.next().context("missing task action")?.to_owned();
     if !matches!(
         action.as_str(),
-        "list" | "show" | "resume" | "cancel" | "stop" | "objective" | "limits"
+        "resume" | "cancel" | "stop" | "objective" | "limits"
     ) {
         bail!("supported controls: list/show/resume/cancel/stop/objective/limits");
-    }
-    if action == "list" {
-        let session = session.clone();
-        return Ok((
-            String::new(),
-            Box::pin(async move {
-                let result = async {
-                    for run in session.runs() {
-                        let view = run.runner.task_display(&run.key.run_id).await?;
-                        updates
-                            .send(format!("{}\n", serde_json::to_string(&view.summary)?))
-                            .await
-                            .ok();
-                    }
-                    Ok(None)
-                }
-                .await;
-                (String::new(), result)
-            }),
-        ));
     }
     let id = words
         .next()
         .context("expected /task ACTION RUN REV [PAYLOAD]")?
         .to_owned();
-    let run = session
-        .runs()
-        .into_iter()
-        .find(|run| run.key.run_id == id)
-        .context("run is not a participant in this foreground session")?;
-    if action == "show" {
-        return Ok((
-            id.clone(),
-            Box::pin(async move {
-                let result = async {
-                    let view = run.runner.task_display(&id).await?;
-                    updates
-                        .send(format!(
-                            "{}{}\n",
-                            if json_mode { "" } else { "\n" },
-                            serde_json::to_string(&view)?
-                        ))
-                        .await
-                        .ok();
-                    Ok(None)
-                }
-                .await;
-                (id, result)
-            }),
-        ));
-    }
     let revision = words
         .next()
         .context("missing exact revision")?
@@ -2276,6 +2320,8 @@ mod tests {
             .unwrap();
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
+            usage_warning: Default::default(),
+            dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
             investigations: None,

@@ -31,8 +31,8 @@ pub use runtime::tool_output::{
 };
 pub use runtime::{
     ConversationInfo, ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice,
-    ImageSaveReview, ImageSessionLimits, ImageStore, PersistentLimits, RuntimeAgent,
-    RuntimeControlHandle, StoreName, TurnInput, ValidatedImage,
+    ImageSaveReview, ImageSessionLimits, ImageStore, PersistentLimits, RequestPressure,
+    RuntimeAgent, RuntimeControlHandle, StoreName, TurnInput, ValidatedImage,
 };
 pub use streaming::{AgentStreamEvent, StreamChunk, StreamingConfig};
 pub use turn_context::TurnActorContext;

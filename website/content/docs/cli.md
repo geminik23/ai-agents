@@ -338,6 +338,7 @@ The TUI also services these workflows through the same foreground driver; use `-
 | `/task run --profile ID OBJECTIVE` | Explicit selection of an enabled profile |
 | `/task list` | Current scoped task metadata; during work, only actual foreground participants |
 | `/task show RUN` | Bounded default-redacted snapshot |
+| `/task dashboard [RUN or #JOB]` | Inspect the current conversation, a run or an authorized investigation (development checkout) |
 | `/task resume RUN REV REQUEST ANSWER` | Explicit answer to the exact advertised interaction |
 | `/task cancel RUN REV` | Exact-revision cancellation request or retained-pause cleanup |
 | `/task stop RUN REV [REASON]` | Stop a safe pause without executing pending work |
@@ -347,6 +348,21 @@ The TUI also services these workflows through the same foreground driver; use `-
 Controls apply while the foreground session retains the run. A plain reply uses the identity of the displayed prompt; explicit `/task resume` never refreshes a stale revision or substitutes a different request. Syntax errors are rejected without invoking a task control. Ordinary callback approval/question input and task typed responses share one stdin reader but not authority. Task control remains available while work is retained even when ordinary convenience commands are disabled.
 
 Ordinary composing parents can wait for independently hosted child tasks. Their questions are serviced before the parent returns; independent child decisions do not overwrite one another. Children already inside a task instead retain the controller's coordinating request, sibling state and single completion owner. Answering a child does not restart the parent or replay completed siblings.
+
+### Task dashboard (development) {#task-dashboard}
+
+Type `/task dashboard` in the interactive CLI, including ordinary chat without an autonomy profile. In the TUI, `F10` toggles the panel. Use `Ctrl+Up/Down` to select a row and `Ctrl+PageUp/PageDown` to scroll. Type `/task dashboard RUN` with a displayed run ID or `/task dashboard #1` for an authorized [repository investigation](#repository-explore). The panel lists observed runs in the current conversation, not the entire stored journal. Keep using `/task show RUN` for its redacted JSON.
+
+**Try two tasks.** Start a selected-file investigation and ask a foreground question. If a task decision opens, hide it with `Esc` before inspecting the investigation in the TUI. `Ctrl+P` restores the original decision and its draft. In plain mode type the inspection command at a task prompt, then answer the original request. Ordinary callback questions still accept literal text; do not use their answer line for commands. Inspection neither approves nor cancels work. A late result waits for idle presentation. Display does not confirm receipt. A superseded, expired or revoked result can disappear entirely; use the existing job controls to check cleanup.
+
+Read these measurements separately:
+
+- **Progress:** the acknowledged revision, pending kind, time and limits describe a run. Historical checks and repair decisions are not proof of the current external state. A cancellation request is not cleanup. A storage binding is not proof that the latest messages were saved.
+- **Context:** the last idle history estimate is not provider usage. With request compaction, the last prepared main input includes the actual selected limit and estimated overhead. It is not a prediction for a future prompt. Output counts require a current owner and source; expiry markers are bounded. Inspection does not fetch excerpts or rerun a producer.
+- **Usage:** enable [in-memory observations and optional warnings](@/docs/yaml-reference.md#dashboard-usage) to compare the retained conversation window with the selected run or current investigation attempt. An unobserved call is not free. HTTP retries, simulated calls, reported and estimated tokens, cache and reasoning subsets, incomplete coverage and unpriced calls are separate. Do not add the component subtotal to the estimate.
+- **Limits:** an authorized shared account includes outstanding admissions. A confirmed correction can change which observations are visible without resetting the account. Reserved, settled and uncertain amounts are not an invoice. Check [permissions](#session-permissions) for the actual environment, remembered command IDs and revocation. Independent reads never inherit foreground write authority.
+
+Protect terminal scrollback. The trusted local TUI can show task labels and historical references that are not part of the plain numeric summary. Neither panel is a durable inbox or a way to reopen another conversation.
 
 ### Embedded idle notifications (development) {#embedded-delivery}
 

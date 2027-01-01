@@ -182,6 +182,22 @@ impl Controller {
             .is_some_and(|s| s.eq_ignore_ascii_case("/permissions"))
     }
 
+    pub(crate) fn assessment(&self, id: &str, goal: u64) -> Option<String> {
+        let current = self.state.observed().is_some();
+        let ledger = self.state.tested.try_lock().ok()?;
+        let (run, revision, reason, unmet) = ledger.assessment.as_ref()?;
+        if run != id || *revision != goal {
+            return None;
+        }
+        if !current {
+            return Some("Workspace evidence unavailable or invalidated".into());
+        }
+        let (wrote, confirmed) = ledger.changes();
+        Some(format!(
+            "Workspace assessment: wrote {wrote} | confirmed retained paths {confirmed} | unmet targets {unmet} | reason {reason:?}"
+        ))
+    }
+
     pub(crate) fn status(&self) -> String {
         let p = self.state.permissions.lock().unwrap();
         let env = match self.state.local.as_ref() {

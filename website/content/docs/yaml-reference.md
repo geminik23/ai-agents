@@ -3189,6 +3189,22 @@ openai-compatible/model-a: {input_per_1k: 1.0, output_per_1k: 2.0}
 
 For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. A development checkout also supports the optional creation rate below. Service tiers, cache lifetime, long-context adjustments and non-token fees remain outside this estimate.
 
+### Terminal usage warnings (development) {#dashboard-usage}
+
+Optional excerpt for the [interactive dashboard](@/docs/cli.md#task-dashboard). Merge these fields into your existing definition, keeping any existing metadata. The example thresholds are illustrative, not default limits.
+
+```yaml
+metadata:
+  cli:
+    usage_warning: {tokens: 10000, micro_usd: 250000}
+observability:
+  enabled: true
+```
+
+Supply one or both unsigned thresholds. `micro_usd` is millionths of a US dollar (250000 means USD 0.25). Warnings require enabled observations. They compare retained provider events, excluding simulated calls. They do not enforce a spending cap. A known partial amount can trigger a warning; missing prices do not establish remaining credit. Omit `usage_warning` to disable thresholds. Omit observability to keep the default unobserved path. No extra model calls are needed for inspection.
+
+The Linux repository host accepts only `enabled`, `tokens` and `cost` under `observability`, with inline `pricing`, `enabled` and `unknown_price_policy` under `cost`. It rejects pricing files, privacy overrides and exports. Its dashboard does not enable prompt storage or write an observation report. This restriction does not change ordinary agents or turn off separately selected repository diagnostics.
+
 ### Per-field usage and partial costs (development) {#usage-fields}
 
 Inspect `provider_usage.calls` in the JSON report. For each call, `fields.input`, `fields.output` and `fields.total` are independent. A present count has a `value` and a `source` of `reported`, `derived` or `estimated`. A missing count is null. An explicit zero is a real value. The original `tokens` object remains available for compatible receipts and whole-text estimates.

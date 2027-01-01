@@ -161,6 +161,16 @@ impl IndependentWorkHost {
 /// A trusted host binding, not a user-supplied identifier. Do not retain the work host strongly here.
 /// Authorization must be bounded, nonblocking, non-reentrant and synchronized with external revocation.
 pub trait DeliveryRecipient: Send + Sync {
+    /// Opt in only if the terminal operator can see account-wide commitments, including non-visible jobs.
+    fn allow_budget_inspection(&self) -> bool {
+        false
+    }
+
+    /// Opt in to listing this exact status outside idle delivery, including while another prompt owns input.
+    /// This additional restriction never replaces authorize. Do not block or reenter the host here.
+    fn allow_inspection(&self, _work: WorkStatus) -> bool {
+        false
+    }
     /// Check the authenticated endpoint and conversation, plus disclosure of this exact work when supplied.
     fn authorize(
         &self,
@@ -250,6 +260,46 @@ impl DeliveryProgress {
     }
 }
 
+/// Non-consuming local observation. No prompt, report, delivery attempt or control token is exported.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct WorkObservation {
+    pub work: WorkStatus,
+    pub goal_revision: u64,
+    /// Rotates when an independent attempt is replaced; never authorize another attempt by work ID alone.
+    pub usage_scope: Uuid,
+    disclosure: u64,
+    pub receipt: ReceiptState,
+    /// Only acknowledged managed pauses have a typed input request. No payload is included.
+    pub pending: Option<crate::autonomy::TaskPendingKind>,
+    pub active_millis: Option<u64>,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub includes_report: Option<bool>,
+    pub remaining: std::time::Duration,
+}
+
+impl WorkObservation {
+    /// Compare independently authorized samples without treating decreasing time remaining as a new goal.
+    pub fn same_projection(&self, other: &Self) -> bool {
+        self.work == other.work
+            && self.goal_revision == other.goal_revision
+            && self.disclosure == other.disclosure
+            && self.receipt == other.receipt
+            && self.includes_report == other.includes_report
+            && self.usage_scope == other.usage_scope
+    }
+}
+
+/// Waiting for a worker is distinct from an unpresented terminal notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptState {
+    NotReady,
+    Pending,
+    Attempted,
+    Displayed,
+    Acknowledged,
+}
+
 /// The sole live output connection to this host. Dropping it revokes pending notices, not execution.
 pub struct DeliverySession {
     host: Arc<IndependentWorkHost>,
@@ -322,6 +372,94 @@ impl DeliverySession {
         }
         drop(state);
         Ok(job)
+    }
+
+    /// Read aggregate commitments only under a separate account grant. Never expose the admission handle.
+    pub fn observed_budget(&self) -> Option<crate::BudgetSnapshot> {
+        self.host.chat.inspection_session().ok()?;
+        let book = self.host.delivery.lock();
+        self.check(&book, None).ok()?;
+        self.recipient
+            .allow_budget_inspection()
+            .then(|| self.host.budget().snapshot())
+    }
+
+    /// Sample selected, individually authorized work for immediate local display only.
+    /// Reinspect at each output boundary. The embedding host must serialize external revocation with output admission.
+    /// A busy foreground may inspect status, but only idle presentation may disclose a report or consume an attempt.
+    pub fn observations(&self) -> Result<Vec<WorkObservation>> {
+        self.host.chat.inspection_session()?;
+        let book = self.host.delivery.lock();
+        self.check(&book, None)?;
+        let mut rows = Vec::new();
+        for slot in book.slots.values() {
+            let Some(job) = &slot.job else { continue };
+            if slot.conflict || Instant::now() >= slot.expires {
+                continue;
+            }
+            let work = job.state.lock().status;
+            if self.check(&book, Some(work)).is_err()
+                || !self.recipient.allow_inspection(work)
+                || job.current().is_err()
+            {
+                continue;
+            }
+            let disclosure = self.recipient.disclosure_revision(work);
+            let state = job.state.lock();
+            let Some(remaining) = slot.expires.checked_duration_since(Instant::now()) else {
+                continue;
+            };
+            if state.status != work || remaining.is_zero() {
+                continue;
+            }
+            let (receipt, includes_report) = if state.stopped
+                && matches!(
+                    work.phase,
+                    WorkPhase::Finished(_) | WorkPhase::RecoveryRequired
+                ) {
+                let (receipt, attempt) = match slot.progress {
+                    DeliveryProgress::Pending => (ReceiptState::Pending, None),
+                    DeliveryProgress::Attempted(a) => (ReceiptState::Attempted, Some(a)),
+                    DeliveryProgress::Displayed(a) => (ReceiptState::Displayed, Some(a)),
+                    DeliveryProgress::Acknowledged(a) => (ReceiptState::Acknowledged, Some(a)),
+                };
+                match attempt {
+                    Some(a) if a.notice.work == work && a.disclosure == disclosure => {
+                        (receipt, Some(a.report))
+                    }
+                    Some(a) if a.notice.work == work => continue,
+                    _ => (ReceiptState::Pending, None),
+                }
+            } else {
+                (ReceiptState::NotReady, None)
+            };
+            let acknowledged = match &state.outcome {
+                Some(WorkOutcome::Task(result))
+                    if matches!(work.phase, WorkPhase::Paused | WorkPhase::Finished(_))
+                        && result.run.objective_revision == work.objective_revision =>
+                {
+                    Some(&result.run)
+                }
+                _ => None,
+            };
+            rows.push(WorkObservation {
+                pending: acknowledged
+                    .filter(|_| work.phase == WorkPhase::Paused)
+                    .and_then(|r| r.pending.as_ref().map(|p| p.kind)),
+                active_millis: acknowledged.map(|r| r.clocks.active_millis),
+                expires_at: acknowledged.and_then(|r| r.clocks.expires_at),
+                work,
+                goal_revision: slot.goal.revision,
+                usage_scope: state.usage_scope,
+                disclosure,
+                receipt,
+                includes_report,
+                remaining,
+            });
+        }
+        self.check(&book, None)?;
+        self.host.chat.inspection_session()?;
+        Ok(rows)
     }
 
     /// Return a current reference only at an idle boundary. Rescan all slots after coalescing or a gap.

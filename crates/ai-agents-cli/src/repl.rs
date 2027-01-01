@@ -311,6 +311,7 @@ impl CliRepl {
     // Polls operations in the original task so the terminal session and foreground work share one lifetime.
     async fn run_loop(mut self, mut io: crate::session::FrontendSession) -> anyhow::Result<()> {
         io.delivery.clone_from(&self.delivery);
+        io.dashboard = Some(crate::dashboard::Dashboard::new(&self.agent, Some(&io)));
         io.task_observer.clone_from(&self.task_observer);
         io.conversation_commands = self.config.builtin_commands;
         if let Some(ref welcome) = self.config.welcome {
@@ -411,6 +412,36 @@ impl CliRepl {
                 continue;
             }
 
+            if crate::dashboard::command(input).is_some() {
+                if draft.has_items() || draft.waiting() || save_dialog.pending() {
+                    io.write("Finish the pending input before inspection.\n")
+                        .await?;
+                } else if let Some(board) = io.dashboard.clone()
+                    && let Some(request) = board.request(input)
+                {
+                    // Only the idle command samples memory. A slow custom store cannot block cancellation.
+                    let Some(reading) = io
+                        .observe(tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            self.agent.memory_context(),
+                        ))
+                        .await
+                    else {
+                        break;
+                    };
+                    board.retained(
+                        reading
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|ctx| (ctx.messages.len(), ctx.estimated_tokens())),
+                    );
+                    io.send_ui(crate::session::Output::Dashboard(request))
+                        .await?;
+                } else {
+                    io.write("Dashboard unavailable\n").await?;
+                }
+                continue;
+            }
             #[cfg(target_os = "linux")]
             if let Some(control) = &io.permissions {
                 if crate::repository::permissions::Controller::reserved(input) {
@@ -896,6 +927,9 @@ impl CliRepl {
         println!("Commands:");
         println!("  /task run [--profile ID] OBJECTIVE  Run an explicit task on this same host");
         println!("  /task list | /task show RUN         Inspect retained task metadata");
+        println!(
+            "  /task dashboard [RUN|#JOB]          Inspect this conversation without answering a task"
+        );
         println!("  During work: /task resume RUN REV REQUEST ANSWER, /task cancel RUN REV");
         println!(
             "  During pauses: /task stop RUN REV, /task objective RUN REV TEXT, /task limits RUN REV JSON"

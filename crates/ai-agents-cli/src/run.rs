@@ -153,6 +153,7 @@ async fn run_with_host_options(
     let loaded = read_prepared(&options.agent_path)?;
     let prepared = loaded.prepared;
     let spec = prepared.spec().clone();
+    let usage_warning = crate::dashboard::Warnings::read(&spec)?;
     let metadata = ResolvedCliMetadata::from_metadata_value(spec.metadata.as_ref())
         .merge_overrides(options.to_overrides());
 
@@ -255,7 +256,8 @@ async fn run_with_host_options(
     // The TUI installs a channel-based subscriber inside run_tui().
 
     if !is_tui {
-        let io = crate::session::FrontendSession::terminal(false, true);
+        let mut io = crate::session::FrontendSession::terminal(false, true);
+        io.usage_warning = usage_warning;
         let namespace = ai_agents::TaskHostScope::from_prepared_spec(
             &prepared,
             options.agent_path.parent().unwrap_or(Path::new(".")),
@@ -294,7 +296,8 @@ async fn run_with_host_options(
             .await;
     }
 
-    let (io, input, output) = crate::session::FrontendSession::embedded();
+    let (mut io, input, output) = crate::session::FrontendSession::embedded();
+    io.usage_warning = usage_warning;
     let namespace = ai_agents::TaskHostScope::from_prepared_spec(
         &prepared,
         options.agent_path.parent().unwrap_or(Path::new(".")),
@@ -468,6 +471,7 @@ async fn validate_spec(
 ) -> Result<()> {
     let loaded = read_prepared(path)?;
     let spec = loaded.prepared.spec();
+    crate::dashboard::Warnings::read(spec)?;
     let repository = repository_host(spec)?;
     anyhow::ensure!(
         repository || (trusted_workspace.is_none() && targets.is_empty()),
@@ -762,6 +766,22 @@ pub fn resolve_cli_config(spec: &AgentSpec, metadata: &ResolvedCliMetadata) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dashboard_warning_validation_is_provider_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yaml");
+        for (opt, enabled, ok) in [
+            ("tokens: 10", true, true),
+            ("micro_usd: 0", true, true),
+            ("tokens: 10", false, false),
+            ("tokens: -1", true, false),
+            ("usd: 10", true, false),
+        ] {
+            fs::write(&path,format!("name: Test\nsystem_prompt: test\nmetadata: {{cli: {{usage_warning: {{{opt}}}}}}}\nobservability: {{enabled: {enabled}}}\n")).unwrap();
+            assert_eq!(validate_agent(&path).await.is_ok(), ok, "{opt}");
+        }
+    }
 
     #[tokio::test]
     async fn validate_resolves_price_companions_without_a_provider() {

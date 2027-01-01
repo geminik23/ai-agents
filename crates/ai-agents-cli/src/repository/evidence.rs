@@ -285,6 +285,15 @@ impl AutonomyValidator for Evidence {
             metrics["working_context"] =
                 serde_json::to_value(assessment.working_context(&self.state, metrics, &reads))?;
         }
+        if matches!(decision, ValidationDecision::Complete { .. }) {
+            let unmet = assessment.targets.iter().filter(|t| !t.satisfied()).count();
+            self.state.tested.lock().unwrap().assessment = Some((
+                i.scope.key.run_id.clone(),
+                i.scope.objective_revision,
+                assessment.public_reason(),
+                unmet,
+            ));
+        }
         if let ValidationDecision::Complete {
             outcome: GateOutcome::Fail,
             metrics,

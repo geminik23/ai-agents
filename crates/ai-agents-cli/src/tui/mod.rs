@@ -211,6 +211,8 @@ async fn render_session(
         app.permissions.clone_from(&session.permissions);
         app.repository_host = session.repository_host;
     }
+    app.dashboard = crate::dashboard::Dashboard::new(&agent, Some(&session));
+    session.dashboard = Some(app.dashboard.clone());
     app.attach_host(input.clone());
     let (endpoint, endpoint_rx) = tokio::sync::watch::channel(Endpoint::Open);
     session.set_endpoint(endpoint_rx);
@@ -227,6 +229,9 @@ async fn render_session(
     let mut input_open = true;
     let mut draw_error = None;
     let mut incoming: Option<DeliveryNotice> = None;
+    let mut usage_refresh: Option<tokio::task::JoinHandle<()>> = None;
+    let mut sample = tokio::time::interval(Duration::from_millis(500));
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut overlays = Vec::<Overlay>::new();
     loop {
         if !stopping {
@@ -282,6 +287,10 @@ async fn render_session(
         }
         tokio::select! {
             Ok(notice) = async {delivery.unwrap().wait().await}, if delivery.is_some() && idle && !overlays.iter().any(|o| o.displayed) && incoming.is_none() => {incoming=Some(notice);}
+            _=sample.tick(), if !stopping && app.dashboard_visible() && usage_refresh.as_ref().is_none_or(|job|job.is_finished()) => {
+                let board = app.dashboard.clone();
+                usage_refresh = Some(tokio::task::spawn_blocking(move || board.refresh_usage()));
+            }
             result=&mut driver => {
                 // The original driver has returned an actual result or protected error; drain its bounded suffix first.
                 while let Ok(event)=output.try_recv() {app.host_output(event);}
