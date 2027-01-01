@@ -857,8 +857,10 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
             let stopped = task.cancel_paused(&id, result.run.revision).await;
             let cleanup = host.shutdown().await.is_empty();
             usage(&obs, host.budget(), start);
+            let matched = ["service", "desk", "cutoff", "limit"]
+                .map(|field| proposal.get(field) == doc.current().get(field));
             panic!(
-                "initial proposal unsupported: pages={pages} cancelled={} cleanup={cleanup}",
+                "initial proposal unsupported: service_desk_cutoff_limit={matched:?} pages={pages} cancelled={} cleanup={cleanup}",
                 stopped.is_ok_and(|s| s.run.status == TaskRunStatus::Cancelled)
             );
         }
@@ -911,17 +913,18 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
             && lookup_count(&result.run) > pages
             && doc.store.lock().sources.len() == 2;
         if !fresh {
-            if result.run.status == TaskRunStatus::Paused {
-                checked(
-                    task.cancel_paused(&id, result.run.revision).await,
-                    "pending correction cancellation",
-                );
-            }
+            let cancelled = result.run.status == TaskRunStatus::Paused
+                && task
+                    .cancel_paused(&id, result.run.revision)
+                    .await
+                    .is_ok_and(|r| r.run.status == TaskRunStatus::Cancelled);
             let cleanup = host.shutdown().await.is_empty();
             usage(&obs, host.budget(), start);
             panic!(
-                "correction not verified: status={:?} cleanup={cleanup}",
-                result.run.status
+                "correction not verified: status={:?} sources={} pages_before={pages} pages_after={} cancelled={cancelled} cleanup={cleanup}",
+                result.run.status,
+                doc.store.lock().sources.len(),
+                lookup_count(&result.run)
             );
         }
     }
