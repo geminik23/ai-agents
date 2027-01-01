@@ -516,6 +516,7 @@ async fn delivery_reconnect_and_receipt_boundaries() {
         h.bind_delivery(goal, id).unwrap();
         h.wait(id).await.unwrap();
         let queued = s.wait().await.unwrap();
+        assert!(s.observed_budget().is_none());
         r.0.store(6, Ordering::SeqCst);
         assert!(s.observations().unwrap().is_empty());
         r.0.store(0, Ordering::SeqCst);

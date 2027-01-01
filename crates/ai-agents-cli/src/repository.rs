@@ -846,6 +846,7 @@ fn declaration(
                     | "context"
                     | "tool_security"
                     | "tool_output"
+                    | "observability"
                     | "memory"
                     | "autonomy"
                     | "states"
@@ -854,6 +855,23 @@ fn declaration(
             )
     }) {
         return Err("unsupported repository host setting".into());
+    }
+    // Only in-memory metrics and inline pricing. File paths, raw capture and exports
+    // would cross the workspace boundary without a separate operator decision.
+    if let Some(value) = raw.get("observability") {
+        let allowed = |v: &Value, keys: &[&str]| {
+            v.as_object()
+                .is_some_and(|m| m.keys().all(|k| keys.contains(&k.as_str())))
+        };
+        if !allowed(value, &["enabled", "tokens", "cost"])
+            || value
+                .get("cost")
+                .is_some_and(|cost| !allowed(cost, &["enabled", "pricing", "unknown_price_policy"]))
+        {
+            return Err(
+                "repository observability permits only token settings and inline pricing".into(),
+            );
+        }
     }
     let security = &raw["tool_security"];
     if security["enabled"] != true
@@ -1098,6 +1116,9 @@ fn declaration(
     }
     spec.hitl = Some(Default::default());
     spec.observability.export.write_report = false;
+    spec.observability.export.write_raw_events = false;
+    spec.observability.privacy.hash_inputs = false;
+    spec.observability.validate()?;
     Ok(prepared.with_edited_spec(spec)?)
 }
 

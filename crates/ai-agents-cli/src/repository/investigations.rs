@@ -144,6 +144,10 @@ struct Slot {
 #[derive(Default)]
 struct Recipient(Mutex<Vec<Slot>>);
 impl DeliveryRecipient for Recipient {
+    fn allow_budget_inspection(&self) -> bool {
+        // The authenticated local operator already owns the same account via /explore budget.
+        true
+    }
     fn allow_inspection(&self, _: WorkStatus) -> bool {
         // authorize still requires this exact live slot; never expose the search or source text.
         true
@@ -207,6 +211,11 @@ impl Desk {
             .iter()
             .position(|s| s.active && s.id == id)
             .map(|n| n + 1)
+    }
+
+    pub(crate) fn limits(&self) -> [u64; 3] {
+        let l = &self.setup.limits;
+        [l.max_llm_calls, l.max_tool_calls, l.max_command_calls]
     }
 
     pub(crate) async fn command(&self, line: &str) -> String {

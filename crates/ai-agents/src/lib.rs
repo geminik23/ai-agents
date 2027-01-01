@@ -481,6 +481,7 @@ pub mod relationships {
 }
 
 pub mod observability {
+    pub use ai_agents_observability::manager::ObservabilityCursor;
     pub use ai_agents_observability::{
         AggregatedMetrics, AggregationConfig, AggregationDimension, BufferConfig, CostBreakdown,
         CostConfig, CostEstimate, CostEstimator, CostSource, CostStats, CountSource, EventStatus,

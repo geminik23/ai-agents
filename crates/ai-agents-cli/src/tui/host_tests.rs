@@ -49,6 +49,7 @@ struct Harness {
     input: mpsc::Sender<Input>,
     output: mpsc::Receiver<Output>,
     driver: JoinHandle<Result<()>>,
+    dashboard: Arc<crate::dashboard::Dashboard>,
 }
 impl Harness {
     async fn new(yaml: &str, streaming: bool) -> Self {
@@ -70,8 +71,12 @@ impl Harness {
         if streaming {
             config.mode = crate::repl::ReplMode::Streaming;
         }
+        let mut io = io;
+        let dashboard = crate::dashboard::Dashboard::new(&agent, Some(&io));
+        io.dashboard = Some(dashboard.clone());
         let driver = tokio::spawn(run(io, agent.clone(), config));
         Self {
+            dashboard,
             agent,
             provider,
             input,
@@ -256,6 +261,60 @@ async fn tui_pre_admission_rejection_and_stale_generation_do_not_answer_new_work
     assert_eq!(
         result.results.values().next().unwrap().run.status,
         TaskRunStatus::Completed
+    );
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn dashboard_attributes_real_provider_spans_without_counting_repaints() {
+    let mut h = Harness::new(
+        &format!("{TASK}\nobservability: {{enabled: true}}\n"),
+        false,
+    )
+    .await;
+    h.input
+        .send(Input::Line("/task run Report".into()))
+        .await
+        .unwrap();
+    let id = h.prompt().await;
+    h.input
+        .send(Input::Reply {
+            id,
+            line: "continue".into(),
+        })
+        .await
+        .unwrap();
+    let result = h.result().await;
+    let run = result.results.keys().next().unwrap();
+    let view = h
+        .agent
+        .task_runner()
+        .unwrap()
+        .task_display(run)
+        .await
+        .unwrap();
+    h.dashboard.record(view, None);
+    for _ in 0..2 {
+        h.dashboard.refresh_usage();
+        let text = h.dashboard.lines(Some(run)).join("\n");
+        assert!(
+            text.contains("Conversation observed window: provider calls 2"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Selected observed window: provider calls 2"),
+            "{text}"
+        );
+        assert!(text.contains("unpriced 2/2"));
+    }
+    assert_eq!(h.provider.calls.load(Ordering::SeqCst), 2);
+    h.agent.start_new_session().await.unwrap();
+    h.dashboard.refresh_usage();
+    assert!(
+        !h.dashboard
+            .lines(None)
+            .join("\n")
+            .contains("provider calls 2")
     );
     h.finish().await;
 }

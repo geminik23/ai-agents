@@ -161,6 +161,11 @@ impl IndependentWorkHost {
 /// A trusted host binding, not a user-supplied identifier. Do not retain the work host strongly here.
 /// Authorization must be bounded, nonblocking, non-reentrant and synchronized with external revocation.
 pub trait DeliveryRecipient: Send + Sync {
+    /// Opt in only if the terminal operator can see account-wide commitments, including non-visible jobs.
+    fn allow_budget_inspection(&self) -> bool {
+        false
+    }
+
     /// Opt in to listing this exact status outside idle delivery, including while another prompt owns input.
     /// This additional restriction never replaces authorize. Do not block or reenter the host here.
     fn allow_inspection(&self, _work: WorkStatus) -> bool {
@@ -348,6 +353,16 @@ impl DeliverySession {
         }
         drop(state);
         Ok(job)
+    }
+
+    /// Read aggregate commitments only under a separate account grant. Never expose the admission handle.
+    pub fn observed_budget(&self) -> Option<crate::BudgetSnapshot> {
+        self.host.chat.inspection_session().ok()?;
+        let book = self.host.delivery.lock();
+        self.check(&book, None).ok()?;
+        self.recipient
+            .allow_budget_inspection()
+            .then(|| self.host.budget().snapshot())
     }
 
     /// Sample selected, individually authorized work for immediate local display only.

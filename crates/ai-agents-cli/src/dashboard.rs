@@ -6,17 +6,80 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
+use ai_agents::observability::{ObservabilityCursor, ProviderUsage};
 type Scope = (uuid::Uuid, u64, Option<String>);
+
+#[derive(Default)]
+struct Usage {
+    window: String,
+    workers: Vec<String>,
+    lines: Vec<String>,
+    by_id: BTreeMap<String, Vec<String>>,
+}
+
+fn usage_lines(title: &str, usage: ProviderUsage) -> Vec<String> {
+    let p = &usage.provider;
+    let n = |v: Option<u64>| v.map_or_else(|| "?".into(), |v| v.to_string());
+    let usd = |v: Option<f64>| v.map_or_else(|| "?".into(), |v| format!("{v:.8}"));
+    let mut lines = vec![format!(
+        "{title} observed window{}: provider calls {} | HTTP attempts {} known, {} calls unknown | simulated {}",
+        if usage.observations_incomplete {
+            " (incomplete)"
+        } else {
+            ""
+        },
+        p.calls,
+        p.known_http_attempts,
+        p.unknown_attempt_calls,
+        usage.simulation.calls
+    )];
+    if p.calls > 0 {
+        lines.push(format!(
+            "Reported input/output {}/{} | estimated {}/{} | missing calls {} | mixed {}",
+            n(p.reported_input_tokens),
+            n(p.reported_output_tokens),
+            n(p.estimated_input_tokens),
+            n(p.estimated_output_tokens),
+            p.missing,
+            p.mixed
+        ));
+        lines.push(format!(
+            "Subsets: cached {} ({} calls), creation {} ({}), reasoning {} ({})",
+            n(p.cached_input.tokens),
+            p.cached_input.calls,
+            n(p.cache_creation_input.tokens),
+            p.cache_creation_input.calls,
+            n(p.reasoning_output.tokens),
+            p.reasoning_output.calls
+        ));
+        lines.push(format!(
+            "USD estimate {} | known component subtotal {} (overlap) | unpriced {}/{}{}",
+            usd(p.estimated_usd),
+            usd(p.subtotal_usd),
+            p.unpriced,
+            p.calls,
+            if p.partial || usage.observations_incomplete {
+                " | partial; not a bill"
+            } else {
+                ""
+            }
+        ));
+    }
+    lines
+}
 type Row = (TaskRunDisplay, Option<TaskHostDetails>);
 #[derive(Default)]
 struct History {
     scope: Option<Scope>,
+    window: String,
     runs: BTreeMap<String, Row>,
 }
 
 pub(crate) struct Dashboard {
     agent: Weak<RuntimeAgent>,
     history: Mutex<History>,
+    since: Option<ObservabilityCursor>,
+    usage: Mutex<Usage>,
     delivery: Option<Weak<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
     permissions: Option<Weak<crate::repository::permissions::Controller>>,
@@ -31,6 +94,11 @@ pub(crate) struct Request {
     selection: Option<String>,
 }
 impl Request {
+    pub(crate) fn refresh(&self) {
+        if let Some(board) = self.source.upgrade() {
+            board.refresh_usage();
+        }
+    }
     pub(crate) fn text(self) -> Option<String> {
         let source = self.source.upgrade()?;
         if source.scope()? != self.scope {
@@ -54,6 +122,8 @@ impl Dashboard {
         Arc::new(Self {
             agent: Arc::downgrade(agent),
             history: Mutex::default(),
+            since: agent.observability().map(|manager| manager.event_cursor()),
+            usage: Mutex::default(),
             delivery: io.and_then(|i| i.delivery.as_ref()).map(Arc::downgrade),
             #[cfg(target_os = "linux")]
             permissions: io.and_then(|i| i.permissions.as_ref()).map(Arc::downgrade),
@@ -80,6 +150,7 @@ impl Dashboard {
         let mut history = self.history.lock().unwrap();
         if history.scope != scope {
             history.runs.clear();
+            history.window = uuid::Uuid::new_v4().to_string();
             history.scope = scope;
         }
         history
@@ -141,10 +212,77 @@ impl Dashboard {
                 if let Some(desk) = &self.desk {
                     return Some((format!("#{}", desk.upgrade()?.number(row.work.id)?), row));
                 }
-                Some((format!("{:?}", row.work.id), row))
+                Some((format!("work:{}", row.work.id.observation_id()), row))
             })
             .collect()
     }
+    pub(crate) fn window(&self) -> Option<String> {
+        self.since.map(|_| self.history().window.clone())
+    }
+
+    // Aggregate outside the draw/driver path. Retain only numeric summaries. Never advance
+    // the runner's cursor or equate a shared collector with a conversation or a selected job.
+    pub(crate) fn refresh_usage(&self) {
+        let Some(cursor) = self.since else { return };
+        let Some(manager) = self.agent.upgrade().and_then(|a| a.observability()) else {
+            return;
+        };
+        let window = self.history().window.clone();
+        let workers: Vec<_> = self
+            .workers()
+            .values()
+            .map(|w| w.work.id.observation_id().to_string())
+            .collect();
+        let (_, events, complete) = manager.checkpoint_since(cursor);
+        let incomplete = !complete || !manager.config().latency.track_llm;
+        let mut selected = BTreeMap::<String, Vec<_>>::new();
+        let mut all = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for event in &events {
+            if !matches!(
+                event.event_type,
+                ai_agents::observability::EventType::LlmCall { .. }
+            ) {
+                continue;
+            }
+            let id = if let Some(id) = event.dimensions.get("independent_work") {
+                if !workers.contains(id) {
+                    continue;
+                }
+                Some(format!("worker:{id}"))
+            } else if event.dimensions.get("runtime.usage_scope") == Some(&window) {
+                event
+                    .dimensions
+                    .get("task_run")
+                    .map(|id| format!("run:{id}"))
+            } else {
+                continue;
+            };
+            if !seen.insert(&event.span_id) {
+                continue;
+            }
+            all.push(event);
+            if let Some(key) = id {
+                selected.entry(key).or_default().push(event);
+            }
+        }
+        let by_id = selected
+            .into_iter()
+            .map(|(key, events)| {
+                (
+                    key,
+                    usage_lines("Selected", ProviderUsage::from_events(events, incomplete)),
+                )
+            })
+            .collect();
+        *self.usage.lock().unwrap() = Usage {
+            window,
+            workers,
+            by_id,
+            lines: usage_lines("Conversation", ProviderUsage::from_events(all, incomplete)),
+        };
+    }
+
     pub(crate) fn keys(&self) -> Vec<String> {
         let mut keys: Vec<_> = self.history().runs.keys().cloned().collect();
         keys.extend(self.workers().into_keys());
@@ -222,6 +360,71 @@ impl Dashboard {
             }
         } else {
             lines.push("No observed tasks. Ordinary chat stays ordinary.".into());
+        }
+        if let Some(b) = self
+            .delivery
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .and_then(|d| d.observed_budget())
+        {
+            #[cfg(target_os = "linux")]
+            let limits = self
+                .desk
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .map(|d| d.limits());
+            #[cfg(not(target_os = "linux"))]
+            let limits: Option<[u64; 3]> = None;
+            let admission = |n: u64, i: usize| match limits.map(|l| l[i]) {
+                Some(max) => format!("{n}/{max}{}", if n >= max { " (limit)" } else { "" }),
+                None => n.to_string(),
+            };
+            lines.push(format!(
+                "Shared admissions incl. outstanding: models {} tools {} commands {}",
+                admission(b.llm_calls, 0),
+                admission(b.tool_calls, 1),
+                admission(b.command_calls, 2)
+            ));
+            for (name, left) in [("wall", b.remaining_wall), ("active", b.remaining_active)] {
+                if let Some(left) = left {
+                    lines.push(format!(
+                        "Shared {name} left: {:.1}s{}",
+                        left.as_secs_f64(),
+                        if left.is_zero() { " (limit)" } else { "" }
+                    ));
+                }
+            }
+            lines.push(match b.remaining_micro_usd {
+                Some(left)=>format!("Shared micro-USD: reserved {} settled {} uncertain {} ({} calls) remaining {left}",b.reserved_micro_usd,b.settled_micro_usd,b.uncertain_micro_usd,b.uncertain_calls),
+                None=>"Shared monetary cap: not configured (not a bill)".into(),
+            });
+        }
+        if let Some(window) = self.window() {
+            let usage = self.usage.lock().unwrap();
+            if usage.window == window
+                && usage.workers.iter().cloned().eq(workers
+                    .values()
+                    .map(|w| w.work.id.observation_id().to_string()))
+            {
+                lines.extend(usage.lines.iter().cloned());
+                if let Some(id) =
+                    key.filter(|id| workers.contains_key(*id) || self.run(id).is_some())
+                {
+                    let label = workers.get(id).map_or_else(
+                        || format!("run:{id}"),
+                        |w| format!("worker:{}", w.work.id.observation_id()),
+                    );
+                    if let Some(detail) = usage.by_id.get(&label) {
+                        lines.extend(detail.iter().cloned());
+                    } else {
+                        lines.push("Selected provider usage: no attributed observation".into());
+                    }
+                }
+            } else {
+                lines.push("Usage: awaiting current observations".into());
+            }
+        } else {
+            lines.push("Provider usage: not configured".into());
         }
         lines.extend(summary);
         if self.scope() != Some(scope) {

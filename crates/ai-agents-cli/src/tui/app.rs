@@ -531,6 +531,10 @@ impl App {
         self.bound_display();
     }
 
+    pub(super) fn dashboard_visible(&self) -> bool {
+        self.task_panel && self.dashboard.window().is_some()
+    }
+
     fn render_tasks(&self, area: Rect, frame: &mut Frame) {
         use ratatui::widgets::{Clear, Paragraph, Wrap};
         Clear.render(area, frame.buffer_mut());

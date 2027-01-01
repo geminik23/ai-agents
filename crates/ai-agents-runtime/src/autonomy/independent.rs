@@ -25,6 +25,13 @@ pub use delivery::*;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WorkId(Uuid);
 
+impl WorkId {
+    /// Opaque correlation label for numeric observations only. It cannot reconstruct a work handle.
+    pub fn observation_id(self) -> Uuid {
+        self.0
+    }
+}
+
 /// A trusted host supplies a dedicated, exclusively owned runtime with only authorized read bindings.
 /// The direct path uses the shared executor without requesting a model turn.
 #[derive(Clone)]
@@ -232,6 +239,7 @@ impl IndependentWorkHost {
     }
 
     /// Capture owned input and a non-reusable target generation before publishing a receipt.
+    /// An observed foreground provider shared with a worker can attribute calls without importing foreground context.
     /// Submit from the trusted host, not from inside managed work or a fixed-operation invocation.
     pub fn submit(
         &self,
@@ -316,8 +324,16 @@ impl IndependentWorkHost {
         let inherited = InvocationScope::independent();
         let budget = self.budget.clone();
         registry.jobs.insert(key.to_owned(), job);
+        let observed = self.chat.observability().is_some();
         handle.spawn(Box::pin(async move {
-            owner.0.drive(slots, inherited, budget).await;
+            let work = owner.0.drive(slots, inherited, budget);
+            if observed {
+                let context = ai_agents_observability::SpanContext::new_root("independent")
+                    .with_tag("independent_work", id.observation_id().to_string());
+                ai_agents_observability::with_observation_context(context, Box::pin(work)).await;
+            } else {
+                work.await;
+            }
             drop(owner);
         }));
         Ok(id)

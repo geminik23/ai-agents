@@ -398,6 +398,7 @@ impl FrontendSession {
             while let Some(message) = writes.blocking_recv() {
                 let text = match message {
                     Output::Dashboard(request) => {
+                        request.refresh();
                         let mut writer = stdout.lock();
                         if let Some(text) = request.text()
                             && writer
@@ -736,13 +737,26 @@ impl FrontendSession {
     where
         F: Future<Output = Result<OperationResult>> + Send,
     {
-        // Do not charge idle input time or move the entire REPL through nested budget futures.
-        if let Some(delivery) = self.delivery.clone() {
-            return delivery
-                .foreground(Box::pin(self.drive_inner(work, events, None)))
-                .await;
+        // The opaque attribution tag is not a control or storage identity. Include callbacks and resumes.
+        let window = self.dashboard.as_ref().and_then(|board| board.window());
+        let delivery = self.delivery.clone();
+        let operation = Box::pin(self.drive_inner(work, events, None));
+        let drive = async move {
+            if let Some(delivery) = delivery {
+                delivery.foreground(operation).await
+            } else {
+                operation.await
+            }
+        };
+        if let Some(window) = window {
+            ai_agents::observability::with_updated_observation_context(
+                |ctx| ctx.with_tag("runtime.usage_scope", window),
+                Box::pin(drive),
+            )
+            .await
+        } else {
+            drive.await
         }
-        self.drive_inner(work, events, None).await
     }
 
     // Startup uses the same foreground loop and exact controls; the restored runner remains an actual live owner throughout delivery.
@@ -940,7 +954,10 @@ impl FrontendSession {
                     visible_prompt = Some(self.prompt_sequence);
                     presented = Some(prompt);
                 }
-                if !stopping && let Some(board) = &self.dashboard {
+                if !self.ui
+                    && !stopping
+                    && let Some(board) = &self.dashboard
+                {
                     for view in &views {
                         let id = &view.run.key.run_id;
                         if sent_views.get(id) != Some(&view.display.summary.revision) {

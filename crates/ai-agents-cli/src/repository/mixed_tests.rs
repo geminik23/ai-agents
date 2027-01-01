@@ -388,6 +388,33 @@ async fn repository_compaction_is_explicit_and_provider_free_at_validation() -> 
     for policy in [None, Some(&local)] {
         let original = declaration(recipe, dir.path(), policy)?;
         assert!(!original.spec().memory.is_compacting());
+        assert!(!original.spec().observability.enabled);
+        let observed = declaration(
+            &format!("{recipe}\nobservability: {{enabled: true}}"),
+            dir.path(),
+            policy,
+        )?;
+        let config = &observed.spec().observability;
+        assert!(
+            config.enabled
+                && !config.export.write_report
+                && !config.export.write_raw_events
+                && !config.privacy.hash_inputs
+        );
+        for option in [
+            "privacy: {include_prompts: true}",
+            "export: {write_report: true}",
+            "cost: {pricing_file: outside}",
+        ] {
+            assert!(
+                declaration(
+                    &format!("{recipe}\nobservability: {{enabled: true, {option}}}"),
+                    dir.path(),
+                    policy
+                )
+                .is_err()
+            );
+        }
         let prepared = declaration(&yaml, dir.path(), policy)?;
         assert_eq!(prepared.compaction_policy().max_summary_length, Some(25000));
         assert_eq!(
