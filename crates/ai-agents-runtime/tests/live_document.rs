@@ -921,11 +921,67 @@ fn usage(obs: &ObservabilityManager, account: &SharedBudget, start: Instant) {
         );
     }
 }
+// Construct the same native binding in a no-send test without reading a live credential.
+fn page_provider(
+    case: Case,
+    preset: &str,
+    credential: impl FnOnce(&str) -> String,
+) -> Arc<dyn LLMProvider> {
+    use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
+    let (kind, key) = match preset {
+        OPENAI => (ProviderType::OpenAI, "OPENAI_API_KEY"),
+        ANTHROPIC => (ProviderType::Anthropic, "ANTHROPIC_API_KEY"),
+        _ => panic!("unsupported endpoint"),
+    };
+    // The prepared spec owns tool_output; the bare AgentSpec must reject that extension.
+    let spec = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&format!(
+        "{}llm: {{{preset}, tool_choice: auto, max_tokens: 2048}}\n",
+        case.yaml()
+    ))
+    .unwrap();
+    let cfg = spec.spec().llm.as_config().unwrap();
+    Arc::new(checked(
+        UnifiedLLMProvider::from_spec_config(
+            kind,
+            &cfg.model,
+            Some(credential(key)),
+            None,
+            cfg.to_provider_config(kind),
+        )
+        .and_then(|p| p.with_validated_tool_choice(ToolChoice::Auto)),
+        "provider setup",
+    ))
+}
+
+#[tokio::test]
+async fn page_probe_offline_binding() {
+    for preset in [OPENAI, ANTHROPIC] {
+        let provider = page_provider(Case::Korean, preset, |_| "offline-fixture".to_string());
+        assert!(provider.supports_tool_choice(&ToolChoice::Auto));
+        let doc = Document::new(false, true);
+        let _runner = docs_inner(Case::Korean, doc, None, &observations(), Some(provider));
+    }
+}
+
 fn docs(
     case: Case,
     doc: Arc<Document>,
     provider: Option<&str>,
     obs: &Arc<ObservabilityManager>,
+) -> Arc<AutonomyRunner> {
+    let transport = provider.filter(|_| case.corrects()).map(|p| {
+        page_provider(case, p, |key| {
+            std::env::var(key).expect("missing credential")
+        })
+    });
+    docs_inner(case, doc, provider, obs, transport)
+}
+fn docs_inner(
+    case: Case,
+    doc: Arc<Document>,
+    provider: Option<&str>,
+    obs: &Arc<ObservabilityManager>,
+    transport: Option<Arc<dyn LLMProvider>>,
 ) -> Arc<AutonomyRunner> {
     let mut extensions = AutonomyExtensions::builtins();
     extensions
@@ -943,33 +999,7 @@ fn docs(
         .register_validation_target("document", "dispatch", doc.clone())
         .unwrap();
     let mut builder = if case.corrects() {
-        let inner: Arc<dyn LLMProvider> = if let Some(p) = provider {
-            use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
-            let (kind, key) = match p {
-                OPENAI => (ProviderType::OpenAI, "OPENAI_API_KEY"),
-                ANTHROPIC => (ProviderType::Anthropic, "ANTHROPIC_API_KEY"),
-                _ => panic!("unsupported endpoint"),
-            };
-            let spec = ai_agents_runtime::spec::AgentSpec::from_yaml_strict(&format!(
-                "{}llm: {{{p}, tool_choice: auto, max_tokens: 2048}}\n",
-                case.yaml()
-            ))
-            .unwrap();
-            let cfg = spec.llm.as_config().unwrap();
-            Arc::new(checked(
-                UnifiedLLMProvider::from_spec_config(
-                    kind,
-                    &cfg.model,
-                    Some(std::env::var(key).expect("missing credential")),
-                    None,
-                    cfg.to_provider_config(kind),
-                )
-                .and_then(|p| p.with_validated_tool_choice(ToolChoice::Auto)),
-                "provider setup",
-            ))
-        } else {
-            Arc::new(Pages(0.into()))
-        };
+        let inner = transport.unwrap_or_else(|| Arc::new(Pages(0.into())));
         AgentBuilder::from_yaml(&case.yaml())
             .unwrap()
             .llm(Arc::new(PageProbe(inner, doc.clone())))
