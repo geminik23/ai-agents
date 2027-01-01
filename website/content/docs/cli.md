@@ -158,7 +158,7 @@ Omit `--plain` for the TUI. Review each separate startup choice: output retentio
 
 | Typed when idle | Result |
 |---|---|
-| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. Inspect the new job number. |
+| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. The lookup includes the configured search limits. Inspect the new job number and check the reported lines. |
 | `/explore ask 1 Locate the installation instructions` | Allow the primary model to select reads and searches of target 1. This sends the request and may send file text and incur charges. |
 | `/explore status 1` or `/explore wait 1` | Inspect job 1 and its current revision, or wait for up to two seconds. Waiting does not cancel it. |
 | `/explore correct 1 REV TEXT` | Replace `REV` with the observed revision. For a direct search this retires the old selection before a new search of the same file. For model work this requests a correction; check status for application or a missed correction. |

@@ -27,6 +27,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Repository investigations: apply configured search limits before binding a direct lookup so the executor can verify the exact operation
 - Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
 - Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
 - Repository requests: distinguish unclear instructions from missing file contents when deciding whether an edit or test is required

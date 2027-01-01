@@ -114,6 +114,51 @@ async fn explore_index_change_expires_evidence() -> Result<()> {
 }
 
 #[tokio::test]
+async fn explore_direct_read_binds_effective_limits() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.txt");
+    fs::write(&path, "intro\nneedle\n")?;
+    let host = foreground()?;
+    let provider = Arc::new(MockLLMProvider::new("unused"));
+    let yaml = YAML.replace(
+        "fail_closed: true",
+        "fail_closed: true, tools: {grep: {max_file_size_bytes: 2048}}",
+    );
+    for (key, limit) in [("default", 2048), ("narrow", 128)] {
+        let worker = Investigation::prepare(
+            &host,
+            &yaml,
+            dir.path(),
+            vec!["notes.txt".into()],
+            provider.clone(),
+        )
+        .await?;
+        let mut args = json!({"path":path,"pattern":"needle","output_mode":"content"});
+        if key == "narrow" {
+            args["max_file_size_bytes"] = json!(limit);
+        }
+        let job = worker.lookup(key, "grep", args.clone())?;
+        host.wait(job).await?;
+        let WorkOutcome::Read(record) = host.outcome(job)? else {
+            panic!("expected a direct read")
+        };
+        args["max_file_size_bytes"] = json!(limit);
+        assert!(
+            record.executed && record.success,
+            "{:?}",
+            record.policy.outcome
+        );
+        assert_eq!(record.executed_arguments, args);
+        assert_eq!(worker.evidence(host.status(job)?)?.lines[0].1, 2);
+        args["pattern"] = json!("other");
+        assert!(worker.lookup(key, "grep", args).is_err());
+    }
+    assert_eq!(provider.call_count(), 0);
+    assert!(host.shutdown().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn explore_real_file_while_chatting() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("notes.txt");
