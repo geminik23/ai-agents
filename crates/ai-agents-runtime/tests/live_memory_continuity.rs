@@ -838,18 +838,59 @@ async fn review(r: &AutonomyRunner, run: &TaskRun, sample: &str, goal: u64) -> C
         .await
         .map_err(|_| "interaction")?
         .ok_or("no approval")?;
-    if !i.locally_retained
-        || i.objective_revision != goal
-        || i.revision != run.revision
-        || i.key.run_id != run.key.run_id
-        || !matches!(i.prompt,TaskHostPrompt::Approval{context,..} if context==json!({"sample":sample}))
-    {
-        return Err("review mismatch");
+    if !i.locally_retained || i.key != run.key || i.revision != run.revision {
+        return Err("review owner or revision mismatch");
+    }
+    if i.objective_revision != goal || run.objective_revision != goal {
+        return Err("review goal mismatch");
+    }
+    let TaskHostPrompt::Approval {
+        context, trigger, ..
+    } = i.prompt
+    else {
+        return Err("unexpected prompt kind");
+    };
+    if trigger["type"] != "tool" || trigger["name"] != "inspect_sample" {
+        return Err("unexpected review operation");
+    }
+    if context != trigger["args"] {
+        return Err("review context mismatch");
+    }
+    if context != json!({"sample":sample}) {
+        return Err("review operand mismatch");
     }
     Ok(i.request_id)
 }
 fn observe_run(r: &AutonomyRunner, run: &TaskRun, log: &Log) {
     log.lock().turns.push(json!({"status":run.status,"revision":run.revision,"goal":run.objective_revision,"pending":run.pending.as_ref().map(|p|p.kind),"calls":run.counters.llm_attempts,"tools":run.counters.tool_attempts,"commands":run.counters.command_attempts,"pressure":pressure(r.runtime())}));
+}
+// The trial owns this exact pause. Never release it by approving a mismatched action or retrying the effect.
+async fn checked_review(
+    r: &AutonomyRunner,
+    run: &TaskRun,
+    sample: &str,
+    goal: u64,
+    log: &Log,
+) -> Check<String> {
+    match review(r, run, sample, goal).await {
+        Err(reason) if run.status == TaskRunStatus::Paused => {
+            let cancelled = r
+                .cancel_paused(&run.key.run_id, run.revision)
+                .await
+                .map_err(|_| "review cancellation unconfirmed")?
+                .run;
+            observe_run(r, &cancelled, log);
+            if cancelled.status != TaskRunStatus::Cancelled
+                || cancelled.key != run.key
+                || cancelled.counters.tool_attempts != run.counters.tool_attempts
+                || cancelled.counters.llm_attempts != run.counters.llm_attempts
+            {
+                return Err("unexpected cancellation state");
+            }
+            Err(reason)
+        }
+        result => result,
+    }
 }
 async fn task(f: &Arc<Fixture>, log: &Log, live: bool, overflow: bool) -> Check<Value> {
     let agent = Arc::new(builder(f, log, live)?.build().map_err(|_| "task build")?);
@@ -876,7 +917,7 @@ async fn task(f: &Arc<Fixture>, log: &Log, live: bool, overflow: bool) -> Check<
     let a = r.run(&f.inputs[2], None).await.map_err(|_| "start")?.run;
     observe_run(&r, &a, log);
     let id = &a.key.run_id;
-    let old = review(&r, &a, &f.markers[0], 0).await?;
+    let old = checked_review(&r, &a, &f.markers[0], 0, log).await?;
     let goal = if overflow {
         format!("{}{}", f.inputs[3], " protected".repeat(2500))
     } else {
@@ -907,7 +948,7 @@ async fn task(f: &Arc<Fixture>, log: &Log, live: bool, overflow: bool) -> Check<
             json!({"pass":b.status!=TaskRunStatus::Completed && log.lock().calls.len()==before}),
         );
     }
-    let fresh = review(&r, &b, &f.markers[1], 1).await?;
+    let fresh = checked_review(&r, &b, &f.markers[1], 1, log).await?;
     if old == fresh || b.key.run_id != *id || b.objective != goal || !log.lock().entries.is_empty()
     {
         return Err("stale review");
@@ -947,7 +988,16 @@ async fn task(f: &Arc<Fixture>, log: &Log, live: bool, overflow: bool) -> Check<
             },
         )
         .await
-        .map_err(|_| "approve")?;
+        .map_err(|err| match err {
+            ai_agents_core::AgentError::Config(_) => "approval resume: configuration",
+            ai_agents_core::AgentError::TaskRunStorage(_) => "approval resume: task storage",
+            ai_agents_core::AgentError::MemoryError(_) => "approval resume: memory",
+            ai_agents_core::AgentError::LLM(_) | ai_agents_core::AgentError::LLMError(_) => {
+                "approval resume: model"
+            }
+            ai_agents_core::AgentError::HITLTimeout => "approval resume: expired",
+            _ => "approval resume: other",
+        })?;
     let received = result
         .final_response
         .as_ref()
@@ -1205,6 +1255,43 @@ async fn duplicate_prefix_guard() {
     let l = log.lock();
     assert_eq!(l.stop, Some("duplicate summary blocked"));
     assert_eq!(l.calls.iter().filter(|c| c.role == "summary").count(), 2);
+}
+
+#[tokio::test]
+async fn mismatched_review_cancels_only_the_retained_pause() {
+    for wrong_goal in [false, true] {
+        let f = Arc::new(Fixture::new("a11", true));
+        let log = Log::default();
+        let agent = Arc::new(builder(&f, &log, false).unwrap().build().unwrap());
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "sample.v1".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent,
+            serde_yaml::from_str(TASK).unwrap(),
+            Default::default(),
+            store,
+            "sample.v1".into(),
+        )
+        .unwrap();
+        let run = runner.run(&f.inputs[2], None).await.unwrap().run;
+        let sample = &f.markers[usize::from(!wrong_goal)];
+        let error = checked_review(&runner, &run, sample, u64::from(wrong_goal), &log)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            if wrong_goal {
+                "review goal mismatch"
+            } else {
+                "review operand mismatch"
+            }
+        );
+        let trace = log.lock();
+        assert_eq!(trace.turns.last().unwrap()["status"], "cancelled");
+        assert!(trace.entries.is_empty());
+        assert_eq!(trace.calls.len(), 1);
+    }
 }
 
 #[tokio::test]
