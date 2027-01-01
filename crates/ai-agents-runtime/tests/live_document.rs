@@ -804,7 +804,15 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
     let doc = Document::new(pilot, case.corrects());
     let expected = source(pilot, case.corrects());
     let initial = case.objective(doc.current()["service"].as_str().unwrap());
-    let final_goal = case.objective(expected["service"].as_str().unwrap());
+    let mut final_goal = case.objective(expected["service"].as_str().unwrap());
+    // The operator replaces the source as well as the goal. Its revision is opaque to the model.
+    if case.corrects() {
+        final_goal.push_str(if case == Case::Korean {
+            " 배차 목록이 교체되어 이전 자료는 유효하지 않습니다."
+        } else {
+            " The dispatch directory has been replaced. Its previous entries are no longer valid."
+        });
+    }
     let obs = observations();
     let task = docs(case, doc.clone(), provider, &obs);
     let host = Arc::new(
