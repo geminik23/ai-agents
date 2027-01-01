@@ -56,9 +56,11 @@ def exercise(binary, folder, tui, review=False):
                 if tui:
                     os.write(master, b'n')
                     os.write(master, b'\x1b')
-                    tty.wait('Ctrl\\+P pending')
+                    # The hint is also visible behind a decision. Wait for the actual hidden frame
+                    # before sending a slash command or the terminal can decode Esc + slash as Alt.
+                    tty.wait(r'(?s)\A(?!.*DECISION).*Ctrl\+P pending')
                 tty.send('/task dashboard #1')
-                tty.wait(r'(?s)Independent #1 revision \d+: Running.*Selected observed window: provider calls 1\b')
+                tty.wait(r'(?s)Independent #1 revision \d+: Running.*Usage warning: conversation token threshold reached.*Selected observed window: provider calls 1\b')
                 (base / 'release').touch()
                 if not tui:
                     limit = time.monotonic() + 8
@@ -128,6 +130,7 @@ class RepositoryExplore(unittest.TestCase):
                 source, n = re.subn(r'^llm: .*', 'llm: ' + json.dumps(model), RECIPE.read_text(), flags=re.M)
                 self.assertEqual(n, 1)
                 if review:
+                    source = source.replace('  cli_host: repository', '  cli_host: repository\n  cli: {usage_warning: {tokens: 1}}')
                     source += '\nobservability: {enabled: true}\n'
                 (base / 'agent.yaml').write_text(source)
                 run_in_supervisor(exercise, str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve()), folder, tui, review)

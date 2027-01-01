@@ -289,7 +289,7 @@ pub struct App {
     task_panel: bool,
     task_selected: Option<String>,
     task_scroll: u16,
-    timeline: std::collections::VecDeque<String>,
+
     last_result: Option<Box<crate::session::SessionResult>>,
     save_dialog: crate::image_save::SaveDialog,
     pub(crate) commands:
@@ -388,6 +388,8 @@ impl App {
                     .fold(0u32, u32::saturating_add),
                 total: ctx.estimated_tokens(),
             });
+        self.dashboard
+            .retained(self.memory_reading.as_ref().map(|v| (v.messages, v.total)));
     }
 
     // Hidden prompts still own the next reply. Never steal focus from a decision, attachment or save.
@@ -439,10 +441,6 @@ impl App {
             }
             Output::Dashboard(_) => (),
             Output::Text(text) => {
-                self.timeline.push_back(text.chars().take(2048).collect());
-                while self.timeline.len() > 128 {
-                    self.timeline.pop_front();
-                }
                 self.chat
                     .streaming_content
                     .get_or_insert_with(String::new)
@@ -542,8 +540,7 @@ impl App {
         if let Some((id, _, _)) = self.host_prompt.as_ref() {
             lines.insert(0, format!("Pending decision {id} | Ctrl+P reopens"));
         }
-        lines.push("Timeline (bounded observations; not completion authority):".into());
-        lines.extend(self.timeline.iter().cloned());
+        // Chat and control text is not scoped to the selected work. Keep it out of this view.
         Paragraph::new(lines.join("\n"))
             .wrap(Wrap { trim: false })
             .scroll((self.task_scroll, 0))
@@ -643,7 +640,7 @@ impl App {
                 self.task_selected = None;
                 self.task_scroll = 0;
                 self.last_result = None;
-                self.timeline.clear();
+
                 self.last_tool_call = None;
                 self.current_tools.clear();
                 self.observed_tool_names.clear();
@@ -745,7 +742,7 @@ impl App {
             dashboard,
             task_selected: None,
             task_scroll: 0,
-            timeline: Default::default(),
+
             last_result: None,
             save_dialog: Default::default(),
             commands: Default::default(),
@@ -1084,6 +1081,9 @@ impl App {
 
         if key.code == KeyCode::F(10) {
             self.task_panel = !self.task_panel;
+            if self.task_panel && self.task_selected.is_none() {
+                self.task_selected = self.dashboard.keys().into_iter().next();
+            }
             return UpdateResult::Continue;
         }
         if self.task_panel && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -3072,7 +3072,8 @@ mod tests {
         let mut app = test_app();
         app.agent.set_actor_id("shared").unwrap();
         app.add_system_message("private message");
-        app.timeline.push_back("previous task".into());
+        app.dashboard.retained(Some((2, 37)));
+        let has_previous = |app: &App| app.dashboard.lines(None).join("\n").contains("~37 tokens");
         let old = app.agent.session_info();
         app.host_busy = true;
         app.handle_slash_command("/new").await;
@@ -3083,7 +3084,7 @@ mod tests {
             let result = app.commands.next().await.unwrap();
             app.finish_command(result);
             assert_eq!(app.agent.session_info(), old);
-            assert!(!app.timeline.is_empty());
+            assert!(has_previous(&app));
         }
         assert!(
             app.chat
@@ -3098,7 +3099,7 @@ mod tests {
         app.finish_command(result);
         assert_ne!(app.agent.session_info().id, old.id);
         assert_eq!(app.agent.actor_id().as_deref(), Some("shared"));
-        assert!(app.timeline.is_empty());
+        assert!(!has_previous(&app));
         assert_eq!(app.chat.messages.len(), 1);
         assert!(app.chat.messages[0].content.contains("New conversation"));
     }

@@ -1074,6 +1074,14 @@ Opt in with one live `Arc<IndependentWorkHost>` per authenticated conversation. 
 
 The [embedded terminal hosts](@/docs/cli.md#embedded-delivery) handle idle presentation without an additional model call. The offline `independent-work` example above demonstrates a separate simulated receipt.
 
+### Inspecting work without consuming a notice (development) {#work-inspection}
+
+`DeliverySession::observations()` lists only live selections for which the recipient authorizes that status and explicitly opts in with `DeliveryRecipient::allow_inspection`. The default is no listing. A separate `allow_budget_inspection()` grant enables `observed_budget()` only for operators authorized to see the entire account. Do not grant this to a viewer restricted to a subset of the account. Neither method issues an attempt or discloses report text.
+
+A `WorkObservation` is an immediate local sample, not a subscription or a receipt. Reinspect after queuing, compare `same_projection` and serialize revocation with final output admission. Discard stale rows and totals before writing. Never retain host locks while writing to a device. `WorkId::observation_id()` identifies the job; `usage_scope` changes with a new attempt. Neither grants authority. Do not retry an operation to refresh a view.
+
+Use `AutonomyRunner::task_panel(run_id, local_labels)` for a validated display and optional goal revision and details from one checkpoint. Only enable local labels on an authenticated private terminal. `RuntimeAgent::inspection_session()` rejects unconfirmed restore. `last_request_pressure()` reports the last successful main input preparation under request compaction. `output_inventory(None)` samples ordinary output; a retained task needs the exact local run and goal revision. The tuple counts available sources and retained expiry markers and flags incomplete capture. It does not authorize a reader. See the [terminal view](@/docs/cli.md#task-dashboard).
+
 ### Foreground host scopes and sessions {#foreground-host-scopes-and-sessions-development-only}
 
 `TaskHostScope::from_spec(spec, base_dir, actor)` resolves an authorized normalized declaration and external skill definitions without constructing providers, reading provider credentials or starting work. Use `AgentBuilder::task_host_scope(scope)` to compare and retain the definitions actually loaded by the builder before `build_task_host().await`. The builder does not independently reread those definitions during final construction. A changed declaration fails instead of binding another configuration's journal. `scope.task_options()` is a lower-level explicit namespace option; it does not perform that builder comparison.

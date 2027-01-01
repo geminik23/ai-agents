@@ -416,7 +416,25 @@ impl CliRepl {
                 if draft.has_items() || draft.waiting() || save_dialog.pending() {
                     io.write("Finish the pending input before inspection.\n")
                         .await?;
-                } else if let Some(request) = io.dashboard.as_ref().and_then(|d| d.request(input)) {
+                } else if let Some(board) = io.dashboard.clone()
+                    && let Some(request) = board.request(input)
+                {
+                    // Only the idle command samples memory. A slow custom store cannot block cancellation.
+                    let Some(reading) = io
+                        .observe(tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            self.agent.memory_context(),
+                        ))
+                        .await
+                    else {
+                        break;
+                    };
+                    board.retained(
+                        reading
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|ctx| (ctx.messages.len(), ctx.estimated_tokens())),
+                    );
                     io.send_ui(crate::session::Output::Dashboard(request))
                         .await?;
                 } else {

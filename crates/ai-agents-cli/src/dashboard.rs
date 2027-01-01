@@ -9,6 +9,34 @@ use std::{
 use ai_agents::observability::{ObservabilityCursor, ProviderUsage};
 type Scope = (uuid::Uuid, u64, Option<String>);
 
+#[derive(Clone, Copy, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Warnings {
+    tokens: Option<u64>,
+    micro_usd: Option<u64>,
+}
+
+impl Warnings {
+    pub(crate) fn read(spec: &ai_agents::spec::AgentSpec) -> anyhow::Result<Self> {
+        let Some(value) = spec
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("cli"))
+            .and_then(|m| m.get("usage_warning"))
+        else {
+            return Ok(Self::default());
+        };
+        let setting: Self = serde_json::from_value(value.clone()).map_err(|_| {
+            anyhow::anyhow!("metadata.cli.usage_warning expects unsigned tokens or micro_usd")
+        })?;
+        anyhow::ensure!(
+            spec.observability.enabled && (setting.tokens.is_some() || setting.micro_usd.is_some()),
+            "metadata.cli.usage_warning requires observability.enabled and a threshold"
+        );
+        Ok(setting)
+    }
+}
+
 #[derive(Default)]
 struct Usage {
     window: String,
@@ -73,6 +101,8 @@ struct History {
     scope: Option<Scope>,
     window: String,
     runs: BTreeMap<String, Row>,
+    retained: Option<(usize, u32)>,
+    timeline: std::collections::VecDeque<(String, u64, ai_agents::TaskRunStatus)>,
 }
 
 pub(crate) struct Dashboard {
@@ -80,6 +110,7 @@ pub(crate) struct Dashboard {
     history: Mutex<History>,
     since: Option<ObservabilityCursor>,
     usage: Mutex<Usage>,
+    warnings: Warnings,
     delivery: Option<Weak<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
     permissions: Option<Weak<crate::repository::permissions::Controller>>,
@@ -124,6 +155,7 @@ impl Dashboard {
             history: Mutex::default(),
             since: agent.observability().map(|manager| manager.event_cursor()),
             usage: Mutex::default(),
+            warnings: io.map(|io| io.usage_warning).unwrap_or_default(),
             delivery: io.and_then(|i| i.delivery.as_ref()).map(Arc::downgrade),
             #[cfg(target_os = "linux")]
             permissions: io.and_then(|i| i.permissions.as_ref()).map(Arc::downgrade),
@@ -150,6 +182,8 @@ impl Dashboard {
         let mut history = self.history.lock().unwrap();
         if history.scope != scope {
             history.runs.clear();
+            history.retained = None;
+            history.timeline.clear();
             history.window = uuid::Uuid::new_v4().to_string();
             history.scope = scope;
         }
@@ -185,8 +219,18 @@ impl Dashboard {
             runs.remove(&old);
         }
         let first = runs.is_empty();
+        let observation = (id.clone(), display.summary.revision, display.summary.status);
         runs.insert(id, (display, details));
+        if history.timeline.back() != Some(&observation) {
+            history.timeline.push_back(observation);
+            if history.timeline.len() > 128 {
+                history.timeline.pop_front();
+            }
+        }
         first
+    }
+    pub(crate) fn retained(&self, reading: Option<(usize, u32)>) {
+        self.history().retained = reading;
     }
     pub(crate) fn run(&self, id: &str) -> Option<TaskRunDisplay> {
         self.history().runs.get(id).map(|r| r.0.clone())
@@ -281,11 +325,27 @@ impl Dashboard {
                 )
             })
             .collect();
+        let total = ProviderUsage::from_events(all, incomplete);
+        let warnings = total.warnings(self.warnings.tokens, self.warnings.micro_usd);
+        let mut lines = usage_lines("Conversation", total);
+        if warnings.tokens {
+            lines.push(
+                "Usage warning: conversation token threshold reached (observed window)".into(),
+            );
+        }
+        if warnings.cost {
+            lines.push("Usage warning: conversation cost threshold reached (estimate)".into());
+        }
+        if warnings.incomplete
+            && (self.warnings.tokens.is_some() || self.warnings.micro_usd.is_some())
+        {
+            lines.push("Warning coverage incomplete; no headroom guarantee".into());
+        }
         *self.usage.lock().unwrap() = Usage {
             window,
             workers,
             by_id,
-            lines: usage_lines("Conversation", ProviderUsage::from_events(all, incomplete)),
+            lines,
         };
     }
 
@@ -313,11 +373,20 @@ impl Dashboard {
         }
         let workers = self.workers();
         let history = self.history();
+        if let Some((messages, estimate)) = history.retained {
+            lines.push(format!("Last idle retained estimate: ~{estimate} tokens ({messages} messages); not provider usage"));
+        }
         let runs = &history.runs;
         let first = runs.keys().next().or_else(|| workers.keys().next());
         let first = first.cloned();
         let key = selected.or(first.as_deref());
         let row = key.and_then(|k| runs.get(k)).cloned();
+        let timeline: Vec<_> = history
+            .timeline
+            .iter()
+            .filter(|(id, _, _)| Some(id.as_str()) == key && row.is_some())
+            .map(|(_, revision, status)| format!("Observed revision {revision}: {status:?}"))
+            .collect();
         let mut summary = Vec::new();
         for (id, (v, _)) in runs {
             summary.push(format!(
@@ -500,6 +569,7 @@ impl Dashboard {
         }
         lines.extend(summary);
         lines.extend(local);
+        lines.extend(timeline);
         // Never keep even a count derived from a withdrawn row. Recheck after formatting,
         // including when the work ID survived an attempt change or output backpressure.
         let current = self.workers();
@@ -524,6 +594,12 @@ fn task_lines(lines: &mut Vec<String>, display: &TaskRunDisplay) {
     let s = &display.summary;
     let c = &display.counters;
     let l = &display.limits;
+    if let Some(max) = l.max_micro_usd {
+        lines.push(format!(
+            "Task charged allowance: {}/{max} micro-USD (not an invoice)",
+            c.charged_micro_usd
+        ));
+    }
     lines.push(format!(
         "Run {} revision {}: {:?} | cancel requested: {}",
         s.key.run_id, s.revision, s.status, s.cancel_requested

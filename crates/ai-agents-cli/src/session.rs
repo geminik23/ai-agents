@@ -278,6 +278,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
     pub(crate) dashboard: Option<Arc<crate::dashboard::Dashboard>>,
+    pub(crate) usage_warning: crate::dashboard::Warnings,
     pub(crate) conversation_commands: bool,
     pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
@@ -460,6 +461,7 @@ impl FrontendSession {
         let (callback_tx, callbacks) = mpsc::channel(32);
         Self {
             input,
+            usage_warning: Default::default(),
             dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
@@ -501,6 +503,7 @@ impl FrontendSession {
             Self {
                 input,
                 ui: true,
+                usage_warning: Default::default(),
                 dashboard: None,
                 delivery: None,
                 ui_generation: 0,
@@ -737,10 +740,22 @@ impl FrontendSession {
     where
         F: Future<Output = Result<OperationResult>> + Send,
     {
+        self.drive_observed(work, events, None).await
+    }
+
+    async fn drive_observed<F>(
+        &mut self,
+        work: F,
+        events: mpsc::Receiver<String>,
+        restored: Option<RestoredTask>,
+    ) -> Result<SessionResult>
+    where
+        F: Future<Output = Result<OperationResult>> + Send,
+    {
         // The opaque attribution tag is not a control or storage identity. Include callbacks and resumes.
         let window = self.dashboard.as_ref().and_then(|board| board.window());
         let delivery = self.delivery.clone();
-        let operation = Box::pin(self.drive_inner(work, events, None));
+        let operation = Box::pin(self.drive_inner(work, events, restored));
         let drive = async move {
             if let Some(delivery) = delivery {
                 delivery.foreground(operation).await
@@ -764,7 +779,7 @@ impl FrontendSession {
         let initial = restored.1.clone();
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
-        self.drive_inner(
+        self.drive_observed(
             async { Ok(OperationResult::Task(Box::new(initial))) },
             rx,
             Some(restored),
@@ -2305,6 +2320,7 @@ mod tests {
             .unwrap();
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
+            usage_warning: Default::default(),
             dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
