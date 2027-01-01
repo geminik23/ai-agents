@@ -245,6 +245,69 @@ async fn corrected_investigation_keeps_the_new_line_when_the_old_scan_finishes_l
     Ok(())
 }
 
+// A completed model turn on a replacement file cannot borrow an undelivered read from the original.
+#[tokio::test]
+async fn replaced_document_with_no_read_cannot_deliver_a_stale_report() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("notes.txt");
+    fs::write(&file, "first")?;
+    let host = Arc::new(foreground()?);
+    let mut model = MockLLMProvider::new("fixture");
+    model.set_response("done");
+    let provider = Arc::new(model);
+    let prepare = || {
+        Investigation::prepare(
+            &host,
+            YAML,
+            dir.path(),
+            vec!["notes.txt".into()],
+            provider.clone(),
+        )
+    };
+    let first = prepare().await?;
+    let expiry = std::time::Instant::now() + Duration::from_secs(30);
+    let goal = host.delivery_goal(None, expiry)?;
+    let old = first.lookup("v1", "file_read", json!({"path":file}))?;
+    host.bind_delivery(goal, old)?;
+    let seen = timeout(Duration::from_secs(10), host.wait(old)).await??;
+    assert_eq!(first.evidence(seen)?.reads.len(), 1);
+    let reporters = Arc::new(std::sync::Mutex::new(vec![first.reporter()]));
+    let sources = reporters.clone();
+    let recipient = InvestigationRecipient(move |work| {
+        sources
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|report| report(work))
+    });
+    let endpoint = host.connect_delivery(Arc::new(recipient), 2)?;
+    let stale = endpoint.pending()?.unwrap();
+    assert!(first.reporter()(seen).is_some());
+    fs::write(&file, "replacement")?;
+    let next = host.delivery_goal(Some((goal, Some(seen))), expiry)?;
+    let second = prepare().await?;
+    reporters.lock().unwrap().push(second.reporter());
+    let id = second.investigate("v2", "Check the replacement".into())?;
+    host.bind_delivery(next, id)?;
+    let current = timeout(Duration::from_secs(10), host.wait(id)).await??;
+    assert_eq!(current.phase, WorkPhase::Finished(TaskRunStatus::Completed));
+    assert!(second.evidence(current).is_err());
+    let notice = endpoint.pending()?.unwrap();
+    assert_eq!(notice.work().id, id);
+    assert!(endpoint.present(stale).is_err());
+    let (attempt, text) = endpoint.present(notice)?;
+    assert!(!attempt.includes_report() && text.contains("no verified report"));
+    endpoint.displayed(attempt)?;
+    fs::write(&file, "first")?;
+    assert!(first.evidence(seen).is_err());
+    assert!(!endpoint.visible(attempt));
+    assert!(endpoint.acknowledge(attempt).is_err());
+    assert_eq!(host.budget().snapshot().tool_calls, 1);
+    assert_eq!(provider.call_count(), 1);
+    assert!(host.shutdown().await.is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn explore_cancel_after_body_entry_never_replays() -> Result<()> {
     let dir = tempfile::tempdir()?;

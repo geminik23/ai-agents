@@ -50,7 +50,10 @@ impl Tool for Seats {
         "Read seat availability without reserving seats"
     }
     fn input_schema(&self) -> Value {
-        json!({"type":"object","properties":{"hour":{"type":"integer"}},"required":["hour"]})
+        json!({"type":"object", "properties":{
+            "hour":{"type":"integer", "minimum":0, "maximum":23},
+            "guests":{"type":"integer", "minimum":1}
+        }, "required":["hour", "guests"]})
     }
     fn safety_metadata(&self) -> ToolSafetyMetadata {
         ToolSafetyMetadata::read_only(ToolOperationKind::Read)
@@ -58,7 +61,13 @@ impl Tool for Seats {
     async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
         self.entered.notify_one();
         self.release.notified().await;
-        ToolResult::ok(json!({"available":if args["hour"]==19 {4}else{0}}).to_string())
+        let seats = if args["hour"] == 19 { 4 } else { 0 };
+        let available = if args["guests"].as_u64().is_some_and(|n| n <= seats) {
+            seats
+        } else {
+            0
+        };
+        ToolResult::ok(json!({"available":available}).to_string())
     }
 }
 
@@ -158,7 +167,7 @@ async fn main() -> Result<()> {
     let operation = WorkOperation::Read {
         agent: Arc::new(worker),
         tool: "availability".into(),
-        arguments: json!({"hour":19}),
+        arguments: json!({"hour":19,"guests":4}),
     };
     let id = host.submit("party", operation.clone(), seats.clone())?;
     host.bind_delivery(first, id)?;
@@ -184,7 +193,7 @@ async fn main() -> Result<()> {
             WorkOperation::Read {
                 agent: Arc::new(worker),
                 tool: "availability".into(),
-                arguments: json!({"hour":hour}),
+                arguments: json!({"hour":hour,"guests":4}),
             },
             later.clone(),
         )?;
@@ -192,6 +201,14 @@ async fn main() -> Result<()> {
         later.entered.notified().await;
         later.release.notify_one();
         let notice = session.wait().await?;
+        assert_eq!(notice.work().id, second);
+        let WorkOutcome::Read(current_read) = host.outcome(second)? else {
+            return Err("expected a replacement receipt".into());
+        };
+        assert_eq!(
+            current_read.executed_arguments,
+            json!({"hour":hour,"guests":4})
+        );
         let (attempt, text) = session.present(notice)?;
         assert!(text.contains(&format!("{hour}:00, 0 available")));
         println!("{text}");
@@ -203,6 +220,7 @@ async fn main() -> Result<()> {
             return Err("expected a tool receipt".into());
         };
         assert!(record.executed && record.success);
+        assert_eq!(record.executed_arguments, json!({"hour":19,"guests":4}));
         assert_eq!(
             serde_json::from_str::<Value>(&record.output)?["available"],
             4

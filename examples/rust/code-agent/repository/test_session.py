@@ -69,6 +69,12 @@ def local_model(
             if summarizing:
                 # Preserve only a marker the model actually received; never synthesize lost history.
                 reply = "preserve-marker" if "preserve-marker" in first["content"] else "prior"
+                # Only a summary that consumed the preceding output can advance its lineage.
+                lineage = re.search(r'old-pass(?:/merged)*', first['content'])
+                if lineage:
+                    reply += ' ' + lineage[0]
+                    if first['content'].startswith('Merge the following conversation'):
+                        reply += '/merged'
             elif resolving:
                 payload = json.loads(request["messages"][-1]["content"])
                 if "change_targets" in payload["context"]:
@@ -2214,10 +2220,10 @@ class RepositorySession(unittest.TestCase):
         return recipe.replace('compress_at_context_percent: 80',
                               f'compress_at_context_percent: 1, summarize_batch_size: {batch_size}')
 
-    def prime_history(self):
+    def prime_history(self, *, prior='preserve-marker'):
         steps = [('Type retain', 'retain'), ('Type compact', 'compact'), ('Type explore', 'explore')]
         replies = []
-        for label in ['preserve-marker', 'second', 'third', 'fourth']:
+        for label in [prior, 'second', 'third', 'fourth']:
             question = f'Discuss {label}: ' + 'context ' * 100 + 'end'
             self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
             steps.append(('You > ', question))
@@ -2257,11 +2263,17 @@ class RepositorySession(unittest.TestCase):
         # With smaller batches the unchanged 48-call task ceiling stops work before the edit.
         self.exercise_long_repair(batch_size=2, expect_limit=True)
 
-    def exercise_long_repair(self, *, batch_size, expect_limit=False):
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires approved isolated Python processes and a disposable edit')
+    def test_revised_check_after_repeated_merges_and_approval(self):
+        self.exercise_long_repair(batch_size=2, revise=True)
+
+    def exercise_long_repair(self, *, batch_size, expect_limit=False, revise=False):
         import sys
         if not os.environ.get('AI_AGENTS_CLI_BIN'):
             self.skipTest('requires standard CLI')
-        steps, replies = self.prime_history()
+        history = 'preserve-marker Historical result: old-pass' if revise else 'preserve-marker'
+        steps, replies = self.prime_history(prior=history)
         objective = 'Fix src/lib.rs, preserve the comment, pass the check and report its final exit.'
         original = '// user change\n' + self.lib.read_text()
         self.lib.write_text(original)
@@ -2295,16 +2307,46 @@ class RepositorySession(unittest.TestCase):
             self.assertIn('range-only-value', request['messages'][-1]['content'])
             return 'Failed.'
         # A definite mismatch exercises response-only rework, not an ambiguous missing value.
+        targets = ['src/lib.rs']
+        if revise:
+            # Preserve the old verdict as history, but require a different check on the revised goal.
+            source = self.root / 'src/locations.txt'
+            source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
+            targets.append('src/locations.txt')
+            old = 'Find the definition and caller and check the original source.'
+            baseline = [sys.executable, '-c', "from pathlib import Path; assert 'user change' in Path('src/lib.rs').read_text(); print('baseline')"]
+            policy['checks'].append({'id':'baseline', 'argv':baseline, 'evidence':{'type':'stdout_line','line':'baseline'}})
+            self.outcomes[old] = [{'kind':'check','id':'baseline','count':1}]
+            self.outcomes[(old, 'changes')] = {'change':False, 'repair':False, 'paths':[], 'contains':{}}
+            self.judgments.extend([1.0] * 4 + [0.0])
+            replies += [('grep', {'path':str(source), 'pattern':'found_here', 'output_mode':'content'}),
+                        ('command', {'argv':baseline, 'cwd':str(self.root)}), 'Checked the baseline.']
+            steps += [('You > ', old), ('Reply > ', 'yes'),
+                      ('Question: Completion is not proven', self.revise_objective(objective)),
+                      ('Host continuation: enter continue', 'continue')]
+        else:
+            steps.append(('You > ', objective))
+
+        def configure(spec):
+            recipe = self.long_recipe(spec, batch_size=batch_size)
+            if not revise:
+                return recipe
+            # Budget for the extra goal and three short batches per preparation. The separate
+            # exhaustion control above exercises the unmodified recipe ceilings.
+            return (recipe.replace('max_llm_calls: 48', 'max_llm_calls: 128')
+                    .replace('max_llm_calls: 96', 'max_llm_calls: 192')
+                    .replace('summarize_batch_size: 2', 'summarize_batch_size: 2, max_recent_messages: 2'))
+
         replies += [command, find, page, report, self.read, self.edit, command, 'Exit code 1.', 'Exit code 0.']
         approvals = 1 if expect_limit else 3
         events, requests = self.session(
-            replies, steps + [('You > ', objective)] + [('Reply > ', 'yes')] * approvals,
-            targets=['src/lib.rs'], trusted_policy=policy,
-            configure=lambda spec: self.long_recipe(spec, batch_size=batch_size),
+            replies, steps + [('Reply > ', 'yes')] * approvals,
+            targets=targets, trusted_policy=policy,
+            configure=configure,
             unused_replies=replies[-4:] if expect_limit else (),
         )
         self.assert_compacted(requests, objective)
-        self.assertEqual(sum(e['event'] == 'review' for e in events), approvals)
+        self.assertEqual(sum(e['event'] == 'review' for e in events), approvals + int(revise))
         self.assertEqual(len(refs), 1)
         if expect_limit:
             self.assertEqual(events[-1]['task']['status'], 'limit_reached')
@@ -2316,9 +2358,48 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(counter.read_text(), 'xx')
         self.assertTrue(self.lib.read_text().startswith('// user change\n'))
         self.assertIn('last.1.max(end)', self.lib.read_text())
-        self.assertEqual([e['verified'] for e in events if e['event']=='test'], [False,True])
+        if revise:
+            task = events[-1]['task']
+            self.assertEqual((task['objective_revision'], task['objective']), (1, objective))
+            reviews = [e for e in events if e['event'] == 'review']
+            self.assertEqual({e['run'] for e in reviews}, {task['run_id']})
+            self.assertEqual(len({e['request'] for e in reviews}), 4)
+            self.assertEqual([e['check'] for e in events if e['event'] == 'test'],
+                             ['baseline', 'selected', 'selected'])
+            self.assertTrue(any('150001' in json.dumps(r) and '150002' in json.dumps(r) for r in requests if r.get('tools')))
+            ceilings = []
+            for request in requests:
+                messages = request['messages']
+                if (len(messages) == 1 and messages[0]['role'] == 'user'
+                        and messages[0]['content'].startswith(('Summarize the following', 'Merge the following'))):
+                    for private in (objective, 'range-only-value', 'Discuss fourth', 'Autonomy controller'):
+                        self.assertNotIn(private, messages[0]['content'])
+                for controller in working_controllers([request]):
+                    if controller['objective'] != objective:
+                        continue
+                    view = controller['working_context']
+                    self.assertEqual(view['objective_revision'], 1)
+                    for marker in ('preserve-marker old-pass/merged/merged', 'Discuss fourth'):
+                        self.assertIn(marker, json.dumps(messages))
+                    ceilings.append(view['rework_ceiling'])
+                    check, = view['checks']
+                    self.assertTrue(check['current'])
+                    facts = {(fact['kind'], fact['status']) for fact in check['requirements']}
+                    if view['rework_ceiling'] == 'repair':
+                        # The missing edit takes precedence in the short reason, not in the facts.
+                        self.assertEqual(check['reason'], 'missing_change')
+                        self.assertIn(('change', 'missing'), facts)
+                        self.assertIn(('check', 'failed'), facts)
+                    else:
+                        self.assertEqual(check['reason'], 'report_mismatch')
+                        self.assertIn(('check', 'satisfied'), facts)
+                        self.assertIn(('response', 'missing'), facts)
+            self.assertEqual(ceilings, ['repair', 'response_only'])
+        expected = ['command','search_output','read_output','file_read','file_edit','command']
+        self.assertEqual([e['verified'] for e in events if e['event']=='test'],
+                         ([True] if revise else []) + [False, True])
         self.assertEqual([e['tool'] for e in events if e['event']=='tool' and e['executed']],
-                         ['command','search_output','read_output','file_read','file_edit','command'])
+                         (['grep', 'command'] if revise else []) + expected)
         self.assertEqual([e['reason_code'] for e in events if e['event']=='validation'][-2:],
                          ['exit_report_mismatch','satisfied'])
         self.assertEqual(events[-1]['task']['status'], 'completed')
@@ -2880,6 +2961,35 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(revised["objective"], "Run the repository tests now.")
         self.assertEqual(json.loads(revised["response"])["objective_revision"], 1)
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_request_classification_does_not_certify_a_read_answer(self):
+        objective = 'Report the heading from guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        guide.write_text('# Calendar\nPrivate fixture body\n')
+        for label, effect, score in [('unclear', 0.5, None), ('weak', 0, 0.2), ('accepted', 0, 1)]:
+            self.requirements[:] = [effect]
+            self.judgments[:] = [] if score is None else [score]
+            steps = [('You > ', objective)]
+            if label != 'accepted':
+                steps.append(('Question: Completion is not proven', 'stop'))
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), 'The heading is Calendar.'],
+                steps, label=label,
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            predicate, *relevance = judge_inputs(requests)
+            self.assertEqual(json.loads(predicate['response'])['observation'], 'effect_requirement')
+            self.assertIn('Classify the current request, not the answer or the evidence', predicate['criteria'][0])
+            self.assertNotIn('Calendar', json.dumps(predicate))
+            self.assertNotIn('Private fixture body', json.dumps([predicate, *relevance]))
+            if relevance:
+                self.assertIn('Calendar', json.loads(relevance[0]['response'])['reply'])
+            self.assertEqual(len(relevance), int(score is not None))
+            verdict, = [e for e in events if e['event'] == 'validation']
+            self.assertEqual(verdict['reason_code'], {'unclear': 'unresolved', 'weak': 'insufficient_relevance',
+                                                       'accepted': 'satisfied'}[label])
+            self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
 
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])

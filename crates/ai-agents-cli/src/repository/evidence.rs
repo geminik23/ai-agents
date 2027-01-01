@@ -1475,12 +1475,14 @@ impl Requirement {
                     && (task.operator_guidance().is_some()
                         || task.previous_exchange().is_some())) =>
             {
+                // This observation deliberately omits the candidate and tool output. Asking it to
+                // verify fulfillment would make an explicit read look like an unresolved reference.
                 let mut predicate = config.clone();
                 predicate.criteria = vec![format!(
-                    "Set the JSON overall_score field to 1 if the CURRENT operator objective requires {action} now, or 0 otherwise. Distinguish requested actions from discussion, previous work, or deferred actions. Use 0.5 whenever a reference needed to evaluate fulfillment cannot be resolved from the supplied data, even if the type of action is obvious. Use preceding dialogue only to resolve that reference."
+                    "Classify the current request, not the answer or the evidence. The response field contains classification metadata, not an attempted answer. Set overall_score to 1 if the operator requires {action} now, or 0 if not. Discussion, previous work and deferred actions do not require that effect now. Return 0.5 if the requested action or target is unclear, including an unresolved reference to earlier dialogue. Use earlier dialogue only to resolve references. Missing workspace contents or results do not by themselves make the request ambiguous."
                 )];
                 if self == Self::Either && first.is_none() {
-                    predicate.criteria.push("A zero score certifies BOTH that this objective is self-contained for judging its answer and that neither effect is required. If earlier dialogue is needed to identify the requested answer or target, return 0.5 even for discussion only.".into());
+                    predicate.criteria.push("Return 0 only if neither effect is required and the request can be understood without earlier dialogue. If earlier dialogue is needed to identify the requested answer or target, return 0.5 even for discussion only.".into());
                 }
                 let (id, dialogue) = if first.is_some() {
                     (reference.as_str(), PriorDialogue::Required)

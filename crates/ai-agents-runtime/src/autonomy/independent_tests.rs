@@ -38,39 +38,51 @@ async fn independent_question_and_shutdown() {
     }).await.unwrap();
 }
 
+// Wait for the terminal write, but withhold its ACK from the live runner until the caller releases it.
+async fn held_completion(
+    host: &IndependentWorkHost,
+) -> (
+    WorkId,
+    Arc<super::continuation_test_support::ReceiptStore>,
+    Arc<RecordingProvider>,
+) {
+    use super::continuation_test_support::{ReceiptStore, store};
+    let p = RecordingProvider::new(&["done"]);
+    let (agent, _, _) = fixture(p.clone(), 4);
+    let fault = ReceiptStore::new(
+        store(agent.info().id, "late.v1", false).await,
+        "hold",
+        TaskRunStatus::Completed,
+    );
+    fault.armed.store(true, Ordering::SeqCst);
+    let runner = AutonomyRunner::try_new(
+        agent,
+        runner_tests::config(4),
+        Default::default(),
+        fault.clone(),
+        "late.v1".into(),
+    )
+    .unwrap();
+    let id = host
+        .submit(
+            "a",
+            WorkOperation::Task {
+                runner: Arc::new(runner),
+                objective: "original".into(),
+            },
+            Arc::new(Target::default()),
+        )
+        .unwrap();
+    fault.reached.acquire().await.unwrap().forget();
+    (id, fault, p)
+}
+
 // Hold the final storage response past the last safe revision boundary.
 #[tokio::test]
 async fn independent_late_correction_keeps_original_outcome() {
-    use super::continuation_test_support::{ReceiptStore, store};
     timeout(Duration::from_secs(10), async {
-        let p = RecordingProvider::new(&["done"]);
-        let (agent, _, _) = fixture(p.clone(), 4);
-        let fault = ReceiptStore::new(
-            store(agent.info().id, "late.v1", false).await,
-            "hold",
-            TaskRunStatus::Completed,
-        );
-        fault.armed.store(true, Ordering::SeqCst);
-        let runner = AutonomyRunner::try_new(
-            agent,
-            runner_tests::config(4),
-            Default::default(),
-            fault.clone(),
-            "late.v1".into(),
-        )
-        .unwrap();
         let host = host(1, 1);
-        let id = host
-            .submit(
-                "a",
-                WorkOperation::Task {
-                    runner: Arc::new(runner),
-                    objective: "original".into(),
-                },
-                Arc::new(Target::default()),
-            )
-            .unwrap();
-        fault.reached.acquire().await.unwrap().forget();
+        let (id, fault, p) = held_completion(&host).await;
         host.correct(host.status(id).unwrap(), "late".into())
             .unwrap();
         fault.release.add_permits(1);
@@ -271,98 +283,112 @@ async fn independent_lost_ack_retains_owner() {
     }
 }
 
-// Interleave an acknowledged approval, another job, unrelated chat, then retire the exact old approval.
+// One slot proves the pause releases capacity. Two allow the other write to precede the pause.
 #[tokio::test]
 async fn independent_approval_isolated_across_turns() {
-    timeout(Duration::from_secs(10), async {
-        let host = Arc::new(host(1, 2));
-        let endpoint = host
-            .connect_delivery(Arc::new(Recipient::default()), 1)
+    for slots in [1, 2] {
+        timeout(Duration::from_secs(10), approval_with_delayed_result(slots))
+            .await
             .unwrap();
-        let provider = RecordingProvider::new(&["done", "done", "done"]);
-        let (agent, _, store) = fixture(provider.clone(), 8);
-        let mut config = runner_tests::config(8);
-        config.defaults.lifecycle = Some(
-            serde_json::from_value(serde_json::json!([{"id":"work"},{"id":"verify"}])).unwrap(),
-        );
-        config.defaults.supervision = Some(SupervisionConfig {
-            stage_changes: Some(ReviewPolicy::RequireApproval),
-            plan_changes: None,
-        });
-        let runner = AutonomyRunner::try_new(
-            agent,
-            config,
-            Default::default(),
-            store,
-            "prepared-v1".into(),
+    }
+}
+
+// Interleave a delayed completion, an acknowledged approval and unrelated chat, then retire only the old approval.
+async fn approval_with_delayed_result(slots: usize) {
+    let host = Arc::new(host(slots, 2));
+    let endpoint = host
+        .connect_delivery(Arc::new(Recipient::default()), 1)
+        .unwrap();
+    let goal = host
+        .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
+        .unwrap();
+    let early = if slots == 2 {
+        Some(held_completion(&host).await)
+    } else {
+        None
+    };
+    let provider = RecordingProvider::new(&["done", "done", "done"]);
+    let (agent, _, store) = fixture(provider.clone(), 8);
+    let mut config = runner_tests::config(8);
+    config.defaults.lifecycle =
+        Some(serde_json::from_value(serde_json::json!([{"id":"work"},{"id":"verify"}])).unwrap());
+    config.defaults.supervision = Some(SupervisionConfig {
+        stage_changes: Some(ReviewPolicy::RequireApproval),
+        plan_changes: None,
+    });
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store,
+        "prepared-v1".into(),
+    )
+    .unwrap();
+    let id = host
+        .submit(
+            "review",
+            WorkOperation::Task {
+                runner: Arc::new(runner),
+                objective: "review".into(),
+            },
+            Arc::new(Target::default()),
         )
         .unwrap();
-        let id = host
-            .submit(
-                "review",
-                WorkOperation::Task {
-                    runner: Arc::new(runner),
-                    objective: "review".into(),
-                },
-                Arc::new(Target::default()),
-            )
-            .unwrap();
-        let paused = host.wait(id).await.unwrap();
-        assert_eq!(paused.phase, WorkPhase::Paused);
-        let WorkOutcome::Task(old) = host.outcome(id).unwrap() else {
-            panic!()
-        };
-        let approve = |task: &TaskRunResult| TaskResumeInput::Approval {
-            request_id: task.run.pending.as_ref().unwrap().id.clone(),
-            result: ai_agents_hitl::ApprovalResult::Approved,
-        };
-        let goal = host
-            .delivery_goal(None, std::time::Instant::now() + Duration::from_secs(30))
-            .unwrap();
-        let b = host
-            .submit(
-                "other",
-                operation(RecordingProvider::new(&["done"])),
-                Arc::new(Target::default()),
-            )
-            .unwrap();
-        host.bind_delivery(goal, b).unwrap();
-        assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
-        assert_eq!(
-            host.wait(b).await.unwrap().phase,
-            WorkPhase::Finished(TaskRunStatus::Completed)
-        );
-        let notice = endpoint.wait().await.unwrap();
-        assert_eq!(host.status(id).unwrap(), paused);
-        host.correct(paused, "new review".into()).unwrap();
-        let revised = host.wait(id).await.unwrap();
-        assert!(host.resume(paused, approve(&old)).is_err());
-        assert!(host.resume(revised, approve(&old)).is_err());
-        host.resume(revised, TaskResumeInput::Continue).unwrap();
-        let next = host.wait(id).await.unwrap();
-        let WorkOutcome::Task(new) = host.outcome(id).unwrap() else {
-            panic!()
-        };
-        assert!(host.resume(next, approve(&old)).is_err());
-        host.resume(next, approve(&new)).unwrap();
-        let verify = host.wait(id).await.unwrap();
-        assert_eq!(verify.phase, WorkPhase::Paused);
-        let WorkOutcome::Task(final_review) = host.outcome(id).unwrap() else {
-            panic!()
-        };
-        assert!(host.resume(verify, approve(&new)).is_err());
-        host.resume(verify, approve(&final_review)).unwrap();
-        let (attempt, _) = endpoint.present(notice).unwrap();
-        endpoint.displayed(attempt).unwrap();
-        assert_eq!(
-            host.wait(id).await.unwrap().phase,
-            WorkPhase::Finished(TaskRunStatus::Completed)
-        );
-        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
-        assert!(host.shutdown().await.is_empty());
-    })
-    .await
-    .unwrap();
+    let paused = host.wait(id).await.unwrap();
+    assert_eq!(paused.phase, WorkPhase::Paused);
+    let WorkOutcome::Task(old) = host.outcome(id).unwrap() else {
+        panic!()
+    };
+    let approve = |task: &TaskRunResult| TaskResumeInput::Approval {
+        request_id: task.run.pending.as_ref().unwrap().id.clone(),
+        result: ai_agents_hitl::ApprovalResult::Approved,
+    };
+    let (b, receipt, other) = match early {
+        Some(held) => held,
+        None => held_completion(&host).await,
+    };
+    host.bind_delivery(goal, b).unwrap();
+    assert!(host.outcome(b).is_err());
+    assert_eq!(host.chat("keep talking").await.unwrap().content, "first");
+    assert_eq!(host.status(id).unwrap(), paused);
+    assert_eq!(endpoint.pending().unwrap(), None);
+    receipt.release.add_permits(1);
+    assert_eq!(
+        host.wait(b).await.unwrap().phase,
+        WorkPhase::Finished(TaskRunStatus::Completed)
+    );
+    let notice = endpoint.wait().await.unwrap();
+    assert_eq!(host.status(id).unwrap(), paused);
+    host.correct(paused, "new review".into()).unwrap();
+    let revised = host.wait(id).await.unwrap();
+    assert!(host.resume(paused, approve(&old)).is_err());
+    assert!(host.resume(revised, approve(&old)).is_err());
+    host.resume(revised, TaskResumeInput::Continue).unwrap();
+    let next = host.wait(id).await.unwrap();
+    let WorkOutcome::Task(new) = host.outcome(id).unwrap() else {
+        panic!()
+    };
+    assert!(host.resume(next, approve(&old)).is_err());
+    host.resume(next, approve(&new)).unwrap();
+    let verify = host.wait(id).await.unwrap();
+    assert_eq!(verify.phase, WorkPhase::Paused);
+    let WorkOutcome::Task(final_review) = host.outcome(id).unwrap() else {
+        panic!()
+    };
+    assert!(host.resume(verify, approve(&new)).is_err());
+    host.resume(verify, approve(&final_review)).unwrap();
+    assert_eq!(notice.work().id, b);
+    let (attempt, _) = endpoint.present(notice).unwrap();
+    endpoint.displayed(attempt).unwrap();
+    endpoint.acknowledge(attempt).unwrap();
+    assert_eq!(other.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        host.wait(id).await.unwrap().phase,
+        WorkPhase::Finished(TaskRunStatus::Completed)
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(host.budget().snapshot().llm_calls, 5);
+    assert!(host.shutdown().await.is_empty());
 }
 
 // Only the foreground may replace its conversation. A queued lookup must not enter under the replacement.
@@ -628,8 +654,15 @@ async fn delivery_during_compaction_and_managed_correction() {
         let mut summary = MockLLMProvider::new("summary");
         summary.set_response("19:00 succeeded");
         let yaml = "name: Merge\nsystem_prompt: base\nmax_context_tokens: 10000\nmemory: {type: compacting, summarizer_llm: summary, compress_at_context_percent: 80, summarize_batch_size: 2, max_recent_messages: 2}\n";
+        let mut config = ai_agents_observability::ObservabilityConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.aggregation.window_size = 1;
+        let observations = ai_agents_observability::ObservabilityManager::new(config);
         let chat = crate::AgentBuilder::from_yaml(yaml)
             .unwrap()
+            .observability(observations.clone())
             .llm_alias("default", Arc::new(main.clone()))
             .llm_alias("summary", Arc::new(summary.clone()))
             .build()
@@ -637,15 +670,19 @@ async fn delivery_during_compaction_and_managed_correction() {
         let h = Arc::new(
             IndependentWorkHost::new(
                 Arc::new(chat),
-                SharedBudget::new(Default::default()).unwrap(),
+                // Five replies, three summaries, two merges and both attempts share one account.
+                SharedBudget::new(SharedBudgetLimits {
+                    max_llm_calls: Some(12),
+                    ..Default::default()
+                })
+                .unwrap(),
                 1,
                 2,
             )
             .unwrap(),
         );
-        let s = h
-            .connect_delivery(Arc::new(Recipient::default()), 2)
-            .unwrap();
+        let recipient = Arc::new(Recipient::default());
+        let s = h.connect_delivery(recipient.clone(), 2).unwrap();
         let expiry = std::time::Instant::now() + Duration::from_secs(45);
         let goal = h.delivery_goal(None, expiry).unwrap();
         let p = RecordingProvider::gated();
@@ -679,8 +716,22 @@ async fn delivery_during_compaction_and_managed_correction() {
         h.resume(pause, TaskResumeInput::Continue).unwrap();
         p.release.as_ref().unwrap().add_permits(1);
         let notice = s.wait().await.unwrap();
-        let (_, text) = s.present(notice).unwrap();
+        let (attempt, text) = s.present(notice).unwrap();
         assert!(!text.contains("19:00"));
+        s.displayed(attempt).unwrap();
+        assert!(observations.provider_usage().observations_incomplete);
+        assert_eq!(h.budget().snapshot().llm_calls, 12);
+        s.disconnect();
+        let retry = h.connect_delivery(recipient, 2).unwrap();
+        assert!(retry.acknowledge(attempt).is_err());
+        let (again, replay) = retry.present(retry.wait().await.unwrap()).unwrap();
+        assert_eq!(replay, text);
+        retry.displayed(again).unwrap();
+        retry.acknowledge(again).unwrap();
+        assert!(h.chat("another question").await.is_err());
+        assert_eq!(h.budget().snapshot().llm_calls, 12);
+        assert_eq!(main.call_count(), 5);
+        assert_eq!(summary.call_count(), 5);
         assert_eq!(h.delivery_status(goal).unwrap().unwrap().attempt, 1);
         assert_eq!(p.calls.load(Ordering::SeqCst), 2);
         assert!(h.shutdown().await.is_empty());
