@@ -261,6 +261,63 @@ async fn tui_pre_admission_rejection_and_stale_generation_do_not_answer_new_work
 }
 
 #[tokio::test]
+async fn inspection_does_not_reissue_or_consume_a_prompt() {
+    let mut h = Harness::new(TASK, false).await;
+    let send = |line: &str| Input::UiLine {
+        generation: 1,
+        line: line.into(),
+    };
+    h.input.send(send("/task run Research")).await.unwrap();
+    let id = h.prompt().await;
+    h.input.send(send("/task list")).await.unwrap();
+    let row = loop {
+        match h.next().await {
+            Output::Text(text) if text.contains("\"run_id\"") => {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                    && value.get("key").is_some()
+                {
+                    break value;
+                }
+            }
+            Output::PromptClosed(_) | Output::Prompt { .. } => {
+                panic!("inspection changed input ownership")
+            }
+            _ => (),
+        }
+    };
+    let run = row["key"]["run_id"].as_str().unwrap();
+    h.input
+        .send(send(&format!("/task show {run}")))
+        .await
+        .unwrap();
+    loop {
+        match h.next().await {
+            Output::Text(text) if text.contains("\"limits\"") => {
+                let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(view["summary"], row);
+                break;
+            }
+            Output::PromptClosed(_) | Output::Prompt { .. } => panic!("prompt replaced"),
+            _ => (),
+        }
+    }
+    assert_eq!(h.provider.calls.load(Ordering::SeqCst), 1);
+    h.input
+        .send(Input::Reply {
+            id,
+            line: "continue".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.result().await.results[run].run.status,
+        TaskRunStatus::Completed
+    );
+    assert_eq!(h.provider.calls.load(Ordering::SeqCst), 2);
+    h.finish().await;
+}
+
+#[tokio::test]
 async fn tui_transport_exact_answer_resumes_same_run_without_tools_or_token_streaming() {
     let mut h = Harness::new(TASK, false).await;
     h.input

@@ -794,6 +794,7 @@ impl FrontendSession {
         #[cfg(not(target_os = "linux"))]
         let permission_input = false;
         let mut permission_notice = None::<Output>;
+        let mut inspection_reply = None::<Output>;
         let mut stopping = false;
         let mut quit = false;
         let mut output_lost = false;
@@ -963,7 +964,7 @@ impl FrontendSession {
             }
             // Buffered plain replies wait for a real prompt; input read-ahead is bounded and never creates speculative chat turns.
             if pending_output.is_none() && !stopping {
-                pending_output = permission_notice.take();
+                pending_output = permission_notice.take().or_else(|| inspection_reply.take());
             }
             if presented.is_some()
                 && (!permission_input || pending_output.is_none())
@@ -1057,7 +1058,9 @@ impl FrontendSession {
                         Some(Input::Submit{generation,..}) => { pending_output=Some(Output::Rejected{generation,message:"Foreground already occupied; draft not submitted".into()}); }
                         Some(Input::UiLine { generation, line }) => {
                             if generation != self.ui_generation {pending_output=Some(Output::Diagnostic("stale operation input was not submitted\n".into()));}
-                            else if line.starts_with("/task ") {
+                            else if let Some(reply) = inspect_line(&line, &views, self.json) {
+                                inspection_reply = Some(reply);
+                            } else if line.starts_with("/task ") {
                                 match command(&line,&host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                     Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                     Err(error)=>pending_output=Some(Output::Diagnostic(format!("[control rejected] {error}\n"))),
@@ -1090,6 +1093,10 @@ impl FrontendSession {
                             permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && is_inspection(&line) => {
+                            // Never take the prompt or mark its run busy for a read. Callback text remains literal.
+                            inspection_reply = inspect_line(&line, &views, self.json);
+                        }
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
                             match command(&line, &host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                 Ok((id,control))=>{busy.insert(id);controls.push(control);},
@@ -1150,6 +1157,39 @@ impl FrontendSession {
             quit,
         })
     }
+}
+
+fn is_inspection(line: &str) -> bool {
+    matches!(line.split_once(' '), Some(("/task", rest)) if matches!(rest.split(' ').next(), Some("list" | "show")))
+}
+
+// The driver's last completed read is bounded to actual participants. Inspection must not
+// contend with control futures, acquire a second owner or turn a read failure into shutdown.
+fn inspect_line(line: &str, views: &[View], json_mode: bool) -> Option<Output> {
+    if !is_inspection(line) {
+        return None;
+    }
+    let mut text = String::new();
+    if line == "/task list" {
+        for view in views {
+            text.push_str(&serde_json::to_string(&view.display.summary).ok()?);
+            text.push('\n');
+        }
+    } else if let Some(id) = line.strip_prefix("/task show ")
+        && let Some(view) = views.iter().find(|v| v.run.key.run_id == id)
+    {
+        if !json_mode {
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(&view.display).ok()?);
+        text.push('\n');
+    } else {
+        return Some(diagnostic(
+            "No matching observed foreground run\n".into(),
+            json_mode,
+        ));
+    }
+    Some(Output::Text(text))
 }
 
 async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
@@ -1681,60 +1721,14 @@ fn command(
     let action = words.next().context("missing task action")?.to_owned();
     if !matches!(
         action.as_str(),
-        "list" | "show" | "resume" | "cancel" | "stop" | "objective" | "limits"
+        "resume" | "cancel" | "stop" | "objective" | "limits"
     ) {
         bail!("supported controls: list/show/resume/cancel/stop/objective/limits");
-    }
-    if action == "list" {
-        let session = session.clone();
-        return Ok((
-            String::new(),
-            Box::pin(async move {
-                let result = async {
-                    for run in session.runs() {
-                        let view = run.runner.task_display(&run.key.run_id).await?;
-                        updates
-                            .send(format!("{}\n", serde_json::to_string(&view.summary)?))
-                            .await
-                            .ok();
-                    }
-                    Ok(None)
-                }
-                .await;
-                (String::new(), result)
-            }),
-        ));
     }
     let id = words
         .next()
         .context("expected /task ACTION RUN REV [PAYLOAD]")?
         .to_owned();
-    let run = session
-        .runs()
-        .into_iter()
-        .find(|run| run.key.run_id == id)
-        .context("run is not a participant in this foreground session")?;
-    if action == "show" {
-        return Ok((
-            id.clone(),
-            Box::pin(async move {
-                let result = async {
-                    let view = run.runner.task_display(&id).await?;
-                    updates
-                        .send(format!(
-                            "{}{}\n",
-                            if json_mode { "" } else { "\n" },
-                            serde_json::to_string(&view)?
-                        ))
-                        .await
-                        .ok();
-                    Ok(None)
-                }
-                .await;
-                (id, result)
-            }),
-        ));
-    }
     let revision = words
         .next()
         .context("missing exact revision")?
