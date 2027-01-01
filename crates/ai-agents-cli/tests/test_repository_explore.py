@@ -1,4 +1,4 @@
-"""Development CLI with a loopback model, an isolated project, and no command or mutation requests."""
+"""Loopback CLI investigations with a held reader and explicitly rejected foreground effects."""
 import json
 import os
 from pathlib import Path
@@ -17,13 +17,15 @@ from tui_pty import assert_terminal_restored, run_in_supervisor, terminal_sessio
 RECIPE = fixture.YAML.with_name('repository-autonomous.yaml')
 
 
-def exercise(binary, folder, tui, review=False):
+def exercise(binary, folder, tui, review=False, transition=False):
     base = Path(folder)
     args = [binary, 'run', str(base / 'agent.yaml'), '--share-workspace', '--workspace-target', 'notes.md']
     if not tui:
         args.append('--plain')
     if review:
-        args.extend(['--trusted-workspace', str(base / 'operator.json'), '--results', str(base / 'results')])
+        args.extend(['--results', str(base / 'results')])
+        if not transition:
+            args.extend(['--trusted-workspace', str(base / 'operator.json')])
     env = {key: os.environ[key] for key in ('PATH', 'HOME')}
     env.update(OPENAI_API_KEY='offline-test', RUST_LOG='off', TERM='xterm-256color')
     with terminal_session() as (master, slave, setup):
@@ -37,6 +39,11 @@ def exercise(binary, folder, tui, review=False):
                 tty.send(consent)
             tty = Terminal(master, tui)
             tty.wait(r'Ask \| 0 remembered')
+            if transition:
+                if not tui:
+                    tty.send('\x1b[200~문서\n/quit\nyes\n/permissions full\x1b[201~')
+                    tty.wait('pasted terminal input discarded')
+                tty.mode('full ' + str(base / 'operator.json'), r'Trusted Local \| FULL ACCESS')
             tty.send('/explore ask 1 Locate the marker')
             tty.wait('#1 accepted')
             # The second worker request has received actual file text. It cannot finish until released.
@@ -45,14 +52,27 @@ def exercise(binary, folder, tui, review=False):
                 if time.monotonic() > limit:
                     raise AssertionError('worker never read its selected file')
                 time.sleep(0.02)
-            for question, reply in [('Question one', 'First answer'), ('Question two', 'Second answer')]:
-                tty.send(question)
-                tty.wait(reply)
+            tty.send('Question one')
+            tty.wait('First answer')
+            if transition:
+                tty.send('/permissions ask')
+                tty.wait(r'Restricted \| Ask')
+                tty.mode('remember', r'Restricted \| Remember')
+            tty.send('Question two')
+            tty.wait('Second answer')
             tty.send('/explore status 1')
             tty.wait('Running')
             if review:
                 tty.send('Review only.')
                 decision = tty.wait(r'DECISION (\d+)' if tui else 'Reply >')
+                if transition:
+                    if tui:
+                        os.write(master, b'\x07')
+                    else:
+                        tty.send('/permissions full')
+                        tty.wait('wait for an idle conversation')
+                        tty.send('/permissions ask')
+                    tty.wait(r'Restricted \| Ask')
                 if tui:
                     os.write(master, b'n')
                     os.write(master, b'\x1b')
@@ -84,8 +104,16 @@ def exercise(binary, folder, tui, review=False):
             tty.wait(r'#1 target 1: 1 reads; lines 1-2')
             assert 'private-marker' not in tty.stream
             tty.send('/explore budget')
-            tally = tty.wait(r'Shared calls: models (\d+) tools 1 commands 0')
+            tools = 2 if transition else 1
+            tally = tty.wait(rf'Shared calls: models (\d+) tools {tools} commands 0')
             assert int(tally[1]) >= 4
+            if transition:
+                tty.send('/new')
+                tty.wait('New conversation started')
+                tty.send('/permissions')
+                tty.wait(r'Restricted \| Ask \| 0 remembered')
+                tty.send('/explore status 1')
+                tty.wait('Request rejected')
             if tui:
                 os.write(master, b'\x03')
             else:
@@ -101,7 +129,7 @@ def exercise(binary, folder, tui, review=False):
 
 @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('AI_AGENTS_CLI_BIN'), 'requires Linux CLI')
 class RepositoryExplore(unittest.TestCase):
-    def run_terminal(self, tui, review=False):
+    def run_terminal(self, tui, review=False, transition=False):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             project = base / 'project'
@@ -121,7 +149,13 @@ class RepositoryExplore(unittest.TestCase):
             replies = [('file_read', {'path': str(target)}), after_read, 'First answer', 'Second answer']
             if review:
                 (base / 'operator.json').write_text('{}')
-                replies.append(('command', {'argv': ['review-only-fixture'], 'cwd': str(project)}))
+                if transition:
+                    draft = project / 'draft.txt'
+                    draft.write_text('unchanged')
+                    replies.extend([('file_read', {'path': str(draft)}),
+                                    ('file_edit', {'path': str(draft), 'old_text': 'unchanged', 'new_text': 'denied'})])
+                else:
+                    replies.append(('command', {'argv': ['review-only-fixture'], 'cwd': str(project)}))
             goals = {(q, 'changes'): {'change': False, 'repair': False, 'paths': [], 'contains': {}}
                      for q in ('Question one', 'Question two')}
             with fixture.local_model(replies, requests, [], [], [], [], [], goals) as url:
@@ -133,7 +167,14 @@ class RepositoryExplore(unittest.TestCase):
                     source = source.replace('  cli_host: repository', '  cli_host: repository\n  cli: {usage_warning: {tokens: 1}}')
                     source += '\nobservability: {enabled: true}\n'
                 (base / 'agent.yaml').write_text(source)
-                run_in_supervisor(exercise, str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve()), folder, tui, review)
+                run_in_supervisor(exercise, str(Path(os.environ['AI_AGENTS_CLI_BIN']).resolve()), folder, tui, review, transition)
+            if transition:
+                self.assertEqual(draft.read_text(), 'unchanged')
+                self.assertNotIn('/permissions', json.dumps(requests))
+                schemas = [t['function']['parameters']['required'] for r in requests
+                           for t in r.get('tools', []) if t['function']['name'] == 'command']
+                self.assertNotIn('expected_test', schemas[0])
+                self.assertIn('expected_test', schemas[-1])
             if review:
                 events = [json.loads(line) for line in (base / 'results/events.jsonl').read_text().splitlines()]
                 self.assertEqual(sum(e['event'] == 'review' for e in events), 1)
@@ -160,6 +201,11 @@ class RepositoryExplore(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('Not enabled; no input sent', result.stdout)
                 self.assertFalse(requests)
+
+    def test_permissions_during_investigation(self):
+        for tui in (False, True):
+            with self.subTest(tui=tui):
+                self.run_terminal(tui, review=True, transition=True)
 
     def test_dashboard_plain(self):
         self.run_terminal(False, True)
