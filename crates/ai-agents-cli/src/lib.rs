@@ -4,6 +4,7 @@
 pub mod approval;
 mod attachments;
 pub mod cli;
+mod dashboard;
 pub mod eval;
 mod image_save;
 pub mod metadata;

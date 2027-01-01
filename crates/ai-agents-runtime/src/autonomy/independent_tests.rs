@@ -470,6 +470,10 @@ async fn delivery_goal_reverses_completion_without_rebinding() {
 #[derive(Default)]
 struct Recipient(AtomicUsize);
 impl DeliveryRecipient for Recipient {
+    // Test independent listing and endpoint permissions separately.
+    fn allow_inspection(&self, _: WorkStatus) -> bool {
+        self.0.load(Ordering::SeqCst) != 6
+    }
     // A value of one revokes disclosure independently of tool authority.
     fn authorize(
         &self,
@@ -512,9 +516,14 @@ async fn delivery_reconnect_and_receipt_boundaries() {
         h.bind_delivery(goal, id).unwrap();
         h.wait(id).await.unwrap();
         let queued = s.wait().await.unwrap();
+        r.0.store(6, Ordering::SeqCst);
+        assert!(s.observations().unwrap().is_empty());
+        r.0.store(0, Ordering::SeqCst);
+        assert_eq!(s.observations().unwrap()[0].receipt, ReceiptState::Pending);
         assert_eq!(s.pending().unwrap(), Some(queued));
         let second = h.connect_delivery(r.clone(), 2).unwrap();
         assert!(s.present(queued).is_err());
+        assert!(s.observations().is_err());
         drop(s);
         let notice = second.wait().await.unwrap();
         r.0.store(2, Ordering::SeqCst);
@@ -529,6 +538,7 @@ async fn delivery_reconnect_and_receipt_boundaries() {
         assert!(second.visible(first));
         r.0.store(5, Ordering::SeqCst);
         assert!(!second.visible(first));
+        assert!(second.observations().unwrap().is_empty());
         r.0.store(0, Ordering::SeqCst);
         assert!(second.present(notice).is_err());
         assert_eq!(second.pending().unwrap(), None);
@@ -554,8 +564,13 @@ async fn delivery_reconnect_and_receipt_boundaries() {
         );
         let last = h.connect_delivery(r, 2).unwrap();
         assert_eq!(last.pending().unwrap(), None);
+        assert_eq!(
+            last.observations().unwrap()[0].receipt,
+            ReceiptState::Acknowledged
+        );
         target.0.fetch_add(1, Ordering::SeqCst);
         assert!(last.progress(goal).is_err());
+        assert!(last.observations().unwrap().is_empty());
         assert_eq!(p.calls.load(Ordering::SeqCst), 1);
         assert!(h.shutdown().await.is_empty());
     })

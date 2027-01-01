@@ -211,6 +211,7 @@ async fn render_session(
         app.permissions.clone_from(&session.permissions);
         app.repository_host = session.repository_host;
     }
+    app.dashboard = crate::dashboard::Dashboard::new(&agent, Some(&session));
     app.attach_host(input.clone());
     let (endpoint, endpoint_rx) = tokio::sync::watch::channel(Endpoint::Open);
     session.set_endpoint(endpoint_rx);

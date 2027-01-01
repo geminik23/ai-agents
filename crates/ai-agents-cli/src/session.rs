@@ -42,6 +42,7 @@ pub(crate) enum Input {
     Error,
 }
 pub(crate) enum Output {
+    Dashboard(crate::dashboard::Request),
     // Never put an already disclosed report in the bounded terminal queue.
     Notice(
         std::sync::Weak<ai_agents::autonomy::DeliverySession>,
@@ -276,6 +277,7 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) dashboard: Option<Arc<crate::dashboard::Dashboard>>,
     pub(crate) conversation_commands: bool,
     pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
     #[cfg(target_os = "linux")]
@@ -395,6 +397,19 @@ impl FrontendSession {
             let stdout = io::stdout();
             while let Some(message) = writes.blocking_recv() {
                 let text = match message {
+                    Output::Dashboard(request) => {
+                        let mut writer = stdout.lock();
+                        if let Some(text) = request.text()
+                            && writer
+                                .write_all(text.as_bytes())
+                                .and_then(|_| writer.flush())
+                                .is_err()
+                        {
+                            let _ = failed_tx.blocking_send(());
+                            break;
+                        }
+                        continue;
+                    }
                     Output::Notice(endpoint, notice) => {
                         let mut writer = stdout.lock();
                         if write_notice(&mut writer, endpoint, notice).is_err() {
@@ -444,6 +459,7 @@ impl FrontendSession {
         let (callback_tx, callbacks) = mpsc::channel(32);
         Self {
             input,
+            dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
             investigations: None,
@@ -484,6 +500,7 @@ impl FrontendSession {
             Self {
                 input,
                 ui: true,
+                dashboard: None,
                 delivery: None,
                 ui_generation: 0,
                 conversation_commands: false,
@@ -923,6 +940,15 @@ impl FrontendSession {
                     visible_prompt = Some(self.prompt_sequence);
                     presented = Some(prompt);
                 }
+                if !stopping && let Some(board) = &self.dashboard {
+                    for view in &views {
+                        let id = &view.run.key.run_id;
+                        if sent_views.get(id) != Some(&view.display.summary.revision) {
+                            board.record(view.display.clone(), view.details.clone());
+                            sent_views.insert(id.clone(), view.display.summary.revision);
+                        }
+                    }
+                }
                 if self.ui
                     && pending_output.is_none()
                     && !stopping
@@ -1093,6 +1119,9 @@ impl FrontendSession {
                             permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
                         }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && crate::dashboard::command(&line).is_some() => {
+                            inspection_reply = self.dashboard.as_ref().and_then(|d|d.request(&line)).map(Output::Dashboard).or_else(|| Some(diagnostic("Dashboard unavailable\n".into(),self.json)));
+                        }
                         Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && is_inspection(&line) => {
                             // Never take the prompt or mark its run busy for a read. Callback text remains literal.
                             inspection_reply = inspect_line(&line, &views, self.json);
@@ -2270,6 +2299,7 @@ mod tests {
             .unwrap();
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
+            dashboard: None,
             delivery: None,
             #[cfg(target_os = "linux")]
             investigations: None,

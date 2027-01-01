@@ -51,6 +51,13 @@ impl RuntimeAgent {
         }
     }
 
+    /// Sample the usable conversation for local observation even while a prompt owns input.
+    /// Unlike session_info this fails closed during restore or unresolved recovery. It never permits result delivery.
+    pub fn inspection_session(&self) -> Result<ConversationInfo> {
+        let _access = self.session_read()?;
+        Ok(self.session_info())
+    }
+
     // Serialize the short output decision with turns, actor changes and restore, never with device I/O.
     // The last committed identity remains visible during uncertain recovery and cannot authorize disclosure.
     pub(crate) fn admit_idle_delivery<T>(&self, decide: impl FnOnce() -> Result<T>) -> Result<T> {

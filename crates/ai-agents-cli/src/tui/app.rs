@@ -53,14 +53,6 @@ use crate::tui::widgets::{
     tools_panel::{LastToolCall, ToolsPanelState, render_tools_panel},
 };
 
-// Usage stays visible even when a particular cumulative allowance is unbounded.
-fn task_count(used: u64, limit: Option<u32>) -> String {
-    match limit {
-        Some(limit) => format!("{used}/{limit}"),
-        None => format!("{used}/unlimited"),
-    }
-}
-
 fn preview_text(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -293,15 +285,9 @@ pub struct App {
     hidden_modal: Option<ModalState>,
     host_prompt: Option<(u64, String, Option<QuestionRequest>)>,
     host_answering: bool,
-    task_views: std::collections::BTreeMap<
-        String,
-        (
-            ai_agents::TaskRunDisplay,
-            Option<ai_agents::TaskHostDetails>,
-        ),
-    >,
+    pub(super) dashboard: std::sync::Arc<crate::dashboard::Dashboard>,
     task_panel: bool,
-    task_selected: usize,
+    task_selected: Option<String>,
     task_scroll: u16,
     timeline: std::collections::VecDeque<String>,
     last_result: Option<Box<crate::session::SessionResult>>,
@@ -445,38 +431,13 @@ impl App {
                 }
             }
             Output::View { display, details } => {
-                let first_view = self.task_views.is_empty();
                 let id = display.summary.key.run_id.clone();
-                let newly_observed = !self.task_views.contains_key(&id);
-                if self
-                    .task_views
-                    .get(&id)
-                    .is_none_or(|(old, _)| old.summary.revision <= display.summary.revision)
-                {
-                    if self.task_views.len() >= 1024
-                        && !self.task_views.contains_key(&id)
-                        && let Some(old) = self
-                            .task_views
-                            .iter()
-                            .find(|(_, (v, _))| v.summary.status.is_terminal())
-                            .map(|(k, _)| k.clone())
-                    {
-                        self.task_views.remove(&old);
-                    }
-                    self.task_views.insert(id.clone(), (*display, details));
-                    if newly_observed {
-                        self.task_selected = self
-                            .task_views
-                            .keys()
-                            .position(|key| key == &id)
-                            .unwrap_or(0);
-                        self.task_scroll = 0;
-                    }
-                }
-                if first_view {
+                if self.dashboard.record(*display, details) && self.task_selected.is_none() {
+                    self.task_selected = Some(id);
                     self.task_panel = true;
                 }
             }
+            Output::Dashboard(_) => (),
             Output::Text(text) => {
                 self.timeline.push_back(text.chars().take(2048).collect());
                 while self.timeline.len() > 128 {
@@ -573,58 +534,9 @@ impl App {
     fn render_tasks(&self, area: Rect, frame: &mut Frame) {
         use ratatui::widgets::{Clear, Paragraph, Wrap};
         Clear.render(area, frame.buffer_mut());
-        let mut lines = vec![format!(
-            "Task views: {} | Ctrl+Up/Down selects | Ctrl+PgUp/PgDn scrolls",
-            self.task_views.len()
-        )];
-        if let Some((id, (display, details))) = self.task_views.iter().nth(self.task_selected) {
-            lines.push(format!(
-                "Run {id} revision {}: {:?} | cancel requested: {}",
-                display.summary.revision, display.summary.status, display.summary.cancel_requested
-            ));
-            lines.push(format!(
-                "Retained locally: {} | restoration review: {:?}",
-                display.locally_retained, display.restoration_review_required
-            ));
-            lines.push(format!(
-                "Active observed: {} ms / {} s | wall expiry: {}",
-                display.clocks.active_millis,
-                display
-                    .limits
-                    .max_active_time_seconds
-                    .map_or_else(|| "unlimited".to_string(), |limit| limit.to_string()),
-                display
-                    .clocks
-                    .expires_at
-                    .map_or_else(|| "unlimited".to_string(), |expiry| expiry.to_rfc3339())
-            ));
-            lines.push(format!(
-                "Cumulative: {} turns; {} LLM; {} tools; {} commands",
-                task_count(display.counters.turns, display.limits.max_turns),
-                task_count(display.counters.llm_attempts, display.limits.max_llm_calls),
-                task_count(
-                    display.counters.tool_attempts,
-                    display.limits.max_tool_calls
-                ),
-                task_count(
-                    display.counters.command_attempts,
-                    display.limits.max_command_calls
-                )
-            ));
-            lines.push(format!(
-                "Last gate: {:?} (historical cycle {:?}, objective revision {:?})",
-                display.last_gate, display.last_gate_cycle, display.last_gate_objective_revision
-            ));
-            if let Some(details) = details
-                && details.revision == display.summary.revision
-            {
-                lines.extend(details.lines.clone());
-                if details.truncated {
-                    lines.push("[local details truncated; exact result unchanged]".into());
-                }
-            }
-        } else {
-            lines.push("No task admitted. Ordinary chat stays ordinary; /task run [--profile ID] OBJECTIVE starts a task.".into());
+        let mut lines = self.dashboard.lines(self.task_selected.as_deref());
+        if let Some((id, _, _)) = self.host_prompt.as_ref() {
+            lines.insert(0, format!("Pending decision {id} | Ctrl+P reopens"));
         }
         lines.push("Timeline (bounded observations; not completion authority):".into());
         lines.extend(self.timeline.iter().cloned());
@@ -724,8 +636,7 @@ impl App {
                 self.modal = None;
                 self.toasts.clear();
                 self.memory_reading = None;
-                self.task_views.clear();
-                self.task_selected = 0;
+                self.task_selected = None;
                 self.task_scroll = 0;
                 self.last_result = None;
                 self.timeline.clear();
@@ -740,12 +651,6 @@ impl App {
 
     pub(crate) fn command_output(&mut self, messages: Vec<String>) {
         self.memory_dirty = true;
-        let actor = self.agent.actor_id();
-        self.task_views
-            .retain(|_, (view, _)| view.summary.actor_id == actor);
-        self.task_selected = self
-            .task_selected
-            .min(self.task_views.len().saturating_sub(1));
         for message in messages {
             self.add_system_message(&message);
         }
@@ -760,6 +665,7 @@ impl App {
         theme: Theme,
         theme_name: String,
     ) -> Self {
+        let dashboard = crate::dashboard::Dashboard::new(&agent, None);
         let mut input = TextArea::default();
         input.set_cursor_line_style(Style::default());
         input.set_placeholder_text("Type a message...");
@@ -830,9 +736,10 @@ impl App {
             hidden_modal: None,
             host_prompt: None,
             host_answering: false,
-            task_views: Default::default(),
+
             task_panel: false,
-            task_selected: 0,
+            dashboard,
+            task_selected: None,
             task_scroll: 0,
             timeline: Default::default(),
             last_result: None,
@@ -1177,14 +1084,29 @@ impl App {
         }
         if self.task_panel && key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Up => self.task_selected = self.task_selected.saturating_sub(1),
-                KeyCode::Down => {
-                    self.task_selected =
-                        (self.task_selected + 1).min(self.task_views.len().saturating_sub(1))
+                KeyCode::Up | KeyCode::Down => {
+                    let keys = self.dashboard.keys();
+                    let pos = self
+                        .task_selected
+                        .as_ref()
+                        .and_then(|id| keys.iter().position(|k| k == id));
+                    let index = match (pos, key.code) {
+                        (Some(i), KeyCode::Up) => i.saturating_sub(1),
+                        (Some(i), _) => (i + 1).min(keys.len().saturating_sub(1)),
+                        _ => 0,
+                    };
+                    self.task_selected = keys.get(index).cloned();
+                    self.task_scroll = 0;
                 }
                 KeyCode::PageUp => self.task_scroll = self.task_scroll.saturating_sub(10),
                 KeyCode::PageDown => self.task_scroll = self.task_scroll.saturating_add(10),
                 _ => {}
+            }
+            if matches!(
+                key.code,
+                KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown
+            ) {
+                return UpdateResult::Continue;
             }
         }
         // Scroll keys
@@ -1324,6 +1246,19 @@ impl App {
                 self.add_toast("Input exceeds the 64 KiB transport limit; nothing was submitted.");
                 return UpdateResult::Continue;
             }
+            if let Some(selection) = crate::dashboard::command(&text) {
+                if prepared.is_none() && !self.composer.pasted && !self.composer.draft.has_items() {
+                    self.task_panel = true;
+                    self.task_selected = selection
+                        .map(str::to_owned)
+                        .or_else(|| self.dashboard.keys().into_iter().next());
+                    self.task_scroll = 0;
+                    self.input = TextArea::default();
+                } else {
+                    self.add_toast("Type dashboard controls separately");
+                }
+                return UpdateResult::Continue;
+            }
             #[cfg(target_os = "linux")]
             if let Some(control) = &self.permissions {
                 if crate::repository::permissions::Controller::reserved(&text) {
@@ -1396,17 +1331,7 @@ impl App {
                 }
                 if control && !self.host_busy && text == "/task list" {
                     self.input = TextArea::default();
-                    let rows = self
-                        .task_views
-                        .values()
-                        .map(|(v, _)| {
-                            format!(
-                                "{} revision {}: {:?}",
-                                v.summary.key.run_id, v.summary.revision, v.summary.status
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let rows = self.dashboard.list().join("\n");
                     self.add_system_message(&rows);
                     return UpdateResult::Continue;
                 }
@@ -1416,9 +1341,9 @@ impl App {
                 {
                     self.input = TextArea::default();
                     let value = self
-                        .task_views
-                        .get(id)
-                        .map(|(v, _)| serde_json::to_string(v).unwrap())
+                        .dashboard
+                        .run(id)
+                        .map(|v| serde_json::to_string(&v).unwrap())
                         .unwrap_or_else(|| "No observed scoped run".into());
                     self.add_system_message(&value);
                     return UpdateResult::Continue;
@@ -2777,6 +2702,16 @@ mod tests {
             details: None,
         });
         app.task_panel = true;
+        app.task_scroll = 3;
+        let mut earlier = app.dashboard.run("run").unwrap();
+        earlier.summary.key.run_id = "another".into();
+        app.host_output(crate::session::Output::View {
+            display: Box::new(earlier),
+            details: None,
+        });
+        assert_eq!(app.task_selected.as_deref(), Some("run"));
+        assert_eq!(app.task_scroll, 3);
+        app.task_scroll = 0;
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
         terminal.draw(|frame| app.render(frame)).unwrap();
@@ -2794,11 +2729,12 @@ mod tests {
         assert!(rendered.contains("unlimited s"));
         assert!(rendered.contains("wall expiry: unlimited"));
 
-        let view = &mut app.task_views.get_mut("run").unwrap().0;
+        let mut view = app.dashboard.run("run").unwrap();
         let inherited = now + chrono::Duration::seconds(45);
         view.clocks.expires_at = Some(inherited);
         view.clocks.inherited_expires_at = Some(inherited);
         assert_eq!(view.limits.max_wall_time_seconds, None);
+        app.dashboard.record(view, None);
         terminal.draw(|frame| app.render(frame)).unwrap();
         let rendered = terminal
             .backend()
@@ -3112,6 +3048,18 @@ mod tests {
             Theme::default(),
             "dark".to_string(),
         )
+    }
+
+    #[tokio::test]
+    async fn dashboard_discard_queued_plain_inspection_after_replacement() {
+        let app = test_app();
+        let request = app.dashboard.request("/task dashboard").unwrap();
+        let expected = app.dashboard.lines(None).join("\n");
+        assert_eq!(request.text().unwrap().trim_end(), expected);
+        let stale = app.dashboard.request("/task dashboard").unwrap();
+        app.agent.start_new_session().await.unwrap();
+        assert!(stale.text().is_none());
+        assert!(app.dashboard.keys().is_empty());
     }
 
     #[tokio::test]
