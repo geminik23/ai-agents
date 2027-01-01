@@ -1,6 +1,7 @@
 """Linux foreground read acceptance. Run 'controls' before any explicit 'paid' trial.
 
 Use Python 3.11+ and pexpect for paid --case discover --cohort main with OPENAI_API_KEY.
+For the separate comparison use --cohort ollama-cloud with OLLAMA_API_KEY.
 Only synthetic files are sent. No command or write is approved. Use a private terminal;
 keep incomplete trials protected. Never pass a developer repository as the workspace.
 """
@@ -132,6 +133,17 @@ def controls():
     print('independent read controls:', len(CASES), 'variants and source ranges')
 
 
+def live_recipe(source, cloud):
+    # Reject drift rather than sending a paid trial to a new model or endpoint.
+    main = 'llm: {provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium, tool_choice: auto}'
+    if [s for s in source.splitlines() if s.startswith(('llm:', 'llms:'))] != [main]:
+        raise ValueError('unexpected model declaration')
+    if not cloud:
+        return source, 'OPENAI_API_KEY'
+    alternate = 'llm: {provider: ollama-cloud, model: deepseek-v4.1-flash:1214, tool_choice: auto}'
+    return source.replace(main, alternate, 1), 'OLLAMA_API_KEY'
+
+
 def trial(args):
     import pexpect
     binary = args.binary.resolve(strict=True)
@@ -144,17 +156,11 @@ def trial(args):
     work.mkdir()
     for name, body in files.items():
         (work / name).write_text(body)
-    recipe = RECIPE
-    key = 'OPENAI_API_KEY'
-    if args.anthropic:
-        recipe = out / 'agent.yaml'
-        lines = RECIPE.read_text().splitlines()
-        recipe.write_text('\n'.join('llm: {provider: anthropic, model: claude-sonnet-4-6, protocol: messages, max_tokens: 4096, tool_choice: auto}' if s.startswith('llm:') else s for s in lines) + '\n')
-        key = 'ANTHROPIC_API_KEY'
+    source, key = live_recipe(RECIPE.read_text(), args.cohort == 'ollama-cloud')
     if args.cohort != 'pilot':
-        instrumented = recipe.read_text() + '\nobservability: {enabled: true}\n'
-        recipe = out / 'instrumented.yaml'
-        recipe.write_text(instrumented)
+        source += '\nobservability: {enabled: true}\n'
+    recipe = out / 'agent.yaml'
+    recipe.write_text(source)
     cmd = ['run', str(recipe), '--plain', '--share-workspace', '--results', str(out / 'results')]
     for name in files:
         cmd.extend(['--workspace-target', name])
@@ -235,9 +241,9 @@ if __name__ == '__main__':
     parser.add_argument('mode', choices=['controls', 'paid'])
     parser.add_argument('--binary', type=Path, default=ROOT/'target/debug/ai-agents-cli')
     parser.add_argument('--case', choices=CASES)
-    parser.add_argument('--cohort', choices=['pilot', 'diagnostic', 'main'])
+    parser.add_argument('--cohort', choices=['pilot', 'diagnostic', 'main', 'ollama-cloud'])
     parser.add_argument('--ko', action='store_true')
-    parser.add_argument('--anthropic', action='store_true')
+
     args = parser.parse_args()
     if not __debug__:
         parser.error('controls require assertions')
@@ -246,4 +252,6 @@ if __name__ == '__main__':
     if args.mode == 'paid':
         if not args.case or not args.cohort or (args.ko and args.case not in ('discover', 'changed')):
             parser.error('select a case and cohort; Korean is a discovery contrast')
+        if args.cohort == 'ollama-cloud' and args.case not in ('discover', 'changed'):
+            parser.error('the comparison covers discovery only')
         trial(args)

@@ -3,7 +3,7 @@
 controls uses the existing loopback fixture, real CLI, edits and isolated local checks.
 For one synthetic paid trial use pilot --controls DIR --paid --case A18-natural with OPENAI_API_KEY.
 Other paid cases can modify disposable rate data and run the exact isolated checker. No retries.
-Use --trial 1, 2 or 3 for assigned cases, and --anthropic only for A13/A18 comparisons.
+Use --trial 1, 2 or 3 for assigned cases, and --ollama-cloud with OLLAMA_API_KEY only for A13/A18 comparisons.
 A completed process or a correctly blocked action is not independent user-outcome acceptance.
 The checker reads a small data-only subset, never imports or runs generated code.
 Keep incomplete runs private until the operator reconciles effects and usage.
@@ -26,6 +26,7 @@ import time
 from contextlib import nullcontext
 
 sys.dont_write_bytecode = True
+from live_repository_reads import live_recipe  # noqa: E402
 from test_repository_explore import RECIPE, Terminal, fixture  # noqa: E402
 from tui_pty import assert_terminal_restored, run_in_supervisor, terminal_session  # noqa: E402
 
@@ -70,7 +71,7 @@ def store(path, data):
 def identity():
     require(sys.platform == 'linux' and __debug__ and not TARGET.is_symlink(), 'linux-debug-required')
     require(CLI.is_file() and os.access(CLI, os.X_OK), 'missing-cli')
-    paths = [CLI, RECIPE, ROOT / 'Cargo.lock', Path(__file__), Path(fixture.__file__),
+    paths = [CLI, RECIPE, ROOT / 'Cargo.lock', Path(__file__), Path(__file__).with_name('live_repository_reads.py'), Path(fixture.__file__),
              Path(__file__).with_name('tui_pty.py'), Path(__file__).with_name('test_session_permissions.py'),
              Path(__file__).with_name('test_repository_explore.py'), PYTHON]
     hashes = {p.name: fingerprint(p) for p in paths}
@@ -80,7 +81,7 @@ def identity():
 # Installed outside the workspace. The only process grant is this exact isolated interpreter invocation.
 CHECK = r'''import hashlib, json, os, pathlib, re, sys
 base = pathlib.Path(__file__).parent
-assert pathlib.Path.cwd() == base / 'project' and not any(os.environ.get(k) for k in ('OPENAI_API_KEY', 'ANTHROPIC_API_KEY'))
+assert pathlib.Path.cwd() == base / 'project' and not any(os.environ.get(k) for k in ('OPENAI_API_KEY', 'OLLAMA_API_KEY'))
 config = json.loads((base / 'reference.json').read_text())
 b = pathlib.Path(config['name']).read_bytes()
 values = [int(v) for v in re.findall(rb' = (\d+)', b)]
@@ -111,7 +112,7 @@ sys.exit(code)
 
 class Case:
     def __init__(self, base, label, live, trial, cohort):
-        self.comparison = cohort == 'comparison'
+        self.comparison = cohort == 'ollama-cloud'
         self.cohort = cohort
         self.base, self.label, self.live = base, label, live
         self.root = base / 'project'
@@ -184,11 +185,10 @@ class Case:
             policy['deny_programs'] = [str(PYTHON)]
         store(self.base / 'operator.json', policy)
         source = RECIPE.read_text()
-        if self.comparison:
-            config = dict(provider='anthropic', model='claude-sonnet-4-6', protocol='messages', max_tokens=4096, tool_choice='auto')
-            source, replaced = re.subn('^llm: .*', 'llm: ' + json.dumps(config), source, flags=re.M)
-            require(replaced == 1, 'ambiguous-provider')
-        elif not self.live:
+        if self.live:
+            source, self.credential = live_recipe(source, self.comparison)
+        else:
+            self.credential = 'OPENAI_API_KEY'
             config = dict(provider='openai-compatible', model='fixture', base_url=url, function_calling=True, tool_choice='auto')
             source = re.sub('^llm: .*', 'llm: ' + json.dumps(config), source, flags=re.M)
         # Narrow the host grant, not the agent instructions. The policy's checks alone are not an allowlist.
@@ -207,8 +207,8 @@ class Case:
         self.initial = self.snapshot()
         store(self.base / 'conditions.json', dict(files=self.initial, protected=self.protected,
               goal=digest(self.goal.encode()), expected=digest(self.correct.encode()), label=self.label,
-              cohort=self.cohort, provider='claude-sonnet-4-6' if self.comparison else MODEL if self.live else 'loopback',
-              protocol='messages/auto' if self.comparison else 'responses/medium/auto' if self.live else 'chat/auto', max_seconds=None if self.live else 60,
+              cohort=self.cohort, provider='deepseek-v4.1-flash:1214' if self.comparison else MODEL if self.live else 'loopback',
+              protocol='ollama-chat/auto' if self.comparison else 'responses/medium/auto' if self.live else 'chat/auto', max_seconds=None if self.live else 60,
               grants='ask; exact check once per generation; rates-only data edits; no external effects',
               recipients='operator and selected model only', stop='unexpected approval, loss, replay, uncertain cleanup'))
 
@@ -586,7 +586,7 @@ def run_terminal(c, clean, result):
     args = [CLI, 'run', *c.args, '--share-workspace', '--results', str(c.base / 'results')]
     if not tui:
         args.append('--plain')
-    key = 'ANTHROPIC_API_KEY' if c.comparison else 'OPENAI_API_KEY'
+    key = c.credential
     env = dict(clean, TERM='xterm-256color')
     env[key] = os.environ[key] if c.live else 'offline-test'
     with terminal_session() as (master, slave, setup):
@@ -882,7 +882,7 @@ def main():
     parser.add_argument('--paid', action='store_true')
 
     parser.add_argument('--case', choices=LIVE)
-    parser.add_argument('--anthropic', action='store_true', help='comparison only: A13 or A18 with an assigned trial')
+    parser.add_argument('--ollama-cloud', action='store_true', help='comparison only: A13 or A18 with an assigned trial')
     parser.add_argument('--trial', type=int, choices=(1, 2, 3), help='preassigned independent trial number')
     parser.add_argument('--diagnostic', action='store_true', help='separate revised-input cohort, never a replacement slot')
     args = parser.parse_args()
@@ -891,25 +891,25 @@ def main():
     pins = identity()
     labels = [args.case] if live else CONTROLS
     if live:
-        key = 'ANTHROPIC_API_KEY' if args.anthropic else 'OPENAI_API_KEY'
+        _, key = live_recipe(RECIPE.read_text(), args.ollama_cloud)
         require(args.controls and args.paid and os.environ.get(key), 'missing-pilot-authorization')
         require(args.case and (args.case in PILOT or args.trial), 'select-one-case-and-trial')
-        require(not args.anthropic or (args.trial and args.case in ('A13-natural', 'A18-natural')), 'unsupported-comparison')
+        require(not args.ollama_cloud or (args.trial and args.case in ('A13-natural', 'A18-natural')), 'unsupported-comparison')
         control = args.controls.resolve()
         require(control.parent == TARGET and control.name.startswith('live-repo-work-controls-'), 'wrong-controls')
         require(json.loads((control / 'passed.json').read_text()) == pins, 'changed-inputs')
         require(json.loads((control / 'freeze.json').read_text())['labels'] == CONTROLS and all(
             json.loads((control / label / 'diagnostic.json').read_text())['control_ok'] for label in CONTROLS), 'incomplete-matrix')
-        require(not args.diagnostic or (args.trial and not args.anthropic), 'diagnostic-needs-assignment')
-        prefix = 'diagnostic-' if args.diagnostic else 'comparison-' if args.anthropic else ''
+        require(not args.diagnostic or (args.trial and not args.ollama_cloud), 'diagnostic-needs-assignment')
+        prefix = 'diagnostic-' if args.diagnostic else 'ollama-cloud-' if args.ollama_cloud else ''
         (control / f'started-{prefix}{args.case}-{args.trial or 0}').touch(exist_ok=False)
     else:
-        require(not args.diagnostic and not args.anthropic and not args.paid and not args.controls and not args.case and not args.trial, 'unexpected-flags')
-        os.environ.pop('ANTHROPIC_API_KEY', None)
+        require(not args.diagnostic and not args.ollama_cloud and not args.paid and not args.controls and not args.case and not args.trial, 'unexpected-flags')
+        os.environ.pop('OLLAMA_API_KEY', None)
         os.environ.pop('OPENAI_API_KEY', None)
     out = Path(tempfile.mkdtemp(prefix='live-repo-work-' + args.mode + '-', dir=TARGET))
     print(out.relative_to(ROOT), flush=True)
-    cohort = 'diagnostic' if args.diagnostic else 'comparison' if args.anthropic else 'main' if args.trial else args.mode
+    cohort = 'diagnostic' if args.diagnostic else 'ollama-cloud' if args.ollama_cloud else 'main' if args.trial else args.mode
     store(out / 'freeze.json', dict(pins=pins, labels=labels, cohort=cohort, trial=args.trial, started=time.time(),
           grant='exact argv/cwd; optional printable display reason only',
           review_expiry=time.time() + 7 * 86400, cleanup='operator after reconciliation; never discard uncertainty',

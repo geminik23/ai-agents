@@ -28,7 +28,7 @@ use tokio::sync::Notify;
 
 const OPENAI: &str =
     "provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium";
-const ANTHROPIC: &str = "provider: anthropic, model: claude-sonnet-4-6, protocol: messages";
+const CLOUD: &str = "provider: ollama-cloud, model: deepseek-v4.1-flash:1214";
 const LOCATION: &str = "dispatch.json";
 // The delivery API requires a finite validity window; it is not a task deadline.
 const DELIVERY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -958,7 +958,7 @@ fn page_provider(
     use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
     let (kind, key) = match preset {
         OPENAI => (ProviderType::OpenAI, "OPENAI_API_KEY"),
-        ANTHROPIC => (ProviderType::Anthropic, "ANTHROPIC_API_KEY"),
+        CLOUD => (ProviderType::OllamaCloud, "OLLAMA_API_KEY"),
         _ => panic!("unsupported endpoint"),
     };
     // The prepared spec owns tool_output; the bare AgentSpec must reject that extension.
@@ -983,8 +983,15 @@ fn page_provider(
 
 #[tokio::test]
 async fn page_probe_offline_binding() {
-    for preset in [OPENAI, ANTHROPIC] {
-        let provider = page_provider(Case::Korean, preset, |_| "offline-fixture".to_string());
+    for (preset, model, key) in [
+        (OPENAI, "gpt-6.1-terra", "OPENAI_API_KEY"),
+        (CLOUD, "deepseek-v4.1-flash:1214", "OLLAMA_API_KEY"),
+    ] {
+        let provider = page_provider(Case::Korean, preset, |selected| {
+            assert_eq!(selected, key);
+            "offline-fixture".to_string()
+        });
+        assert_eq!(provider.configured_model(), Some(model));
         assert!(provider.supports_tool_choice(&ToolChoice::Auto));
         let doc = Document::new(false, true);
         let _runner = docs_inner(Case::Korean, doc, None, &observations(), Some(provider));
@@ -1522,8 +1529,8 @@ async fn selected_document() {
     };
     let provider = match std::env::var("DOCUMENT_PROVIDER").as_deref() {
         Ok("openai") => OPENAI,
-        Ok("anthropic") => ANTHROPIC,
-        _ => panic!("select openai or anthropic"),
+        Ok("ollama-cloud") if case == Case::Create || case.corrects() => CLOUD,
+        _ => panic!("select openai or ollama-cloud (create or correction only)"),
     };
     document(
         case,

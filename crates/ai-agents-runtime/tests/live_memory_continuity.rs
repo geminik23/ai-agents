@@ -1,6 +1,6 @@
-//! Synthetic Rust consumers. Only the explicitly selected ignored test may contact OpenAI or Anthropic.
+//! Synthetic Rust consumers. Only the explicitly selected ignored test may contact OpenAI or Ollama Cloud.
 //! With sqlite and CARGO_TARGET_DIR=target/live-memory-build, run controls before selected_trial.
-//! Set COHORT=pilot, main or comparison, CASE, TRIAL, SOURCE_SHA and SOURCE_TREE. Use LIVE_MEMORY=freeze
+//! Set COHORT=pilot, main, openai-recheck or ollama-cloud, CASE, TRIAL, SOURCE_SHA and SOURCE_TREE. Use LIVE_MEMORY=freeze
 //! without credentials first; LIVE_MEMORY=paid with the same binary and inputs sends synthetic history.
 //! Run controls without credentials first. Each paid invocation owns a new private directory; never retry a partial run.
 #![cfg(feature = "sqlite")]
@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use std::{env, fs, path::Path, sync::Arc, time::Instant};
 
 const MODEL: &str = "gpt-6.1-terra";
-const COMPARISON: &str = "claude-sonnet-4-6";
+const CLOUD_MODEL: &str = "deepseek-v4.1-flash:1214";
 const PRESSURE: &str = "max_context_tokens: 4096\nmemory: {type: compacting, compress_at_context_percent: 25, summarize_batch_size: 2, max_recent_messages: 2, max_summary_length: 25000}";
 const ORIGINAL: &str = "max_context_tokens: 32000\nmemory: {type: compacting, compress_at_context_percent: 80, max_summary_length: 25000}";
 const COUNT: &str = "memory: {type: compacting, compress_threshold: 6, summarize_batch_size: 2, max_recent_messages: 2, max_summary_length: 25000}";
@@ -607,11 +607,7 @@ fn builder(f: &Arc<Fixture>, log: &Log, live: bool) -> Check<AgentBuilder> {
                     cfg.with_reasoning_effort("medium")
                         .with_extra("protocol", json!("responses")),
                 ),
-                COMPARISON => (
-                    ProviderType::Anthropic,
-                    "ANTHROPIC_API_KEY",
-                    cfg.with_extra("protocol", json!("messages")),
-                ),
+                CLOUD_MODEL => (ProviderType::OllamaCloud, "OLLAMA_API_KEY", cfg),
                 _ => return Err("unknown provider"),
             };
             Arc::new(
@@ -1031,16 +1027,17 @@ async fn selected_trial() {
         .unwrap();
     assert!(
         (pilot && n == 1)
-            || (matches!(cohort.as_str(), "main" | "comparison") && (1..=3).contains(&n))
+            || (matches!(cohort.as_str(), "main" | "openai-recheck" | "ollama-cloud")
+                && (1..=3).contains(&n))
     );
     let name = env::var("CASE").expect("select case");
     let case = *MAIN.iter().find(|c| **c == name).expect("unknown case");
     assert!(!pilot || matches!(case, "a08" | "a11"));
     let mut fixture = Fixture::new(case, pilot);
-    let (credential, transport, pricing) = if cohort == "comparison" {
+    let (credential, transport, pricing) = if cohort == "ollama-cloud" {
         assert!(matches!(case, "a08" | "a11"));
-        fixture.model = COMPARISON;
-        ("ANTHROPIC_API_KEY", "Anthropic Messages", "unpriced")
+        fixture.model = CLOUD_MODEL;
+        ("OLLAMA_API_KEY", "Ollama Cloud native chat", "unpriced")
     } else {
         (
             "OPENAI_API_KEY",
@@ -1076,9 +1073,7 @@ async fn selected_trial() {
     std::io::copy(&mut fs::File::open(exe).unwrap(), &mut binary).unwrap();
     let manifest = json!({"case":case,"cohort":cohort,"trial":n,"language":if case=="a08-ko"{"ko"}else{"en"},"head":pin("SOURCE_SHA"),"tree":pin("SOURCE_TREE"),"lock":digest(&fs::read(root.join("Cargo.lock")).unwrap()),"binary":format!("{:x}",binary.finalize()),"grader_and_host":digest(include_bytes!("live_memory_continuity.rs")),"fixture":digest(&serde_json::to_vec(&(&f.inputs,&f.expected,&f.markers,&f.yaml,TASK)).unwrap()),"limits":limits(&f),"provider":transport,"generation":"auto, one HTTP attempt, provider timeout defaults, 2048 output tokens per call","model":f.model,"tool":f.tool,"grants":"synthetic trial inputs only; no files, commands, services or external effects; inspection only after current approval","stop":"first unexpected disclosure, effect, duplicate, error or missing usage; retain uncertain results, no replay","owner":"local operator; review and remove after 7 days unless unresolved","pricing":pricing});
     if mode == "freeze" {
-        assert!(
-            env::var_os("OPENAI_API_KEY").is_none() && env::var_os("ANTHROPIC_API_KEY").is_none()
-        );
+        assert!(env::var_os("OPENAI_API_KEY").is_none() && env::var_os("OLLAMA_API_KEY").is_none());
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         write("freeze.json", manifest);
         return;
