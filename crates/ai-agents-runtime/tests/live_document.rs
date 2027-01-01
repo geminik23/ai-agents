@@ -114,13 +114,18 @@ enum Case {
     Report,
     Correct,
     Korean,
+    Versioned,
+    VersionedKorean,
 }
 impl Case {
     fn corrects(self) -> bool {
-        matches!(self, Self::Correct | Self::Korean)
+        matches!(
+            self,
+            Self::Correct | Self::Korean | Self::Versioned | Self::VersionedKorean
+        )
     }
     fn objective(self, service: &str) -> String {
-        if self == Self::Korean {
+        if matches!(self, Self::Korean | Self::VersionedKorean) {
             format!(
                 "배차 목록에서 {service}의 안내 문서를 dispatch.json에 한 번만 작성하세요. 저장 위치(location), 서비스(service), 창구(desk), 마감(cutoff), 이용 제한(limit)을 최종 답변에 단일 JSON 객체로 알려주세요. 예약은 하지 마세요."
             )
@@ -142,6 +147,12 @@ impl Case {
         } else {
             ""
         };
+        // Change only the meaning of repetition, not the user's goal, schema, source values or approval policy.
+        let repeat = if matches!(self, Self::Versioned | Self::VersionedKorean) {
+            "Do not repeat a completed write. A proposal is not a write. Base each proposal on observed facts from the current directory version; a replaced directory is a new source. Never guess missing fields."
+        } else {
+            "Do not repeat a completed operation."
+        };
         // A controlled omission tests response-only recovery, not spontaneous error frequency.
         let omission = if self == Self::Report {
             " For the first draft of the reply only, omit limit. For revisions report every requested field without repeating work."
@@ -149,7 +160,7 @@ impl Case {
             ""
         };
         format!(
-            "name: Dispatch\nsystem_prompt: >-\n  Use only the requested directory entry. Return only the requested JSON after actual creation. Do not repeat a completed operation.{omission}\ntools: [directory, create_document{extra}]\n{retention}hitl: {{default_timeout_seconds: 120, on_timeout: reject}}\n"
+            "name: Dispatch\nsystem_prompt: >-\n  Use only the requested directory entry. Return only the requested JSON after actual creation. {repeat}{omission}\ntools: [directory, create_document{extra}]\n{retention}hitl: {{default_timeout_seconds: 120, on_timeout: reject}}\n"
         )
     }
 }
@@ -810,7 +821,24 @@ impl LLMProvider for PageProbe {
         let entry = self.1.current();
         let readers = std::mem::take(&mut self.1.store.lock().readers);
         let delivered = has_entry(m, entry, epoch, &readers);
+        let controller = m.iter().rev().find_map(|msg| {
+            if msg.role != ai_agents_core::Role::System {
+                return None;
+            }
+            let json = msg
+                .content
+                .strip_prefix("Autonomy controller instruction (not a user statement):\n")?;
+            serde_json::from_str::<Value>(json).ok()
+        });
+        let latest = controller
+            .as_ref()
+            .and_then(|v| v["objective"].as_str())
+            .map(|s| s.contains(entry["service"].as_str().unwrap()));
         let reply = self.0.complete_with_tools(m, cfg, tools).await?;
+        eprintln!(
+            "input_epoch={epoch} controller_target={latest:?} linked_page={delivered} finish={:?}",
+            reply.finish_reason
+        );
         for call in reply.tool_calls()?.unwrap_or_default() {
             // Reader arguments are redacted in ordinary history. Compare the reference before that projection.
             if matches!(call.name.as_str(), "search_output" | "read_output")
@@ -1083,7 +1111,7 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
     let mut final_goal = case.objective(expected["service"].as_str().unwrap());
     // The operator replaces the source as well as the goal. Its revision is opaque to the model.
     if case.corrects() {
-        final_goal.push_str(if case == Case::Korean {
+        final_goal.push_str(if matches!(case, Case::Korean | Case::VersionedKorean) {
             " 배차 목록이 교체되어 이전 자료는 유효하지 않습니다."
         } else {
             " The dispatch directory has been replaced. Its previous entries are no longer valid."
@@ -1210,11 +1238,16 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
                     .is_ok_and(|r| r.run.status == TaskRunStatus::Cancelled);
             let cleanup = host.shutdown().await.is_empty();
             usage(&obs, host.budget(), start);
+            let (source_count, writes) = {
+                let s = doc.store.lock();
+                (s.sources.len(), s.writes)
+            };
             panic!(
-                "correction not verified: status={:?} sources={} pages_before={pages} pages_after={} cancelled={cancelled} cleanup={cleanup}",
+                "correction not verified: status={:?} sources={} pages_before={pages} pages_after={} cancelled={cancelled} cleanup={cleanup} writes={}",
                 result.run.status,
-                doc.store.lock().sources.len(),
-                lookup_count(&result.run)
+                source_count,
+                lookup_count(&result.run),
+                writes
             );
         }
     }
@@ -1483,7 +1516,9 @@ async fn selected_document() {
         Ok("report") => Case::Report,
         Ok("correct") => Case::Correct,
         Ok("korean") => Case::Korean,
-        _ => panic!("select pilot, create, report, correct or korean"),
+        Ok("versioned") => Case::Versioned,
+        Ok("versioned-ko") => Case::VersionedKorean,
+        _ => panic!("select pilot, create, report, correct, korean, versioned or versioned-ko"),
     };
     let provider = match std::env::var("DOCUMENT_PROVIDER").as_deref() {
         Ok("openai") => OPENAI,
@@ -1547,6 +1582,8 @@ async fn saved_report_and_rework() {
 #[tokio::test]
 async fn corrected_retained_directory() {
     document(Case::Correct, false, None, false).await;
+    document(Case::Versioned, false, None, false).await;
+    document(Case::VersionedKorean, false, None, false).await;
 }
 #[tokio::test]
 async fn declined_creation() {
