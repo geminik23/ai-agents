@@ -172,7 +172,7 @@ class Case:
             f'{prefix}{key}{": u32" if self.rust else ""} = {value}{suffix}\n'
             for key, value in zip(self.keys, [self.expected[0], express, economy]))
 
-    def install(self, url):
+    def install(self, url, *, responses=False):
         self.root.mkdir()
         for name, data in self.files.items():
             (self.root / name).write_text(data)
@@ -190,6 +190,11 @@ class Case:
         else:
             self.credential = 'OPENAI_API_KEY'
             config = dict(provider='openai-compatible', model='fixture', base_url=url, function_calling=True, tool_choice='auto')
+            if responses:
+                require(url.startswith('http://127.0.0.1:'), 'expected-local-receiver')
+                self.credential = 'TASK_FIXTURE_TOKEN'
+                config = dict(provider='openai', model=MODEL, protocol='responses', reasoning_effort='medium',
+                              base_url=url, api_key_env=self.credential, tool_choice='auto')
             source = re.sub('^llm: .*', 'llm: ' + json.dumps(config), source, flags=re.M)
         # Narrow the host grant, not the agent instructions. The policy's checks alone are not an allowlist.
         rule = json.dumps({'allowed_commands': [{'argv': self.argv}]})
@@ -481,6 +486,8 @@ def wait(tty, journal, pattern, end, proc, result, progress):
         for category, marker in [('transport', 'error sending request'), ('provider', 'API error'), ('limit', 'llm_capacity'), ('timeout', 'timed out'), ('authentication', '401 Unauthorized')]:
             if marker in tty.stream:
                 result.setdefault('error_signal', category)
+        if 'foreground task ownership remains protected' in tty.stream:
+            result['protected_session'] = True
         if notice:
             result['notice'] = notice[2].strip()
             result['reads'] = int(notice[1])
@@ -495,7 +502,8 @@ def wait(tty, journal, pattern, end, proc, result, progress):
                 tty.stream = tty.stream[match.end():]
             return match
 
-        if proc.poll() is not None:
+        # A fast exit may leave the final diagnostic queued on the PTY.
+        if proc.poll() is not None and not select.select([tty.master], [], [], 0)[0]:
             result['exit'] = proc.returncode
             raise RuntimeError('cli-exited')
         inputs = [tty.master, journal.fd] if journal else [tty.master]
@@ -728,6 +736,7 @@ def run_terminal(c, clean, result):
 
 def summarize(c, events, result):
     result['events'] = []
+    result['reply_outcomes'] = [e['outcome'] for e in events if e['event'] == 'reply_result']
     for e in events:
         tag = e['event']
         if tag == 'answer':
