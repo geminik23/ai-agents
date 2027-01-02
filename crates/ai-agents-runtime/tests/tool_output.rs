@@ -276,6 +276,43 @@ fn strict_declaration_is_not_a_grant() {
         .build();
     assert!(matches!(result,Err(e) if e.to_string().contains("host grant")));
 }
+
+// Even identical call and tool IDs must not let an unretained nested invocation claim its parent's slot.
+#[tokio::test]
+async fn unretained_dispatch_masks_parent_capture() {
+    use ai_agents_tools::output::{Capture, capture_attempt};
+
+    let parent = ToolExecutionContext::test("documents");
+    let mut model = ai_agents_llm::mock::MockLLMProvider::new("nested");
+    model.set_native_tool_support(true);
+    model.add_response(
+        LLMResponse::new("", FinishReason::ToolCall)
+            .with_tool_calls(vec![ToolCall {
+                id: parent.call_id.clone(),
+                name: parent.canonical_id.clone(),
+                arguments: json!({}),
+            }])
+            .unwrap(),
+    );
+    model.add_response(LLMResponse::new("done", FinishReason::Stop));
+    let tool = Arc::new(Documents(0.into()));
+    let agent =
+        AgentBuilder::from_yaml("name: Child\nsystem_prompt: Inspect\ntools: [documents]\n")
+            .unwrap()
+            .llm(Arc::new(model))
+            .tool(tool.clone())
+            .build()
+            .unwrap();
+    let (_, captured) = capture_attempt(&parent, Some(32), async {
+        let response = agent.chat("inspect").await.unwrap();
+        assert_eq!(response.content, "done");
+        assert_eq!(tool.0.load(Ordering::SeqCst), 1);
+        capture_text(&parent, "parent only");
+    })
+    .await;
+    assert!(matches!(captured, Capture::Text(text) if text == "parent only"));
+}
+
 async fn exercise(host: OutputHost, yaml: &str, native: bool, stream: bool, revoke: bool) {
     let model = Arc::new(Model {
         step: 0.into(),

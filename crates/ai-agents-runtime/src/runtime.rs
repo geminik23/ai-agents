@@ -8102,6 +8102,7 @@ impl RuntimeAgent {
     /// Direct approval is checked before each new effect, never against an already returned result.
     /// A spent evidence slot ends retries with the actual failed receipt, not an admission error that hides it.
     /// Only the first attempt owns the pre-rate hold; each retry must acquire a fresh shared slot.
+    /// Pin the dispatch itself so nested output scopes carry a pointer, not the full child execution future, on the Debug stack.
     #[allow(clippy::too_many_arguments)]
     async fn run_tool_with_retries(
         &self,
@@ -8136,18 +8137,15 @@ impl RuntimeAgent {
                 let shared = first_hold
                     .take()
                     .ok_or(crate::autonomy::TaskRunStorageError::InvalidCheckpoint)?;
-                Box::pin(self.output_attempt(
-                    &ctx,
-                    self.execute_resolved_tool_once(
-                        tool.clone(),
-                        args.clone(),
-                        ctx.clone(),
-                        timeout,
-                        approval_deadline,
-                        shared,
-                    ),
-                ))
-                .await?
+                let dispatch = Box::pin(self.execute_resolved_tool_once(
+                    tool.clone(),
+                    args.clone(),
+                    ctx.clone(),
+                    timeout,
+                    approval_deadline,
+                    shared,
+                ));
+                self.output_attempt(&ctx, dispatch).await?
             };
             invoked |= attempt_invoked;
             if !eligible
