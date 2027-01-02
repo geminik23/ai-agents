@@ -24,7 +24,7 @@
                 document.getElementById("giallo-light").disabled = false;
             }
         </script>
-        <link rel="icon" href="{{ get_url(path='favicon.svg') }}" type="image/svg+xml" />
+        <link rel="icon" href="{{ get_url(path='favicon.svg', cachebust=true) }}" type="image/svg+xml" />
         <script src="{{ get_url(path='js/site.js') }}" defer></script>
         <script src="{{ get_url(path='js/search.js') }}" defer></script>
         {% block scripts %}{% endblock scripts %}

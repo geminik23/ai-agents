@@ -238,7 +238,10 @@ paths. The specialist recipe requires the separate child definitions in its chec
 ## Brand and typography
 
 The header uses the two transparent Prism SVGs in `static/img/`. Select by
-background theme and keep the facets intact. The favicon is independent.
+background theme and keep the facets intact. The standalone Prism
+favicon uses the browser's color scheme so it stays legible against tab chrome
+even when the website theme is different. Keep both palettes in favicon.svg
+synchronized with the header assets.
 The neutral palette and local variable fonts are defined in `sass/style.scss`.
 The Latin WOFF2 files are from Fontsource Variable 6.0.3 (Archivo standard
 and JetBrains Mono weight, normal style). Keep the corresponding SIL Open Font
