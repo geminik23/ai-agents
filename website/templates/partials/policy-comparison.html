@@ -7,8 +7,8 @@
             <div class="policy-file">
                 <div class="walk-label">repository.yaml <span>State excerpt</span></div>
                 <div class="policy-controls" role="group" aria-label="Compare premature finish actions" hidden>
-                    <button type="button" aria-pressed="true" data-highlight="both">Both</button>
-                    <button type="button" aria-pressed="false" data-highlight="ask_user">ask_user</button>
+                    <button type="button" aria-pressed="false" data-highlight="both">Both</button>
+                    <button type="button" aria-pressed="true" data-highlight="ask_user">ask_user</button>
                     <button type="button" aria-pressed="false" data-highlight="continue">continue</button>
                 </div>
                 {% for action in ["ask_user","continue"] %}
@@ -18,19 +18,22 @@
     <mark data-row="{{ action }}">action: {{ action }}</mark>
     on_unavailable: stop</code></pre></div>
                 {% endfor %}
-                <p>Only <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#profile-fields-defaults-and-merging">premature_finish.action</a> changes. Neither policy approves a tool or guarantees a fix.</p>
+                <p>Choose an action to see its recorded outcome. Only <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#profile-fields-defaults-and-merging">premature_finish.action</a> changes. Neither policy approves a tool or guarantees a fix.</p>
             </div>
             <div class="policy-results">
                 <p>Fixed replies · real local tests and edits</p>
-                <p class="failure">× First test failed → repair not proven</p>
+                <ol class="policy-trace failure">
+                    <li>First test failed</li>
+                    <li>Agent tries to finish · repair not proven</li>
+                </ol>
                 <div data-policy="ask_user" data-result="ask_user">
                     <h3>ask_user</h3>
-                    <p>The runner asks for guidance. The operator chooses to stop.</p>
+                    <ol class="policy-trace"><li>The runner asks for guidance</li><li>The operator chooses to stop</li></ol>
                     <strong>0 edits · no new test</strong>
                 </div>
                 <div data-policy="continue" data-result="continue">
                     <h3>continue</h3>
-                    <p>The runner allows another work turn. The operator approves the edit and the new test separately.</p>
+                    <ol class="policy-trace"><li>The runner allows another work turn</li><li>The operator approves the edit</li><li>The operator separately approves a new test</li></ol>
                     <strong>1 edit · new test passed</strong>
                 </div>
                 <span class="comparison-summary sr-only" role="status">Both recordings shown.</span>

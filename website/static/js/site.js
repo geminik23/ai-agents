@@ -259,9 +259,7 @@
     const controls = comparison.querySelector(".policy-controls");
     const summary = comparison.querySelector(".comparison-summary");
     const original = summary.textContent;
-    controls.hidden = false;
-    controls.addEventListener("click", function (event) {
-      const button = event.target.closest("button[data-highlight]");
+    function compare(button) {
       if (!button) return;
       controls.querySelectorAll("button").forEach(function (choice) {
         choice.setAttribute("aria-pressed", String(choice === button));
@@ -276,7 +274,10 @@
         const selected = record.dataset.policy === button.dataset.highlight;
         if (selected) summary.textContent = "Recorded for " + record.dataset.policy + ": " + record.querySelector("strong").textContent + ".";
       });
-    });
+    }
+    controls.addEventListener("click", event => compare(event.target.closest("button[data-highlight]")));
+    compare(controls.querySelector('[aria-pressed="true"]'));
+    controls.hidden = false;
   });
 
   window.AIAgentsSite = Object.freeze({ openDialog: openDialog });

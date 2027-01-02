@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 import tomllib
 from urllib.parse import unquote, urljoin, urlsplit
+from xml.etree import ElementTree
+
+from home_story import definitions
 
 SITE = Path(__file__).resolve().parents[1]
 PUBLIC = SITE / "public"
@@ -44,6 +47,8 @@ class Page(HTMLParser):
         self.fields = []
         self.targets = []
         self.choices = 0
+        self.policy = []
+        self.actions = []
         self._row_number = None
         self._code = None
         self.cards = 0
@@ -64,6 +69,10 @@ class Page(HTMLParser):
             self.ids.add(key)
         if props.get("role") == "tab" or "data-tab" in props:
             self.tabs[key] = (props["aria-controls"], props.get("aria-selected"))
+        if "data-policy" in props:
+            self.policy.append(props["data-policy"])
+        if "data-setting" in props:
+            self.actions.append(props["data-setting"])
         if "data-preset" in props:
             self.presets.append(props["data-preset"])
         if tag == "pre" and props.get("data-copy-label") == "Copy YAML":
@@ -249,6 +258,7 @@ def check_tables(pages, base):
 
 def main():
     home = Page(PUBLIC / "index.html")
+    require(home.canonical, "Missing home canonical")
     base = home.canonical.rstrip("/") + "/"
     pages = {base: home}
     for file in PUBLIC.glob("*/**/index.html"):
@@ -275,7 +285,14 @@ def main():
     check_tables(pages, base)
     agents = tomllib.loads((SITE / "catalog/home-agents.toml").read_text(encoding="utf-8"))["agents"]
     expected = [(a["id"] + ".yaml", base + a["download_path"]) for a in agents]
-    from home_story import definitions
+    require(home.canonical == base, "Home canonical must include the trailing slash")
+    sitemap = ElementTree.parse(PUBLIC / "sitemap.xml")
+    entries = [item.text for item in sitemap.findall(".//{*}loc")]
+    require(set(entries) == set(pages) and len(entries) == len(pages), "Sitemap and canonical pages differ")
+    require("full-catalog" in pages[base + "examples/"].ids, "Missing full example catalog")
+    for anchor in ("coding-and-order", "quickstart", "demo-approval", "growth-heading", "install-options"):
+        require(anchor in home.ids, f"Missing home bookmark: {anchor}")
+    require(home.policy == home.actions == ["ask_user", "continue"], "Missing policy comparison")
     steps = definitions()
     lines = list(enumerate(steps[-1]["yaml"].splitlines(), 1))
     require(home.lines == lines * 2, "Desktop or inline YAML lines differ from their source")

@@ -109,6 +109,15 @@ def build(steps):
     examples = cases()
     for step in steps:
         _, turns = examples[step["key"]]
+        # Render the checked operation, never a second set of numbers in the template.
+        assertions = turns[0]["assert"]["all"]
+        if step["key"] == "tools":
+            call = next(a["tool_called"] for a in assertions if a.get("tool_called", {}).get("executed"))
+            step.update(tool=call["id"], expression=call["args_executed"]["eq"],
+                        result=str(call["result_path"]["eq"]))
+        if step["key"] == "states":
+            initial = next(line.split(": ", 1)[1] for line in step["lines"] if line.startswith("  initial: "))
+            step.update(initial=initial, destination=next(a["state"] for a in assertions if "state" in a))
         step["exchanges"] = [{"input": t["input"], "reply": t["assert"]["all"][0]["response_contains"]}
                              for t in turns]
     (CATALOG / "home-story.generated.json").write_text(json.dumps(steps, indent=2) + "\n")

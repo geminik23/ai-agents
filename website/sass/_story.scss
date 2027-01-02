@@ -2,6 +2,7 @@
 .hero-project-meta { padding-top: 1.5rem; margin-bottom: .25rem; }
 .install-now { font-size: .9rem; }
 .install-now summary, .whole summary { cursor: pointer; color: var(--link); width: fit-content; }
+.install-now pre code, .whole pre code { padding:0; }
 .install-now pre, .whole pre, .policy-file pre { padding: 3rem 1rem 1rem; overflow: auto; background: var(--code-bg); }
 .walk { padding: 1.25rem 0 3rem; }
 .equation, .walk-intro, .walk-pair, .policy-pair {
@@ -90,8 +91,8 @@
   .equation, .walk-intro, .policy-pair { display: grid; }
 }
 .pinned {
-  height: 370vh; padding: 0;
-  .walk-stage { position: sticky; top: 0; padding-block: 30px 12px; }
+  padding: 0;
+  .walk-stage { min-height: 100vh; display: flex; flex-direction: column; position: sticky; top: 0; padding-block: 30px 12px; }
   .walk-pair { display: grid; align-items: start; }
   .walk-beats { grid-column: 3; }
   .walk-file { display: block; }
@@ -104,7 +105,7 @@
   .finish { border-top: 1px solid var(--border); margin-top: .6rem; padding-top: 1rem; }
   .finish h2 { font-size: clamp(1.5rem,2.6vw,2.45rem); }
 }
-@media (max-height:850px) {
+@media (max-height:890px) {
   .pinned {
     .equation { font-size: clamp(2.6rem,4.2vw,3.75rem); }
     .walk-stage { padding-block: .5rem; }
@@ -128,6 +129,12 @@
   background: var(--bg-surface); border: 1px solid var(--border); border-radius: 12px;
   .policy-file { padding: 1rem; border-radius: 12px; }
   .policy-file pre { border: 0; padding-inline: .25rem; }
+  .policy-file pre code { padding: 0; font-size: clamp(.85rem,1.25vw,1.05rem); line-height: 1.85; }
+  .policy-trace { list-style:none; padding:0; margin:.8rem 0; }
+  .policy-trace li { padding: .2rem 0 .5rem 1.25rem; border-left: 2px solid var(--border-strong); position: relative; }
+  .policy-trace li::before { content:""; position:absolute; left:-.4rem; top:.7rem; background:currentColor; width:.7rem; height:.7rem; border-radius:50%; }
+  .policy-trace li:last-child { border-color:transparent; }
+  .policy-results h3 { margin-top: .5rem; }
   .policy-file p { margin: .8rem 0 0; font-size: .95rem; }
   mark { color: var(--text-heading); background: var(--bg-surface-2); }
   .policy-results { grid-column: 3; padding: 2rem 1.5rem 2rem 0; }
@@ -162,7 +169,7 @@ body:has(.walk) .site-header { position: static; }
 
 .hero-badges { display: flex; flex-wrap: wrap; gap: .6rem; font-size: .88rem; }
 .hero-badges img { height: 20px; }
-@media (max-height:780px) {
+@media (max-height:820px) {
   .pinned {
     .beat.past .beat-summary { display: none; }
     .complete .beat.past .beat-summary { display: block; }
@@ -197,12 +204,12 @@ body:has(.walk) .site-header { position: static; }
 .walk-resources { padding: 0 0 2rem; }
 .walk-controls { border-top:1px solid var(--border); padding-top:.35rem; }
 @media(min-width:981px) {
-  .pinned .advanced { padding-top: 1rem; }
+
   .advanced .walk-pair { margin-top: 14px; }
 }
-@media(max-height:800px) and (min-width:981px) {
+@media(max-height:890px) and (min-width:981px) {
   .walk-intro { margin:12px 0 14px; }
-  .pinned .advanced { padding-top:.5rem; }
+
   .advanced .walk-pair { margin-top:6px; }
   .walk-controls { padding:0; }
   .walk-trace div { padding-block:.2rem; }
@@ -214,4 +221,35 @@ body:has(.walk) .site-header { position: static; }
   .beat .tick { display:none; }
   .walk { padding-top:2rem; }
   .walk .walk-links a { font-size:.94rem; }
+}
+
+.walk-shortcuts { display:flex; flex-wrap:wrap; gap:.45rem 1rem; }
+
+.walk-fast { display:flex; gap:1rem; flex-wrap:wrap; font-size:.85rem; }
+.pinned .walk-fast, .walk:not(.pinned) .walk-shortcuts { display:none; }
+.pinned .walk-stage .walk-controls { margin-top: auto; }
+
+@media (min-width:981px) and (max-height:675px) {
+  .pinned .equation { font-size: 2.6rem; }
+  .pinned .walk-stage { padding-block: .25rem; }
+  .pinned .story-line { font-size: .79rem; line-height: 1.2; }
+  .pinned .walk-label { padding-block: .3rem; }
+  .pinned .walk-file { padding-bottom: .35rem; }
+  .pinned .walk-controls { margin: 0; }
+  .pinned .walk-controls nav a { padding-block: .2rem; }
+  .pinned .beat-summary { line-height: 1.3; }
+  .pinned .beat { padding-block: .2rem; }
+  .pinned .finish p { font-size: .92rem; }
+}
+@media (min-width:981px) and (max-width:1100px) {
+  .pinned .beat.past .beat-summary { display:none; }
+  .pinned .walk-label span { font-size:.78rem; }
+  .pinned .beat-detail > p { font-size:1rem; }
+}
+@media (min-width:981px) and (max-height:600px) {
+  .pinned .walk-label span { display:none; }
+  .pinned .walk-controls { font-size:.82rem; }
+  .pinned .walk-trace { margin-top:.3rem; }
+  .pinned .story-line { line-height:1.16; }
+  .pinned .beat p { margin-block:.25rem; }
 }

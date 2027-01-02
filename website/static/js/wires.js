@@ -1,5 +1,6 @@
 // Connect only visible pairs, within their own example. Text remains usable without SVG.
 (() => {
+  if (!window.IntersectionObserver || !window.ResizeObserver) return;
   const ns = "http://www.w3.org/2000/svg";
   const visible = new Set();
   const layers = new Map();
@@ -15,20 +16,29 @@
       const row = rows.find(r => r.dataset.row === (result.dataset.trace || result.dataset.result));
       if (!row) continue;
       const a = row.getBoundingClientRect();
-      const file = row.closest(".compare-source, .policy-file, pre");
-      const edge = file ? (file.closest(".compare-source, .policy-file") || file).getBoundingClientRect() : a;
+      const file = row.closest(".compare-source, .policy-file") || row.closest("pre");
+      const edge = file ? file.getBoundingClientRect() : a;
       const b = result.getBoundingClientRect();
       const side = edge.right + 12 < b.left;
       const x = (side ? edge.right : Math.min(edge.left,b.left) - 12) - origin.left;
       const y = a.top + a.height / 2 - origin.top;
       const end = b.left - origin.left;
-      const bottom = b.top + Math.min(18,b.height / 2) - origin.top;
+      const icon = result.querySelector(".tick")?.getBoundingClientRect();
+      const bottom = (icon?.width ? icon.top + icon.height / 2 : b.top + Math.min(18, b.height / 2)) - origin.top;
       const mid = (x + end) / 2;
       const d = side ? `M${x} ${y} C${mid} ${y} ${mid} ${bottom} ${end} ${bottom}`
                      : `M${edge.left-origin.left} ${y} H${x} V${bottom} H${end}`;
       const path = document.createElementNS(ns,"path");
       path.setAttribute("d",d);
       path.dataset.wire = row.dataset.row;
+      if (side && box.classList.contains("walk-pair")) {
+        const start = document.createElementNS(ns, "circle");
+        start.setAttribute("cx", x);
+        start.setAttribute("cy", y);
+        start.setAttribute("r", "3");
+        start.setAttribute("fill", "var(--success)");
+        paths.push(start);
+      }
       paths.push(path);
     }
     layers.get(box).replaceChildren(...paths);
@@ -73,6 +83,7 @@
   }
   document.addEventListener("wires", schedule);
   document.addEventListener("visibilitychange",schedule);
+  document.getElementById("theme-toggle")?.addEventListener("click", schedule);
   addEventListener("resize",schedule);
   document.fonts.ready.then(schedule);
 })();

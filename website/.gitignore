@@ -6,3 +6,4 @@ catalog/home-story.generated.json
 static/agents/assistant-tools.yaml
 static/agents/assistant-memory.yaml
 static/agents/assistant-states.yaml
+scripts/__pycache__/

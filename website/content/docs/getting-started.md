@@ -57,7 +57,7 @@ Check for `ai-agents-cli 1.4.0` before continuing. For the commands below, put `
 
 ## Your First Agent (CLI)
 
-Start in an empty directory with the [1.4 CLI](#installation). **Downloaded a homepage agent?** Use its filename (`assistant.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
+Start in an empty directory with the [1.4 CLI](#installation). **Downloaded a homepage agent?** Use its filename (for example, `assistant.yaml`, `assistant-tools.yaml`, `assistant-memory.yaml`, `assistant-states.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
 
 
 ### 1. Create `agent.yaml`

@@ -34,8 +34,9 @@ If the Zola pin changes, update the wrapper's download and version check, the CI
 
 ### Check the homepage walkthroughs locally
 
-Use the five step links, scrolling or the + buttons to follow Chat, Tools,
-Memory, States and Summary. Download or copy the entire current file, even
+Scroll down and back up through the pinned opening or use the five step links and + buttons to follow Chat, Tools,
+Memory, States and Summary. The compact layout stacks the steps at 980px or
+less, when the content cannot fit, or when a full file is open. Reduced motion keeps scroll progression and disables transition animations. Download or copy the entire current file, even
 when a narrow screen shows only the added lines. The summary links back to
 the final definition. The separate chat picker and approval records follow
 the quick start. Check their keyboard controls and bookmarked panels, then

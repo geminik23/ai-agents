@@ -13,7 +13,7 @@ next = "See a minimal file"
 [[steps]]
 key = "tools"
 title = "Let the agent take an action"
-summary = "Calls the calculator, then answers 408.0"
+summary = "Calls the calculator, then answers"
 note = "The model can request these tools. The runtime checks each call before execution."
 focus = "  - name: calculator"
 guide = "examples/recipe-use-tools.md"

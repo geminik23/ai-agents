@@ -120,7 +120,7 @@
   .site-header .header-inner { padding-block: .5rem; }
 }
 
-.header-inner { gap: 1.75rem; }
+.header-inner { gap: .5rem 1.75rem; flex-wrap: wrap; height:auto; min-height:var(--header-height); }
 .nav-links a { font-size: 1rem; }
 .header-actions button { min-height: 42px; padding: 0 13px; font-size: 15px; border-radius: 8px; }
 .search-shortcut { border: none; font-size: .8rem; padding: 0; }
@@ -138,4 +138,11 @@
 @media(max-width:359px) {
   .header-inner { width: 96%; }
   .header-actions button { padding-inline: .3rem; }
+}
+
+.footer-license a, .site-main p a:not(.btn):not(.badge-tag) {
+  text-decoration: underline;
+  text-underline-offset: .2em;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+  &:hover { text-decoration-color: currentColor; }
 }
