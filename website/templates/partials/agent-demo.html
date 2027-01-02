@@ -1,12 +1,11 @@
 {% set presets = load_data(path="catalog/home-agents.toml") %}
 {% set conversations = load_data(path="catalog/home-conversations.json") %}
-{% set calculator = load_data(path="catalog/calculator-demo.json") %}
 {% set approval = load_data(path="catalog/execution-demo.json") %}
 <div class="agent-showcase" data-tabs>
     <div class="agent-showcase-heading">
         <div class="behavior-tabs" role="tablist" aria-label="Explore agent behavior">
-            {% for name in ["Chat", "Tools", "Approval", "Tasks"] %}
-            <button type="button" role="tab" id="behavior-{{ name | lower }}" aria-controls="demo-{{ name | lower }}" aria-selected="{% if name == 'Tools' %}true{% else %}false{% endif %}">{{ name }}</button>
+            {% for name in ["Chat", "Approval"] %}
+            <button type="button" role="tab" id="behavior-{{ name | lower }}" aria-controls="demo-{{ name | lower }}" aria-selected="{% if name == 'Chat' %}true{% else %}false{% endif %}">{{ name }}</button>
             {% endfor %}
         </div>
         <span class="demo-caption">Recorded examples · No live calls</span>
@@ -42,32 +41,6 @@
         {% endfor %}
     </section>
 
-    <section id="demo-tools" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-tools" tabindex="0">
-        <div class="agent-definition">
-            <div class="agent-panel-heading"><span>simple_tools.yaml</span><span>Excerpt</span></div>
-            <pre class="code-block" data-copy-label="Copy excerpt"><code><span class="code-keyword">tools</span>:
-  - name: <mark>{{ calculator.tool }}</mark>
-  - name: datetime
-  - name: echo</code></pre>
-            <p class="demo-note">Grant access to three tools. The model can request one or answer directly.</p>
-        </div>
-        <div class="agent-conversation">
-            <div class="agent-panel-heading"><strong>Tools</strong><span>Fixed model · real calculator</span></div>
-            <h2 class="demo-request">{{ calculator.question }}</h2>
-            <ol class="demo-trace calculator-trace">
-                <li><span>Tool called</span><code>{{ calculator.tool }}</code></li>
-                <li><span>Input</span><code>{{ calculator.expression }}</code></li>
-                <li class="demo-result is-success"><span>Verified result</span><strong>{{ calculator.result }}</strong></li>
-            </ol>
-            <p class="demo-note">The check requires a successful call, not just the right answer.</p>
-        </div>
-        <div class="agent-run-strip">
-            <span>Source checkout · No API key for this check</span>
-            <a href="{{ get_url(path='@/examples/recipe-use-tools.md') }}#original-yaml">View full YAML</a>
-            <a href="{{ get_url(path='@/docs/control-execution.md') }}#check-a-calculator-grant">Remove the grant and test again →</a>
-        </div>
-    </section>
-
     <section id="demo-approval" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-approval" tabindex="0">
         <div class="agent-definition">
             <div class="agent-panel-heading"><span>hitl_basic.yaml</span><span>Excerpt</span></div>
@@ -95,30 +68,4 @@
         </div>
     </section>
 
-    <section id="demo-tasks" class="behavior-panel behavior-split" role="tabpanel" aria-labelledby="behavior-tasks" tabindex="0">
-        <div class="agent-definition">
-            <div class="agent-panel-heading"><span>repository.yaml</span><span>State excerpt</span></div>
-            <pre class="code-block" data-copy-label="Copy excerpt"><code><span class="code-keyword">autonomy</span>:
-  completion: {validator_passed: work}
-  premature_finish:
-    <mark>action: ask_user</mark>
-    on_unavailable: stop</code></pre>
-            <p class="demo-note">Inside the repository state, the host checks the repair. A failure report alone is not a fix.</p>
-        </div>
-        <div class="agent-conversation">
-            <div class="agent-panel-heading"><strong>Task policy</strong><span>Fixed model · real local test</span></div>
-            <h2 class="demo-request">Fix a failing test</h2>
-            <ol class="demo-trace">
-                <li><span>First test</span><strong>Failed</strong></li>
-                <li><span>Agent tries to finish</span><strong>Repair not proven</strong></li>
-                <li class="demo-result"><span>Runner asks for guidance</span><strong>Operator stops</strong></li>
-            </ol>
-            <p class="demo-note">No edits in this recording. What if the runner allows another turn?</p>
-        </div>
-        <div class="agent-run-strip">
-            <span>Repository example · Linux CLI and source required</span>
-            <a href="{{ work }}#coding-what-happens-after-a-test-fails">Reproduce the check</a>
-            <a href="#coding-and-order">Compare with continue ↓</a>
-        </div>
-    </section>
 </div>

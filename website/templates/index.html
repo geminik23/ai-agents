@@ -1,11 +1,14 @@
 {% extends "base.html" %}
+{% block scripts %}
+<script src="{{ get_url(path='js/wires.js') }}" defer></script>
+<script src="{{ get_url(path='js/story.js') }}" defer></script>
+{% endblock scripts %}
 {% block content %}
+{% set examples = get_url(path='@/examples/_index.md') %}
 {% set start = get_url(path='@/docs/getting-started.md') %}
 {% set work = get_url(path='@/docs/verified-workflows.md') %}
 <div class="home-page">
-    <section class="hero hero-agents" aria-labelledby="hero-heading">
-        <div class="container">
-            <div class="hero-project-meta">
+    <div class="container"><div class="hero-project-meta">
                 <p class="hero-product-type"><span>Rust-native</span> agent framework</p>
                 <div class="hero-badges" aria-label="Project links">
                     <a href="{{ config.extra.crates_io }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/v/ai-agents?style=flat-square&amp;color=c93632" alt="crates.io" title="Published crates.io version" /></a>
@@ -13,79 +16,21 @@
                     <a href="{{ config.extra.github }}/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/l/ai-agents?style=flat-square" alt="Apache 2.0" title="Apache-2.0 license" /></a>
                 </div>
             </div>
-            <div class="hero-intro">
-                <div class="hero-copy"><h1 class="hero-heading" id="hero-heading">One YAML =<br>Any Agent.</h1></div>
-                <div class="hero-message">
-                    <p class="hero-subtitle">Define behavior in YAML. Run it in the CLI or embed it in Rust.</p>
-                    <p class="hero-description">Start with a conversation. Add tools, memory or specialist agents when you need them.</p>
-                    <div class="hero-actions">
-                        <a href="{{ start }}#installation" class="btn btn-primary">Start a chat →</a>
-                        <a href="{{ get_url(path='@/examples/_index.md') }}" class="btn btn-outline">Explore examples →</a>
-                    </div>
-                    <nav class="hero-routes" aria-label="Other ways to start">
-                        <a href="{{ start }}#start-with-a-local-model">Local model</a>
-                        <a href="{{ start }}#start-with-a-mocked-evaluation">No-key check</a>
-                        <a href="{{ start }}#your-first-agent-rust">Embed in Rust</a>
-                    </nav>
-                </div>
-            </div>
-            {% include "partials/agent-demo.html" %}
-            <div class="hero-install-bar">
-                <p>Rust 1.94+ · <a href="{{ start }}#option-3-from-source">Build the CLI from source</a> · <a href="#coding-and-order">Compare policies ↓</a></p>
-                <div><span>Install after {{ config.extra.version }} is on crates.io:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
-            </div>
-        </div>
-    </section>
-
-    {% include "partials/agent-growth.html" %}
-    <section class="home-section explore-home" aria-labelledby="explore-heading">
+            <details class="install-now">
+                <summary>Install the {{ config.extra.version }} CLI · Rust 1.94+</summary>
+                <p>Before publication, <a href="{{ start }}#option-3-from-source">build from source</a>. Run this in the checkout and add target/release to PATH.</p>
+                <pre class="code-block"><code>cargo build --release --locked -p ai-agents-cli</code></pre>
+                <p>Once {{ config.extra.version }} is on crates.io:</p>
+                <pre class="code-block"><code>cargo install ai-agents-cli --version '~{{ config.extra.version }}' --locked</code></pre>
+            </details>
+    </div>
+    {% include "partials/home-story.html" %}
+    {% include "partials/policy-comparison.html" %}
+    <section class="home-section" aria-labelledby="explore-heading">
         <div class="container">
-            <div class="home-section-intro">
-                <p class="home-eyebrow">Explore the examples</p>
-                <h2 class="section-heading" id="explore-heading">What changes when you change the YAML?</h2>
-                <p class="section-subtitle">Compare configurations here without a key. These diagrams don’t run agents.</p>
-            </div>
-            <div class="home-value-grid">
-                <div class="home-value"><h3>“I can’t sign in.”</h3><p>Should the same agent switch instructions or should a specialist answer? Find the setting that decides who handles the request.</p><a class="home-text-link" href="{{ get_url(path='@/explore/support.md') }}">Compare support paths →</a></div>
-                <div class="home-value"><h3>“Do you remember me?”</h3><p>Two players visit a harbor guard. See which facts follow a player and which messages a shared conversation can still contain.</p><a class="home-text-link" href="{{ get_url(path='@/explore/memory.md') }}">Compare memory lifetimes →</a></div>
-                <div class="home-value"><h3>“Can the team review this?”</h3><p>Follow a draft from writer to editor, or compare independent analyses with a shared discussion. Who produces the final answer?</p><a class="home-text-link" href="{{ get_url(path='@/explore/coordination.md') }}">Compare agent teams →</a></div>
-            </div>
-        </div>
-    </section>
-    <section class="home-cases home-section" id="coding-and-order" tabindex="-1" aria-labelledby="cases-heading">
-        <div class="container">
-            <div class="home-section-intro">
-                <p class="home-eyebrow" id="coding-agent">Policy comparison / Coding agent</p>
-                <h2 class="section-heading" id="cases-heading">The test failed. What happens next?</h2>
-                <p class="section-subtitle">“Check the regression and repair the failure.” In both copies the agent reports the first failure and tries to finish without proving a repair.</p>
-            </div>
-            <article class="workflow-run" data-comparison>
-                <p><strong>Recorded comparison</strong> · Fixed model replies, real local tests and edits. Same starting files, one different YAML setting: <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#profile-fields-defaults-and-merging"><code>premature_finish.action</code></a>.</p>
-                <div class="policy-controls" role="group" aria-label="Highlight recorded outcomes" hidden>
-                    <span>Highlight</span>
-                    <button type="button" aria-pressed="true" data-highlight="both">Both</button>
-                    <button type="button" aria-pressed="false" data-highlight="ask_user">ask_user</button>
-                    <button type="button" aria-pressed="false" data-highlight="continue">continue</button>
-                </div>
-                <div class="run-contrast">
-                    <div data-policy="ask_user">
-                        <h3><code>action: ask_user</code></h3>
-                        <p>The runner asks for guidance. The operator chooses to stop.</p>
-                        <strong>0 edits · no new test</strong>
-                    </div>
-                    <div data-policy="continue">
-                        <h3><code>action: continue</code></h3>
-                        <p>The runner allows another work turn. The operator approves the edit and the new test separately.</p>
-                        <strong>1 edit · new test passed</strong>
-                    </div>
-                </div>
-                <p class="comparison-summary" role="status">Highlighting a record does not run code. Neither policy approves a tool or guarantees a fix.</p>
-                <div class="repair-links">
-                    <a class="home-text-link" href="{{ work }}#repair-a-repository-in-the-linux-cli">Try it with a model on Linux →</a>
-                    <a href="{{ work }}#coding-what-happens-after-a-test-fails">Reproduce the recording (1de6775 · no key)</a>
-                </div>
-            </article>
-            <p class="home-case-note">Working with a service instead? <a href="#order-resolution-agent">Check an order after approval ↓</a></p>
+            <h2 class="section-heading" id="explore-heading">Explore the runtime</h2>
+            <p>Four questions, each with the YAML behind the answer. No live calls.</p>
+            {% include "partials/questions.html" %}
         </div>
     </section>
     <section class="home-section" aria-labelledby="values-heading">
@@ -109,6 +54,8 @@
                 <a class="home-path" href="{{ start }}#start-with-a-local-model"><span>Local model</span><h3>Connect Ollama →</h3><p>Use a downloaded model on your machine.</p></a>
                 <a class="home-path" href="{{ start }}#start-with-a-mocked-evaluation"><span>No model</span><h3>Run a fixed test →</h3><p>Use a source checkout and Cargo. No provider key needed.</p></a>
             </div>
+            <h3>Complete files to download</h3>
+            {% include "partials/agent-demo.html" %}
             <p id="tab-api">Prefer code? <a id="btn-api" href="{{ get_url(path='@/docs/rust-api.md') }}#agentbuilder">Build directly with the Rust API →</a></p>
         </div>
     </section>

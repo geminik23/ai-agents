@@ -34,9 +34,16 @@ If the Zola pin changes, update the wrapper's download and version check, the CI
 
 ### Check the homepage walkthroughs locally
 
-From the repository root run `sh website/build.sh serve` and open `http://127.0.0.1:1111/`. The first view pairs a Tools excerpt with a fixed model request and an actual calculator check. Use arrow keys, Home and End to switch between Chat, Tools, Approval and Tasks. These are separate examples, not one agent changing permissions. In Chat, select each preset and match its full file to the clipboard, download and run command. Without JavaScript all cases and files should remain readable.
+Use the five step links, scrolling or the + buttons to follow Chat, Tools,
+Memory, States and Summary. Download or copy the entire current file, even
+when a narrow screen shows only the added lines. The summary links back to
+the final definition. The separate chat picker and approval records follow
+the quick start. Check their keyboard controls and bookmarked panels, then
+disable scripts to read every example.
 
-Follow **Compare policies** to `/#coding-and-order`. Highlight each policy; both records should stay readable and a selection must not run a tool. The Linux walkthrough uses the current checkout; reproducing the recorded comparison uses a pinned revision. Follow the order and research links to check which host and model each requires. Check both themes at desktop and mobile widths. Use subtle borders on labeled controls, a distinct input boundary, and a visible keyboard focus ring.
+Follow **Skip walkthrough** to `/#coding-and-order`. Switch between both
+recordings or select one action. Only that excerpt and its outcome should
+remain visible when selected. Switching never runs a tool. The Linux walkthrough uses the current checkout; reproducing the recorded comparison uses a pinned revision. Follow the order and research links to check which host and model each requires. Check both themes at desktop and mobile widths. Use subtle borders on labeled controls, a distinct input boundary, and a visible keyboard focus ring.
 
 The editable instructions and recorded results are in `content/docs/verified-workflows.md`. When a recipe or its host changes, replay the documented commands on a fresh checkout before updating those fields. A successful Zola build checks links and the existing demo records, not whether the documented task ran.
 

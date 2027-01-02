@@ -1,0 +1,44 @@
+<section class="home-section" id="coding-and-order" aria-labelledby="cases-heading" tabindex="-1">
+    <div class="container" id="demo-tasks">
+        <p id="coding-agent" class="page-eyebrow">Recorded comparison · Coding agent</p>
+        <h2 id="cases-heading" class="section-heading">Change one line. The run ends differently.</h2>
+        <p id="behavior-tasks">A test fails and the agent tries to finish without proving a repair. Compare two recorded runs on the same files.</p>
+        <div class="policy-pair" data-comparison data-wires>
+            <div class="policy-file">
+                <div class="walk-label">repository.yaml <span>State excerpt</span></div>
+                <div class="policy-controls" role="group" aria-label="Compare premature finish actions" hidden>
+                    <button type="button" aria-pressed="true" data-highlight="both">Both</button>
+                    <button type="button" aria-pressed="false" data-highlight="ask_user">ask_user</button>
+                    <button type="button" aria-pressed="false" data-highlight="continue">continue</button>
+                </div>
+                {% for action in ["ask_user","continue"] %}
+                <div data-setting="{{ action }}"><pre class="code-block" data-copy-label="Copy excerpt"><code>autonomy:
+  completion: {validator_passed: work}
+  premature_finish:
+    <mark data-row="{{ action }}">action: {{ action }}</mark>
+    on_unavailable: stop</code></pre></div>
+                {% endfor %}
+                <p>Only <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#profile-fields-defaults-and-merging">premature_finish.action</a> changes. Neither policy approves a tool or guarantees a fix.</p>
+            </div>
+            <div class="policy-results">
+                <p>Fixed replies · real local tests and edits</p>
+                <p class="failure">× First test failed → repair not proven</p>
+                <div data-policy="ask_user" data-result="ask_user">
+                    <h3>ask_user</h3>
+                    <p>The runner asks for guidance. The operator chooses to stop.</p>
+                    <strong>0 edits · no new test</strong>
+                </div>
+                <div data-policy="continue" data-result="continue">
+                    <h3>continue</h3>
+                    <p>The runner allows another work turn. The operator approves the edit and the new test separately.</p>
+                    <strong>1 edit · new test passed</strong>
+                </div>
+                <span class="comparison-summary sr-only" role="status">Both recordings shown.</span>
+            </div>
+        </div>
+        <nav class="walk-links" aria-label="Reproduce the comparison">
+            <a href="{{ work }}#coding-what-happens-after-a-test-fails">Reproduce the recording (1de6775 · no key)</a>
+            <a href="{{ work }}#repair-a-repository-in-the-linux-cli">Try it with a model on Linux →</a>
+        </nav>
+    </div>
+</section>

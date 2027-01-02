@@ -36,6 +36,11 @@ class Page(HTMLParser):
         self.tabs = {}
         self.presets = []
         self.files = []
+        self.steps = []
+        self._file_copy = False
+        self.lines = []
+        self.results = []
+        self._row_number = None
         self._code = None
         self.cards = 0
         self.canonical = None
@@ -58,6 +63,15 @@ class Page(HTMLParser):
             self.presets.append(props["data-preset"])
         if tag == "pre" and props.get("data-copy-label") == "Copy YAML":
             self._code = []
+        if tag == "pre" and props.get("data-copy-label") == "Copy file":
+            self._file_copy = True
+            self._code = []
+        if "data-row" in props and "story-line" in classes:
+            self._row_number = int(props["data-row"])
+        if tag == "code" and self._row_number is not None:
+            self._code = []
+        if tag == "h2" and "data-result" in props:
+            self.results.append(int(props["data-result"]))
         if tag == "link" and props.get("rel") == "canonical":
             self.canonical = props["href"]
         if tag == "h1":
@@ -100,8 +114,16 @@ class Page(HTMLParser):
             self._cell.append(data)
 
     def handle_endtag(self, tag):
+        if tag == "code" and self._row_number is not None:
+            self.lines.append((self._row_number, "".join(self._code)))
+            self._row_number = self._code = None
         if tag == "pre" and self._code is not None:
-            self.files.append("".join(self._code))
+            text = "".join(self._code)
+            if self._file_copy:
+                self.steps.append(text)
+                self._file_copy = False
+            else:
+                self.files.append(text)
             self._code = None
         if tag == "nav":
             self._nav = None
@@ -210,6 +232,8 @@ def main():
     pages = {base: home}
     for file in PUBLIC.glob("*/**/index.html"):
         page = Page(file)
+        if not page.canonical:
+            require('http-equiv="refresh"' in file.read_text().lower(), f"Missing canonical: {file}")
         if page.canonical:
             url = base + file.parent.relative_to(PUBLIC).as_posix() + "/"
             require(page.canonical == url, f"Wrong canonical URL: {url}")
@@ -230,19 +254,30 @@ def main():
     check_tables(pages, base)
     agents = tomllib.loads((SITE / "catalog/home-agents.toml").read_text(encoding="utf-8"))["agents"]
     expected = [(a["id"] + ".yaml", base + a["download_path"]) for a in agents]
-    for action in ("chat", "tools", "approval", "tasks"):
+    from home_story import definitions
+    steps = definitions()
+    lines = list(enumerate(steps[-1]["yaml"].splitlines(), 1))
+    require(home.lines == lines * 2, "Desktop or inline YAML lines differ from their source")
+    require(home.results == [step["line"] for step in steps], "Wrong YAML target on a result")
+    require(home.steps == [step["yaml"] for step in steps], "Incomplete cumulative file")
+    for step in steps:
+        name = step["file"]
+        require((PUBLIC / "agents" / name).read_bytes() == step["yaml"].encode(), f"Wrong download: {name}")
+        expected.append((name, base + "agents/" + name))
+    expected.append(expected[-1])  # Summary offers the final definition again.
+    for action in ("chat", "approval"):
         panel = f"demo-{action}"
-        selected = "true" if action == "tools" else "false"
+        selected = "true" if action == "chat" else "false"
         require(panel in home.ids and home.tabs.get(f"behavior-{action}") == (panel, selected),
                 f"Invalid homepage tab: {action}")
     require(home.presets == [a["id"] for a in agents], "Missing or reordered chat presets")
     require(home.files == [(SITE / a["yaml_path"]).read_text(encoding="utf-8") for a in agents],
             "Rendered chat definitions differ from public YAML")
-    require(home.downloads == expected, "Download names do not match the preset list")
+    require(Counter(home.downloads) == Counter(expected), "Download names do not match the preset list")
     for agent in agents:
         require((SITE / agent["yaml_path"]).read_bytes() == (PUBLIC / agent["download_path"]).read_bytes(),
                 f"Changed YAML download: {agent['id']}")
-    print(f"Checked links on {len(pages)} pages and {len(agents)} downloads")
+    print(f"Checked links on {len(pages)} pages and {len(set(expected))} downloads")
 
 
 if __name__ == "__main__":
