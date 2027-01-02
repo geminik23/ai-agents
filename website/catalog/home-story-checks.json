@@ -1,0 +1,13 @@
+{
+  "mode": "mock",
+  "runtime_revision": "c4682a4146a31d71fd73c45d8fc471b316f2340e",
+  "inputs": {
+    "chat": "f581eb2570405d84a3e2f239d4020aace8522712077d05bb093352189bae0417",
+    "tools": "4215090974f26cb143a3c7882c124043b6ca035c54324e6b83392cca9f345de0",
+    "memory": "203c9829a0e68eca161ac535f44bc39db0012e73337921beaa4fdabfc9d56de2",
+    "states": "d153971d535e16742e7a68db0622cd05d4a5274446ce97123fe592aed8d41e54",
+    "states-stay": "3984ed93fe31dcc5c2b8fa3683d1f91ed231f39f50afbb559aa362eff5ac479f",
+    "states-tools": "74595f61baefdf6ded5c236996f867c569627efb02ca4fd671cebfbd098982d8",
+    "states-memory": "be43f8ed643a1dade701348a99fd884b98c3f3fff10b2762379e39dfca3fa84a"
+  }
+}

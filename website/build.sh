@@ -51,6 +51,8 @@ python3 "$SCRIPT_DIR/scripts/generate_examples.py"
 python3 "$SCRIPT_DIR/scripts/capture_execution_demo.py" --check
 python3 "$SCRIPT_DIR/scripts/home_agent_demos.py"
 
+python3 "$SCRIPT_DIR/scripts/home_story.py"
+
 echo "Done. Building site..."
 
 cd "$SCRIPT_DIR"

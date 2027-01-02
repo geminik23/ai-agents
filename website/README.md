@@ -233,3 +233,27 @@ The neutral palette and local variable fonts are defined in `sass/style.scss`.
 The Latin WOFF2 files are from Fontsource Variable 6.0.3 (Archivo standard
 and JetBrains Mono weight, normal style). Keep the corresponding SIL Open Font
 Licenses in `static/fonts/` with the files. Other scripts use system fallbacks.
+
+## Reproduce the Assistant walkthrough
+
+Edit the base file in `static/agents/assistant.yaml` and the ordered additions in
+`catalog/home-story.toml`. Each addition names one unique focus line. The wrapper
+generates three further downloads and the template data. Do not edit these outputs.
+If the base chat changes, refresh its public mock as described above first.
+
+From a clean source checkout, with the pinned dependencies available:
+
+```sh
+cargo build --locked -p ai-agents-cli
+python3 website/scripts/home_story.py --verify target/debug/ai-agents-cli
+sh website/build.sh build
+python3 website/scripts/check_site.py
+```
+
+The explicit verification command validates four complete agents and runs seven
+isolated mock cases without keys. It checks chat, a real calculator call, history
+in a subsequent request, a transition and a stay, and tools and history again
+on the final stateful definition. It writes only a revision and hashes binding
+the files to the checked fixtures in `catalog/home-story-checks.json`. Review
+those inputs together. The normal build checks their integrity without invoking
+the CLI. These examples illustrate separate runs, not a persistent session.
