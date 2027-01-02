@@ -23,15 +23,15 @@ Use the `ai-agents` Rust crate to load YAML definitions with `AgentBuilder` or c
 
 **Host a task:** [First round trip](@/docs/task-autonomy.md#3-run-a-real-domain-round-trip-offline) → [Validation](#completion-validation-and-progress-development-only) → [Guarded execution](#guarded-standalone-execution-development-only) → [Prepared restart](#configured-restart-host-development-only). These are not prerequisites for chat.
 
-> [Upgrading from 1.2?](@/docs/migrating-from-1-2.md#rust-hosts) Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
+> [Upgrading from 1.3?](@/docs/migrating-from-1-3.md#rust-hosts) [Upgrading from 1.2?](@/docs/migrating-from-1-2.md#rust-hosts) Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
 
 ## Adding the Dependency
 
-Add `ai-agents` to your `Cargo.toml`:
+Before publication, use the [local path dependency](@/docs/getting-started.md#option-2-as-a-library) with the same features. For a published 1.4 package, add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.3"
+ai-agents = "1.4"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
@@ -51,7 +51,7 @@ Enable features like this:
 
 ```toml
 [dependencies]
-ai-agents = { version = "1.3", features = ["full"] }
+ai-agents = { version = "1.4", features = ["full"] }
 ```
 
 ---
@@ -118,7 +118,7 @@ Replace an old `router: Some("fast".into())` struct literal with `router: Some(R
 
 ## Send images with one Rust turn {#image-turns}
 
-Version 1.3 supports ordered text and in-memory images on the ordinary agent path. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
+Version 1.4 supports ordered text and in-memory images on the ordinary agent path. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
 
 ```rust
 use ai_agents::{Agent, AgentBuilder, ImagePolicy, TurnInput};
@@ -240,7 +240,7 @@ New runtime task payloads use version 2; legacy version 1 numeric count/time val
 
 ### Editing a prepared declaration {#editing-a-prepared-declaration}
 
-**Development checkout.** To rename an agent or bind paths, keep the `PreparedAgentSpec` returned by `from_yaml_strict` or `TemplateLoader::load_and_prepare`. Edit a clone of `spec()` and call `with_edited_spec` on the original. The method validates the changed configuration against the retained policies and returns a new prepared declaration. The original stays available if validation fails.
+To rename an agent or bind paths, keep the `PreparedAgentSpec` returned by `from_yaml_strict` or `TemplateLoader::load_and_prepare`. Edit a clone of `spec()` and call `with_edited_spec` on the original. The method validates the changed configuration against the retained policies and returns a new prepared declaration. The original stays available if validation fails.
 
 ```rust
 use ai_agents::{AgentBuilder, PreparedAgentSpec, Result};
@@ -509,7 +509,7 @@ State-transition approval now retains both successful and rejected caller positi
 
 The authenticated Rust host can use `AutonomyRunner::stop_paused(run_id, expected_revision, reason)` to retire known-safe pending work without approving it. A bounded audit reason and conditional claim precede cleanup, and terminal acknowledgement precedes owner release. Stop reports `Incomplete` with `user_stopped`, not successful completion or fabricated cancellation. Stop is not parsed from model output, answers or external signals. `AutonomyRunner::revise_limits_paused(run_id, expected_revision, limits, reason)` now revises numeric limits on a retained safe pause without consuming its pending request, resetting usage or invoking work. It returns a new paused revision; answer the same pending ID explicitly at that revision. Host ceilings and consumed/reserved usage remain binding. An authorized wall-limit change is measured from original admission and leaves question, approval, check and composition deadlines unchanged. Original UTC and monotonic admission bounds are rechecked inside the backend control write so a delayed extension cannot revive an expired run. Proven no-write refusal leaves the pause usable, while ambiguous writes, lost/dropped acknowledgement and invalid receipts retain recovery protection. Capacity-pause production is available for the supported retained controller/skill/model/validation paths described below; the standalone controller also retains a selected planner attempt when its actual admission needs more capacity.
 
-Integrated runtime acceptance and automatic YAML state/skill entry are implemented for the documented managed paths; typed task evaluation and redacted reports support the documented paths, while the complete task product remains unfinished. Explicit persistence/recovery still requires the actual host bindings described above. Conforming actor maintenance, run-owned background tails and speculative alternatives use the managed participation boundary below; this is not continuation of arbitrary custom host futures. The model-call consumer closure is restricted to actual captured same-process execution, not arbitrary custom host call stacks. The implemented composition paths do not complete the overall task execution contract. Explicit Rust task lifecycle streaming is described below; typed task evaluation includes exact retained controls and shared domain host acceptance; the development CLI, plain REPL and TUI consume the existing controller. The in-memory and SQLite task stores can be supplied explicitly for the supported foreground path.
+Integrated runtime acceptance and automatic YAML state/skill entry are implemented for the documented managed paths; typed task evaluation and redacted reports support the documented paths, while the complete task product remains unfinished. Explicit persistence/recovery still requires the actual host bindings described above. Conforming actor maintenance, run-owned background tails and speculative alternatives use the managed participation boundary below; this is not continuation of arbitrary custom host futures. The model-call consumer closure is restricted to actual captured same-process execution, not arbitrary custom host call stacks. The implemented composition paths do not complete the overall task execution contract. Explicit Rust task lifecycle streaming is described below; typed task evaluation includes exact retained controls and shared domain host acceptance; the 1.4 CLI, plain REPL and TUI consume the existing controller. The in-memory and SQLite task stores can be supplied explicitly for the supported foreground path.
 
 Fixed host validation recovery remains bound to the installed tool and exact arguments through acknowledged journal progress. Its permit is not transferred to another fallback, even if that fallback is ordinarily granted. Unrelated nested operations receive no parent fixed grant. Required-child stops and uncertain effects take precedence over recovery; dropping or timing out a dispatched task tool does not authorize fresh fallback work.
 
@@ -594,7 +594,7 @@ Manual retained resume is the default controller delivery endpoint; no `Question
 
 Development Rust migration: exhaustive `PrematureFinishConfig` and `LimitConfig` literals add `on_unavailable: None`, and exhaustive `TaskPendingKind` matches handle `Limit`. `ValidationObservationExecutor::capacity_reason` has an additive default of no preflight wait. `ValidationDriverState::capacity_reason` distinguishes a capacity `Suspended` outcome from an external or executor interaction; preserve the live predecessor and original attempt when driving it again. JSON-only restore remains audit-only. No checkpoint-envelope version, package version, MSRV, new provider adapter or executable migration guarantee is introduced.
 
-### Share task evidence with the next request (development) {#task-working-context}
+### Share task evidence with the next request {#task-working-context}
 
 An installed `AutonomyValidator` can implement `working_context(&self, config: &Value, result: &ValidationResult) -> Option<TaskWorkingContext>`. The default returns `None`. The callback is a pure selection from the host's own acknowledged assessment. Use it to distinguish an existing artifact from a missing report, for example. Choose [rework restrictions](@/docs/rust-api.md#validation-rework) separately.
 
@@ -638,13 +638,13 @@ Across the request the runner accepts up to 32 required facts and eight optional
 
 `AutonomyValidator::rework(&ValidationResult)` defaults to `None`. An installed adapter can return `Some(ValidationRework::Stop)`, `Clarify`, `Response`, `Evidence` or `Repair` for its own failed required check. The callback is pure: classify the acknowledged result, do not run another observation, mutate state or parse a diagnostic string. A classified `Unknown` permits clarification, not automatic execution. Optional checks do not impose restrictions.
 
-In the development runtime, a missing-evidence decision retains the actual host backend across an in-process pause. Replacing a command runner under the same tool name invalidates that operation even when all arguments match. If several implementations remain available, the selected one executes only while both its original guard and current host admission allow the operation. A validator-only operation still needs its own binding and stays outside the model's tool grant. A trusted reconstruction host must still verify any staged implementations.
+In 1.4, a missing-evidence decision retains the actual host backend across an in-process pause. Replacing a command runner under the same tool name invalidates that operation even when all arguments match. If several implementations remain available, the selected one executes only while both its original guard and current host admission allow the operation. A validator-only operation still needs its own binding and stays outside the model's tool grant. A trusted reconstruction host must still verify any staged implementations.
 
 Build the evidence set with `ReworkCall::new(canonical_tool_id, &normalized_arguments)?`. Each fingerprint covers the whole argument value; it is not a grant. Use the same normalized shape as the installed tool, including the target. The executor checks before review and after argument changes. The ledger reserves one evidence attempt per decision and the executor checks again before dispatch. The host must still validate the actual service state and own its side effects. A response-only continuation is unsuitable when validation itself requires running another tool.
 
-The Runner combines current obligations before selecting the [YAML action](@/docs/yaml-reference.md#validation-rework). Evidence precedes response editing, and conflicting repair and evidence classifications require clarification. Several evidence sets share one attempt across their combined candidates. A deferred check that already imposed a restriction cannot silently release it: the runner needs a fresh eligible result or asks for clarification or stops. A check scheduled only for a later stage does not impose a restriction in advance. A goal revision does not inherit an old decision. Pending work keeps the original accounting. For development builds using exhaustive `PrematureFinishConfig` literals, add `rework: None` or use `..Default::default()`.
+The Runner combines current obligations before selecting the [YAML action](@/docs/yaml-reference.md#validation-rework). Evidence precedes response editing, and conflicting repair and evidence classifications require clarification. Several evidence sets share one attempt across their combined candidates. A deferred check that already imposed a restriction cannot silently release it: the runner needs a fresh eligible result or asks for clarification or stops. A check scheduled only for a later stage does not impose a restriction in advance. A goal revision does not inherit an old decision. Pending work keeps the original accounting. For hosts using exhaustive `PrematureFinishConfig` literals, add `rework: None` or use `..Default::default()`.
 
-### Compare attempts without exposing diagnostics (development) {#verified-attempts}
+### Compare attempts without exposing diagnostics {#verified-attempts}
 
 A validator can explain an unmet requirement to the primary model and measure progress independently. Both callbacks default to `None`. The host decides which structural facts may be disclosed. Neither callback may run another check or change the execution policy.
 
@@ -715,7 +715,7 @@ Each guarded call still passes the configured tool policy, approvals and resourc
 
 `guard.revision()` returns `None` while a mutation runs. A call that changed a file returns a new, never-reused token. A tool rejection that changed nothing, such as a missing `overwrite`, a failed read-before-write check or an exceeded limit, leaves the previous token in place and does not stop the session. The guard follows the same rule as the task executor: a plain tool error means no change remains, and a failure that may have left a change is reported as an uncertain effect. Uncertain effects, a successful call without a structured `mutation_performed` receipt, dropped or cancelled mutations, and a replaced created file poison the guard. A poisoned guard refuses further guarded work, and `requires_reconciliation()` reports this state. The host must reconcile the workspace outside the session. The guard implements `HostRevisionSource`, so it can be registered with `register_validation_target`. The token covers only mutations made through the guarded tools, so it is valid freshness evidence only while the host prevents every other writer to the workspace and checker inputs. The guard is not a file watcher, a lock, an OS sandbox or a checker-isolation mechanism. Protect checker inputs with `paths.deny`.
 
-### Inspect a selected workspace file (development) {#selected-file-inspection}
+### Inspect a selected workspace file {#selected-file-inspection}
 
 A host can use `GrepTool::execute_with_path_filter`, `GlobTool::execute_with_path_filter` and `FileListTool::execute_with_path_filter` to exclude entries before returning names or counts. Validate each root first and recheck your live workspace revision before publishing any result. A path filter cannot prevent concurrent untrusted path replacement. See [search page limits](@/docs/yaml-reference.md#discovery-pages).
 
@@ -1006,7 +1006,7 @@ A configured literal objective is combined with accepted user input. An `objecti
 | `RuntimeAgent::automatic_task_operation(operation)` | Existing explicit resume/stop/cancel/objective/limit/delivery-control operations on that controller |
 | `AutonomyRunner::task_store()` | The actual scoped store for trusted inspection and reviewed recovery; namespace scoping does not authenticate an external caller |
 
-Calling `task_runner()` does not invoke a provider or start a task. Automatic state/skill entry uses that same configured runner, and acknowledged results remain bound to their exact run even if a later run is admitted before an earlier caller receives its result. After a settled actor change, a new scoped runner is selected instead of exposing the previous actor's task store. `resume_task` keeps the admitted runner and store even after a turn-local `chat_as_actor` context has ended; the trusted host must authenticate the responding caller. A production CLI reconstruction-clock binding remains unfinished. The development CLI, plain REPL and task-aware TUI consume these same convenience APIs and scopes.
+Calling `task_runner()` does not invoke a provider or start a task. Automatic state/skill entry uses that same configured runner, and acknowledged results remain bound to their exact run even if a later run is admitted before an earlier caller receives its result. After a settled actor change, a new scoped runner is selected instead of exposing the previous actor's task store. `resume_task` keeps the admitted runner and store even after a turn-local `chat_as_actor` context has ended; the trusted host must authenticate the responding caller. A production CLI reconstruction-clock binding remains unfinished. The 1.4 CLI, plain REPL and task-aware TUI consume these same convenience APIs and scopes.
 
 Default hosting retains volatile in-memory checkpoints for the lifetime of the runtime/retained runner. It does not require SQLite for normal completion or same-process pause/resume. Durable or restart-prepared policies require an explicit compatible store and `TaskRestoreHost` in `AutomaticTaskOptions`; the supplied configuration identity must match the store. Existing explicit startup selection remains explicit, including for `resume_on_start`. A reconstruction resumes the task's typed safe continuation, not an arbitrary ordinary composing call stack.
 
@@ -1042,7 +1042,7 @@ SQLite task journals are not prepared restart acknowledgements. Persistence stil
 
 The [end-to-end task walkthrough](@/docs/task-autonomy.md) connects the runtime-only domain installation in `task_domain.rs` to an embedded host and `EvalHost::configure`. It uses public APIs rather than a repository-specific task engine. Development eval report schema 3 adds scenario controls and per-control results; existing Rust `Scenario` and `TurnResult` literals initialize `interactions` with an empty vector. `ai_agents::eval::interactions` owns these evaluation DTOs. Exact acknowledged control results/events remain non-serializing; only bounded snapshots and redacted errors appear in reports. Explicit objective rendering accepts `input`, `user_input` and `objective` aliases for the same immutable accepted invocation value.
 
-### Independent work during chat (development) {#independent-work}
+### Independent work during chat {#independent-work}
 
 Use `ai_agents::autonomy::IndependentWorkHost` in a running Tokio application when chat must continue during a finite read-only investigation. A concurrent orchestration still waits for its participants. This opt-in host drives a separate worker and returns a receipt, not a claim of success. Try the offline example from the checkout root:
 
@@ -1062,7 +1062,7 @@ The example holds a synthetic 19:00 lookup through two ordinary replies. Retryin
 
 Use `lookup(key, tool, arguments)` with an absolute path or `investigate(key, objective)` with an enabled task profile. Check `evidence(status)` for successful reads, available line ranges, target generation and incomplete coverage. A model can satisfy a text gate without providing any read evidence. A changed or revoked binding cannot disclose its previous evidence. `revoke()` invalidates the binding; cancel and drain separately. Use `reporter()` in a trusted recipient to project observed read and line-range counts and partial coverage for that attempt without copying paths or excerpts. This is an embedded host API. The [opt-in repository CLI](@/docs/cli.md#repository-explore) uses a narrower single-file binding and projects observed line locations. Neither provides a restart protocol.
 
-### Idle result delivery (development) {#idle-delivery}
+### Idle result delivery {#idle-delivery}
 
 Opt in with one live `Arc<IndependentWorkHost>` per authenticated conversation. The application owns authentication, exclusion of external mutations and disclosure policy. Neither a worker ID nor a saved session authorizes delivery. Omitting the connection leaves ordinary chat, task prompts and snapshots unchanged.
 
@@ -1074,7 +1074,7 @@ Opt in with one live `Arc<IndependentWorkHost>` per authenticated conversation. 
 
 The [embedded terminal hosts](@/docs/cli.md#embedded-delivery) handle idle presentation without an additional model call. The offline `independent-work` example above demonstrates a separate simulated receipt.
 
-### Inspecting work without consuming a notice (development) {#work-inspection}
+### Inspecting work without consuming a notice {#work-inspection}
 
 `DeliverySession::observations()` lists only live selections for which the recipient authorizes that status and explicitly opts in with `DeliveryRecipient::allow_inspection`. The default is no listing. A separate `allow_budget_inspection()` grant enables `observed_budget()` only for operators authorized to see the entire account. Do not grant this to a viewer restricted to a subset of the account. Neither method issues an attempt or discloses report text.
 
@@ -1460,7 +1460,7 @@ let control = agent.runtime_control();
 
 `ToolProvider` is a different contract from `LLMProvider`: it advertises a collection of tool descriptors and resolves executable `Tool` objects. Provider registration and refresh validate the complete raw descriptor snapshot before publishing anything. Duplicate descriptor IDs and IDs owned by another registration reject the entire update even when `get_tool()` returns `None`; a valid unique descriptor whose executable object is unavailable is omitted. Refreshes for one registration are serialized, and a refresh started before unregister/re-register cannot publish into the replacement registration. Tool, provider, display-name, alias, and registry-version changes become visible together. Exact canonical IDs take priority; normalized names and aliases resolve only when one tool owns the claim. `map_tools()` captures one registry snapshot and invokes the wrapper callback after releasing registry locks.
 
-### Output host (development) {#output-host}
+### Output host {#output-host}
 
 Load the [declaration](@/docs/yaml-reference.md#retained-tool-output) through `AgentBuilder::from_yaml` or `PreparedAgentSpec`. Install the actual producer and model, then call `.tool_output_host(OutputHost::memory("default", ["catalog"]))` before building. Inside the catalog tool, call `ai_agents::tools::output::capture_text(&ctx, &complete_text)` before returning the ordinary bounded preview. Offer only material authorized for storage and disclosure. No participation means no reconstruction from a truncated result. The process runner taps both streams before lossy decoding. Existing custom runners do not need new trait methods. A participating custom runner can offer both complete UTF-8 streams with `ai_agents::tools::output::capture_command(&ctx, stdout, stderr)`. This does not create trusted process or test evidence.
 
@@ -1603,7 +1603,7 @@ let agent = AgentBuilder::new()
 
 ### Shared budgets across chat and tasks {#shared-budgets}
 
-**Development checkout, same-process Rust hosts.** Create one `ai_agents::llm::SharedBudget` and use the same handle or a clone for every operation that should share capacity. The host chooses which conversations and tasks share an account. Sharing an actor, provider, session name or YAML definition does not connect balances. A budget grants no tool access and cannot override a task's own limits.
+**Same-process Rust hosts.** Create one `ai_agents::llm::SharedBudget` and use the same handle or a clone for every operation that should share capacity. The host chooses which conversations and tasks share an account. Sharing an actor, provider, session name or YAML definition does not connect balances. A budget grants no tool access and cannot override a task's own limits.
 
 This excerpt assumes an existing `RuntimeAgent` named `chat` and a separate `AutonomyRunner` named `runner`. Both use trusted, priced provider bindings. These calls can send input and incur charges. Inspect each result separately; a refused optional maintenance call need not invalidate a completed reply.
 
@@ -1638,7 +1638,7 @@ For **warnings only**, use `manager.provider_usage().warnings(Some(10_000), Some
 
 ### Host limits for ordinary calls {#host-call-limits}
 
-**Development checkout.** A Rust host can supply an `Arc<dyn ai_agents_core::autonomy::InvocationAdmission>` for an ordinary call tree. Keep the scope open through the work you want to authorize. For streaming, poll the stream inside the scope. The following example uses an idle, exclusively owned `RuntimeAgent` with automatic facts enabled and a host implementation that records each decision.
+A Rust host can supply an `Arc<dyn ai_agents_core::autonomy::InvocationAdmission>` for an ordinary call tree. Keep the scope open through the work you want to authorize. For streaming, poll the stream inside the scope. The following example uses an idle, exclusively owned `RuntimeAgent` with automatic facts enabled and a host implementation that records each decision.
 
 ```rust
 use ai_agents_llm::scope_invocation_admission;
@@ -1667,7 +1667,7 @@ For your own Tokio workers, capture `ai_agents_llm::CapturedInvocationAdmission:
 
 ## Custom Memory
 
-### Request compaction in development
+### Request compaction in 1.4 {#request-compaction-in-development}
 
 Use `AgentBuilder::from_yaml` or `PreparedAgentSpec::from_yaml_strict` for the [new memory settings](@/docs/yaml-reference.md#request-compaction). A typed host can select the same policy without changing existing `MemoryConfig` literals. This excerpt expects a prepared declaration with `memory.type: compacting`; it does not install or authorize any providers.
 
@@ -1689,7 +1689,7 @@ A provider can implement `LLMProvider::input_token_limit()` to return the usable
 
 ### Backend behavior
 
-Development: `Memory::stored_tokens()` describes the managed store, not a filtered task projection. Implement `trim_to_budget` to select and remove a safe prefix atomically and report its actual size. Without this capability an over-budget custom store fails rather than guessing a deletion count. Pure eviction does not increase the summarized count.
+In 1.4, `Memory::stored_tokens()` describes the managed store, not a filtered task projection. Implement `trim_to_budget` to select and remove a safe prefix atomically and report its actual size. Without this capability an over-budget custom store fails rather than guessing a deletion count. Pure eviction does not increase the summarized count.
 
 Implement the `Memory` trait to control how conversation history is stored:
 
@@ -1884,7 +1884,7 @@ let agent = AgentBuilder::from_yaml_file("agent.yaml")?
 
 `on_tool_start` and `on_tool_complete` are executor request-lifecycle notifications, not per-retry invocation notifications or proof that `Tool::execute` ran. A request can finalize without a start hook or after a start hook without invoking the implementation. Use `on_tool_execution_record` and treat `ToolExecutionRecord.executed` as the authoritative invocation flag.
 
-In development builds, tool result metadata can add domain receipts. Matching keys cannot replace facts already recorded by the executor, including the final call classification and policy or state snapshots. Give custom fields distinct names. A tool that returns a read-only label after an admitted write still advances the task's mutation generation.
+In 1.4, tool result metadata can add domain receipts. Matching keys cannot replace facts already recorded by the executor, including the final call classification and policy or state snapshots. Give custom fields distinct names. A tool that returns a read-only label after an admitted write still advances the task's mutation generation.
 
 ---
 
@@ -1919,13 +1919,13 @@ agent.refresh_context("pricing").await?;
 
 Context values are available to the agent's system prompt via template rendering and to tools during execution. For a YAML `context` source with `type: runtime` and `required: true`, call `set_context` or `update_context` before each turn that needs the value. A missing top-level key fails blocking chat before model work; streaming reports a terminal error chunk without a `Final` response. A YAML `default` satisfies this presence check, and previously supplied values persist across turns and restored sessions. The check does not validate nested fields, types, non-null values, or whether the host refreshed the value this turn; validate these at the host boundary if required.
 
-In the development checkout, the [turn preparation checks](@/docs/compatibility.md#turn-preparation) run before timeout actions. Set required inputs before starting chat, including when a transition is due. An approval that resumes a prepared timeout continues the saved action without refreshing the same inputs again. The runtime still checks the live owner, required keys and state binding.
+In 1.4, the [turn preparation checks](@/docs/compatibility.md#turn-preparation) run before timeout actions. Set required inputs before starting chat, including when a transition is due. An approval that resumes a prepared timeout continues the saved action without refreshing the same inputs again. The runtime still checks the live owner, required keys and state binding.
 
 Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore. Use `refresh_context()` for a specific source.
 
 ### Dotted context writes {#context-writes}
 
-**Development checkout.** Both `set_context` and `update_context` create missing objects along a dotted path. A string, number, boolean, array or null at any parent now returns an error and leaves the original data intact. For example, if `item` is null, `agent.update_context("item.total", json!(7))` fails. Replace `item` with an object only if you intend to discard its prior value. Check the returned result and read `agent.get_context()["item"]["total"]` after a successful retry.
+Both `set_context` and `update_context` create missing objects along a dotted path. A string, number, boolean, array or null at any parent now returns an error and leaves the original data intact. For example, if `item` is null, `agent.update_context("item.total", json!(7))` fails. Replace `item` with an object only if you intend to discard its prior value. Check the returned result and read `agent.get_context()["item"]["total"]` after a successful retry.
 
 The empty path is invalid. Empty segments in a nonempty path still refer to empty field names. `remove_context("item.total")` removes a literal top-level key, leaving nested fields untouched. The underlying manager's `set` also takes a literal key. Its revision can advance on a failed update or a repeated value, so a revision change alone cannot prove that a value was stored.
 
@@ -1933,7 +1933,7 @@ Apply dependent writes individually and check each result. A failed staged extra
 
 ### Start a new conversation {#new-conversation}
 
-**Development checkout only.** `agent.session_info()` reads local identity, generation, storage binding and retained message count without contacting a model or storage. The opaque ID is not the builtin context UUID, actor ID, a storage name, or an access grant. A named save leaves this ID intact. Reset advances the generation without replacing the ID. Restoring a snapshot replaces the live identity. `storage_bound` records a named save or load, not whether the latest edits have been saved or the record still exists.
+`agent.session_info()` reads local identity, generation, storage binding and retained message count without contacting a model or storage. The opaque ID is not the builtin context UUID, actor ID, a storage name, or an access grant. A named save leaves this ID intact. Reset advances the generation without replacing the ID. Restoring a snapshot replaces the live identity. `storage_bound` records a named save or load, not whether the latest edits have been saved or the record still exists.
 
 ```rust
 let old = agent.session_info();
@@ -1974,7 +1974,7 @@ agent.delete_session("session-abc-123").await?;
 
 ### Restoring an idle session
 
-**Development checkout.** Finish the current turn, drop or finish any open stream, settle background work and resolve active tasks before replacing a conversation. Keep exclusive control of the backing stores and raw state, context and memory handles. A saved session cannot authorize a task continuation or a previously reviewed action.
+Finish the current turn, drop or finish any open stream, settle background work and resolve active tasks before replacing a conversation. Keep exclusive control of the backing stores and raw state, context and memory handles. A saved session cannot authorize a task continuation or a previously reviewed action.
 
 | Call | On success |
 |------|------------|
@@ -2037,7 +2037,7 @@ For ordinary child sessions, `ai_agents_runtime::spawner::NamespacedStorage::new
 
 ## Actor Memory & Key Facts
 
-In the development checkout, `chat_as_actor` and `chat_stream_events_with_actor_context` select the actor for one turn without changing the session default. `TurnActorContext` prefers the origin over the sender. Otherwise, ordinary chat with `from_context` resolves the ID after refresh and validation, before timeout exit, entry or reentry. A changed identity path is read again on the next ordinary turn. A running task retains its admitted identity. Serialize host changes to the session, actor and context while a turn runs.
+In 1.4, `chat_as_actor` and `chat_stream_events_with_actor_context` select the actor for one turn without changing the session default. `TurnActorContext` prefers the origin over the sender. Otherwise, ordinary chat with `from_context` resolves the ID after refresh and validation, before timeout exit, entry or reentry. A changed identity path is read again on the next ordinary turn. A running task retains its admitted identity. Serialize host changes to the session, actor and context while a turn runs.
 
 Automatic extraction and injection depend on the configured policies. Switching actors does not discard shared history. Manual and automatic extraction use the identifiable span for the effective actor, not all previous speakers. An ordinary restore does not establish authorship of old messages. If `delete_actor_data` reports pending maintenance, wait for `flush_background_tasks_for_actor` outside callbacks and retry after the active turn ends. Coordinate other runtimes and direct storage writers separately. Use separate runtimes for independent conversations. `memory_context().await` reads sensitive retained conversation state outside a running turn; its estimate is not the provider's reported usage. Custom memory implementations can return comparable before/after estimates through `compress_observed`; the default still calls `compress(None)` but does not fabricate a compression event.
 
@@ -2089,7 +2089,7 @@ let summaries = agent.list_sessions_filtered(&filter).await?;
 
 When `auto_extract: true` (the default), automatic extraction normally runs after every eligible turn. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
 
-### Pending actor memory in development {#pending-actor-memory}
+### Pending actor memory in 1.4 {#pending-actor-memory}
 
 `PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_yaml` understand [the facts interval](@/docs/yaml-reference.md#incremental-actor-memory). A typed host can call `prepared.with_fact_interval(5)?`. Use [validated edits](#editing-a-prepared-declaration) to retain the interval. Both legacy tuples omit it. `try_into_spec()` rejects a non-default interval. No additional field is required in `FactsConfig` or `AgentSnapshot` literals.
 
@@ -2158,7 +2158,7 @@ Automatic updates run after successful turns when `memory.relationships.auto_upd
 Persistent relationship memory requires `StorageCapability::ActorRelationships`, currently provided only by SQLite among the built-in backends. Enable it with the `sqlite` feature:
 
 ```toml
-ai-agents = { version = "1.3", features = ["sqlite"] }
+ai-agents = { version = "1.4", features = ["sqlite"] }
 ```
 
 Configure storage in your YAML:
@@ -2289,7 +2289,7 @@ for call in usage.calls {
 }
 ```
 
-In a development build, `call.details.fields` contains optional `UsageCount` values for `input`, `output` and `total`. Each carries a `CountSource`. An adapter can expose a partial observation while returning `None` for the provider receipt. See [protocol normalization](@/docs/providers.md#reading-provider-usage-development) and [cost coverage](@/docs/yaml-reference.md#usage-fields).
+In 1.4, `call.details.fields` contains optional `UsageCount` values for `input`, `output` and `total`. Each carries a `CountSource`. An adapter can expose a partial observation while returning `None` for the provider receipt. See [protocol normalization](@/docs/providers.md#reading-provider-usage-development) and [cost coverage](@/docs/yaml-reference.md#usage-fields).
 
 ```rust
 use ai_agents::observability::{CountSource, ProviderUsage};

@@ -40,7 +40,7 @@ agent.yaml
 
 ## Task evaluation foundation {#development-task-evaluation-foundation}
 
-Version 1.3 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
+Version 1.4 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
 
 Run the current no-key task suites from the repository root:
 
@@ -147,7 +147,7 @@ Sequential steps support returned foreground pauses and task-owned coordinating 
 
 ### Report and Rust migration {#development-report-and-rust-migration}
 
-1.2 and 1.3 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
+1.2 through 1.4 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
 Suite observability now aggregates de-duplicated retained post-cursor events across observed turns/attempts, rather than returning only the last report. It is measured observed data, not proof of complete billing or execution authority; dropped/conflicting observations remain explicit. `observed_task_*` metrics use the latest observed revision per distinct run and do not sum cumulative resume snapshots twice or imply later cleanup state.
 
@@ -370,7 +370,7 @@ When suite-level `observability:` or CLI `--observability` is enabled, `summary.
 - `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
 - Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
 
-**Development reporting.** The `provider` and `simulation` rows are another partition of the calls. Provider includes recorded runs. Simulation contains mock and replay runs. A provider row can include a failed attempt with no proof of a charge. Use `by_purpose` to inspect individual roles. A task's `validation_judge` belongs to the agent. An assertion judge is counted under `evaluation_judge`.
+**Usage in 1.4.** The `provider` and `simulation` rows are another partition of the calls. Provider includes recorded runs. Simulation contains mock and replay runs. A provider row can include a failed attempt with no proof of a charge. Use `by_purpose` to inspect individual roles. A task's `validation_judge` belongs to the agent. An assertion judge is counted under `evaluation_judge`.
 
 The [per-field view](@/docs/yaml-reference.md#usage-fields) keeps measured and estimated input and output separate. A call with both sources counts once as reported and also contributes to the `mixed` subset. Each of `cached_input`, `cache_creation_input` and `reasoning_output` has its own reporting call count and optional token sum. Missing data stays unknown. If prices cover four calls out of five, interpret the amount as a partial estimate. Check `observations_incomplete` before drawing conclusions about an entire run.
 
@@ -1245,7 +1245,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-Version 1.3 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
+Version 1.4 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
 
 ---
 

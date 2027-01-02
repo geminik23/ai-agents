@@ -33,7 +33,7 @@ Fixed framework-owned objects reject unknown fields. Misspelled top-level and ne
 
 ## Autonomy configuration {#development-only-autonomy-configuration}
 
-Version 1.3 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
+Version 1.4 accepts typed `autonomy` profiles, named validation/progress adapters and enabled automatic state/selected-skill entry. These are not the published 1.1.2 contract. The standard builder installs retained embedded hosting for enabled declarations; task commands, the plain REPL and task-aware TUI now consume the same controller. Development typed task evaluation supports exact retained controls, shared domain host integration and bounded redacted reports for the documented paths. See [development task evaluation](@/docs/evaluation.md#development-task-evaluation-foundation). Top-level `autonomy` configures defaults/profiles rather than automatically replacing every ordinary chat. See [automatic state and skill tasks](@/docs/rust-api.md#automatic-state-and-skill-tasks-development-only) for host lifetime, exact results and explicit resume.
 
 ### Profile fields, defaults and merging
 
@@ -94,11 +94,11 @@ Diagnostics checks query all severities and apply the configured severity predic
 
 The optional validation shortcuts are `required`, `commands: [string]`, `diagnostics: {enabled, fail_on_error}` and `judge: {enabled, llm, pass_threshold, criteria}`. They do not create separate executors. Prefer named checks when referring to exact IDs, schedules and dependencies.
 
-#### Working context for repository checks (development) {#repository-working-context}
+#### Working context for repository checks {#repository-working-context}
 
-The development Linux CLI can also opt into [selected-file investigation and shared limits](@/docs/cli.md#repository-explore) with `metadata.repository_explore`. This is a host option, not a general tool grant.
+The 1.4 Linux CLI can also opt into [selected-file investigation and shared limits](@/docs/cli.md#repository-explore) with `metadata.repository_explore`. This is a host option, not a general tool grant.
 
-The Linux repository host can show the next primary model which checks still need evidence. In a development checkout, add the boolean `working_context` to the `config` of the existing required `repository.receipts` check. Keep the original criteria and all other settings. This excerpt shows the placement inside `validation.checks`.
+The Linux repository host can show the next primary model which checks still need evidence. In 1.4, add the boolean `working_context` to the `config` of the existing required `repository.receipts` check. Keep the original criteria and all other settings. This excerpt shows the placement inside `validation.checks`.
 
 ```yaml
 - id: work
@@ -116,7 +116,7 @@ To compare requests, keep the same allowed continuation policy and ask for a doc
 
 The view uses counts, status and the checked cycle. It can also indicate whether a verified file range is still visible after compaction. It does not copy the file, expected text, command arguments or diagnostic log into these facts. Normal tool results remain subject to their own visibility and retention rules. See the [repository CLI](@/docs/cli.md#repository-evidence) for the difference between an unavailable check and a failed one.
 
-The same required `repository.receipts` check accepts `config.final_changes: true` in a Linux development build. This requests a managed interpretation of required changes and repair intent for the current objective, which can send eligible prior dialogue and add cost. It does not grant writes, run commands or require Git. The host compares resolved relative targets and any explicitly requested literal substrings or whole lines with actual retained edits. A missing or ambiguous interpretation cannot prove completion. Omit the field to avoid this additional request. See [final changes](@/docs/cli.md#repository-final-changes).
+The same required `repository.receipts` check accepts `config.final_changes: true` on Linux in 1.4. This requests a managed interpretation of required changes and repair intent for the current objective, which can send eligible prior dialogue and add cost. It does not grant writes, run commands or require Git. The host compares resolved relative targets and any explicitly requested literal substrings or whole lines with actual retained edits. A missing or ambiguous interpretation cannot prove completion. Omit the field to avoid this additional request. See [final changes](@/docs/cli.md#repository-final-changes).
 
 #### Rework after validation {#validation-rework}
 
@@ -159,7 +159,7 @@ Each lifecycle stage has required `id`; optional `instruction`, `completion`, `c
 
 An enabled `persistence` section defaults `enabled: true`, `save_after_each_step: true`, `resume_on_start: false`. `enabled: false` conflicts with either other flag set to true. Step snapshots do not replace mandatory admission/effect/pause/terminal journals. Preparation/reconstruction requires a compatible host and actual bindings/clock continuity. The configured CLI supplies this host when a positive agent-wide restoration timeout and file-backed SQLite are configured; missing OS time evidence prevents restoration.
 
-#### Compare verified attempts (development) {#verified-attempts}
+#### Compare verified attempts {#verified-attempts}
 
 When a failed check leaves several possible next steps, you can ask the runner to compare successive assessments of one required check. In the Linux repository recipe, keep the existing `work` check and its criteria. Add this excerpt inside the same effective autonomy profile, replacing any existing `progress` and `premature_finish` sections there.
 
@@ -203,7 +203,7 @@ A gate node has exactly one operator; trees are bounded to depth 32 and 256 node
 
 For example, `completion: {all: [{validator_passed: schema}, {artifact_exists: "report://current"}]}` requires a current schema result and an actual artifact observation. A custom host validator supplies the domain meaning without adding a gate variant. Runtime completion gates and eval assertions have related spelling but **different schemas**; eval's `assert.task.checks` inspects acknowledged check outcomes and is not a runtime `completion` gate.
 
-Within a development `validation.checks` entry, `max_evaluation_rounds` is an optional positive integer up to 32 (default 32), and `max_observations_per_round` is an optional positive integer up to 16 (default 16). They bound callback reentry and observation batches respectively and are intersected with host ceilings. A named binding's `contract_version` defaults to 1, not the newest registered version. Custom adapter configuration is schema-validated by its installed host implementation; YAML selects authority bindings but cannot create them. Validation check IDs beginning with `runtime.` are reserved for framework journals and reject before execution; rename affected development IDs and their gate/progress references.
+Within a `validation.checks` entry, `max_evaluation_rounds` is an optional positive integer up to 32 (default 32), and `max_observations_per_round` is an optional positive integer up to 16 (default 16). They bound callback reentry and observation batches respectively and are intersected with host ceilings. A named binding's `contract_version` defaults to 1, not the newest registered version. Custom adapter configuration is schema-validated by its installed host implementation; YAML selects authority bindings but cannot create them. Validation check IDs beginning with `runtime.` are reserved for framework journals and reject before execution; rename affected development IDs and their gate/progress references.
 
 ```yaml
 autonomy:
@@ -378,7 +378,7 @@ Maximum LLM call + tool iterations per ordinary chat turn. Source-aware autonomo
 | **Type** | `u32` |
 | **Default** | `10` for ordinary chat; source-aware task omission has no root loop cap |
 
-When active reasoning has an explicitly declared `reasoning.max_iterations`, its finite task limit also applies. A typed `AgentSpec` has already materialized defaults; `AgentBuilder::from_spec` conservatively retains those numeric limits unless the host supplies an explicit task iteration policy. YAML source-aware construction keeps omission distinct from an explicit `10` or `5`. In the development checkout, use [validated Rust edits](@/docs/rust-api.md#editing-a-prepared-declaration) to keep that distinction when changing names or binding paths.
+When active reasoning has an explicitly declared `reasoning.max_iterations`, its finite task limit also applies. A typed `AgentSpec` has already materialized defaults; `AgentBuilder::from_spec` conservatively retains those numeric limits unless the host supplies an explicit task iteration policy. YAML source-aware construction keeps omission distinct from an explicit `10` or `5`. In 1.4, use [validated Rust edits](@/docs/rust-api.md#editing-a-prepared-declaration) to keep that distinction when changing names or binding paths.
 
 ```yaml
 max_iterations: 20
@@ -486,7 +486,7 @@ metadata:
 
 ## LLM Configuration
 
-Use the [1.3 provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) to check the request path and available Rust clients for a preset.
+Use the [1.4 provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) to check the request path and available Rust clients for a preset.
 
 ### Single LLM - `llm` (shorthand)
 
@@ -1432,7 +1432,7 @@ These inputs are generated into the model-facing tool schemas when the tool is g
 
 | Tool | Required inputs | Optional inputs and defaults |
 |------|-----------------|------------------------------|
-| `glob` | `pattern` | `path: "."`, `max_results: 100`, `offset: 0`, `include_dirs: false`, `sort: path`, `max_output_chars: 20000` (development) |
+| `glob` | `pattern` | `path: "."`, `max_results: 100`, `offset: 0`, `include_dirs: false`, `sort: path`, `max_output_chars: 20000` |
 | `grep` | `pattern` | `mode: regex`, `path: "."`, `include_glob`, `case_sensitive: false`, `output_mode: files_with_matches`, `context: 0`, `max_results: 250`, `offset: 0`, `max_file_size_bytes: 1048576`, `max_output_chars: 20000` |
 | `file_read` | `path` | `start_line: 1`, `end_line`, `max_lines: 2000`, `max_bytes: 1048576` |
 | `file_list` | `path` | `recursive: false`, `include_glob`, `exclude_glob`, `include_hidden: false`, `max_results: 200`, `offset: 0`, `sort: path` |
@@ -1459,11 +1459,11 @@ For `file_edit` to show nearby mismatch context or existing file lines in its di
 
 `ask_user` uses a host question handler, not HITL approval. Without a handler its implementation still executes and returns a structured unavailable response, using `default` when present. After initial policy checks, missing providers for `diagnostics`, `command`, and `web_search` are rejected by runtime availability preflight before HITL or implementation invocation and recorded with `executed: false`; availability is revalidated during final pre-lock admission after approval. An unavailable `web_search` does not automatically invoke `web_fetch`; the model can fetch only a separately known URL when `web_fetch` is also granted.
 
-A [development Linux repository host](@/docs/cli.md#trusted-local-commands-development-linux-cli) may install operator-reviewed local argv execution; repository YAML cannot enable it. The following describes the default policy.
+A [Linux repository host](@/docs/cli.md#trusted-local-commands-development-linux-cli) may install operator-reviewed local argv execution; repository YAML cannot enable it. The following describes the default policy.
 
 `command` is not a shell. Granting the tool is not enough: the command policy must include an exact `allowed_commands` argv entry or a `command_templates` entry before the built-in can execute. `commands.allow` is legacy command-name matching and does not replace the exact argv allowlist.
 
-### Bounded search pages (development) {#discovery-pages}
+### Bounded search pages {#discovery-pages}
 
 `grep`, `glob` and `file_list` apply the zero-based `offset` before sizing the returned page. Use a non-null `next_offset` for the next request with the same path, query and ordering. Every call checks permissions and scans again. Restart from zero after input or policy changes. A page that cannot fit one complete item and its JSON structure fails explicitly.
 
@@ -1475,7 +1475,7 @@ The input table above describes the general built-ins. The [repository host](@/d
 
 ### Retained tool output {#retained-tool-output}
 
-Development checkout only. To inspect a long result without running its producer again, use a [Rust host](@/docs/rust-api.md#output-host) or the [Linux repository host](@/docs/cli.md#repository-output). Omission or `enabled: false` adds no capture, reader installation or model calls. Enabling retention requires a separate live host grant. The following is a fragment for a host with a participating `catalog` tool, not a standalone CLI agent.
+To inspect a long result without running its producer again, use a [Rust host](@/docs/rust-api.md#output-host) or the [Linux repository host](@/docs/cli.md#repository-output). Omission or `enabled: false` adds no capture, reader installation or model calls. Enabling retention requires a separate live host grant. The following is a fragment for a host with a participating `catalog` tool, not a standalone CLI agent.
 
 ```yaml
 tools: [catalog, search_output, read_output]
@@ -1587,13 +1587,13 @@ tool_aliases:
 
 The `context` map injects dynamic data into prompts. Values are available as `{{ context.<name>.field }}` in any Jinja2 template.
 
-Non-runtime sources are resolved when the runtime first initializes. `per_turn` sources are then resolved before each turn, so they resolve twice on the first turn: once during initialization and once during per-turn refresh. `once` and `per_session` are both initialized at that first-use boundary today; `RuntimeAgent::reset()` preserves context and does not start a new context session, and loading a snapshot does not automatically invoke `refresh_per_session()`. A snapshot restored into a fresh, not-yet-initialized runtime can therefore be overwritten by initialization. An already initialized runtime preserves restored `once` and `per_session` values, but the next turn replaces restored `per_turn` values. Use explicit source refresh or a newly built runtime when the host requires a new value. In the development checkout, [starting a new conversation](@/docs/rust-api.md#new-conversation) refreshes `per_session` sources without carrying over runtime overrides. This is not an automatic reset/load hook.
+Non-runtime sources are resolved when the runtime first initializes. `per_turn` sources are then resolved before each turn, so they resolve twice on the first turn: once during initialization and once during per-turn refresh. `once` and `per_session` are both initialized at that first-use boundary today; `RuntimeAgent::reset()` preserves context and does not start a new context session, and loading a snapshot does not automatically invoke `refresh_per_session()`. A snapshot restored into a fresh, not-yet-initialized runtime can therefore be overwritten by initialization. An already initialized runtime preserves restored `once` and `per_session` values, but the next turn replaces restored `per_turn` values. Use explicit source refresh or a newly built runtime when the host requires a new value. In 1.4, [starting a new conversation](@/docs/rust-api.md#new-conversation) refreshes `per_session` sources without carrying over runtime overrides. This is not an automatic reset/load hook.
 
 ### `type: runtime`
 
 Data provided by the Rust host (or CLI defaults). Best for per-user data. `required` defaults to `false`. When `required: true`, each blocking or streaming turn checks that the top-level context key is present after initialization and per-turn refresh, before disambiguation or model work. Missing keys fail blocking chat with `Required context '<key>' not provided`; streaming turns emit a terminal error chunk without a final response. Supply the value before starting the turn.
 
-**Development checkout.** The refresh and required-key check also precede a pending `max_turns` transition. If either fails, no exit or entry action runs and the previous state and pending confirmation remain in place. Supply a missing key and retry on the same agent. If an entry action used to create that key, move its initial value to the host or a default. See [transition compatibility](@/docs/compatibility.md#turn-preparation).
+The refresh and required-key check also precede a pending `max_turns` transition. If either fails, no exit or entry action runs and the previous state and pending confirmation remain in place. Supply a missing key and retry on the same agent. If an entry action used to create that key, move its initial value to the host or a default. See [transition compatibility](@/docs/compatibility.md#turn-preparation).
 
 A configured `default` populates the key during initialization and satisfies `required`, so omit `default` if a missing host-supplied value must fail. Context persists across turns and session restore; `required` does not prove a fresh host value was supplied for each turn. It checks only top-level key presence, not `null`, nested fields, `schema` types, or value provenance. Hosts needing stronger guarantees must validate those values before calling the agent.
 
@@ -1760,8 +1760,8 @@ LLM-based summarization compresses old messages into a rolling summary while kee
 | `type` | `string` | - | Must be `"compacting"` |
 | `max_recent_messages` | `usize` | `50` | Requested recent messages kept verbatim; clamped when it conflicts with the threshold |
 | `compress_threshold` | `usize` | `30` in count-only mode | Stored message trigger by default. With a percentage, only an explicit positive count adds an alternative request trigger. |
-| `compress_at_context_percent` | integer `1`–`99` | omitted | Development: summarize eligible history before the main request at or above this estimated input percentage. |
-| `max_summary_length` | positive `usize` | `2000` | Development: retained summary length in Unicode scalar values, not generated tokens. Stored incomplete-exchange notices take priority. |
+| `compress_at_context_percent` | integer `1`–`99` | omitted | Summarize eligible history before the main request at or above this estimated input percentage. |
+| `max_summary_length` | positive `usize` | `2000` | Retained summary length in Unicode scalar values, not generated tokens. Stored incomplete-exchange notices take priority. |
 | `summarize_batch_size` | `usize` | `10` | Target batch size, subject to intact native groups. Zero is normalized to one only in count-only mode; percentage mode requires a positive value. |
 | `summarizer_llm` | `string` | `null` | LLM alias for summarization (use a fast/cheap one) |
 
@@ -1780,7 +1780,7 @@ Since 1.2, incomplete signed exchanges remain intact until they can be compacted
 
 #### Compact before the next request {#request-compaction}
 
-Development checkout only. This excerpt selects request-local compaction for both ordinary chat and autonomous tasks using built-in compacting memory. The development Linux [repository CLI](@/docs/cli.md#repository-compaction) accepts this subset with one direct model and separate consent.
+This excerpt selects request-local compaction for both ordinary chat and autonomous tasks using built-in compacting memory. The Linux [repository CLI](@/docs/cli.md#repository-compaction) accepts this subset with one direct model and separate consent.
 
 ```yaml
 max_context_tokens: 1000000
@@ -1800,7 +1800,7 @@ The configured memory summary and merge models receive eligible historical text 
 
 ### `token_budget`
 
-Development: `truncate_oldest` removes the smallest safe stored prefix covering the estimated excess and checks the result. An impossible trim reports a memory budget error, not a successful summary. A post-turn storage failure can occur after a model or tool has already run. A task with `conversation_context: session` or `task_only` cannot send the entire backing store to a summarizer, even when no percentage is set. This prevents both automatic count-based rolling summaries and extra `summarize_more` calls during that scoped turn. Request compaction still uses eligible history. A percentage-mode task also cannot use `summarize_more` on the backing store. If the stored history remains over budget, the operation fails rather than treating the smaller visible history as proof of compliance.
+In 1.4, `truncate_oldest` removes the smallest safe stored prefix covering the estimated excess and checks the result. An impossible trim reports a memory budget error, not a successful summary. A post-turn storage failure can occur after a model or tool has already run. A task with `conversation_context: session` or `task_only` cannot send the entire backing store to a summarizer, even when no percentage is set. This prevents both automatic count-based rolling summaries and extra `summarize_more` calls during that scoped turn. Request compaction still uses eligible history. A percentage-mode task also cannot use `summarize_more` on the backing store. If the stored history remains over budget, the operation fails rather than treating the smaller visible history as proof of compliance.
 
 Omit this block to leave the memory budget disabled. The defaults below apply when you declare the block. The managed estimate includes retained messages, summary and incomplete native history. It is not provider usage or a hard limit on the entire request. History allocation and request recovery preserve the current ordinary question and its subsequent exchanges; if required content cannot fit the context limit, the request fails before main-model dispatch.
 
@@ -1834,7 +1834,7 @@ memory:
 
 ### `actor_memory` (Cross-Session Actor Memory)
 
-**Development checkout.** After input validation, an admitted task keeps its actor. An explicit turn uses its origin actor or, if absent, the immediate sender. Otherwise `from_context` selects the actor before the first timeout action. A nested path takes precedence over a literal key with the same dotted name. Only an absent path falls back to the literal key. A missing, blank or non-string ID clears the previous binding. With `explicit`, an ordinary turn keeps the session default.
+After input validation, an admitted task keeps its actor. An explicit turn uses its origin actor or, if absent, the immediate sender. Otherwise `from_context` selects the actor before the first timeout action. A nested path takes precedence over a literal key with the same dotted name. Only an absent path falls back to the literal key. A missing, blank or non-string ID clears the previous binding. With `explicit`, an ordinary turn keeps the session default.
 
 A change to the identity path inside a state action takes effect on the next ordinary turn. Runtime identity fields under `context.interaction` come from the turn itself. Supply application data under other keys. Selecting an actor does not authenticate the user or erase shared history.
 
@@ -1902,7 +1902,7 @@ memory:
 | `enabled` | bool | `false` | Enable fact extraction |
 | `extractor_llm` | string | router | Which named LLM to use for extraction |
 | `auto_extract` | bool | `true` | Enable automatic extraction. Set `false` for manual extraction only |
-| `extraction.interval_turns` | integer | `1` | Development checkout: 1 to 256 completed ordinary actor turns per facts batch. Managed tasks settle their own input independently. |
+| `extraction.interval_turns` | integer | `1` | 1 to 256 completed ordinary actor turns per facts batch. Managed tasks settle their own input independently. |
 | `categories` | list | `[]` | Built-in categories: `user_preference`, `user_context`, `decision`, `agreement` |
 | `custom_categories` | list | `[]` | Domain-specific categories with `name` and `description` |
 | `inject_in_context` | bool | `true` | Make facts available as `{{ actor_facts }}` in system prompt |
@@ -1910,7 +1910,7 @@ memory:
 | `dedup.enabled` | bool | `true` | Deduplicate new facts against existing ones |
 | `dedup.method` | string | `exact` | `exact` = run normalized string similarity locally after extraction. `llm` = include existing facts in the extraction prompt and trust the model to skip duplicates (no local post-filter) |
 
-#### Incremental actor memory (development checkout) {#incremental-actor-memory}
+#### Incremental actor memory {#incremental-actor-memory}
 
 This optional fragment requires an identified actor, an available extraction model and actor storage. It is not available in published 1.3. With five consecutive turns from one actor, expect no automatic facts request on the first four and a batch on the fifth. Omit `extraction` for the usual per-turn cadence. Model limits, actor changes and retries can split a batch. A longer interval delays recall and may retain more text; it does not guarantee a particular cost reduction.
 
@@ -1925,13 +1925,13 @@ memory:
 
 The built-in extractor treats an explicit empty array and validated duplicates as completed input. Incomplete generation, a tool response, malformed items or an unconfirmed write are not successful extraction. A custom `extraction_prompt` remains a complete override; the framework does not append conversation text to it. See [pending input and storage](@/docs/memory-and-identity.md#pending-actor-input) before increasing the interval.
 
-Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In 1.3 these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
+Fact extraction, relationship evaluation and optional web content extraction keep their respective output limits (2048, 1024 and 800 tokens). In 1.4 these calls start from the selected provider’s request settings, retaining sampling omission, reasoning options and any smaller configured output limit. The adapter still validates the resulting request; a feature-level limit does not certify transport-level budget enforcement.
 
 Only a positive `token_budget.allocation.facts` overrides `actor_memory.injection.max_tokens`. Zero is not a privacy control. Use `on_demand` or `facts.inject_in_context: false` to disable automatic injection. This does not erase history, suppress extraction or remove a value supplied directly by the host. `facts.categories` guides extraction, not prompt selection.
 
 ### `relationships` (Relationship Memory)
 
-In the development checkout, each eligible turn is a separate evaluation target. The built-in evaluator may use earlier messages from the same actor span for interpretation only. `auto_update.recent_messages` (default 6) bounds target and reference messages together; use a positive value. For a long turn, the operator input takes priority over older intermediate messages. Changing the facts interval does not change relationship cadence. The evaluator must return an explicit `changes` array, including `[]` for no change.
+In 1.4, each eligible turn is a separate evaluation target. The built-in evaluator may use earlier messages from the same actor span for interpretation only. `auto_update.recent_messages` (default 6) bounds target and reference messages together; use a positive value. For a long turn, the operator input takes priority over older intermediate messages. Changing the facts interval does not change relationship cadence. The evaluator must return an explicit `changes` array, including `[]` for no change.
 
 Track how the agent relates to each actor across sessions. Relationship memory is separate from facts: facts describe what the agent knows about an actor, while relationships describe the agent's stance toward that actor. `persistence.enabled: true` requires `ActorRelationships`, currently provided only by SQLite among the built-in backends.
 
@@ -2863,7 +2863,7 @@ Self-evaluation: the agent checks its own response against criteria and retries 
 | `pass_threshold` | `f64` | `0.7` | Confidence threshold (0.0-1.0). The LLM must say PASS *and* report confidence at or above this value. The comparison uses `f64` without a tolerance: `0.99999999` is below `1.0`, and `0.9` meets `0.9`. |
 | `criteria` | `list` | `[]` | Natural-language quality criteria |
 
-In 1.3, the auto judge returns a bare JSON boolean (`true` to evaluate, `false` to keep the response without an evaluation), not `YES`/`NO`. The evaluator returns exactly one `OVERALL: PASS` or `OVERALL: FAIL` line and one `CONFIDENCE: <number>` line in either order, with a finite score in 0..=1. Optional numbered lines such as `1. FAIL - reason` describe individual criteria; omitted criteria have no result. An individual failure does not override the overall verdict. Invalid reports are errors, not reasons to rewrite. A valid failure or below-threshold pass can trigger a rewrite; exhausting the retry limit returns the last answer without converting its evaluation to a pass.
+In 1.4, the auto judge returns a bare JSON boolean (`true` to evaluate, `false` to keep the response without an evaluation), not `YES`/`NO`. The evaluator returns exactly one `OVERALL: PASS` or `OVERALL: FAIL` line and one `CONFIDENCE: <number>` line in either order, with a finite score in 0..=1. Optional numbered lines such as `1. FAIL - reason` describe individual criteria; omitted criteria have no result. An individual failure does not override the overall verdict. Invalid reports are errors, not reasons to rewrite. A valid failure or below-threshold pass can trigger a rewrite; exhausting the retry limit returns the last answer without converting its evaluation to a pass.
 
 With `enabled: true` or `auto`, streaming turns buffer the main response and emit it as one content chunk after evaluation, so the streamed text always matches the committed `Final`. In `auto` mode the judge decides whether to evaluate only after the response exists.
 
@@ -3187,9 +3187,9 @@ openai-compatible/model-a: {input_per_1k: 1.0, output_per_1k: 2.0}
 "@cached-input/openai-compatible/model-a": {input_per_1k: 0.5, output_per_1k: 0.0}
 ```
 
-For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. A development checkout also supports the optional creation rate below. Service tiers, cache lifetime, long-context adjustments and non-token fees remain outside this estimate.
+For 100 input tokens including 60 cache reads and 10 output tokens including 3 reasoning tokens, the total is 110 tokens. The estimate is `(40 × 1 + 60 × 0.5 + 10 × 2) / 1000 = $0.09`. Do not add reasoning or cache counts again. Version 1.4 also supports the optional creation rate below. Service tiers, cache lifetime, long-context adjustments and non-token fees remain outside this estimate.
 
-### Terminal usage warnings (development) {#dashboard-usage}
+### Terminal usage warnings {#dashboard-usage}
 
 Optional excerpt for the [interactive dashboard](@/docs/cli.md#task-dashboard). Merge these fields into your existing definition, keeping any existing metadata. The example thresholds are illustrative, not default limits.
 
@@ -3205,7 +3205,7 @@ Supply one or both unsigned thresholds. `micro_usd` is millionths of a US dollar
 
 The Linux repository host accepts only `enabled`, `tokens` and `cost` under `observability`, with inline `pricing`, `enabled` and `unknown_price_policy` under `cost`. It rejects pricing files, privacy overrides and exports. Its dashboard does not enable prompt storage or write an observation report. This restriction does not change ordinary agents or turn off separately selected repository diagnostics.
 
-### Per-field usage and partial costs (development) {#usage-fields}
+### Per-field usage and partial costs {#usage-fields}
 
 Inspect `provider_usage.calls` in the JSON report. For each call, `fields.input`, `fields.output` and `fields.total` are independent. A present count has a `value` and a `source` of `reported`, `derived` or `estimated`. A missing count is null. An explicit zero is a real value. The original `tokens` object remains available for compatible receipts and whole-text estimates.
 
@@ -3415,7 +3415,7 @@ runtime:
 
 Buffered streaming with `buffer_until_routing_done` hides unresolved main-stream text while a parallel state-transition branch can still discard it. The buffer limit applies while routing is unresolved. Once the transition branch misses or fails, later chunks are not counted against that unresolved-route buffer. If the route wins, stale buffered text is dropped and the committed route response is emitted. If the main branch wins, buffered chunks are emitted only when they still match the committed response; otherwise the committed response content is emitted.
 
-**Development checkout.** Scheduling decides when memory work runs. It does not grant another model call. With [Rust host limits](@/docs/rust-api.md#host-call-limits), background facts, relationship updates and inline overflow use the initiating host's allowance. Keep that scope open through the drain to authorize queued work. An ordinary turn can return a response even if optional maintenance fails.
+Scheduling decides when memory work runs. It does not grant another model call. With [Rust host limits](@/docs/rust-api.md#host-call-limits), background facts, relationship updates and inline overflow use the initiating host's allowance. Keep that scope open through the drain to authorize queued work. An ordinary turn can return a response even if optional maintenance fails.
 
 Background facts and relationship updates use actor-scoped ordering. Freshness waits are task-aware: `facts.await_before_next_turn` flushes pending fact tasks, and `relationships.await_before_next_turn` flushes pending relationship tasks. Use `same_actor` when low response tail latency is acceptable but the next turn from the same actor must see fresh memory.
 
@@ -4209,7 +4209,7 @@ Judge fields:
 | File | Purpose |
 |------|---------|
 | `summary.md` | Human-readable pass/fail summary |
-| `summary.json` | Machine-readable result: published 1.1.2 uses `schema_version: 1`; 1.2 and 1.3 use `schema_version: 3` |
+| `summary.json` | Machine-readable result: published 1.1.2 uses `schema_version: 1`; 1.2 through 1.4 use `schema_version: 3` |
 | `per_scenario.jsonl` | One scenario result per line |
 | `failures.md` | Failure-focused report |
 | `junit.xml` | Optional CI report when `--junit` is used |

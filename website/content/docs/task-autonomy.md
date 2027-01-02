@@ -11,7 +11,7 @@ group = "run"
 
 **New to tasks?** Start with [Your first autonomous task](@/docs/configure-autonomy-task.md) to try an interactive CLI task that requires both a question and a graded answer. This guide shows how to connect your own checks, handle pauses and evaluate the result.
 
-This guide covers version **1.3**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
+This guide covers version **1.4**, including task APIs introduced since 1.1.2. A task asks when the host may stop, not just how often a model should answer. The same controller supports research, support, reports, code, operations, world-state and tool-free analysis. Normal chat remains ordinary unless an enabled state or selected skill promotes accepted input into a task, or the application explicitly invokes a task.
 
 <figure class="docs-flow">
   <picture>
@@ -27,7 +27,7 @@ Explicit task/skill invocations can supply a partial profile through Rust `*_wit
 
 See [support and compatibility](@/docs/compatibility.md) for host prerequisites and release boundaries, or [migrating from 1.1.2](@/docs/migrating-from-1-1-2.md) for upgrade steps.
 
-**Need the next chat turn before the task finishes?** In a development checkout, a Rust application can [host independent read-only work](@/docs/rust-api.md#independent-work). It retains each worker through pauses and cleanup. This differs from handling child questions while the parent is still waiting. Check the actual result and its target revision, not just the submission receipt. For a follow-up without another question, [connect an authenticated recipient](@/docs/rust-api.md#idle-delivery). A notice does not answer a pending question or grant permission to resume.
+**Need the next chat turn before the task finishes?** In 1.4, a Rust application can [host independent read-only work](@/docs/rust-api.md#independent-work). It retains each worker through pauses and cleanup. This differs from handling child questions while the parent is still waiting. Check the actual result and its target revision, not just the submission receipt. For a follow-up without another question, [connect an authenticated recipient](@/docs/rust-api.md#idle-delivery). A notice does not answer a pending question or grant permission to resume.
 
 ## 1. Choose the smallest appropriate profile
 
@@ -91,7 +91,7 @@ The module deliberately has **no eval dependency**. It owns its named adapter re
 
 ## 3. Run a real domain round trip offline
 
-Use a [1.3 source checkout](@/docs/getting-started.md#option-3-from-source) and rustup. From the repository root, prepare the separate examples workspace. Its `examples/Cargo.lock` is not checked in. On a fresh checkout, install the examples toolchain, create the lock and build the host while online. These steps may download dependencies but do not call a model.
+Use a [1.4 source checkout](@/docs/getting-started.md#option-3-from-source) and rustup. From the repository root, prepare the separate examples workspace. Its `examples/Cargo.lock` is not checked in. On a fresh checkout, install the examples toolchain, create the lock and build the host while online. These steps may download dependencies but do not call a model.
 
 ```sh
 rustup toolchain install 1.97.0 --profile minimal
@@ -214,7 +214,7 @@ A failed comparison may need another document or just a corrected answer. In `re
 
 For a contrast on the same host, change `premature_finish.rework.evidence` from `continue` to `summarize_and_stop`. A missing document now stops the task; an answer-only correction can still continue. [Rework policies](@/docs/yaml-reference.md#validation-rework) never replace the host's evidence or approval checks.
 
-In a development checkout, an installed validator can also [share selected evidence](@/docs/rust-api.md#task-working-context) with the next primary request. The [repository adapter](@/docs/yaml-reference.md#repository-working-context) offers this as a separate opt-in. The runner still enforces the same tool restrictions and checks the result again.
+In 1.4, an installed validator can also [share selected evidence](@/docs/rust-api.md#task-working-context) with the next primary request. The [repository adapter](@/docs/yaml-reference.md#repository-working-context) offers this as a separate opt-in. The runner still enforces the same tool restrictions and checks the result again.
 
 To limit repeated failures, [compare successive results](@/docs/yaml-reference.md#verified-attempts) under the same objective and check scope. If you enable replanning, verify which operation actually changed and whether the new result passed its check. A proposed alternative alone supplies no completion evidence.
 

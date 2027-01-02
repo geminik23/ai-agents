@@ -259,7 +259,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/tools/http_tool.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/mcp_agent.yaml
 ```
 
-In 1.3, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
+In 1.4, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
 
 ### `yaml/process/`
 
@@ -550,7 +550,7 @@ Choose what to keep across sessions: actor facts, conversation metadata or expli
 | `cross_session.yaml` | Full cross-session memory with `actor_memory` + `facts` + `session` blocks. Demonstrates `injection.mode`, `privacy`, token budget allocation for facts, and session TTL. Run twice with `--actor customer_42` to see prior facts loaded on the second session. |
 | `multi_actor.yaml` | NPC guard that tracks facts about each player independently using `identification.method: from_context`. Custom categories (suspicion, favor, contraband) show how to extend the built-in category set for domain-specific extraction. |
 
-**Compare pictures and reuse one (1.3).** Copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs named `before.png` and `after.png` into a new private folder. Use an interactive terminal in that folder. The example creates `review.db` locally. It uses OpenAI Responses; approved originals and metadata leave your machine and calls can incur charges. Set `OPENAI_API_KEY` only for live use.
+**Compare pictures and reuse one (1.4).** Copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs named `before.png` and `after.png` into a new private folder. Use an interactive terminal in that folder. The example creates `review.db` locally. It uses OpenAI Responses; approved originals and metadata leave your machine and calls can incur charges. Set `OPENAI_API_KEY` only for live use.
 
 ```sh
 ai-agents-cli validate pictures.yaml --explain-llms
@@ -609,7 +609,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/orchestration/team_coordinator.y
 
 ### `yaml/autonomy/`
 
-The 1.3 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
+The 1.4 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
 
 | File | Description |
 |------|-------------|
@@ -666,7 +666,7 @@ The helper's fixed host marker selects that Rust application only where adapters
 | File | Description |
 |------|-------------|
 | `repository.yaml` | Discuss and implement work in one repository session, with reviewed edits, isolated Cargo tests or explicitly trusted local commands |
-| `repository-autonomous.yaml` | Development Linux CLI: opt into shared limits, read-only investigation, compaction, output lookup and final-change checks with explicit workspace targets |
+| `repository-autonomous.yaml` | Linux CLI 1.4: opt into shared limits, read-only investigation, compaction, output lookup and final-change checks with explicit workspace targets |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
@@ -718,7 +718,7 @@ By default the host supports UTF-8 text edits and a read-only source projection 
 
 For a trusted project that needs its own tools or dependencies, pass `--trusted-workspace /absolute/path/to/operator.yaml` to the CLI's `validate` and `run` commands. The operator file must be outside the workspace. Local processes run with your OS privileges after review. An empty policy permits proposals without pre-registering programs; register checks separately to verify named test output or fresh artifacts. Asking for two passes requires two distinct current executions, while a request just to report the exit code can be satisfied by accurately reporting a nonzero exit. See the [CLI policy example](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli). Omitting the flag keeps the restricted runner.
 
-**Read-only discovery in a development checkout.** In a copy of the repository recipe, replace the top-level tool list with `[file_read, file_list, grep, glob]`. Run the CLI in the sample workspace without the local command flag and ask where `merge_ranges` is called. Check the matching paths and lines. For instructions and comparisons on explicitly selected files, see the [repository discovery walkthrough](https://ai-agents.rs/docs/cli/#repository-discovery).
+**Read-only discovery in 1.4.** In a copy of the repository recipe, replace the top-level tool list with `[file_read, file_list, grep, glob]`. Run the CLI in the sample workspace without the local command flag and ask where `merge_ranges` is called. Check the matching paths and lines. For instructions and comparisons on explicitly selected files, see the [repository discovery walkthrough](https://ai-agents.rs/docs/cli/#repository-discovery).
 
 #### Fixed-checker integrations
 
@@ -834,7 +834,7 @@ cargo run --bin sqlite-persistence
 
 ### `rust/observability/`
 
-The development example compares reported token fields, missing usage and estimates for the registered model. It sends two prompts with the configured provider and writes a private local report. Set `OPENAI_API_KEY` before running. The known component subtotal can overlap the full-call estimate.
+The 1.4 example compares reported token fields, missing usage and estimates for the registered model. It sends two prompts with the configured provider and writes a private local report. Set `OPENAI_API_KEY` before running. The known component subtotal can overlap the full-call estimate.
 
 | Binary | Description |
 |--------|-------------|
@@ -894,7 +894,7 @@ Custom LLM provider examples - from implementing `LLMProvider` from scratch to m
 | `custom-provider` | Implement `LLMProvider` from scratch with an offline echo/rule-based provider - no API key needed |
 | `openai-compatible` | HTTP adapter for any OpenAI-compatible server (LM Studio, Ollama, vLLM, LocalAI, TGI) |
 | `multi-provider` | Multi-provider routing with `MultiLLMRouter` - expensive model for users, cheap model for internal tasks |
-| `independent-work` | Development checkout: finish two chat turns during a seat lookup, change the hour and recover the current notice on reconnect without a third lookup (offline) |
+| `independent-work` | Offline: finish two chat turns during a seat lookup, change the hour and recover the current notice on reconnect without a third lookup (offline) |
 | `task-events` | Offline task events with run-local settings, a retained question and explicit resume; no API key or tools |
 | `automatic-tasks` | YAML state/skill automatic task entry, safe events and explicit host resume through the same controller; offline with no tools or API key |
 | `task-domain-live` | Explicitly authorized provider-backed task REPL with the same synthetic domain and user-configured limits; provider-free dry checking |
