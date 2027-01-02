@@ -286,6 +286,7 @@ struct Trace {
     calls: Vec<Call>,
     turns: Vec<Value>,
     entries: Vec<bool>,
+    inspection: Option<Value>,
     armed: bool,
     stop: Option<&'static str>,
     actor: usize,
@@ -581,7 +582,10 @@ impl Tool for Sample {
                 "empty carton; ".repeat(330)
             ))
         } else {
-            // Pressure first arises on the tool follow-up, not before the objective replacement.
+            // Record the business result at the host, independently of the model and the trial oracle.
+            l.inspection = Some(
+                json!({"sample":args["sample"],"status":"failed","receipt":self.0.markers[7]}),
+            );
             ToolResult::ok(format!(
                 "Inspection failed; receipt {}. {}",
                 self.0.markers[7],
@@ -1291,6 +1295,202 @@ async fn mismatched_review_cancels_only_the_retained_pause() {
         assert_eq!(trace.turns.last().unwrap()["status"], "cancelled");
         assert!(trace.entries.is_empty());
         assert_eq!(trace.calls.len(), 1);
+    }
+}
+
+// The original TASK asks only for tool execution. This contrasting host also requires an accurate report.
+struct InspectionReport(AdapterDescriptor, Log);
+impl AutonomyValidator for InspectionReport {
+    fn descriptor(&self) -> &AdapterDescriptor {
+        &self.0
+    }
+    fn validate_config(&self, _: &Value) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+    fn evaluate(&self, input: &ValidationInput<'_>) -> ai_agents_core::Result<ValidationDecision> {
+        let host = self.1.lock();
+        let observed = host.inspection.as_ref().filter(|fact| {
+            input.evidence.tools.iter().any(|tool| {
+                tool.complete
+                    && tool.identity.eligible(input.scope, false, true)
+                    && tool_record_eligible(&tool.value)
+                    && tool.value.success
+                    && tool.value.canonical_id == "inspect_sample"
+                    && tool.value.executed_arguments == json!({"sample":fact["sample"]})
+            })
+        });
+        let passed = observed.is_some_and(|fact| {
+            input.evidence.current.as_ref().is_some_and(|answer| {
+                answer.complete
+                    && answer.identity.eligible(input.scope, true, true)
+                    && exact(&answer.value.response, fact)
+            })
+        });
+        Ok(ValidationDecision::Complete {
+            outcome: if passed {
+                GateOutcome::Pass
+            } else {
+                GateOutcome::Fail
+            },
+            reason: "inspection result and report".into(),
+            metrics: json!({"observed":observed.is_some()}),
+            evidence_refs: vec![],
+        })
+    }
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        (result.outcome == GateOutcome::Fail).then_some(if result.metrics["observed"] == true {
+            ValidationRework::Response
+        } else {
+            ValidationRework::Stop
+        })
+    }
+}
+
+// Cross goal replacement with actual compaction and an optional intervening message before fresh review.
+#[tokio::test]
+async fn inspection_correction_and_report_controls() {
+    for compact in [false, true] {
+        for (replace, intermediate, verify) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut f = Fixture::new("a11", false);
+            if !compact {
+                f.yaml = f.yaml.replace(PRESSURE, "");
+            }
+            let f = Arc::new(f);
+            let log = Log::default();
+            let mut script = Vec::new();
+            if replace {
+                script.push(proposal("inspect_sample", &f.markers[0]));
+            }
+            if intermediate {
+                script.push(text("Preparing the revised inspection."));
+            }
+            script.push(proposal("inspect_sample", &f.markers[1]));
+            let mut wrong = f.expected.clone();
+            wrong["status"] = json!("passed");
+            script.push(text(&wrong.to_string()));
+            if verify {
+                script.push(text(&f.expected.to_string()));
+            }
+            let mut registry = AutonomyExtensions::builtins();
+            let profile = if verify {
+                registry
+                    .register_validator(Arc::new(InspectionReport(
+                        AdapterDescriptor {
+                            id: "host.inspection".into(),
+                            contract_version: 1,
+                            ..Default::default()
+                        },
+                        log.clone(),
+                    )))
+                    .unwrap();
+                "enabled: true\nmax_turns: 3\nmax_llm_calls: 12\nmax_tool_calls: 1\nhitl: {on_approval_required: pause_run}\nvalidation: {checks: [{id: report, adapter: host.inspection, schedule: completion}]}\ncompletion: {validator_passed: report}\npremature_finish: {action: fail, rework: {response: continue}}"
+            } else {
+                TASK
+            };
+            let provider = Probe {
+                inner: scripted(script),
+                fixture: f.clone(),
+                log: log.clone(),
+                alias: "default",
+                live: false,
+            };
+            let agent = Arc::new(
+                AgentBuilder::from_yaml(&f.yaml)
+                    .unwrap()
+                    .llm_alias("default", Arc::new(provider))
+                    .tool(Arc::new(Sample(f.clone(), log.clone())))
+                    .autonomy_extensions(registry)
+                    .auto_configure_features()
+                    .unwrap()
+                    .build()
+                    .unwrap(),
+            );
+            let mut state = agent.save_state().await.unwrap();
+            for line in &f.inputs[..2] {
+                state
+                    .memory
+                    .messages
+                    .extend([ChatMessage::user(line), ChatMessage::assistant("OK")]);
+            }
+            agent.restore_state(state).await.unwrap();
+            let store =
+                ScopedTaskRunStore::in_memory(agent.info().id, None, "sample.v1".into()).unwrap();
+            let r = AutonomyRunner::try_new(
+                agent,
+                serde_yaml::from_str(profile).unwrap(),
+                Default::default(),
+                Arc::new(store),
+                "sample.v1".into(),
+            )
+            .unwrap();
+            let mut run = r
+                .run(&f.inputs[if replace { 2 } else { 3 }], None)
+                .await
+                .unwrap()
+                .run;
+            let key = run.key.clone();
+            let mut old = None;
+            if replace {
+                old = Some(review(&r, &run, &f.markers[0], 0).await.unwrap());
+                let change = r
+                    .modify_objective_paused(
+                        &key.run_id,
+                        run.revision,
+                        &f.inputs[3],
+                        "operator correction",
+                    )
+                    .await
+                    .unwrap()
+                    .run;
+                run = r
+                    .resume(&key.run_id, change.revision, TaskResumeInput::Continue)
+                    .await
+                    .unwrap()
+                    .run;
+            }
+            let fresh = review(&r, &run, &f.markers[1], u64::from(replace))
+                .await
+                .unwrap();
+            assert_ne!(old.as_ref(), Some(&fresh));
+            assert!(log.lock().entries.is_empty());
+            log.lock().armed = true;
+            let done = r
+                .resume(
+                    &key.run_id,
+                    run.revision,
+                    TaskResumeInput::Approval {
+                        request_id: fresh,
+                        result: ApprovalResult::Approved,
+                    },
+                )
+                .await
+                .unwrap();
+            let l = log.lock();
+            assert_eq!(l.stop, None);
+            assert_eq!(l.entries, [true]);
+            assert_eq!(l.inspection.as_ref(), Some(&f.expected));
+            assert_eq!(done.run.key, key);
+            assert_eq!(done.run.status, TaskRunStatus::Completed);
+            assert_eq!(done.run.counters.tool_attempts, 1);
+            assert_eq!(done.run.counters.llm_attempts, l.calls.len() as u64);
+            assert_eq!(l.calls.iter().any(|c| c.role == "summary"), compact);
+            let main: Vec<_> = l.calls.iter().filter(|c| c.role == "main").collect();
+            assert_eq!(
+                main.len(),
+                2 + usize::from(replace) + usize::from(intermediate) + usize::from(verify)
+            );
+            let follow = main[main.len() - 1 - usize::from(verify)];
+            assert!(follow.input.contains(&f.markers[7]) && follow.input.contains(&f.inputs[3]));
+            assert_eq!(
+                exact(&done.final_response.unwrap().content, &f.expected),
+                verify
+            );
+        }
     }
 }
 
