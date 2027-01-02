@@ -395,9 +395,10 @@ impl AgentSpawner {
     }
 
     /// Parse YAML once and admit the complete declaration through the normal child lifecycle.
+    /// Inline YAML has no base directory, so avoid a forwarding frame holding the prepared spec during nested construction.
     pub async fn spawn_from_yaml(&self, yaml: &str) -> Result<SpawnedAgent> {
         let prepared = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml)?;
-        self.spawn_from_prepared_spec(prepared, None).await
+        self.spawn_admitted(None, prepared, None).await
     }
 
     /// Spawn a rendered or edited declaration without losing its source-aware policies.

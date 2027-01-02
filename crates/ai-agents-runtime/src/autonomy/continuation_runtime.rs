@@ -1160,12 +1160,103 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Finish prompt preparation and provider polling before entering a nested tool or child runtime.
+    // Return the successful protocol with the response so recovery cannot change the effective tool grant.
+    async fn complete_task_iteration(
+        &self,
+        state: &mut TaskLoopState,
+        llm: &Arc<dyn LLMProvider>,
+    ) -> Result<(LLMResponse, MainToolProtocol)> {
+        let mut protocol = self.main_tool_protocol(llm.as_ref(), false).await?;
+        let instructions = match state.prepared_instructions.take() {
+            Some(snapshot) => Some(snapshot),
+            None => self.load_work_instructions().await?,
+        };
+        let mut messages = self
+            .build_messages_with_instructions(
+                true,
+                None,
+                protocol.uses_legacy_tool_prompt(),
+                state.iterations == 1,
+                instructions.as_deref(),
+                Some((llm, &protocol)),
+            )
+            .await?;
+        if let Some(execution) = crate::autonomy::current_execution()
+            && execution.is_coordinator(&self.info.id)
+            && crate::autonomy::current_child_operation().is_none()
+        {
+            // A capacity pause must retain the prepared projection, including an empty one, before any completed hook.
+            let mut pending = state.clone();
+            pending.iterations = pending
+                .iterations
+                .checked_sub(1)
+                .ok_or_else(|| AgentError::Config("model iteration underflow".into()))?;
+            pending.prepared_instructions = instructions.clone();
+            *execution.capacity_model.lock() = Some(Box::new(pending));
+        }
+        // Compaction is admitted only after the start hook for this exact position. Resume its preparation,
+        // not the callback. The provider boundary still checks the selected history and current limit.
+        let resumed_compaction = state.prepared_prefix.is_some();
+        if let Some(prefix) = state.prepared_prefix.take() {
+            *messages.prepared.get_mut() = Some(*prefix);
+        }
+        self.inject_reasoning_prompt(&mut messages, &state.reasoning_mode, state.iterations == 1);
+        let feedback_guard = if state.iterations == 1 {
+            self.task_validation_feedback_guard(messages.working.as_ref())?
+        } else {
+            None
+        };
+        let hook_completed = std::mem::take(&mut state.feedback_hook_completed);
+        if hook_completed && feedback_guard.is_none() {
+            return Err(AgentError::Config(
+                "feedback hook cursor lacks its live feedback".into(),
+            ));
+        }
+        let start = Instant::now();
+        let response = if let Some(guard) = feedback_guard {
+            // Preserve the live freshness witness through hooks and the managed first poll; never retry or fall back with this disclosure.
+            ai_agents_llm::scope_invocation_evidence(vec![guard.clone()], async {
+                if !hook_completed {
+                    self.hooks.on_llm_start(&messages).await;
+                    if let Some(execution) = crate::autonomy::current_execution()
+                        && execution.is_coordinator(&self.info.id)
+                        && crate::autonomy::current_child_operation().is_none()
+                    {
+                        // Retain the completed callback before rechecking proof; a simultaneous capacity stop must not replay its effects.
+                        let mut pending = state.clone();
+                        pending.iterations =
+                            pending.iterations.checked_sub(1).ok_or_else(|| {
+                                AgentError::Config("feedback hook iteration underflow".into())
+                            })?;
+                        pending.feedback_hook_completed = true;
+                        pending.prepared_instructions = instructions.clone();
+                        *execution.capacity_model.lock() = Some(Box::new(pending));
+                    }
+                    guard.validate()?;
+                }
+                self.complete_main_llm_once(llm.clone(), &messages, &protocol)
+                    .await
+            })
+            .await?
+        } else {
+            if !resumed_compaction {
+                self.hooks.on_llm_start(&messages).await;
+            }
+            self.complete_main_llm_with_recovery(llm.clone(), &messages, &mut protocol)
+                .await?
+        };
+        self.publish_model_completion(&response, start.elapsed().as_millis() as u64, &protocol)
+            .await;
+        Ok((response, protocol))
+    }
+
     /// Runs initial or resumed committed model work from exact iteration, reasoning and native history state.
     /// The caller owns user commit; reflection retains this loop's provider and suspension never resets accumulated calls.
     /// Ordinary chat retains numeric defaults, while task loops enforce only source-proven or explicitly configured limits.
     /// Legacy cursors without provenance remain finite, and a new cursor cannot resume under a different prepared policy.
     /// A completed feedback hook survives provider-capacity pauses without replaying its effects or advancing the provider iteration.
-    /// A resumed model turn derives its tool prompt from the same live protocol as a fresh turn.
+    /// Keep the model preparation frame off the stack while child tools run under the selected protocol.
     pub(super) async fn run_committed_task_loop(
         &self,
         mut state: TaskLoopState,
@@ -1220,91 +1311,8 @@ impl RuntimeAgent {
                 AgentError::Config("model loop iteration counter overflow".into())
             })?;
             *self.iteration_count.write() = state.iterations;
-            let mut protocol = self.main_tool_protocol(llm.as_ref(), false).await?;
-            let instructions = match state.prepared_instructions.take() {
-                Some(snapshot) => Some(snapshot),
-                None => self.load_work_instructions().await?,
-            };
-            let mut messages = self
-                .build_messages_with_instructions(
-                    true,
-                    None,
-                    protocol.uses_legacy_tool_prompt(),
-                    state.iterations == 1,
-                    instructions.as_deref(),
-                    Some((&llm, &protocol)),
-                )
-                .await?;
-            if let Some(execution) = crate::autonomy::current_execution()
-                && execution.is_coordinator(&self.info.id)
-                && crate::autonomy::current_child_operation().is_none()
-            {
-                // A capacity pause must retain the prepared projection, including an empty one, before any completed hook.
-                let mut pending = state.clone();
-                pending.iterations = pending
-                    .iterations
-                    .checked_sub(1)
-                    .ok_or_else(|| AgentError::Config("model iteration underflow".into()))?;
-                pending.prepared_instructions = instructions.clone();
-                *execution.capacity_model.lock() = Some(Box::new(pending));
-            }
-            // Compaction is admitted only after the start hook for this exact position. Resume its preparation,
-            // not the callback. The provider boundary still checks the selected history and current limit.
-            let resumed_compaction = state.prepared_prefix.is_some();
-            if let Some(prefix) = state.prepared_prefix.take() {
-                *messages.prepared.get_mut() = Some(*prefix);
-            }
-            self.inject_reasoning_prompt(
-                &mut messages,
-                &state.reasoning_mode,
-                state.iterations == 1,
-            );
-            let feedback_guard = if state.iterations == 1 {
-                self.task_validation_feedback_guard(messages.working.as_ref())?
-            } else {
-                None
-            };
-            let hook_completed = std::mem::take(&mut state.feedback_hook_completed);
-            if hook_completed && feedback_guard.is_none() {
-                return Err(AgentError::Config(
-                    "feedback hook cursor lacks its live feedback".into(),
-                ));
-            }
-            let start = Instant::now();
-            let response = if let Some(guard) = feedback_guard {
-                // Preserve the live freshness witness through hooks and the managed first poll; never retry or fall back with this disclosure.
-                ai_agents_llm::scope_invocation_evidence(vec![guard.clone()], async {
-                    if !hook_completed {
-                        self.hooks.on_llm_start(&messages).await;
-                        if let Some(execution) = crate::autonomy::current_execution()
-                            && execution.is_coordinator(&self.info.id)
-                            && crate::autonomy::current_child_operation().is_none()
-                        {
-                            // Retain the completed callback before rechecking proof; a simultaneous capacity stop must not replay its effects.
-                            let mut pending = state.clone();
-                            pending.iterations =
-                                pending.iterations.checked_sub(1).ok_or_else(|| {
-                                    AgentError::Config("feedback hook iteration underflow".into())
-                                })?;
-                            pending.feedback_hook_completed = true;
-                            pending.prepared_instructions = instructions.clone();
-                            *execution.capacity_model.lock() = Some(Box::new(pending));
-                        }
-                        guard.validate()?;
-                    }
-                    self.complete_main_llm_once(llm.clone(), &messages, &protocol)
-                        .await
-                })
-                .await?
-            } else {
-                if !resumed_compaction {
-                    self.hooks.on_llm_start(&messages).await;
-                }
-                self.complete_main_llm_with_recovery(llm.clone(), &messages, &mut protocol)
-                    .await?
-            };
-            self.publish_model_completion(&response, start.elapsed().as_millis() as u64, &protocol)
-                .await;
+            let (response, protocol) =
+                Box::pin(self.complete_task_iteration(&mut state, &llm)).await?;
             let content = response.content.trim();
             if let Some(calls) = self.parse_main_tool_calls(content, &protocol)? {
                 let position = crate::autonomy::location::TaskStateReturn::BeforeCalls {
