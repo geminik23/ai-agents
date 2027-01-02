@@ -21,6 +21,7 @@
 - Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
 
 ### Changed
+- Retained output: explain one-request page visibility and cursor behavior to models using the optional readers
 - Workspace policies: use a canonical local policy path without symbolic links so replacement invalidates validation
 - Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
 - Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
