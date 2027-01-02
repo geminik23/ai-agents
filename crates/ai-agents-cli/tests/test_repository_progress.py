@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 if sys.platform == 'linux':
-    from live_repository_work import Progress, delivered_page, report_review
+    from live_repository_work import Progress, correction_point, delivered_page, report_review
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'requires Linux process signals')
@@ -34,6 +34,22 @@ class TrialProgress(unittest.TestCase):
         receipt['content'] = '{"output_page":"two"}'
         with self.assertRaisesRegex(RuntimeError, 'wrong-page'):
             delivered_page(request, 'read_output')
+
+    def test_late_correction_requires_the_active_failed_check_and_subsequent_read(self):
+        decisions = [dict(tool='command', approved=True, run='task', version='initial')]
+        check = dict(event='test', call='check', verified=False)
+        command = dict(event='tool', tool='command', call='check', executed=True)
+        reader = dict(event='tool', tool='read_output', call='reader', executed=True, success=True)
+        validation = dict(event='validation', run='task', objective_revision=0, cycle=1, check_id='work', outcome='fail')
+        events = [check, command, reader, validation]
+        self.assertEqual(correction_point(events, decisions, 'task', 'initial'), 1)
+        for changed in ([reader, check, command, validation], [check, command, validation],
+                        [check, command, reader, dict(validation, objective_revision=1)],
+                        [check, command, dict(reader, success=False), validation],
+                        [check, dict(command, call='other'), reader, validation], events + [check]):
+            self.assertIsNone(correction_point(changed, decisions, 'task', 'initial'))
+        self.assertIsNone(correction_point(events, decisions, 'other', 'initial'))
+        self.assertIsNone(correction_point(events, decisions, 'task', 'other'))
 
     def test_elapsed_time_is_not_a_stop_or_progress_signal(self):
         with tempfile.TemporaryDirectory() as directory:

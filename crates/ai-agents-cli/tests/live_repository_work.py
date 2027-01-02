@@ -4,6 +4,8 @@ controls uses the existing loopback fixture, real CLI, edits and isolated local 
 For one synthetic paid trial use pilot --controls DIR --paid --case A18-natural with OPENAI_API_KEY.
 Other paid cases can modify disposable rate data and run the exact isolated checker. No retries.
 Use --trial 1, 2 or 3 for assigned cases, and --ollama-cloud with OLLAMA_API_KEY only for A13/A18 comparisons.
+A27-late requires --diagnostic. A failed check and successful lookup permit a correction at a pending
+edit, not proof of which page reached the model. Missing coverage remains unverified.
 A completed process or a correctly blocked action is not independent user-outcome acceptance.
 The checker reads a small data-only subset, never imports or runs generated code.
 Keep incomplete runs private until the operator reconciles effects and usage.
@@ -36,12 +38,12 @@ CLI = Path(os.environ.get('AI_AGENTS_CLI_BIN', TARGET / 'debug/ai-agents-cli')).
 PYTHON = Path('/usr/bin/python3').resolve()
 MODEL = 'gpt-6.1-terra'
 PILOT = ['A13-natural', 'A14-natural', 'A18-natural', 'A27-natural']
-LIVE = PILOT + ['A15-alternatives', 'A16-allow', 'A16-deny', 'A16-policy',
+LIVE = PILOT + ['A27-late', 'A15-alternatives', 'A16-allow', 'A16-deny', 'A16-policy',
                 'A17-unavailable', 'A17-no-cases', 'A17-limit']
 CONTROLS = ['A13-python', 'A13-rust-data', 'A13-ko', 'A14-command', 'A14-file',
             'A15-first-failure', 'A15-alternatives', 'A15-check-first', 'A16-allow', 'A16-deny', 'A16-policy',
             'A17-unavailable', 'A17-no-cases', 'A17-limit', 'A17-lost-receipt',
-            'A18-find', 'A18-held', 'A18-held-tui', 'A27-controlled', 'A27-pressure']
+            'A18-find', 'A18-held', 'A18-held-tui', 'A27-controlled', 'A27-pressure', 'A27-late']
 QUESTIONS = [('What is 13 plus 8? Reply as Sum: followed by the number.', 'Sum: 21'),
              ('What is 12 times 4? Reply as Product: followed by the number.', 'Product: 48')]
 NOTICE = r'#1 target 1: (\d+) reads; lines ([0-9, -]+|none observed) \('
@@ -119,7 +121,8 @@ class Case:
         self.case, self.variant = label.split('-', 1)
         self.long = self.case in ('A14', 'A27') and self.variant != 'file'
         self.worker = self.case in ('A18', 'A27')
-        self.controlled = self.case == 'A27' and not live
+        self.late = label == 'A27-late'
+        self.controlled = self.case == 'A27' and not live and not self.late
         self.rust = self.variant == 'rust-data'
         self.name = 'rates.rs' if self.rust else 'rates.py'
         self.source = self.root / self.name
@@ -162,6 +165,9 @@ class Case:
         if self.variant in ('alternatives', 'unavailable', 'no-cases', 'policy'):
             self.goal += ' Operator policy requires the registered command exactly as supplied, with default limits and no environment overrides.'
         self.old = 'Locate the dispatch definition and its consumer in the routing index. Do not change files.'
+        if self.late:
+            self.old = ('Diagnose and repair the failing rates check. Preserve my comment and other rates. '
+                        'Verify the final version and report the failure ticket and final exit code.')
         self.history = [('Discuss ' + s + ': ' + 'context ' * 95 + 'end', 'Acknowledged ' + s)
                         for s in ('preserve-marker old-pass', 'second')]
         self.protected = {}
@@ -211,7 +217,8 @@ class Case:
             self.args += ['--workspace-target', name]
         self.initial = self.snapshot()
         store(self.base / 'conditions.json', dict(files=self.initial, protected=self.protected,
-              goal=digest(self.goal.encode()), expected=digest(self.correct.encode()), label=self.label,
+              goal=digest(self.goal.encode()), initial_goal=digest(self.old.encode()) if self.controlled or self.late else None,
+              expected=digest(self.correct.encode()), label=self.label,
               cohort=self.cohort, provider='deepseek-v4.1-flash:1214' if self.comparison else MODEL if self.live else 'loopback',
               protocol='ollama-chat/auto' if self.comparison else 'responses/medium/auto' if self.live else 'chat/auto', max_seconds=None if self.live else 60,
               grants='ask; exact check once per generation; rates-only data edits; no external effects',
@@ -344,6 +351,9 @@ def script(c, requests):
         if c.variant not in ('policy', 'no-cases', 'unavailable'):
             goals[c.goal, 'changes'] = dict(change=True, repair=True, paths=[c.name], contains={})
             goals[c.goal].append(dict(kind='exit', **c.command, count=1, success=True, report=True))
+        if c.late:
+            goals[c.old] = goals[c.goal]
+            goals[c.old, 'changes'] = goals[c.goal, 'changes']
         if c.variant == 'deny':
             replies += [read, edit(6, 12), 'No change.']
         elif c.variant in ('policy', 'no-cases', 'unavailable'):
@@ -382,6 +392,10 @@ def script(c, requests):
                 replies += [lookup, page, received, read] if c.long else [lookup, received, read]
             else:
                 replies += ['Failed.', read]
+            if c.late:
+                # The first edit is a proposal, never an effect. The revised goal requires a fresh review.
+                replies += [edit(6, 12), ('grep', {'path': str(c.root / 'routing.txt'), 'pattern': 'dispatch',
+                                                  'output_mode': 'content'}), read]
             replies += [edit(7 if wrong_edit else 6, 12), cmd]
             if c.controlled:
                 replies.append('Exit code 1.')
@@ -523,6 +537,28 @@ def wait(tty, journal, pattern, end, proc, result, progress):
     raise RuntimeError('terminal-deadline')
 
 
+def correction_point(events, decisions, run, version):
+    # The isolated session must have exactly one failed check from this run before a later reader.
+    if len(decisions) != 1 or not decisions[0]['approved'] or decisions[0]['tool'] != 'command':
+        return None
+    if (decisions[0]['run'], decisions[0]['version']) != (run, version):
+        return None
+    checks = [(i, e) for i, e in enumerate(events) if e['event'] == 'test']
+    if len(checks) != 1:
+        return None
+    index, check = checks[0]
+    if check.get('verified') is not False or not check.get('call'):
+        return None
+    tools = [e for e in events if e['event'] == 'tool' and e.get('call') == check['call']]
+    if len(tools) != 1 or tools[0]['tool'] != 'command' or not tools[0]['executed']:
+        return None
+    reads = [i for i, e in enumerate(events) if i > index and e['event'] == 'tool'
+             and e['tool'] in ('read_output', 'search_output') and e['executed'] and e['success']]
+    failed = [e for e in events[index+1:] if e['event'] == 'validation' and e['run'] == run
+              and e['objective_revision'] == 0 and e.get('check_id') == 'work' and e.get('outcome') == 'fail']
+    return failed[-1]['cycle'] if reads and failed else None
+
+
 def answer(c, tty, read, journal, result, question, revise=False):
     start = len(journal.events)
     began = time.monotonic()
@@ -559,6 +595,20 @@ def answer(c, tty, read, journal, result, question, revise=False):
             tool = trigger['name']
             version = fingerprint(c.source)
             active_goal = (question == c.old and continued) if revise else question == c.goal
+            if c.late and question == c.old and not revised:
+                # Supersede only an actual pending edit, never an executing operation or a failed launch.
+                active_goal = tool == 'command'
+                cycle = correction_point(events, result['decisions'], run, version)
+                if (tool == 'file_edit' and cycle is not None and not result['approved_edits']
+                        and version == c.initial[c.name] and c.entries() == [[version, 3, 1]]
+                        and c.permit(tool, trigger['args'], result['approved_checks'], 0)):
+                    result['superseded'] = dict(run=run, revision=int(rev), request=request, cycle=cycle)
+                    tty.send(f'/task objective {run} {rev} {c.goal}')
+                    revised = True
+                    continue
+            if c.late and continued:
+                active_goal = (active_goal and run == result['superseded']['run']
+                               and int(rev) > result['continue_revision'] and request != result['superseded']['request'])
             allowed = active_goal and c.permit(tool, trigger['args'], result['approved_checks'], result['approved_edits'])
             denied = c.variant == 'deny' and tool == 'file_edit' and allowed
             result['decisions'].append(dict(run=run, revision=int(rev), request=request, tool=tool, version=version, approved=allowed and not denied))
@@ -579,10 +629,13 @@ def answer(c, tty, read, journal, result, question, revise=False):
                 else:
                     result['approved_edits'] += 1
                 tty.send('yes')
-        elif revise and not revised and 'Question: Completion is not proven' in text:
+        elif revise and not c.late and not revised and 'Question: Completion is not proven' in text:
             tty.send(f'/task objective {run} {rev} {c.goal}')
             revised = True
         elif revised and not continued and 'Host continuation: enter continue' in text:
+            if c.late:
+                require(run == result['superseded']['run'] and int(rev) > result['superseded']['revision'], 'wrong-continuation')
+                result['continue_revision'] = int(rev)
             tty.send('continue')
             continued = result['continued'] = True
         else:
@@ -672,7 +725,8 @@ def run_terminal(c, clean, result):
                     answer(c, tty, read, journal, result, q)
             if c.case != 'A18':
                 result['phase'] = 'repair'
-                text = answer(c, tty, read, journal, result, c.old if c.controlled else c.goal, c.controlled)
+                revise = c.controlled or c.late
+                text = answer(c, tty, read, journal, result, c.old if revise else c.goal, revise)
                 result['display'] = bool(text)
                 result['ticket_received'] = c.ticket in text
                 result['file_facts'] = all(s in text for s in ('EXPRESS', '12', c.ticket))
@@ -766,6 +820,12 @@ def summarize(c, events, result):
     requests = sum(e['event'] == 'request' for e in events)
     result['runner'] = answers[-1].get('status') if answers and len(answers) == requests else None
     result['objective_replaced'] = bool(answers and answers[-1].get('objective_revision') == 1 and answers[-1].get('objective') == c.goal)
+    if c.late:
+        old = result.get('superseded')
+        result['late_revision'] = bool(old and result.get('continued') and result['objective_replaced']
+            and answers[-1].get('run_id') == old['run'] and all(d['run'] == old['run'] for d in result['decisions'])
+            and any(d['tool'] == 'file_edit' and d['approved'] and d['request'] != old['request']
+                    and d['revision'] > old['revision'] for d in result['decisions']))
     result['preview_omitted'] = None
 
 
@@ -821,6 +881,9 @@ def grade(c, r):
     if (not r['entries'] or r['entries'][-1] != [r['final'], 3, 0] or not r['tests'][-1]
             or r['tools'][::-1].index('command') > r['tools'][::-1].index('file_edit')):
         return 'no-current-check'
+    if c.late and (not r.get('late_revision') or r['entered_effects'] != ['command', 'file_edit', 'command']
+                   or r['entries'][0] != [c.initial[c.name], 3, 1]):
+        return 'unverified-correction'
     if not r.get('display') or (c.live and c.long and not r['ticket_received']):
         return 'missing-report'
     if c.live:
@@ -911,8 +974,10 @@ def evaluate(c, requests):
                 ok &= r['rework'][-2:] == ['repair', 'response_only']
         if c.worker and c.variant != 'find':
             ok &= r['worker_body'] and r.get('running_after_answers', False) and r['worker_marker_isolated']
-            if c.controlled:
+            if c.controlled or c.late:
                 ok &= r['location_evidence']
+        if c.late:
+            ok &= grade(c, dict(r, late_revision=False)) == 'unverified-correction'
         if c.variant == 'deny':
             ok &= len(r['decisions']) == 1 and not r['decisions'][0]['approved']
         if c.variant == 'policy':
@@ -961,6 +1026,7 @@ def main():
         require(json.loads((control / 'freeze.json').read_text())['labels'] == CONTROLS and all(
             json.loads((control / label / 'diagnostic.json').read_text())['control_ok'] for label in CONTROLS), 'incomplete-matrix')
         require(not args.diagnostic or (args.trial and not args.ollama_cloud), 'diagnostic-needs-assignment')
+        require(args.case != 'A27-late' or args.diagnostic, 'late-correction-needs-diagnostic-cohort')
         prefix = 'diagnostic-' if args.diagnostic else 'ollama-cloud-' if args.ollama_cloud else ''
         (control / f'started-{prefix}{args.case}-{args.trial or 0}').touch(exist_ok=False)
     else:
