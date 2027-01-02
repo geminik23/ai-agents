@@ -7,11 +7,11 @@
 :where(a, button, input, summary, [tabindex]):focus-visible { outline: 2px solid var(--accent-text); outline-offset: 4px; }
 [hidden] { display: none !important; }
 :where(h1, h2, h3, h4, h5, h6, [id]) { scroll-margin-top: calc(var(--header-height) + 1.5rem); }
-.site-header { position: sticky; top: 0; z-index: 100; background: var(--header-bg); backdrop-filter: blur(12px); border-bottom: 1px solid var(--border); }
+.site-header { position: sticky; top: 0; z-index: 100; background: var(--bg); border-bottom: 1px solid var(--border); }
 .header-inner { display: flex; align-items: center; gap: 1.5rem; height: var(--header-height); }
-.site-logo { display: flex; align-items: center; gap: 0.65rem; color: var(--text-heading); font-weight: 700; font-size: 0.95rem; letter-spacing: -0.01em; white-space: nowrap; }
+.site-logo { display: flex; align-items: center; gap: 0.65rem; color: var(--text-heading); font-weight: 700; font-size: 1.125rem; letter-spacing: -0.03em; white-space: nowrap; }
 .site-logo:hover { color: var(--text-heading); }
-.logo-icon { width: 25px; height: 29px; flex-shrink: 0; object-fit: contain; }
+.logo-icon { width: 28px; height: 28px; flex-shrink: 0; object-fit: contain; }
 .logo-icon--dark { display: none; }
 [data-theme="dark"] .logo-icon--light { display: none; }
 [data-theme="dark"] .logo-icon--dark { display: block; }
@@ -19,7 +19,7 @@
 .nav-links { display: flex; gap: 1.4rem; list-style: none; padding: 0; margin: 0; align-items: center; }
 .nav-links a { color: var(--text-muted); font-size: 0.875rem; padding: 0.5rem 0; font-weight: 500; }
 .nav-links a:hover, .nav-links a[aria-current] { color: var(--text-heading); }
-.nav-links a[aria-current], .dialog-navigation a[aria-current] { text-decoration: underline; text-underline-offset: 0.45em; text-decoration-color: var(--accent-text); }
+.nav-links a[aria-current], .dialog-navigation a[aria-current] { text-decoration: underline 2px var(--action-bg); text-underline-offset: 0.55em; }
 .header-actions { display: flex; align-items: center; gap: 0.5rem; }
 .theme-toggle, .mobile-menu-toggle, .search-trigger { align-items: center; justify-content: center; gap: 0.5rem; min-height: 36px; padding: 0.45rem; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: 0.8rem; }
 .theme-toggle:hover, .mobile-menu-toggle:hover, .search-trigger:hover { background: var(--bg-surface-2); color: var(--text-heading); border-color: var(--border-strong); }

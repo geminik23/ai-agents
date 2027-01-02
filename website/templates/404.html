@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="container section-padding">
+    <p class="page-eyebrow">404</p>
+    <h1>Page not found</h1>
+    <p>Try the <a href="{{ config.base_url }}">homepage</a>, browse the <a href="{{ get_url(path='@/docs/_index.md') }}">guides</a> or <a href="{{ get_url(path='@/examples/_index.md') }}">find an example</a>.</p>
+</section>
+{% endblock content %}

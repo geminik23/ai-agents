@@ -3,7 +3,10 @@
     <head>
         <meta charset="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-        {% include "partials/seo.html" %}
+        {% if current_path is defined %}{% include "partials/seo.html" %}{% else %}
+        <title>Page not found | ai-agents.rs</title>
+        <meta name="robots" content="noindex" />
+        {% endif %}
         <meta name="generator" content="Zola" />
         <script>
             // Restore appearance before styles load; restricted storage retains the dark default.
@@ -28,12 +31,12 @@
     </head>
     <body>
         <a class="skip-link" href="#main-content">Skip to content</a>
-        {% set nav_parts = current_path | split(pat="/") %}
+        {% set nav_parts = current_path | default(value="/404/") | split(pat="/") %}
         <header class="site-header">
             <div class="header-inner container">
                 <a href="{{ config.base_url }}" class="site-logo" aria-label="AI Agents home">
-                    <img class="logo-icon logo-icon--light" src="{{ get_url(path='img/ai-agents-logo.svg') }}" alt="" aria-hidden="true" />
-                    <img class="logo-icon logo-icon--dark" src="{{ get_url(path='img/ai-agents-logo-dark.svg') }}" alt="" aria-hidden="true" />
+                    <img class="logo-icon logo-icon--light" src="{{ get_url(path='img/prism-light.svg') }}" alt="" aria-hidden="true" />
+                    <img class="logo-icon logo-icon--dark" src="{{ get_url(path='img/prism-dark.svg') }}" alt="" aria-hidden="true" />
                     <span class="logo-text">AI Agents</span>
                 </a>
                 <nav class="site-nav" aria-label="Main navigation">

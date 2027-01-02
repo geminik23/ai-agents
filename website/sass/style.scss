@@ -1,3 +1,17 @@
+@font-face {
+  font-family: Archivo;
+  font-weight: 100 900;
+  font-stretch: 62.5% 125%;
+  font-display: swap;
+  src: url("fonts/archivo.woff2") format("woff2");
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  font-weight: 100 800;
+  font-display: swap;
+  src: url("fonts/jetbrains-mono.woff2") format("woff2");
+}
+
 // ──────────────────────────────────────────────
 // AI Agents Framework — Main Stylesheet
 // Dark-mode first, light via [data-theme="light"]
@@ -23,16 +37,16 @@
 :root {
   color-scheme: dark;
 
-  --bg: #101113;
-  --bg-surface: #181a1f;
-  --bg-surface-2: #22252b;
-  --bg-elevated: #1c1e24;
-  --border: #2e323a;
-  --border-strong: #4a4f59;
-  --input-border: #676f7a;
-  --text: #d0d4d9;
-  --text-muted: #9aa0a6;
-  --text-heading: #f1f3f5;
+  --bg: #121212;
+  --bg-surface: #1c1c1c;
+  --bg-surface-2: #2a2a2a;
+  --bg-elevated: #212121;
+  --border: #2e2e2e;
+  --border-strong: #555555;
+  --input-border: #797979;
+  --text: #e5e5e5;
+  --text-muted: #a9a9a9;
+  --text-heading: #f3f3f3;
   --text-faint: #8b929c;
   --accent: #e53935;
   --action-bg: #c93632;
@@ -45,58 +59,58 @@
   --link-hover: #ffd0c9;
   --info: #a7b0ba;
   --info-muted: rgba(167, 176, 186, 0.12);
-  --code-bg: #14161a;
-  --code-header: #22252b;
-  --code-text: #f1f3f5;
+  --code-bg: #050505;
+  --code-header: #2a2a2a;
+  --code-text: #f3f3f3;
   --inline-code-bg: rgba(167, 176, 186, 0.12);
-  --inline-code-text: #f1f3f5;
-  --success: #5cb85c;
+  --inline-code-text: #f3f3f3;
+  --success: #63d39b;
   --success-muted: rgba(92, 184, 92, 0.14);
-  --warning: #f0b429;
+  --warning: #f2bc55;
   --warning-muted: rgba(240, 180, 41, 0.14);
-  --danger: #ff5a52;
+  --danger: #ff7a6b;
   --danger-muted: rgba(255, 90, 82, 0.14);
   --header-bg: rgba(16, 17, 19, 0.9);
   --shadow-soft: 0 18px 60px rgba(0, 0, 0, 0.28);
   --button-text: #ffffff;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", "Cascadia Code", "Liberation Mono", monospace;
+  --font-sans: Archivo, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", "Cascadia Code", "Liberation Mono", monospace;
 }
 
 [data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f8f9fa;
+  --bg: #f5f5f5;
   --bg-surface: #ffffff;
-  --bg-surface-2: #eef1f3;
+  --bg-surface-2: #e6e6e6;
   --bg-elevated: #ffffff;
-  --border: #d9dfe3;
-  --border-strong: #bdc5cb;
-  --input-border: #818891;
-  --text: #343b42;
-  --text-muted: #555e67;
-  --text-heading: #1d2227;
+  --border: #d9d9d9;
+  --border-strong: #bdbdbd;
+  --input-border: #7c7c7c;
+  --text: #282828;
+  --text-muted: #545454;
+  --text-heading: #161616;
   --text-faint: #68686f;
   --accent: #d12f2f;
   --action-bg: #c93632;
   --action-hover: #b52b28;
-  --accent-text: #b52b28;
+  --accent-text: #c21f1f;
   --accent-hover: #b91c1c;
   --accent-muted: #faeeec;
-  --link: #295a73;
-  --link-hover: #184559;
+  --link: #9e463e;
+  --link-hover: #b52b28;
   --info: #245dc5;
   --info-muted: #eaf1fc;
-  --code-bg: #f0f3f5;
-  --code-header: #e5eaed;
+  --code-bg: #ffffff;
+  --code-header: #eeeeee;
   --code-text: #18181b;
   --inline-code-bg: rgba(24, 24, 27, 0.08);
   --inline-code-text: #3f3f46;
-  --success: #276d2b;
+  --success: #0b7a4b;
   --success-muted: #e9f5ea;
-  --warning: #8b5406;
+  --warning: #946000;
   --warning-muted: #fff4d6;
-  --danger: #d12f2f;
+  --danger: #c42b1c;
   --danger-muted: #fbeaea;
   --header-bg: rgba(248, 249, 250, 0.95);
   --shadow-soft: 0 18px 60px rgba(24, 24, 27, 0.09);
@@ -134,7 +148,9 @@ h1, h2, h3, h4, h5, h6 {
   margin: 0 0 0.75em;
   color: var(--text-heading);
   font-weight: 700;
-  line-height: 1.2;
+  font-stretch: 108%;
+  letter-spacing: -.03em;
+  line-height: 1.15;
 }
 
 h1 { font-size: 2.25rem; }
@@ -150,8 +166,7 @@ p { margin: 0 0 1.25em; }
 
 // ── Layout ────────────────────────────────────
 .container {
-  width: 90%;
-  max-width: 1200px;
+  width: min(1224px, 100% - clamp(40px, 8vw, 96px));
   margin: 0 auto;
 }
 
@@ -689,7 +704,7 @@ html.theme-transition *::after {
 @import "compare";
 @import "agent-demo";
 @import "growth";
-@import "hero-background";
+
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

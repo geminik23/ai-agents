@@ -225,10 +225,11 @@ exports only the declared public exchange, not full evaluation reports or local
 paths. The expansion panels below the homepage demo are independent YAML excerpts;
 the multi-agent panel also needs the linked specialist definition.
 
-## Homepage background
+## Brand and typography
 
-The hero's static dot grid and soft background color live in
-`templates/partials/hero-background.html` and `sass/_hero-background.scss`.
-The decoration uses CSS only, with theme and mobile adjustments. It has no
-pointer effects, animations, scripts, or interactive controls. Forced colors
-hides the decoration; foreground content and controls remain independent.
+The header uses the two transparent Prism SVGs in `static/img/`. Select by
+background theme and keep the facets intact. The favicon is independent.
+The neutral palette and local variable fonts are defined in `sass/style.scss`.
+The Latin WOFF2 files are from Fontsource Variable 6.0.3 (Archivo standard
+and JetBrains Mono weight, normal style). Keep the corresponding SIL Open Font
+Licenses in `static/fonts/` with the files. Other scripts use system fallbacks.
