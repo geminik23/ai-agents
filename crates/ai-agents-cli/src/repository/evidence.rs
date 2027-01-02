@@ -1065,8 +1065,14 @@ impl Evidence {
                     needs.verify_report(&attempts, i, &answer.value.response, &config)
                 {
                     assessment.stage = "report";
-                    assessment.reason_code = "exit_report_mismatch";
-                    assessment.work = Some(ValidationRework::Response);
+                    if let ValidationDecision::Complete { outcome, .. } = &next {
+                        if *outcome == GateOutcome::Fail {
+                            assessment.reason_code = "exit_report_mismatch";
+                            assessment.work = Some(ValidationRework::Response);
+                        } else {
+                            assessment.reason_code = "exit_report_unavailable";
+                        }
+                    }
                     return Ok(next);
                 }
             }

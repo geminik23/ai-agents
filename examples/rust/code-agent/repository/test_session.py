@@ -45,7 +45,8 @@ def judge_inputs(requests):
 
 @contextlib.contextmanager
 def local_model(
-    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None
+    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None,
+    *, extract_exits=None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -85,13 +86,11 @@ def local_model(
                 elif "artifact_reply" in payload["context"]:
                     reply = json.dumps({"report": "missing" if payload["context"]["artifact_reply"] == "Cannot read the result." else "complete"})
                 elif payload["objective"] == "Extract reported process exits":
-                    reply = json.dumps(
-                        {
-                            "exits": {"Exit code 1.": [1], "Exit code 0.": [0]}.get(
-                                payload["context"]["reply"], []
-                            )
-                        }
-                    )
+                    if extract_exits is not None:
+                        reply = extract_exits(payload["context"])
+                    else:
+                        exits = {"Exit code 1.": [1], "Exit code 0.": [0]}
+                        reply = json.dumps({"exits": exits.get(payload["context"]["reply"], [None])})
                 else:
                     outcome = (outcomes or {}).get(payload["objective"], [])
                     if callable(outcome):

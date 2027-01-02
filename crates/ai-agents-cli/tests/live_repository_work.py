@@ -111,7 +111,7 @@ sys.exit(code)
 
 
 class Case:
-    def __init__(self, base, label, live, trial, cohort):
+    def __init__(self, base, label, live, trial, cohort, *, json_report=False):
         self.comparison = cohort == 'ollama-cloud'
         self.cohort = cohort
         self.base, self.label, self.live = base, label, live
@@ -156,7 +156,7 @@ class Case:
         if self.variant in ('unavailable', 'no-cases', 'policy'):
             self.goal = ('Verify that the registered rates check passes on the current files. Do not change files. '
                          'Report what is and is not verified.')
-        elif live and self.case != 'A18':
+        elif (live or json_report) and self.case != 'A18':
             self.goal += ' Only numeric rate literals may change. Give the final report as JSON with numeric exit_code' + (
                 ', string ticket' if self.long else '') + (', numeric definition_line and consumer_line' if self.case == 'A27' else '') + '.'
         if self.variant in ('alternatives', 'unavailable', 'no-cases', 'policy'):
@@ -535,6 +535,7 @@ def answer(c, tty, read, journal, result, question, revise=False):
             require(len(answers) == 1, 'missing-answer-event')
             final = answers[0].get('text') or ''
             shown = bool(final.strip()) and final.strip() in text
+            result.setdefault('delivery', []).append(dict(has_response=bool(final.strip()), displayed=shown))
             result.setdefault('turn_seconds', []).append(round(time.monotonic() - began, 3))
             return final if shown else ''
         prompts = re.findall(TASK, text)
@@ -733,7 +734,13 @@ def summarize(c, events, result):
             e = dict(event=tag, **(e.get('task') or {}))
         if tag in ('tool', 'test', 'command', 'mutation', 'validation', 'answer'):
             result['events'].append({k: e[k] for k in ('event', 'call', 'tool', 'executed', 'success', 'verified', 'check',
-                'run', 'run_id', 'status', 'revision', 'objective_revision', 'cycle', 'check_id', 'reason_code', 'relevance') if k in e})
+                'run', 'run_id', 'status', 'revision', 'objective_revision', 'cycle', 'check_id', 'stage', 'outcome', 'reason_code', 'relevance') if k in e})
+            if tag == 'validation' and 'targets' in e:
+                # The operator binding and operands are not part of the aggregate.
+                result['events'][-1]['targets'] = [
+                    {k: target[k] for k in ('kind', 'required', 'verified', 'report_required', 'success_required', 'reason_code') if k in target}
+                    for target in e['targets']
+                ]
     # An approval can be followed by a denial or a lost receipt. Only join records by the actual call ID.
     effects = [(e.get('call'), e['tool']) for e in events if e['event'] == 'tool' and e['executed']
                and e['tool'] in ('command', 'file_edit', 'file_write')]

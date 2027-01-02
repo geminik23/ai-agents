@@ -27,6 +27,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Repository checks: distinguish an unusable exit report interpretation from a wrong answer instead of automatically rewriting the answer
 - Interactive tasks: surface a failed continuation after an approval is consumed instead of waiting for another answer to a closed prompt
 - Retained output: keep retired private reader receipts out of later model requests so a corrected task can use a fresh source without replaying the old lookup
 - Task validation: reject incomplete model judgments and unexpected tool requests even when the response contains valid JSON

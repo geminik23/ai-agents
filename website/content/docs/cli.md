@@ -201,7 +201,8 @@ For a file question, join each `current_ranges[].call` to its matching `tool` ev
 | `failure_report_missing` | The original reply was judged to have omitted a required intermediate report. Later work cannot repair the order of events. |
 | `failure_report_unavailable` | The original reporting obligation or reply could not be established. This is not a confirmed omission. |
 | `artifact_report_missing` | A `fresh_file` check passed, but the reply was judged to be missing requested results. Check which values the agent could actually see. |
-| `exit_report_mismatch` | The answer’s reported exits could not be matched to the observed process results. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_mismatch` | The interpretation identified a missing, ambiguous or conflicting exit claim. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_unavailable` | The interpretation could not be bound to this reply or did not supply one valid slot per requested exit. This leaves the check unknown rather than requesting an automatic answer rewrite. |
 | `insufficient_relevance` | The answer scored below the configured threshold even though the preceding evidence checks passed. Compare `relevance.score` with `relevance.threshold` and review the answer against the objective. |
 | `missing_edit`, `missing_check`, `missing_edit_and_check` | A required effect still lacks eligible evidence. An approval or preview does not supply it. |
 | `unresolved`, `checkpoint_limit` | Inspect the stage and reason before deciding whether to clarify the request or reduce the evidence size. |
