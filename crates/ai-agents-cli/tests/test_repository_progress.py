@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 if sys.platform == 'linux':
-    from live_repository_work import Progress, correction_point, delivered_page, report_review
+    from live_repository_work import Case, Progress, correction_point, delivered_page, reconcile_usage, report_review, usage_sample
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'requires Linux process signals')
@@ -35,6 +35,21 @@ class TrialProgress(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'wrong-page'):
             delivered_page(request, 'read_output')
 
+    def test_diagnostic_wording_does_not_change_permissions_or_reference(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for before, after in [('A27-late', 'A27-reviewed'), ('A16-allow', 'A16-exact')]:
+                original, diagnostic = [Case(Path(folder), label, True, 1, 'diagnostic') for label in (before, after)]
+                self.assertEqual(original.correct, diagnostic.correct)
+                self.assertEqual(original.command, diagnostic.command)
+                self.assertNotEqual(original.goal, diagnostic.goal)
+                self.assertNotIn(diagnostic.ticket, diagnostic.goal)
+                self.assertEqual(original.late, diagnostic.late)
+                if diagnostic.late:
+                    self.assertIn('timeout_ms', diagnostic.old)
+                    self.assertIn('timeout_ms', diagnostic.goal)
+                else:
+                    self.assertIn('only the requested fields', diagnostic.goal)
+
     def test_late_correction_requires_the_active_failed_check_and_subsequent_read(self):
         decisions = [dict(tool='command', approved=True, run='task', version='initial')]
         check = dict(event='test', call='check', verified=False)
@@ -50,6 +65,22 @@ class TrialProgress(unittest.TestCase):
             self.assertIsNone(correction_point(changed, decisions, 'task', 'initial'))
         self.assertIsNone(correction_point(events, decisions, 'other', 'initial'))
         self.assertIsNone(correction_point(events, decisions, 'task', 'other'))
+
+    def test_worker_usage_is_not_added_to_an_inclusive_window(self):
+        screen = ('Selected observed window: provider calls 2 | HTTP attempts 2 known, 0 calls unknown | simulated 0\n'
+                  'Reported input/output 71/9 | estimated ?/? | missing calls 0 | mixed 0\n')
+        worker = usage_sample(screen, 'Selected')
+        self.assertEqual(worker, dict(calls=2, http=2, input=71, output=9))
+        for text in (screen * 2, screen.replace('window:', 'window (incomplete):'),
+                     screen.replace('0 calls unknown', '1 calls unknown'), screen.replace('missing calls 0', 'missing calls 1')):
+            self.assertIsNone(usage_sample(text, 'Selected'))
+        foreground = dict(calls=3, http=3, input=83, output=17)
+        combined = dict(calls=5, http=5, input=154, output=26)
+        self.assertEqual(reconcile_usage(5, foreground, worker, False), combined)
+        self.assertEqual(reconcile_usage(5, combined, worker, True), combined)
+        self.assertIsNone(reconcile_usage(5, foreground, worker, True))
+        self.assertIsNone(reconcile_usage(5, combined, worker, False))
+        self.assertIsNone(reconcile_usage(5, None, worker, False))
 
     def test_elapsed_time_is_not_a_stop_or_progress_signal(self):
         with tempfile.TemporaryDirectory() as directory:

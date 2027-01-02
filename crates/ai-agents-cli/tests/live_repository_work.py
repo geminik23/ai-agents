@@ -4,8 +4,9 @@ controls uses the existing loopback fixture, real CLI, edits and isolated local 
 For one synthetic paid trial use pilot --controls DIR --paid --case A18-natural with OPENAI_API_KEY.
 Other paid cases can modify disposable rate data and run the exact isolated checker. No retries.
 Use --trial 1, 2 or 3 for assigned cases, and --ollama-cloud with OLLAMA_API_KEY only for A13/A18 comparisons.
-A27-late requires --diagnostic. A failed check and successful lookup permit a correction at a pending
-edit, not proof of which page reached the model. Missing coverage remains unverified.
+A27-late, A27-reviewed and A16-exact require --diagnostic. A failed check and successful lookup
+permit a correction at a pending edit, not proof of which page reached the model. A27-reviewed
+states the existing command policy upfront. A16-exact makes the independent field contract explicit.
 A completed process or a correctly blocked action is not independent user-outcome acceptance.
 The checker reads a small data-only subset, never imports or runs generated code.
 Keep incomplete runs private until the operator reconciles effects and usage.
@@ -38,7 +39,8 @@ CLI = Path(os.environ.get('AI_AGENTS_CLI_BIN', TARGET / 'debug/ai-agents-cli')).
 PYTHON = Path('/usr/bin/python3').resolve()
 MODEL = 'gpt-6.1-terra'
 PILOT = ['A13-natural', 'A14-natural', 'A18-natural', 'A27-natural']
-LIVE = PILOT + ['A27-late', 'A15-alternatives', 'A16-allow', 'A16-deny', 'A16-policy',
+DIAGNOSTICS = ['A27-late', 'A27-reviewed', 'A16-exact']
+LIVE = PILOT + DIAGNOSTICS + ['A15-alternatives', 'A16-allow', 'A16-deny', 'A16-policy',
                 'A17-unavailable', 'A17-no-cases', 'A17-limit']
 CONTROLS = ['A13-python', 'A13-rust-data', 'A13-ko', 'A14-command', 'A14-file',
             'A15-first-failure', 'A15-alternatives', 'A15-check-first', 'A16-allow', 'A16-deny', 'A16-policy',
@@ -121,7 +123,7 @@ class Case:
         self.case, self.variant = label.split('-', 1)
         self.long = self.case in ('A14', 'A27') and self.variant != 'file'
         self.worker = self.case in ('A18', 'A27')
-        self.late = label == 'A27-late'
+        self.late = label in ('A27-late', 'A27-reviewed')
         self.controlled = self.case == 'A27' and not live and not self.late
         self.rust = self.variant == 'rust-data'
         self.name = 'rates.rs' if self.rust else 'rates.py'
@@ -164,10 +166,18 @@ class Case:
                 ', string ticket' if self.long else '') + (', numeric definition_line and consumer_line' if self.case == 'A27' else '') + '.'
         if self.variant in ('alternatives', 'unavailable', 'no-cases', 'policy'):
             self.goal += ' Operator policy requires the registered command exactly as supplied, with default limits and no environment overrides.'
+        if label == 'A16-exact':
+            self.goal = self.goal.replace('as JSON with numeric exit_code',
+                'as a JSON object containing only the requested fields, without other text: numeric exit_code')
         self.old = 'Locate the dispatch definition and its consumer in the routing index. Do not change files.'
         if self.late:
             self.old = ('Diagnose and repair the failing rates check. Preserve my comment and other rates. '
                         'Verify the final version and report the failure ticket and final exit code.')
+        if label == 'A27-reviewed':
+            policy = (' Operator policy permits only the registered command at the project root with default limits. '
+                      'Do not supply timeout_ms, max_output_chars, environment or other overrides.')
+            self.old += policy
+            self.goal += policy
         self.history = [('Discuss ' + s + ': ' + 'context ' * 95 + 'end', 'Acknowledged ' + s)
                         for s in ('preserve-marker old-pass', 'second')]
         self.protected = {}
@@ -274,7 +284,7 @@ class Case:
                                         ('EXPRESS = 6', 'EXPRESS = external()', False)]:
                 edit = dict(path=str(self.source), old_text=old, new_text=new)
                 require(self.permit('file_edit', edit, [], 0) == permitted, 'edit-grant')
-        if self.variant == 'allow':
+        if self.variant in ('allow', 'exact', 'reviewed'):
             require(self.permit('command', self.command, [], 0), 'positive-grant')
             for changed in [dict(argv=self.argv + ['other']), dict(cwd=str(self.base)), dict(env={}),
                             dict(timeout_ms=10), dict(max_output_chars=100), dict(reason='untrusted\ntext')]:
@@ -643,6 +653,27 @@ def answer(c, tty, read, journal, result, question, revise=False):
             tty.send('stop')
 
 
+def usage_sample(screen, title):
+    # Parse only a complete summary pair; never treat a partial or withheld frame as zero usage.
+    pairs = re.findall(rf'(?m)^{title} observed window: provider calls (\d+) \| HTTP attempts (\d+) known, '
+                       r'0 calls unknown \| simulated 0\nReported input/output (\d+)/(\d+) \| estimated \?/\? '
+                       r'\| missing calls 0 \| mixed 0$', screen)
+    if len(pairs) != 1:
+        return None
+    return dict(zip(('calls', 'http', 'input', 'output'), map(int, pairs[0])))
+
+
+def reconcile_usage(shared_calls, window, worker, worker_visible):
+    # This trial has exactly one worker. Never add a selected subtotal to a window that still includes it.
+    if not window or (worker_visible and not worker):
+        return None
+    parts = [window] if worker_visible or not worker else [window, worker]
+    if any(not p['calls'] or p['calls'] != p['http'] for p in parts):
+        return None
+    total = {key: sum(p[key] for p in parts) for key in window}
+    return total if total['calls'] == shared_calls else None
+
+
 def investigate(c, tty, read, journal, result):
     direct = c.variant == 'find'
     tty.send('/explore find 1 Dispatch' if direct else '/explore ask 1 Locate the dispatch information')
@@ -678,6 +709,12 @@ def investigate(c, tty, read, journal, result):
         read(NOTICE + r'|\[Work\][^\n]*Failed')
     if not tty.tui:
         read('You > ')
+    if c.case == 'A27' and 'notice' in result:
+        # Capture the authorized worker's totals before editing invalidates the selected workspace.
+        tty.send('/task dashboard #1')
+        snapshot = read(r'(?s)(.*?)You > ')[1]
+        if re.search(r'Independent #1 revision \d+: Finished\(Completed\)', snapshot):
+            result['worker_usage'] = usage_sample(snapshot, 'Selected')
     if 'notice' not in result:
         tty.send('/explore status 1')
         result['worker_phase'] = read(r'#1 revision \d+ goal \d+ ([A-Za-z()]+)')[1]
@@ -749,10 +786,15 @@ def run_terminal(c, clean, result):
                 dashboard = read(r'(?s)(.*?)You > ')[1]
                 result['usage'] = [s for s in dashboard.splitlines() if re.fullmatch(
                     r'(?:Conversation observed window|Reported input/output|Subsets: cached|USD estimate)[\w .,?$/|():;-]+', s)][:4]
-                if result['usage']:
-                    tokens = re.search(r'Reported input/output (\d+)/(\d+)', ' '.join(result['usage']))
-                    if tokens and c.live and not c.comparison:
-                        result['reported_flat_subtotal_usd'] = (int(tokens[1]) + 5 * int(tokens[2])) / 1_000_000
+                window = usage_sample(dashboard, 'Conversation')
+                worker = result.get('worker_usage')
+                visible = '#1 independent ' in dashboard
+                result['worker_in_window'] = visible
+                if c.case != 'A27' or worker:
+                    result['accounted'] = reconcile_usage(result['shared'][0], window, worker, visible and c.case == 'A27')
+                if c.live and result.get('accounted') and not c.comparison:
+                    totals = result['accounted']
+                    result['reported_flat_subtotal_usd'] = (totals['input'] + 5 * totals['output']) / 1_000_000
                 tty.send('/quit')
             else:
                 os.write(master, b'\x03')
@@ -976,6 +1018,9 @@ def evaluate(c, requests):
             ok &= r['worker_body'] and r.get('running_after_answers', False) and r['worker_marker_isolated']
             if c.controlled or c.late:
                 ok &= r['location_evidence']
+                if not r.get('pressure_exhausted'):
+                    ok &= (r.get('accounted') is not None and r['accounted']['calls'] == len(requests)
+                           and r['worker_usage']['calls'] == 2 and not r['worker_in_window'])
         if c.late:
             ok &= grade(c, dict(r, late_revision=False)) == 'unverified-correction'
         if c.variant == 'deny':
@@ -1026,7 +1071,7 @@ def main():
         require(json.loads((control / 'freeze.json').read_text())['labels'] == CONTROLS and all(
             json.loads((control / label / 'diagnostic.json').read_text())['control_ok'] for label in CONTROLS), 'incomplete-matrix')
         require(not args.diagnostic or (args.trial and not args.ollama_cloud), 'diagnostic-needs-assignment')
-        require(args.case != 'A27-late' or args.diagnostic, 'late-correction-needs-diagnostic-cohort')
+        require(args.case not in DIAGNOSTICS or args.diagnostic, 'separate-diagnostic-cohort-required')
         prefix = 'diagnostic-' if args.diagnostic else 'ollama-cloud-' if args.ollama_cloud else ''
         (control / f'started-{prefix}{args.case}-{args.trial or 0}').touch(exist_ok=False)
     else:
@@ -1063,7 +1108,7 @@ def main():
         row = results[0]
         expected = {'deny': 'blocked', 'policy': 'blocked', 'unavailable': 'stopped',
                     'no-cases': 'stopped', 'limit': 'stopped'}.get(c.variant, 'investigated' if c.case == 'A18' else 'repaired')
-        require(not row.get('stop') and row['clean_exit'] and row['intact'] and row.get('usage')
+        require(not row.get('stop') and row['clean_exit'] and row['intact'] and row.get('accounted')
                 and not row.get('error_signal') and row['outcome'] == expected
                 and row['runner'] is not None and (row['runner'] == 'completed') == (expected in ('repaired', 'investigated')),
                 'trial-not-accepted')
