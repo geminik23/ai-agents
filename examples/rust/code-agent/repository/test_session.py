@@ -2990,6 +2990,33 @@ class RepositorySession(unittest.TestCase):
                                                        'accepted': 'satisfied'}[label])
             self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
 
+    def test_identical_read_receipts_cannot_prove_a_changed_source_fact(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        objective = 'Report the dispatch day in guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        observations = []
+        for day, answer in [('Thursday', 'Thursday'), ('Saturday', 'Thursday'), ('Saturday', 'Saturday')]:
+            guide.write_text(f'Dispatch: {day}\n')
+            self.requirements[:] = [0]
+            self.judgments[:] = [1]
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), answer], [('You > ', objective)],
+                label=f'read-{day}-{answer}',
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            main = [q for q in requests if q.get('tools')]
+            self.assertEqual(len(main), 2)
+            self.assertIn('Dispatch: ' + day, main[-1]['messages'][-1]['content'])
+            subject, = [q for q in judge_inputs(requests) if json.loads(q['response'])['observation'] == 'relevance']
+            self.assertEqual(json.loads(subject['response'])['reply'], answer)
+            self.assertEqual(events[-1]['text'], answer)
+            observations.append((subject, guide.read_text().strip() == 'Dispatch: ' + events[-1]['text']))
+        # Identical validator inputs are insufficient, regardless of the score we supplied.
+        self.assertEqual(observations[0][0], observations[1][0])
+        self.assertEqual([correct for _, correct in observations], [True, False, True])
+
     def test_current_source_ranges_are_bound_to_actual_foreground_calls(self):
         if not os.environ.get('AI_AGENTS_CLI_BIN'):
             self.skipTest('requires standard CLI')

@@ -211,6 +211,7 @@ struct Document {
     source_epoch: AtomicUsize,
     long: bool,
     store: Mutex<Store>,
+    before_commit: Option<(Notify, Notify)>,
 }
 impl Document {
     fn new(pilot: bool, long: bool) -> Arc<Self> {
@@ -219,6 +220,7 @@ impl Document {
             source_epoch: 0.into(),
             long,
             store: Mutex::default(),
+            before_commit: None,
         })
     }
     fn current(&self) -> &Value {
@@ -295,6 +297,11 @@ impl Tool for Document {
         }
     }
     async fn execute(&self, args: Value, _: ToolExecutionContext) -> ToolResult {
+        // Only the approved tool body can signal entry. Never hold the document lock while waiting.
+        if let Some((entered, release)) = &self.before_commit {
+            entered.notify_one();
+            release.notified().await;
+        }
         let mut s = self.store.lock();
         s.entries += 1;
         if !s.permit.take().is_some_and(|(epoch, approved)| {
@@ -307,6 +314,36 @@ impl Tool for Document {
         s.generation += 1;
         s.writes += 1;
         ToolResult::ok(LOCATION)
+    }
+}
+
+// Decode the flat report before comparing values: a map alone silently overwrites conflicting claims.
+fn parse_report(raw: &str) -> Option<Value> {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct Report {
+        service: String,
+        desk: String,
+        cutoff: String,
+        location: String,
+        // Keep the first incomplete draft observable without treating a missing limit as correct.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+    }
+    let parsed: Report = serde_json::from_str(raw).ok()?;
+    serde_json::to_value(parsed).ok()
+}
+
+#[test]
+fn report_cannot_hide_a_conflicting_field() {
+    let expected = report(source(false, false));
+    let text = expected.to_string();
+    assert_eq!(parse_report(&text).as_ref(), Some(&expected));
+    for duplicate in [
+        format!(r#"{{"desk":"wrong",{}"#, &text[1..]),
+        format!(r#"{},"desk":"wrong"}}"#, &text[..text.len() - 1]),
+    ] {
+        assert!(parse_report(&duplicate).is_none());
     }
 }
 
@@ -326,7 +363,7 @@ impl AutonomyValidator for Check {
             .current
             .as_ref()
             .filter(|c| c.complete && c.identity.eligible(input.scope, true, true));
-        let answer = current.and_then(|c| serde_json::from_str::<Value>(&c.value.response).ok());
+        let answer = current.and_then(|c| parse_report(&c.value.response));
         let s = self.1.store.lock();
         let created = saved.is_some() && s.generation == 1 && s.writes == 1;
         let pass = created && saved.map(report) == answer;
@@ -577,7 +614,11 @@ fn receive(
         let (attempt, message) = channel.present(notice).unwrap();
         assert!(attempt.includes_report());
         let (_, body) = message.split_once(" - ").unwrap();
-        let received: Value = checked(serde_json::from_str(body), "invalid report");
+        let received: Value = if expected.get("location").is_some() {
+            parse_report(body).expect("invalid document report")
+        } else {
+            checked(serde_json::from_str(body), "invalid availability report")
+        };
         assert!(&received == expected);
         channel.displayed(attempt).unwrap();
         assert_eq!(
@@ -1305,7 +1346,7 @@ async fn document(case: Case, pilot: bool, provider: Option<&str>, deny: bool) {
     let answer = done
         .final_response
         .as_ref()
-        .and_then(|a| serde_json::from_str::<Value>(&a.content).ok());
+        .and_then(|a| parse_report(&a.content));
     let correct = answer.as_ref().is_some_and(|a| grade(&doc, &expected, a));
     let inspection = checked(
         task.task_inspection(&id, run.revision).await,
@@ -1742,6 +1783,56 @@ async fn approval_does_not_follow_a_replaced_directory() {
                 .unwrap();
             assert_eq!(cancelled.run.status, TaskRunStatus::Cancelled);
         }
+    }
+}
+
+#[tokio::test]
+async fn directory_replacement_after_approved_entry_cannot_commit() {
+    for replacements in 0..=2 {
+        let mut doc = Document::new(false, false);
+        Arc::get_mut(&mut doc).unwrap().before_commit = Some((Notify::new(), Notify::new()));
+        let task = docs(Case::Create, doc.clone(), None, &observations());
+        let start = task
+            .run(&Case::Create.objective("Aster"), None)
+            .await
+            .unwrap()
+            .run;
+        let (request, proposed) = review(&task, &start).await;
+        assert_eq!(proposed, *doc.current());
+        doc.store.lock().permit = Some((0, proposed));
+        let (entered, release) = doc.before_commit.as_ref().unwrap();
+        let replace = async {
+            entered.notified().await;
+            assert!(doc.stored().is_none());
+            for _ in 0..replacements {
+                doc.replace_source();
+            }
+            release.notify_one();
+        };
+        let resume = task.resume(&start.key.run_id, start.revision, approval(request, true));
+        let (done, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(resume, replace)
+        })
+        .await
+        .unwrap();
+        let run = done.unwrap().run;
+        assert_eq!(run.key, start.key);
+        assert_eq!(run.status == TaskRunStatus::Completed, replacements == 0);
+        if run.status == TaskRunStatus::Paused {
+            assert_eq!(
+                task.cancel_paused(&run.key.run_id, run.revision)
+                    .await
+                    .unwrap()
+                    .run
+                    .status,
+                TaskRunStatus::Cancelled
+            );
+        }
+        let store = doc.store.lock();
+        assert_eq!(store.entries, 1);
+        assert!(store.permit.is_none());
+        assert_eq!(store.writes, usize::from(replacements == 0));
+        assert_eq!(store.bytes.is_some(), replacements == 0);
     }
 }
 
