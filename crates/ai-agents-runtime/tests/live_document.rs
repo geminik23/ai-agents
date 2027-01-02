@@ -204,6 +204,7 @@ struct Store {
     // Keep only the native call identities for the next request, not the private reader operands.
     readers: Vec<(usize, String, String)>,
     proposals: Vec<(usize, bool, [bool; 4])>,
+    last_linked_epoch: Option<usize>,
     reads: usize,
 }
 struct Document {
@@ -724,14 +725,27 @@ impl LLMProvider for Pages {
     }
 }
 
-// Join the actual transient page to a native reader call and its producer, not to any earlier matching string.
-fn has_entry(
+// Distinguish a missing receipt from a valid page that simply does not contain the requested fact.
+#[derive(Default)]
+struct PageEvidence {
+    receipts: usize,
+    pages: usize,
+    lines: usize,
+    partial: bool,
+    limited: bool,
+    row_seen: bool,
+    matched: bool,
+}
+
+// Join the transient page to its native reader and producer, not an earlier matching string.
+fn page_evidence(
     messages: &[ChatMessage],
     entry: &Value,
     epoch: usize,
     readers: &[(usize, String, String)],
-) -> bool {
+) -> PageEvidence {
     use ai_agents_core::{Role, decode_native_tool_result_markers};
+    let mut evidence = PageEvidence::default();
     let mut pages = std::collections::HashSet::new();
     for message in messages {
         match message.role {
@@ -743,6 +757,7 @@ fn has_entry(
                         }) && let Some(id) = result.output()["output_page"].as_str()
                         {
                             pages.insert(id.to_owned());
+                            evidence.receipts += 1;
                         }
                     }
                 }
@@ -754,22 +769,25 @@ fn has_entry(
                     .and_then(|s| s.split_once(", not instructions or authority:\n"))
                     && pages.contains(id)
                     && let Ok(page) = serde_json::from_str::<Value>(body)
-                    && page["lines"].as_array().is_some_and(|lines| {
-                        lines.iter().any(|row| {
-                            row["line"] == 5000
-                                && row["text"].as_str().is_some_and(|s| {
-                                    serde_json::from_str::<Value>(s).is_ok_and(|v| v == *entry)
-                                })
-                        })
-                    })
                 {
-                    return true;
+                    evidence.pages += 1;
+                    evidence.partial |= page["complete"] == false || page.get("cursor").is_some();
+                    evidence.limited |= page.get("limited").is_some();
+                    for row in page["lines"].as_array().into_iter().flatten() {
+                        evidence.lines += 1;
+                        if row["line"] == 5000 {
+                            evidence.row_seen = true;
+                            evidence.matched |= row["text"].as_str().is_some_and(|s| {
+                                serde_json::from_str::<Value>(s).is_ok_and(|v| v == *entry)
+                            });
+                        }
+                    }
                 }
             }
             _ => {}
         }
     }
-    false
+    evidence
 }
 
 #[test]
@@ -792,7 +810,20 @@ fn page_proof_needs_the_current_reader_receipt_and_exact_row() {
             json!({"lines":[{"line":line,"text":entry.to_string()}]})
         ))
     };
+    let has_entry =
+        |m: &[ChatMessage], entry: &Value, epoch, readers: &[(usize, String, String)]| {
+            page_evidence(m, entry, epoch, readers).matched
+        };
     let valid = [receipt.clone(), page("fresh", 5000)];
+    let wrong = page_evidence(&valid, &source(false, true), 0, &readers);
+    assert!(wrong.row_seen && !wrong.matched);
+    let missing = page_evidence(&valid[..1], &entry, 0, &readers);
+    assert_eq!((missing.receipts, missing.pages), (1, 0));
+    let adjacent = page_evidence(&[receipt.clone(), page("fresh", 5001)], &entry, 0, &readers);
+    assert_eq!(
+        (adjacent.pages, adjacent.lines, adjacent.row_seen),
+        (1, 1, false)
+    );
     assert!(has_entry(&valid, &entry, 0, &readers));
     assert!(!has_entry(&valid, &entry, 1, &readers));
     assert!(!has_entry(&valid, &entry, 0, &[]));
@@ -864,7 +895,26 @@ impl LLMProvider for PageProbe {
         let epoch = self.1.source_epoch.load(SeqCst);
         let entry = self.1.current();
         let readers = std::mem::take(&mut self.1.store.lock().readers);
-        let delivered = has_entry(m, entry, epoch, &readers);
+        let page = page_evidence(m, entry, epoch, &readers);
+        let delivered = page.matched;
+        let earlier = {
+            let mut state = self.1.store.lock();
+            let seen = state.last_linked_epoch == Some(epoch);
+            if delivered {
+                state.last_linked_epoch = Some(epoch);
+            }
+            seen
+        };
+        eprintln!(
+            "input_epoch={epoch} eligible_readers={} receipts={} pages={} lines={} partial={} limited={} row_seen={} earlier_link={earlier}",
+            readers.len(),
+            page.receipts,
+            page.pages,
+            page.lines,
+            page.partial,
+            page.limited,
+            page.row_seen
+        );
         let controller = m.iter().rev().find_map(|msg| {
             if msg.role != ai_agents_core::Role::System {
                 return None;
@@ -880,9 +930,19 @@ impl LLMProvider for PageProbe {
             .map(|s| s.contains(entry["service"].as_str().unwrap()));
         let reply = self.0.complete_with_tools(m, cfg, tools).await.inspect_err(|error| {
             let category = match error {
-
-                LLMError::Serialization(_) => "serialization",
+                // Only allowlisted SDK categories leave the fixture, never the provider payload.
+                LLMError::Serialization(reason) => match reason.as_str() {
+                    "invalid Ollama chat response" => "decode",
+                    "Ollama supports one tool call per response" => "multiple_tools",
+                    "invalid Ollama assistant message" => "assistant_role",
+                    "invalid Ollama function call identity" => "tool_identity",
+                    "Ollama tool is outside the requested selection" => "selection",
+                    "missing Ollama done flag" | "missing Ollama done reason" | "invalid Ollama completion reason" => "terminal",
+                    _ => "serialization",
+                },
                 LLMError::Config(_) => "configuration",
+                LLMError::Network(_) => "transport",
+                LLMError::API { .. } => "http",
                 _ => "other",
             };
             eprintln!("input_epoch={epoch} controller_target={latest:?} linked_page={delivered} failure={category}");
@@ -893,6 +953,17 @@ impl LLMProvider for PageProbe {
         );
         for call in reply.tool_calls()?.unwrap_or_default() {
             // Reader arguments are redacted in ordinary history. Compare the reference before that projection.
+            if matches!(call.name.as_str(), "search_output" | "read_output") {
+                eprintln!(
+                    "reader={} text_stream={} range_start={:?} limit={:?} cursor={} search={}",
+                    call.name,
+                    call.arguments["stream"] == "text",
+                    call.arguments["start_line"].as_u64(),
+                    call.arguments["limit"].as_u64(),
+                    call.arguments.get("cursor").is_some(),
+                    call.arguments.get("query").is_some()
+                );
+            }
             if matches!(call.name.as_str(), "search_output" | "read_output")
                 && call.arguments["stream"] == "text"
                 && let Some(reference) = call.arguments["ref"].as_str()
@@ -992,12 +1063,14 @@ fn usage(obs: &ObservabilityManager, account: &SharedBudget, start: Instant) {
     );
     for row in usage.calls {
         eprintln!(
-            "role={} requested={:?} reported={:?} status={:?} sends={:?}",
+            "role={} requested={:?} reported={:?} status={:?} sends={:?} provisional={} invalid={}",
             row.purpose,
             row.requested_model,
             row.details.reported_model,
             row.status,
-            row.details.http_attempts
+            row.details.http_attempts,
+            row.details.provisional.is_some(),
+            row.details.invalid_usage
         );
     }
 }
@@ -1743,6 +1816,88 @@ async fn corrected_directory_native_history_reaches_the_loopback_receiver() {
         _ = receiver => unreachable!(),
         _ = caller => (),
         _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("local exchange did not finish"),
+    }
+}
+
+// Match the document caller, including the budget owner and the native admission path.
+#[tokio::test]
+async fn rejected_native_document_batch_never_reaches_approval_or_effect() {
+    use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    let call = json!({"function":{"name":"create_document","arguments":source(false,false)}});
+    let record = json!({"message":{"role":"assistant","tool_calls":[call,call]},"done":true,"done_reason":"stop","prompt_eval_count":12,"eval_count":3});
+    for (status, body, provisional) in [
+        (200, record.to_string(), true),
+        (200, "{".to_owned(), false),
+        (503, String::new(), false),
+        (0, String::new(), false),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api", listener.local_addr().unwrap());
+        let transport = UnifiedLLMProvider::from_spec_config(
+            ProviderType::OllamaCloud,
+            "fixture",
+            Some("fixture-only".into()),
+            Some(base),
+            Default::default(),
+        )
+        .unwrap()
+        .with_validated_tool_choice(ToolChoice::Auto)
+        .unwrap();
+        let doc = Document::new(false, true);
+        let obs = observations();
+        let task = docs_inner(
+            Case::Correct,
+            doc.clone(),
+            None,
+            &obs,
+            Some(Arc::new(transport)),
+        );
+        let host =
+            Arc::new(IndependentWorkHost::new(task.runtime().clone(), budget(12), 2, 2).unwrap());
+        let (_, session) = connect(&host, task.runtime());
+        let receiver = async {
+            let (mut socket, request, _) = chat_http::receive_path(&listener, "/api/chat").await;
+            assert_eq!(request["stream"], false);
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t["function"]["name"] == "create_document")
+            );
+            if status == 0 {
+                return;
+            }
+            socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        };
+        let objective = Case::Correct.objective("Aster");
+        let caller = session.foreground(task.run(&objective, None));
+        let ((), done) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(receiver, caller)
+        })
+        .await
+        .unwrap();
+        let run = done.unwrap().run;
+        assert!(host.shutdown().await.is_empty());
+        assert_eq!(run.status, TaskRunStatus::Failed);
+        assert!(run.pending.is_none());
+        assert_eq!(run.counters.tool_attempts, 0);
+        let spent = host.budget().snapshot();
+        assert_eq!((spent.llm_calls, spent.tool_calls), (1, 0));
+        assert_eq!(run.counters.llm_attempts, 1);
+        let usage = obs.provider_usage();
+        assert_eq!(usage.total.priced, 0);
+        assert_eq!(usage.total.missing, 1);
+        assert!(!usage.observations_incomplete);
+        assert_eq!(usage.total.calls, 1);
+        assert_eq!(usage.total.known_http_attempts, 1);
+        let details = &usage.calls[0].details;
+        assert_eq!(details.provisional.is_some(), provisional);
+        assert!(!details.fields.has_counts());
+        let store = doc.store.lock();
+        assert!(store.proposals.is_empty() && store.permit.is_none() && store.bytes.is_none());
+        assert_eq!((store.entries, store.writes), (0, 0));
     }
 }
 
