@@ -20,6 +20,8 @@ pub struct InvestigationEvidence {
 #[derive(Default)]
 struct Observations {
     by_attempt: Mutex<Option<(WorkId, u64, InvestigationEvidence)>>,
+    #[cfg(test)]
+    after_read: Mutex<Option<tests::ReadBarrier>>,
 }
 
 impl InvestigationEvidence {
@@ -94,6 +96,18 @@ impl ai_agents::AgentHooks for Observations {
             }
             if let Some((_, _, observed)) = slot.as_mut() {
                 observed.observe(record);
+            }
+        }
+        // Hold only the selected test worker after evidence capture, never the observation lock.
+        #[cfg(test)]
+        if record.executed
+            && record.success
+            && matches!(record.canonical_id.as_str(), "file_read" | "grep")
+        {
+            let gate = self.after_read.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(status);
+                let _ = gate.release.await;
             }
         }
     }
