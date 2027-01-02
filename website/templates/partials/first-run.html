@@ -1,0 +1,43 @@
+{% set guide = load_data(path="content/docs/getting-started.md", format="plain") %}
+{% set yaml = guide | split(pat="**agent.yaml · complete file**") | last | split(pat="```yaml\n") | nth(n=1) | split(pat="```") | first %}
+<nav class="lesson-nav" aria-label="First run">
+    <a href="#install">1 Install</a><a href="#save">2 Save</a><a href="#validate">3 Validate</a><a href="#run">4 Run</a>
+</nav>
+<div class="lessons">
+    <section id="install" class="lesson">
+        <div><div class="walk-label">From the source checkout</div>
+            <pre class="code-block"><code>cargo build --release --locked -p ai-agents-cli
+target/release/ai-agents-cli --version</code></pre>
+        </div>
+        <div><h3>Install the CLI</h3>
+            <p>Use Rust 1.94+ and Cargo. <a href="{{ start }}#option-3-from-source">Get the {{ config.extra.version }} source</a> before publication. Build in the repository root and put target/release on PATH.</p>
+            <p>Already published? Check <a href="{{ start }}#installation">registry installation</a>.</p>
+        </div>
+    </section>
+    <section id="save" class="lesson" data-wires>
+        <div><div class="walk-label">agent.yaml · complete file</div>
+            <pre class="code-block"><code>{% for line in yaml | split(pat="\n") %}{% if line %}<span data-row="{{ line | split(pat=':') | first | trim }}">{{ line }}</span>{{ "\n" }}{% endif %}{% endfor %}</code></pre>
+        </div>
+        <div><h3>Save your first file</h3>
+            <p>Start in an empty directory. Already downloaded a file? Use its name in both commands below.</p>
+            <dl>{% for line in yaml | split(pat="\n") %}
+                {% set key = line | split(pat=":") | first | trim %}
+                {% if key %}
+                <dt data-result="{{ key }}"><code>{{ key }}</code></dt><dd>{{ section.extra.first_file[key] }}</dd>{% endif %}
+            {% endfor %}</dl>
+        </div>
+    </section>
+    <section id="validate" class="lesson">
+        <pre class="code-block"><code>ai-agents-cli validate agent.yaml</code></pre>
+        <div><h3>Check the definition</h3>
+            <p>In the same folder, look for <code>Valid agent spec: MyAgent</code>. Check the filename if it is missing. Validation does not contact a provider.</p>
+        </div>
+    </section>
+    <section id="run" class="lesson">
+        <pre class="code-block"><code>ai-agents-cli run agent.yaml</code></pre>
+        <div><h3>Start a conversation</h3>
+            <p>Set OPENAI_API_KEY in your terminal. Live chat sends your prompt and messages to OpenAI and can incur charges.</p>
+            <p>Ask for a one-sentence greeting. Enter <code>/quit</code> to leave. <a href="{{ start }}#your-first-agent-cli">Follow the full guide →</a></p>
+        </div>
+    </section>
+</div>

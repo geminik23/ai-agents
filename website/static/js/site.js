@@ -192,6 +192,7 @@
         tab.classList.toggle("is-active", item === index);
         panels[item].hidden = item !== index;
       });
+      group.dispatchEvent(new Event("wires", { bubbles: true }));
       if (focus) {
         group.dataset.interacted = "true";
         tabs[index].focus();

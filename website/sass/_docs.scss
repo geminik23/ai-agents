@@ -1,15 +1,15 @@
 // Document URLs and heading IDs stay owned by Markdown; this shell only changes presentation.
-.docs-layout { display: grid; grid-template-columns: 216px minmax(0, 1fr) 200px; gap: 2.5rem; max-width: 1440px; margin-inline: auto; padding: 2.5rem 2rem 5rem; align-items: start; }
+.docs-layout { display: grid; grid-template-columns: 216px minmax(0, 1fr) 200px; gap: 2.5rem; max-width: 1320px; margin-inline: auto; padding: 2.5rem 2rem 5rem; align-items: start; }
 .docs-sidebar, .docs-toc-sidebar { position: sticky; top: calc(var(--header-height) + 2rem); max-height: calc(100dvh - var(--header-height) - 4rem); overflow-y: auto; scrollbar-width: thin; }
 .docs-sidebar { padding-right: 1rem; border-right: 1px solid var(--border); }
 .docs-nav-heading { display: block; color: var(--text-heading); font-size: 0.75rem; font-weight: 650; letter-spacing: 0.03em; margin: 0 0 1rem; }
 .docs-page-list { list-style: none; padding: 0; margin: 0; }
-.docs-page-list a { display: block; padding: 0.6rem 0.75rem; border-radius: 5px; margin-block: 0.15rem; color: var(--text-muted); font-size: 0.875rem; line-height: 1.5; }
+.docs-page-list a { display: block; padding: 0.6rem 0.75rem; border-radius: 5px; margin-block: 0.15rem; color: var(--text-muted); font-size: .95rem; line-height: 1.4; }
 .docs-page-list a:hover { background: var(--bg-surface-2); color: var(--text-heading); }
 .docs-page-list a[aria-current] { color: var(--accent-text); background: var(--accent-muted); font-weight: 600; box-shadow: inset 2px 0 var(--accent-text); }
 .docs-sidebar-note { border-top: 1px solid var(--border); padding-top: 1.25rem; margin: 1.5rem 0.75rem 0; color: var(--text-muted); font-size: 0.75rem; line-height: 1.8; }
 .docs-content { min-width: 0; margin: 0; }
-.docs-content-title { font-size: clamp(1.85rem, 3vw, 2.5rem); letter-spacing: -0.04em; margin: 0 0 0.85rem; }
+.docs-content-title { font-size: clamp(2rem, 4.4vw, 4rem); letter-spacing: -0.04em; margin: 0 0 0.85rem; }
 .docs-description { color: var(--text-muted); font-size: 1.05rem; line-height: 1.65; max-width: 65ch; margin-bottom: 2rem; }
 .docs-body { min-width: 0; line-height: 1.75; }
 .docs-body h2 { margin-top: 3rem; margin-bottom: 1rem; font-size: 1.5rem; letter-spacing: -0.025em; padding-top: 0.5rem; }
@@ -52,7 +52,7 @@
 .docs-pager-direction { font-size: 0.75rem; color: var(--text-muted); }
 .docs-pager-title { font-size: 0.9rem; font-weight: 600; color: var(--text-heading); }
 
-@media (max-width: 1279px) {
+@media (max-width: 1180px) {
   .docs-layout { grid-template-columns: 216px minmax(0, 1fr); gap: 2rem; }
   .docs-toc-sidebar { display: none; }
   .docs-inline-toc { display: block; }
@@ -66,7 +66,7 @@
   .docs-toc-nav a, .docs-toc-children summary { font-size: .9rem; padding-block: .6rem; }
   .site-ready [data-open-dialog=docs-menu-dialog] { display: none; }
 }
-@media (max-width: 1023px) {
+@media (max-width: 1180px) {
   .docs-layout { grid-template-columns: minmax(0, 1fr); width: 90%; max-width: 1200px; padding: 1.5rem 0 4rem; }
   .docs-sidebar { display: none; }
   .site-ready [data-open-dialog=docs-menu-dialog] { display: inline-flex; }

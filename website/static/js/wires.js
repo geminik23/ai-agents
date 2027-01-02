@@ -5,6 +5,7 @@
   const layers = new Map();
   let frame;
   function draw(box) {
+    if (getComputedStyle(layers.get(box)).display === "none") return;
     const origin = box.getBoundingClientRect();
     const rows = [...box.querySelectorAll("[data-row]")].filter(r => r.getClientRects().length);
     const paths = [];
@@ -14,15 +15,17 @@
       const row = rows.find(r => r.dataset.row === (result.dataset.trace || result.dataset.result));
       if (!row) continue;
       const a = row.getBoundingClientRect();
+      const file = row.closest(".compare-source, .policy-file, pre");
+      const edge = file ? (file.closest(".compare-source, .policy-file") || file).getBoundingClientRect() : a;
       const b = result.getBoundingClientRect();
-      const side = a.right + 12 < b.left;
-      const x = (side ? a.right : Math.min(a.left,b.left) - 12) - origin.left;
+      const side = edge.right + 12 < b.left;
+      const x = (side ? edge.right : Math.min(edge.left,b.left) - 12) - origin.left;
       const y = a.top + a.height / 2 - origin.top;
       const end = b.left - origin.left;
       const bottom = b.top + Math.min(18,b.height / 2) - origin.top;
       const mid = (x + end) / 2;
       const d = side ? `M${x} ${y} C${mid} ${y} ${mid} ${bottom} ${end} ${bottom}`
-                     : `M${a.left-origin.left} ${y} H${x} V${bottom} H${end}`;
+                     : `M${edge.left-origin.left} ${y} H${x} V${bottom} H${end}`;
       const path = document.createElementNS(ns,"path");
       path.setAttribute("d",d);
       path.dataset.wire = row.dataset.row;
@@ -52,6 +55,7 @@
     layers.set(box,svg);
     observer.observe(box);
     size.observe(box);
+    box.querySelectorAll("pre, [data-result], .role-controls, .beat").forEach(el => size.observe(el));
     function highlight(event) {
       const target = event.target.closest("[data-result], [data-row], [data-trace]");
       const key = target?.dataset.result || target?.dataset.row || target?.dataset.trace;
@@ -62,6 +66,10 @@
     for (const event of ["pointerover","focusin","pointerdown"]) box.addEventListener(event,highlight);
     for (const event of ["pointerleave","focusout"]) box.addEventListener(event,() =>
       box.querySelectorAll(".lit").forEach(el => el.classList.remove("lit")));
+  }
+  // A sticky code column moves inside its row without resizing it.
+  if (document.querySelector(".lesson[data-wires]")) {
+    addEventListener("scroll", () => { if (visible.size) schedule(); }, { passive: true });
   }
   document.addEventListener("wires", schedule);
   document.addEventListener("visibilitychange",schedule);

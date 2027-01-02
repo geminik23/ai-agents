@@ -170,6 +170,9 @@ Run the wrapper again after a source change. Check that the state, delegation ta
 
 Set `template = "docs.html"`, a unique `weight` and an `[extra]` `group` in the page frontmatter. Keep each group contiguous. Labels and end-of-group recommendations live in `content/docs/_index.md`. The hub, menus and pager all use the resulting section order. Keep published fragments when moving or retitling a section; use an explicit heading ID if necessary.
 
+The four-step lesson reads the complete file from the first agent section of
+Getting Started. Keep the field notes in the docs section's `extra.first_file`
+in sync with its keys. Both desktop and narrow navigation use the same groups.
 The hub also renders a single inert heading tree for exact section search. The search dialog reads it locally or requests the hub on demand. The existing Elasticlunr index handles page text separately. For a field that does not occur in the heading, add an entry to the owning page’s `extra.lookup` array with `anchor`, `terms` (lowercase aliases separated by `|`), `note` and numeric `priority` (higher first). Use the actual generated ID. Test both matching and ambiguous queries from another page.
 
 After `sh website/build.sh build`, run `python3 website/scripts/check_site.py` from the repository root. This checks generated navigation, anchors, search targets, table content and offered files. Also test the mobile menus, focus after following and dismissing search, no-script links, and clipboard values in a browser. These checks do not run agents or verify published packages.

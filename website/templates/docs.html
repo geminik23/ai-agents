@@ -10,7 +10,7 @@
     </aside>
     <article class="docs-content">
         <div class="docs-mobile-tools">
-            <button class="docs-menu-button js-only" type="button" data-open-dialog="docs-menu-dialog" aria-controls="docs-menu-dialog" aria-expanded="false" aria-haspopup="dialog">☰ Docs</button>
+            <button class="docs-menu-button js-only" type="button" data-open-dialog="docs-menu-dialog" aria-controls="docs-menu-dialog" aria-expanded="false" aria-haspopup="dialog">All guides</button>
             <span class="docs-mobile-current">{{ page.title }}</span>
             {% if page.toc %}<button class="docs-menu-button js-only" type="button" data-open-dialog="toc-dialog" aria-controls="toc-dialog" aria-expanded="false" aria-haspopup="dialog">On this page</button>{% endif %}
         </div>
@@ -46,12 +46,12 @@
 {% endblock content %}
 {% block dialogs %}
 {% set docs_section = get_section(path="docs/_index.md") %}
-<dialog class="site-dialog menu-dialog" id="docs-menu-dialog" data-site-dialog data-desktop-at="1024" aria-labelledby="docs-menu-title">
+<dialog class="site-dialog menu-dialog" id="docs-menu-dialog" data-site-dialog data-desktop-at="1181" aria-labelledby="docs-menu-title">
     <div class="dialog-heading"><h2 id="docs-menu-title">Documentation</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close documentation menu">×</button></div>
     {% include "partials/docs-navigation.html" %}
 </dialog>
 {% if page.toc %}
-<dialog class="site-dialog menu-dialog" id="toc-dialog" data-site-dialog data-desktop-at="1280" aria-labelledby="toc-title">
+<dialog class="site-dialog menu-dialog" id="toc-dialog" data-site-dialog data-desktop-at="1181" aria-labelledby="toc-title">
     <div class="dialog-heading"><h2 id="toc-title">On this page</h2><button class="dialog-close" type="button" data-close-dialog aria-label="Close page sections">×</button></div>
     {{ <docs.toc items={page.toc} /> }}
 </dialog>

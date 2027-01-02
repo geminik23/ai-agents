@@ -40,11 +40,16 @@ class Page(HTMLParser):
         self._file_copy = False
         self.lines = []
         self.results = []
+        self.tutorial = []
+        self.fields = []
+        self.targets = []
+        self.choices = 0
         self._row_number = None
         self._code = None
         self.cards = 0
         self.canonical = None
         self._nav = self._heading = self._row = self._cell = None
+        self._field = False
         self._template = False
         self.file = file
         self.feed(file.read_text(encoding="utf-8"))
@@ -66,11 +71,18 @@ class Page(HTMLParser):
         if tag == "pre" and props.get("data-copy-label") == "Copy file":
             self._file_copy = True
             self._code = []
+        if tag == "span" and "data-row" in props:
+            self.fields.append(props["data-row"])
+            self._field = True
+        if tag == "dt" and "data-result" in props:
+            self.targets.append(props["data-result"])
+        if props.get("data-row") == "choice":
+            self.choices += 1
         if "data-row" in props and "story-line" in classes:
             self._row_number = int(props["data-row"])
         if tag == "code" and self._row_number is not None:
             self._code = []
-        if tag == "h2" and "data-result" in props:
+        if tag == "h2" and props.get("data-result", "").isdigit():
             self.results.append(int(props["data-result"]))
         if tag == "link" and props.get("rel") == "canonical":
             self.canonical = props["href"]
@@ -108,12 +120,16 @@ class Page(HTMLParser):
             self._cell = []
 
     def handle_data(self, data):
+        if self._field:
+            self.tutorial.append(data)
         if self._code is not None:
             self._code.append(data)
         if self._cell is not None:
             self._cell.append(data)
 
     def handle_endtag(self, tag):
+        if tag == "span":
+            self._field = False
         if tag == "code" and self._row_number is not None:
             self.lines.append((self._row_number, "".join(self._code)))
             self._row_number = self._code = None
@@ -155,7 +171,11 @@ def check_navigation(pages, base):
     hub = pages[base + "docs/"]
     docs = docs_order()
     urls = [base + f"docs/{name}/" for _, name, _ in docs]
-    require(hub.navs == [urls], "Docs hub order differs from frontmatter")
+    require(hub.navs == [urls, urls], "Docs hub order differs from frontmatter")
+    getting_started = (SITE / "content/docs/getting-started.md").read_text(encoding="utf-8")
+    yaml = getting_started.split("**agent.yaml · complete file**", 1)[1].split("```yaml\n", 1)[1].split("```", 1)[0]
+    require("\n".join(hub.tutorial) + "\n" == yaml, "Docs walkthrough differs from Getting Started")
+    require(hub.fields == hub.targets and hub.fields, "Wrong order or missing field in the first-run guide")
     headings = []
     for i, (_, name, extra) in enumerate(docs):
         page = pages[urls[i]]
@@ -184,6 +204,7 @@ def check_comparisons(pages, base):
         url = base + f"explore/{name}/"
         page = pages[url]
         require(url in pages[base].links and url in pages[base + "docs/"].links, f"Unlinked comparison: {name}")
+        require(page.choices == len(views), f"Missing YAML focus: {name}")
         require(len(page.tabs) == len(views) > 1, f"Missing choices: {name}")
         for i, view in enumerate(views, 1):
             panel = f"view-{i}"
