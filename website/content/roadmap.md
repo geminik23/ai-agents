@@ -154,5 +154,6 @@ Done means implemented in the indicated series. Check the support table for prer
 | **v1.2.0** | Autonomy Runner with reviewed actions and resumable tasks, native provider integrations, workspace diagnostics and two end-to-end examples. [Rust 1.94 and source migration](@/docs/migrating-from-1-1-2.md) |
 | **v1.2.1** | 2026-12-19 · [Maintenance update](#1-2-1-maintenance): Rust API documentation builds, parallel tool limit validation, streaming fallback fixes and updated OpenAI examples. |
 | **v1.3.0** | 2026-12-26 · [Image attachments, provider diagnostics and parallel tools](#highlights-of-v1-3). Review [migration steps](@/docs/migrating-from-1-2.md) or [use the 1.3.0 source tag](https://github.com/geminik23/ai-agents/tree/v1.3.0). |
+| **v1.4.0** | 2027-01-02 · [Long-running agents and memory continuity](#in-development). Review the [upgrade guide for 1.3 users](@/docs/migrating-from-1-3.md). |
 
 ---

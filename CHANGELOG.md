@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.4.0 - Unreleased
+## 1.4.0 - 2027-01-02
 
 ### Added
 - Task dashboard: inspect progress, independent work, context, output and optional usage warnings in either terminal without answering a pending decision
