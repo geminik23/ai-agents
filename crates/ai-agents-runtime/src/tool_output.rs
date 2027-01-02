@@ -1437,6 +1437,75 @@ impl RuntimeAgent {
         Ok(())
     }
 
+    // Retired private lookups are receipts, not unsigned provider calls.
+    // Omit only complete, reader-only placeholder pairs from a disposable request.
+    // Never edit memory, signed history or a live replay.
+    pub(super) fn omit_retired_lookups(&self, messages: &mut Vec<ChatMessage>) -> Result<()> {
+        use ai_agents_core::{Role, decode_native_tool_result_markers};
+        let Some(store) = &self.output_store else {
+            return Ok(());
+        };
+        let replay = store.state.lock().replay.clone();
+        let mut omit = HashSet::new();
+        for (index, pair) in messages.windows(2).enumerate() {
+            let (decision, receipt) = (&pair[0], &pair[1]);
+            if decision.role != Role::Assistant
+                || !matches!(receipt.role, Role::Tool | Role::Function)
+                || !decision.content.contains("private_exchange")
+                || replay.iter().any(|item| item.projected == decision.content)
+            {
+                continue;
+            }
+            let Some(batch) = decode_native_tool_call_markers(&decision.content)
+                .map_err(|e| AgentError::LLM(e.to_string()))?
+            else {
+                continue;
+            };
+            let [call] = batch.calls() else {
+                continue;
+            };
+            if batch.provider_state().is_some()
+                || !self.is_output_reader(call)
+                || call.arguments["redacted"] != true
+                || call
+                    .arguments
+                    .as_object()
+                    .is_none_or(|args| args.len() != 2)
+                || !call.arguments["private_exchange"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            {
+                continue;
+            }
+            let Some(results) = decode_native_tool_result_markers(&receipt.content)
+                .map_err(|e| AgentError::LLM(e.to_string()))?
+            else {
+                continue;
+            };
+            if let [result] = results.as_slice()
+                && result.id() == call.id
+                && result.tool() == call.name
+                && result.output().as_object().is_some_and(|o| o.len() == 1)
+                && result.output()["output_page"]
+                    .as_str()
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+            {
+                omit.extend([index, index + 1]);
+            }
+        }
+        if !omit.is_empty() {
+            // Validate before removal, so an orphaned or duplicate result cannot be hidden by projection.
+            inspect_native_history(messages).map_err(|e| AgentError::LLM(e.to_string()))?;
+            let mut position = 0;
+            messages.retain(|_| {
+                let keep = !omit.contains(&position);
+                position += 1;
+                keep
+            });
+        }
+        Ok(())
+    }
+
     // A custom memory must preserve every committed occurrence in order, not merely an equivalent call ID.
     pub(super) fn check_output_replay(&self, messages: &[ChatMessage]) -> Result<()> {
         if let Some(store) = &self.output_store {

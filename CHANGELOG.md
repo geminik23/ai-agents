@@ -28,6 +28,7 @@
 
 ### Fixed
 - Interactive tasks: surface a failed continuation after an approval is consumed instead of waiting for another answer to a closed prompt
+- Retained output: keep retired private reader receipts out of later model requests so a corrected task can use a fresh source without replaying the old lookup
 - Task validation: reject incomplete model judgments and unexpected tool requests even when the response contains valid JSON
 - Repository investigations: apply configured search limits before binding a direct lookup so the executor can verify the exact operation
 - Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage

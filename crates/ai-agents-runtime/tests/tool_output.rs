@@ -71,6 +71,14 @@ impl Model {
             .collect::<Vec<_>>()
             .join("\n");
         let mut reference = self.reference.lock();
+        if self.replay && step == 4 {
+            // A later ordinary turn has no live private replay. Do not present redacted operands as real calls.
+            assert!(!data.contains("private_exchange"));
+            assert!(!data.contains("output_page"));
+            assert!(!data.contains("opaque-fixture-") && !data.contains("private-answer"));
+            assert!(data.contains("separate question"));
+            return LLMResponse::new("separate answer", FinishReason::Stop);
+        }
         if self.replay && step >= 2 {
             let inspected = ai_agents_core::inspect_native_history(messages).unwrap();
             assert_eq!(inspected.exchanges().len(), step - 1);
@@ -356,6 +364,18 @@ async fn private_native_replay_survives_two_lookups_without_persistence() {
     for marker in ["opaque-fixture-", "needle", "middle-only", "private-answer"] {
         assert!(!saved.contains(marker));
     }
+    assert!(saved.contains("private_exchange"));
+    assert_eq!(
+        agent.chat("separate question").await.unwrap().content,
+        "separate answer"
+    );
+    assert_eq!(model.step.load(Ordering::SeqCst), 5);
+    assert_eq!(tool.0.load(Ordering::SeqCst), 1);
+    assert!(
+        serde_json::to_string(&agent.save_state().await.unwrap())
+            .unwrap()
+            .contains("private_exchange")
+    );
 }
 
 // Resume an actual replay-bearing search and park the following read while the preceding exchange remains active.

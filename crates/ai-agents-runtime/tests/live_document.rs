@@ -1,4 +1,4 @@
-//! Embedded synthetic acceptance. Only the ignored entry point can construct a network provider.
+//! Embedded synthetic acceptance. Only the ignored entry point can send to a remote provider.
 //! All documents, retained pages, approvals and receiver state live in one disposable process.
 use ai_agents_core::{
     ChatMessage, FinishReason, LLMConfig, LLMError, LLMFeature, LLMProvider, LLMResponse,
@@ -25,6 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+
+#[path = "support/chat_http.rs"]
+mod chat_http;
 
 const OPENAI: &str =
     "provider: openai, model: gpt-6.1-terra, protocol: responses, reasoning_effort: medium";
@@ -834,7 +837,15 @@ impl LLMProvider for PageProbe {
             .as_ref()
             .and_then(|v| v["objective"].as_str())
             .map(|s| s.contains(entry["service"].as_str().unwrap()));
-        let reply = self.0.complete_with_tools(m, cfg, tools).await?;
+        let reply = self.0.complete_with_tools(m, cfg, tools).await.inspect_err(|error| {
+            let category = match error {
+
+                LLMError::Serialization(_) => "serialization",
+                LLMError::Config(_) => "configuration",
+                _ => "other",
+            };
+            eprintln!("input_epoch={epoch} controller_target={latest:?} linked_page={delivered} failure={category}");
+        })?;
         eprintln!(
             "input_epoch={epoch} controller_target={latest:?} linked_page={delivered} finish={:?}",
             reply.finish_reason
@@ -1539,6 +1550,159 @@ async fn selected_document() {
         false,
     )
     .await;
+}
+
+// Exercise the real native codec after a goal replacement. A mocked SDK response alone cannot show whether the next request left the adapter.
+#[tokio::test]
+async fn corrected_directory_native_history_reaches_the_loopback_receiver() {
+    use ai_agents_llm::providers::{ProviderType, UnifiedLLMProvider};
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api", listener.local_addr().unwrap());
+    let transport = UnifiedLLMProvider::from_spec_config(
+        ProviderType::OllamaCloud,
+        "fixture",
+        Some("fixture-only".into()),
+        Some(base),
+        Default::default(),
+    )
+    .unwrap()
+    .with_validated_tool_choice(ToolChoice::Auto)
+    .unwrap();
+    let doc = Document::new(false, true);
+    let obs = observations();
+    let task = docs_inner(
+        Case::Correct,
+        doc.clone(),
+        None,
+        &obs,
+        Some(Arc::new(transport)),
+    );
+    let requests = AtomicUsize::new(0);
+    let receiver = async {
+        loop {
+            let (mut socket, body, _) = chat_http::receive_path(&listener, "/api/chat").await;
+            let step = requests.fetch_add(1, SeqCst);
+            let messages = body["messages"].as_array().unwrap();
+            let entry = source(false, step >= 3);
+            if step >= 3 {
+                // Preserve the cancelled proposal and its result, but never replay its private reader or excerpt.
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|m| m["tool_call_id"] == "wire-1"
+                            || m["tool_calls"][0]["id"] == "wire-1")
+                );
+                assert!(!messages.iter().any(|m| m["role"] == "user"
+                    && m["content"].as_str().is_some_and(|v| v.contains("J-42"))));
+                assert!(
+                    messages
+                        .iter()
+                        .any(|m| m["tool_call_id"] == "wire-2"
+                            && m["tool_name"] == "create_document")
+                );
+            }
+            let last = messages.last().unwrap();
+            let action = match step {
+                0 | 3 => ("directory", json!({})),
+                1 | 4 => {
+                    let last = messages
+                        .iter()
+                        .rev()
+                        .find(|m| m["role"] == "tool")
+                        .expect("missing directory result");
+                    assert_eq!(last["tool_name"], "directory");
+                    assert_eq!(last["tool_call_id"], format!("wire-{}", step - 1));
+                    let receipt: Value =
+                        serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+                    assert!(receipt["output_ref"].is_string());
+                    (
+                        "search_output",
+                        json!({"ref":receipt["output_ref"],"stream":"text","query":entry["service"]}),
+                    )
+                }
+                2 | 5 => {
+                    assert_eq!(last["role"], "user");
+                    assert!(
+                        last["content"]
+                            .as_str()
+                            .unwrap()
+                            .contains(entry["desk"].as_str().unwrap())
+                    );
+                    ("create_document", entry)
+                }
+                6 => ("", report(entry)),
+                _ => panic!("unexpected additional send"),
+            };
+            let message = if step == 6 {
+                json!({"role":"assistant","content":action.1.to_string()})
+            } else {
+                json!({"role":"assistant","content":"","tool_calls":[{"id":format!("wire-{step}"),"function":{"name":action.0,"arguments":action.1}}]})
+            };
+            let data=json!({"message":message,"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":2}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",data.len()).as_bytes()).await.unwrap();
+        }
+    };
+    let caller = async {
+        let first = task
+            .run(&Case::Correct.objective("Aster"), None)
+            .await
+            .unwrap()
+            .run;
+        let id = &first.key.run_id;
+        let (original, _) = review(&task, &first).await;
+        let revised = task
+            .modify_objective_paused(
+                id,
+                first.revision,
+                &Case::Correct.objective("Cedar"),
+                "operator correction",
+            )
+            .await
+            .unwrap()
+            .run;
+        doc.replace_source();
+        let current = task
+            .resume(id, revised.revision, TaskResumeInput::Continue)
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(
+            requests.load(SeqCst),
+            6,
+            "after correction: {:?} {:?}",
+            current.status,
+            current.stop_reason
+        );
+        let (request, args) = review(&task, &current).await;
+        assert_ne!(request, original);
+        assert_eq!(args, *doc.current());
+        assert_eq!(
+            doc.store.lock().proposals,
+            [(0, true, [true; 4]), (1, true, [true; 4])]
+        );
+        doc.store.lock().permit = Some((1, args));
+        let done = task
+            .resume(id, current.revision, approval(request, true))
+            .await
+            .unwrap();
+        assert_eq!(done.run.status, TaskRunStatus::Completed);
+        assert!(grade(
+            &doc,
+            doc.current(),
+            &serde_json::from_str(&done.final_response.unwrap().content).unwrap()
+        ));
+        assert_eq!(requests.load(SeqCst), 7);
+        let usage = obs.provider_usage();
+        assert_eq!(usage.total.calls, 7);
+        assert_eq!(usage.total.known_http_attempts, 7);
+        assert_eq!(usage.total.unknown_attempt_calls, 0);
+    };
+    tokio::select! {
+        _ = receiver => unreachable!(),
+        _ = caller => (),
+        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("local exchange did not finish"),
+    }
 }
 
 // The same approved arguments must not survive replacement, even when the source bytes return to their original value.
