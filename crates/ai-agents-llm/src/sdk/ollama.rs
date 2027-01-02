@@ -353,9 +353,19 @@ async fn complete(
             Error::Transport
         }
     })?;
+    // A decoded blocking record can carry valid counters even when its tool turn is rejected.
+    // Keep them diagnostic only: never publish a model binding, billable receipt or partial tool batch.
+    let counts = (wire.prompt_eval_count, wire.eval_count);
     let mut assembly = Assembly::new(request, finish_policy);
-    assembly.accept(wire)?;
-    assembly.finish()
+    assembly
+        .accept(wire)
+        .and_then(|_| assembly.finish())
+        .inspect_err(|_| {
+            if counts != (None, None) {
+                use ai_agents_core::usage::{self, UsageFields};
+                usage::provisional(UsageFields::reported(counts.0, counts.1, None));
+            }
+        })
 }
 
 async fn stream<T: Send + 'static>(
