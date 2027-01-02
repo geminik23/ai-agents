@@ -1,0 +1,4 @@
+<div class="story-lines">{% for line in step.lines %}
+{% set number = step.start + loop.index0 %}
+<div class="story-line{% if number == step.line %} focus-line{% endif %}" data-row="{{ number }}"><span>{{ number }}</span><code>{{ line }}</code></div>
+{% endfor %}</div>

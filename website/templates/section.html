@@ -11,7 +11,14 @@
         {% endif %}
     </div>
 
-    {% if section.pages %}
+    {% if current_path == "/explore/" %}
+        {% include "partials/questions.html" %}
+        <h2>Long-running conversations and tasks</h2>
+        <div class="learning-paths">
+            <p><strong>What happens when context fills up?</strong> Compare the <a href="{{ get_url(path='@/docs/memory-and-identity.md') }}">stored history</a> with a <a href="{{ get_url(path='@/docs/yaml-reference.md') }}#request-compaction">compacted model request</a>.</p>
+            <p><strong>Can a paused task continue?</strong> Check the <a href="{{ get_url(path='@/docs/cli.md') }}#development-task-cli">run ID and revision</a> and the <a href="{{ get_url(path='@/docs/task-autonomy.md') }}#configured-process-restart">host requirements for restart</a>.</p>
+        </div>
+    {% elif section.pages %}
     <div class="section-list">
         {% for page in section.pages %}
         <a href="{{ page.permalink }}" class="section-card">

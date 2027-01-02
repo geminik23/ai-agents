@@ -1,20 +1,6 @@
-// The same split view pairs a declaration with its observable outcome, never a live session.
-.home-page .hero-agents { padding: 1.65rem 0 1.5rem; }
 .hero-project-meta { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem 2rem; margin-bottom: 1rem; }
 .hero-product-type { margin: 0; color: var(--text-heading); font-size: clamp(1.05rem, 1.55vw, 1.25rem); line-height: 1.4; font-weight: 650; letter-spacing: -.025em; }
 .hero-product-type span { color: var(--accent-text); }
-.hero-agents .hero-intro { display: grid; grid-template-columns: .9fr 1.1fr; gap: 2rem; align-items: center; margin-bottom: clamp(2rem, 4vw, 2.5rem); }
-.hero-agents .hero-heading { margin: 0; font-size: clamp(2.8rem, 5vw, 4.25rem); }
-.hero-agents .hero-message { min-width: 0; }
-.hero-agents .hero-actions .btn { transition-property: background-color, border-color, color; }
-.hero-routes {
-  display: flex; flex-wrap: wrap; gap: 0 .95rem; margin-top: .5rem;
-  a { display: inline-flex; align-items: center; min-height: 44px; font-size: .875rem; font-weight: 600; text-decoration: underline; text-underline-offset: .22em; }
-}
-.home-page .hero-agents .hero-subtitle { max-width: none; margin-bottom: .6rem; font-size: clamp(1.2rem, 2vw, 1.55rem); line-height: 1.35; letter-spacing: -.02em; text-wrap: balance; }
-.home-page .hero-agents .hero-description { max-width: none; margin-bottom: 1rem; line-height: 1.5; text-wrap: pretty; }
-.home-page .hero-agents .hero-badges a { width: 6rem; height: 20px; text-align: center; line-height: 20px; font-size: .8rem; }
-.home-page .hero-agents .hero-badges img { width: 100%; object-fit: contain; }
 .agent-showcase { border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-surface); box-shadow: var(--shadow-soft); min-width: 0; overflow-wrap: anywhere; }
 .agent-showcase-heading { display: none; }
 [data-tabs-ready] > .agent-showcase-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding-inline: 1rem 1.5rem; border-bottom: 1px solid var(--border); }
@@ -76,16 +62,10 @@
 .approval-demo-section .execution-config .code-block code { padding: 2.5rem 0 0; font-size: .875rem; }
 .approval-demo-section .execution-config .code-copy-wrap { margin: .5rem 0 0; }
 @media (max-width: 960px) {
-  .hero-agents .hero-actions .btn { padding-inline: .85rem; }
   .behavior-tabs button { padding-inline: .75rem; }
   .demo-caption { display: none; }
 }
 @media (max-width: 767px) {
-  .home-page .hero-agents { padding-top: 1rem; }
-  .hero-project-meta { margin-bottom: .75rem; }
-  .hero-agents .hero-intro { grid-template-columns: minmax(0, 1fr); gap: 1rem; }
-  .home-page .hero-agents .hero-badges { gap: .35rem; }
-  .home-page .hero-agents .hero-badges a { width: 5.4rem; }
   .agent-showcase[data-tabs-ready] > .agent-showcase-heading { padding-inline: .4rem; }
   .behavior-tabs { width: 100%; justify-content: space-between; gap: 0; }
   .behavior-tabs button { font-size: .875rem; padding: .65rem .4rem; }
@@ -100,15 +80,4 @@
   .agent-run-strip > :first-child { width: 100%; }
   .chat-picker { padding-inline: 1rem; }
   .chat-picker select { min-height: 44px; }
-}
-@media (max-width: 500px) {
-  .hero-agents .hero-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .hero-agents .hero-actions .btn { padding: .45rem .5rem; justify-content: center; text-align: center; text-wrap: balance; }
-  .calculator-trace {
-    display: flex; flex-wrap: wrap; justify-content: space-between; gap: .5rem;
-    li { flex-direction: column; gap: .25rem; padding: 0; border: 0; }
-    li:last-child { align-items: flex-end; }
-    span { font-size: .8rem; }
-    code { padding-inline: 0; background: none; }
-  }
 }

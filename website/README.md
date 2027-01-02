@@ -34,9 +34,17 @@ If the Zola pin changes, update the wrapper's download and version check, the CI
 
 ### Check the homepage walkthroughs locally
 
-From the repository root run `sh website/build.sh serve` and open `http://127.0.0.1:1111/`. The first view pairs a Tools excerpt with a fixed model request and an actual calculator check. Use arrow keys, Home and End to switch between Chat, Tools, Approval and Tasks. These are separate examples, not one agent changing permissions. In Chat, select each preset and match its full file to the clipboard, download and run command. Without JavaScript all cases and files should remain readable.
+Scroll down and back up through the pinned opening or use the five step links and + buttons to follow Chat, Tools,
+Memory, States and Summary. The compact layout stacks the steps at 980px or
+less, when the content cannot fit, or when a full file is open. Reduced motion keeps scroll progression and disables transition animations. Download or copy the entire current file, even
+when a narrow screen shows only the added lines. The summary links back to
+the final definition. The separate chat picker and approval records follow
+the quick start. Check their keyboard controls and bookmarked panels, then
+disable scripts to read every example.
 
-Follow **Compare policies** to `/#coding-and-order`. Highlight each policy; both records should stay readable and a selection must not run a tool. The Linux walkthrough uses the current checkout; reproducing the recorded comparison uses a pinned revision. Follow the order and research links to check which host and model each requires. Check both themes at desktop and mobile widths. Use subtle borders on labeled controls, a distinct input boundary, and a visible keyboard focus ring.
+Follow **Skip walkthrough** to `/#coding-and-order`. Switch between both
+recordings or select one action. Only that excerpt and its outcome should
+remain visible when selected. Switching never runs a tool. The Linux walkthrough uses the current checkout; reproducing the recorded comparison uses a pinned revision. Follow the order and research links to check which host and model each requires. Check both themes at desktop and mobile widths. Use subtle borders on labeled controls, a distinct input boundary, and a visible keyboard focus ring.
 
 The editable instructions and recorded results are in `content/docs/verified-workflows.md`. When a recipe or its host changes, replay the documented commands on a fresh checkout before updating those fields. A successful Zola build checks links and the existing demo records, not whether the documented task ran.
 
@@ -163,6 +171,9 @@ Run the wrapper again after a source change. Check that the state, delegation ta
 
 Set `template = "docs.html"`, a unique `weight` and an `[extra]` `group` in the page frontmatter. Keep each group contiguous. Labels and end-of-group recommendations live in `content/docs/_index.md`. The hub, menus and pager all use the resulting section order. Keep published fragments when moving or retitling a section; use an explicit heading ID if necessary.
 
+The four-step lesson reads the complete file from the first agent section of
+Getting Started. Keep the field notes in the docs section's `extra.first_file`
+in sync with its keys. Both desktop and narrow navigation use the same groups.
 The hub also renders a single inert heading tree for exact section search. The search dialog reads it locally or requests the hub on demand. The existing Elasticlunr index handles page text separately. For a field that does not occur in the heading, add an entry to the owning page’s `extra.lookup` array with `anchor`, `terms` (lowercase aliases separated by `|`), `note` and numeric `priority` (higher first). Use the actual generated ID. Test both matching and ambiguous queries from another page.
 
 After `sh website/build.sh build`, run `python3 website/scripts/check_site.py` from the repository root. This checks generated navigation, anchors, search targets, table content and offered files. Also test the mobile menus, focus after following and dismissing search, no-script links, and clipboard values in a browser. These checks do not run agents or verify published packages.
@@ -171,7 +182,7 @@ The role selection explorer at `/explore/roles/` explains mapping-form inheritan
 without making model requests. Its generated YAML uses declared aliases and the
 same local → role → group → router → main order as the Rust resolver.
 
-The Tools panel uses `catalog/calculator-demo.json`. To refresh it, review the public agent and scenario first. The question, tool name and expression come from the reviewed fixture, not private report strings. Verify these labels against `calculator_example()` if the fixture changes. Run the unchanged suite with a fresh output directory, then capture only its public summary:
+The separate simple tools fixture uses `catalog/calculator-demo.json`. It does not supply the cumulative Assistant results. To refresh it, review the public agent and scenario first. The question, tool name and expression come from the reviewed fixture, not private report strings. Verify these labels against `calculator_example()` if the fixture changes. Run the unchanged suite with a fresh output directory, then capture only its public summary:
 
 ```sh
 cargo run -p ai-agents-cli --locked -- eval \
@@ -222,13 +233,40 @@ sh website/build.sh build
 Recording requires the Rust toolchain and locally cached locked dependencies. The
 normal build only checks hashes and does not run a model or agent. Recording
 exports only the declared public exchange, not full evaluation reports or local
-paths. The expansion panels below the homepage demo are independent YAML excerpts;
-the multi-agent panel also needs the linked specialist definition.
+paths. The specialist recipe requires the separate child definitions in its checkout.
 
-## Homepage background
+## Brand and typography
 
-The hero's static dot grid and soft background color live in
-`templates/partials/hero-background.html` and `sass/_hero-background.scss`.
-The decoration uses CSS only, with theme and mobile adjustments. It has no
-pointer effects, animations, scripts, or interactive controls. Forced colors
-hides the decoration; foreground content and controls remain independent.
+The header uses the two transparent Prism SVGs in `static/img/`. Select by
+background theme and keep the facets intact. The standalone Prism
+favicon uses the browser's color scheme so it stays legible against tab chrome
+even when the website theme is different. Keep both palettes in favicon.svg
+synchronized with the header assets.
+The neutral palette and local variable fonts are defined in `sass/style.scss`.
+The Latin WOFF2 files are from Fontsource Variable 6.0.3 (Archivo standard
+and JetBrains Mono weight, normal style). Keep the corresponding SIL Open Font
+Licenses in `static/fonts/` with the files. Other scripts use system fallbacks.
+
+## Reproduce the Assistant walkthrough
+
+Edit the base file in `static/agents/assistant.yaml` and the ordered additions in
+`catalog/home-story.toml`. Each addition names one unique focus line. The wrapper
+generates three further downloads and the template data. Do not edit these outputs.
+If the base chat changes, refresh its public mock as described above first.
+
+From a clean source checkout, with the pinned dependencies available:
+
+```sh
+cargo build --locked -p ai-agents-cli
+python3 website/scripts/home_story.py --verify target/debug/ai-agents-cli
+sh website/build.sh build
+python3 website/scripts/check_site.py
+```
+
+The explicit verification command validates four complete agents and runs seven
+isolated mock cases without keys. It checks chat, a real calculator call, history
+in a subsequent request, a transition and a stay, and tools and history again
+on the final stateful definition. It writes only a revision and hashes binding
+the files to the checked fixtures in `catalog/home-story-checks.json`. Review
+those inputs together. The normal build checks their integrity without invoking
+the CLI. These examples illustrate separate runs, not a persistent session.

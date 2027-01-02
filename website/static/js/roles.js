@@ -16,6 +16,8 @@
     explorer.querySelector("[data-role-reason]").textContent = "The " + names[selected] + " selects " + values[selected] + " for process.detect.";
     levels.forEach(function (level) {
       const row = explorer.querySelector('[data-role-level="' + level + '"]');
+      if (selected === level) row.dataset.result = level;
+      else delete row.dataset.result;
       row.classList.toggle("is-selected", selected === level);
       row.querySelector(".role-level-status").textContent = selected === level ? "Selected" : values[level] ? "Overridden" : "Inherits";
     });
@@ -34,7 +36,15 @@
     yaml.push("process:", "  input:", "    - type: detect", "      config:");
     if (values.local) yaml.push("        llm: " + values.local);
     yaml.push("        detect: [language]", "tools: []");
-    preview.textContent = yaml.join("\n");
+    // Derive the highlight from the same level that chose the model. Keep copy text intact.
+    const fields = {main: "  default:", router: "    default:", group: "      default:",
+      role: "      detect:", local: "        llm:"};
+    const line = yaml.findIndex(value => value.startsWith(fields[selected]));
+    const mark = document.createElement("mark");
+    mark.dataset.row = selected;
+    mark.textContent = yaml[line];
+    preview.replaceChildren(yaml.slice(0, line).join("\n") + "\n", mark, "\n" + yaml.slice(line + 1).join("\n"));
+    explorer.dispatchEvent(new Event("wires", { bubbles: true }));
   }
   form.addEventListener("change", update);
   form.addEventListener("submit", function (event) { event.preventDefault(); });

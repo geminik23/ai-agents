@@ -14,7 +14,6 @@
         {% for page in posts %}
         {% set featured = loop.first and (paginator is not defined or paginator.current_index == 1) %}
         <article class="blog-card{% if featured %} blog-featured{% endif %}">
-            {% if featured %}<p class="page-eyebrow">Latest article</p>{% endif %}
             <h2><a href="{{ page.permalink }}">{{ page.title }}</a></h2>
             <div class="blog-meta">
                 {% if page.date %}
@@ -35,6 +34,7 @@
                 {% endfor %}
             </div>
             {% endif %}
+            {% if featured %}<a class="btn btn-primary" href="{{ page.permalink }}">Read the article</a>{% endif %}
             {% if featured and page.extra.practice is defined %}<p class="blog-practice"><a href="{{ get_url(path='@/docs/verified-workflows.md') }}#{{ page.extra.practice }}">Try the repository repair →</a></p>{% endif %}
         </article>
         {% endfor %}

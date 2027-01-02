@@ -342,6 +342,8 @@ jobs:
         run: test "$(zola --version)" = "zola 0.23.6"
       - name: Build website
         run: sh website/build.sh build
+      - name: Check rendered links, walkthroughs and downloads
+        run: python3 website/scripts/check_site.py
       - name: Verify generated examples are synchronized
         run: git diff --exit-code -- website/content/examples/_index.md
 

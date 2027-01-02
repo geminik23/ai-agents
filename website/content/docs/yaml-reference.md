@@ -8,6 +8,7 @@ description = "Configure YAML agents in the ai-agents Rust framework: prompts, m
 seo_title = "YAML Agent Configuration Reference"
 group = "reference"
 lookup = [
+  { anchor = "hierarchical-auxiliary-routing-1-1", terms = "llm.router|llm.router.process.detect|process.detect", note = "Select a model by local override, role, group, router and main alias.", priority = 3 },
   { anchor = "profile-fields-defaults-and-merging", terms = "premature_finish.action|max_turns|autonomy.max_turns|autonomy.premature_finish.action", note = "Task work turns, profile limits and the default action when completion is not proven.", priority = 3 },
   { anchor = "validation-rework", terms = "premature_finish.rework|ask_user", note = "Override the runner policy for a classified failure. This does not approve tools.", priority = 2 },
   { anchor = "state-definition-states-states-name", terms = "max_turns|states.max_turns|states.states.<name>.max_turns", note = "State transition: states.states.<name>.max_turns with timeout_to.", priority = 2 },

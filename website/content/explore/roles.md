@@ -2,7 +2,7 @@
 title = "Which model runs this role?"
 description = "Explore how local aliases, role settings, and defaults select an auxiliary model."
 template = "roles.html"
-weight = 1
+weight = 5
 +++
 
 Choosing a model for an operation differs from [choosing a specialist agent](@/explore/support.md). [Explore all comparisons](@/explore/_index.md).

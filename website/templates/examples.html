@@ -16,6 +16,8 @@
             {% for name in ["goal", "feature", "setup"] %}
             <label>{{ name | capitalize }}<select name="{{ name }}" aria-controls="example-cards"><option value="">Any {{ name }}</option></select></label>
             {% endfor %}
+            <label class="keyless"><input type="checkbox" name="keyless"> Works without a hosted key</label>
+            <div class="goal-choices" role="group" aria-label="Choose a goal"></div>
             <button class="btn btn-outline" type="reset">Reset filters</button>
         </form>
         <p class="examples-count" data-example-count role="status" aria-live="polite" aria-atomic="true">{{ section.pages | length + catalog.workflows | length }} starting points</p>
@@ -37,11 +39,12 @@
                 <div class="examples-grid">
                     {% for example in section.pages %}
                     <article class="example-card" data-example-card data-goal="{{ example.extra.goal }}" data-features="{{ example.extra.features | join(sep='|') }}">
-                        <p class="example-goal">{{ example.extra.goal }}</p>
+                        <div><p class="example-goal">{{ example.extra.goal }}</p>
                         <h3><a href="{{ example.permalink }}">{{ example.title }} <span aria-hidden="true">↗</span></a></h3>
                         <p>“{{ example.extra.request }}”</p>
-                        <p><strong>Check:</strong> {{ example.extra.check }}</p>
-                        <ul class="example-features" aria-label="Features">{% for feature in example.extra.features %}<li>{{ feature }}</li>{% endfor %}</ul>
+
+                        <ul class="example-features" aria-label="Features">{% for feature in example.extra.features %}<li>{{ feature }}</li>{% endfor %}</ul></div>
+                        <p><strong>Check</strong> {{ example.extra.check }}</p>
                         <div class="example-card-footer">
                             <a href="{{ example.permalink }}#before-you-run" data-setup="{{ example.extra.setup }}">{{ example.extra.setup }} · Setup →</a>
                             {% if example.extra.mocked_eval %}<a href="{{ example.permalink }}#check-the-behavior" data-setup="No-key check">No-key check · Mocked model →</a>{% endif %}

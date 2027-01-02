@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% block scripts %}<script src="{{ get_url(path='js/wires.js') }}" defer></script>{% endblock scripts %}
 {% block content %}
 {% set sources = load_data(path="catalog/explore.generated.json") %}
 {% set repo = config.extra.github ~ "/blob/main/" %}
 <article class="container section-padding comparison">
     <nav class="example-breadcrumb" aria-label="Breadcrumb"><a href="{{ get_url(path='@/explore/_index.md') }}">Explore</a> / <span aria-current="page">{{ page.title }}</span></nav>
     <h1>{{ page.title }}</h1>
-    <p class="experience-lead">{{ page.description }}</p>
+    {% include "partials/questions.html" %}
     <div class="compare-board" data-tabs>
         <header>
             <p class="compare-label">Structure only · No live calls</p>
@@ -22,15 +23,7 @@
             <ol class="compare-path" aria-label="Illustrative path">
                 {% for step in view.steps %}<li>{{ step }}</li>{% endfor %}
             </ol>
-            <div class="compare-columns">
-                <div>
-                    <h2>{{ view.title }}</h2>
-                    <p>{{ view.meaning }}</p>
-                    {% if view.input is defined %}
-                    <dl class="compare-details"><dt>What they receive</dt><dd>{{ view.input }}</dd><dt>Who answers</dt><dd>{{ view.output }}</dd></dl>
-                    {% endif %}
-                    <p class="compare-check"><strong>What to check</strong>{{ view.check }}</p>
-                </div>
+            <div class="compare-columns" data-wires>
                 <div class="compare-source">
                     <p class="compare-label">{{ source.name }} · YAML excerpt</p>
                     <a href="{{ repo }}{{ view.source }}">{{ view.source | split(pat="/") | last }} ↗</a>
@@ -53,11 +46,11 @@
       transitions:
 {% for edge in source.states.states.routing.transitions %}{% if edge.to == view.state %}        - to: {{ edge.to }}
           when: {{ edge.when | json_encode }}
-{% endif %}{% endfor %}{% endif %}    <mark>{{ view.state }}</mark>:
+{% endif %}{% endfor %}{% endif %}    <mark{% if state.states is not defined and state.delegate is not defined %} data-row="choice"{% endif %}>{{ view.state }}</mark>:
 {% if state.states is defined %}      initial: {{ state.initial }}
       states:
-        <mark>{{ child }}</mark>:
-          prompt: {{ active.prompt | json_encode }}{% elif state.delegate is defined %}      delegate: <mark>{{ state.delegate }}</mark>{% else %}      prompt: {{ active.prompt | json_encode }}{% endif %}</code></pre>
+        <mark data-row="choice">{{ child }}</mark>:
+          prompt: {{ active.prompt | json_encode }}{% elif state.delegate is defined %}      delegate: <mark data-row="choice">{{ state.delegate }}</mark>{% else %}      prompt: {{ active.prompt | json_encode }}{% endif %}</code></pre>
                         {% if state.delegate is defined %}
                         {% for agent in source.spawner.auto_spawn %}{% if agent.id == state.delegate %}
                         <p>Registered child: <a href="{{ repo }}examples/yaml/orchestration/{{ agent.agent }}">{{ agent.agent }} ↗</a></p>
@@ -70,7 +63,7 @@
                         {% set images = source.attachments.images %}
                         <pre><code>attachments:
   images:
-    retention: <mark>{{ images.retention }}</mark>
+    retention: <mark data-row="choice">{{ images.retention }}</mark>
     store:
       kind: {{ images.store.kind }}
     persistent:
@@ -82,7 +75,7 @@
   actor_memory:
     identification:
       method: {{ actor.method }}
-      context_path: <mark>{{ actor.context_path }}</mark></code></pre>
+      context_path: <mark data-row="choice">{{ actor.context_path }}</mark></code></pre>
                         {% endif %}
                         <dl class="compare-details">
                             <dt>Conversation</dt><dd>{{ view.history }}</dd>
@@ -94,7 +87,7 @@
                         {% set initial = source.states.initial %}
                         {% set entry = source.states.states[initial] %}
                         <pre><code>states:
-  initial: <mark>{{ initial }}</mark>
+  initial: <mark data-row="choice">{{ initial }}</mark>
   states:
 {% if entry.pipeline is defined %}    {{ initial }}:
       pipeline:
@@ -118,6 +111,14 @@
                         <h3>Registered agents</h3>
                         <dl class="compare-details">{% for agent in source.spawner.auto_spawn %}<dt>{{ agent.id }}</dt><dd><a href="{{ repo }}examples/yaml/orchestration/{{ agent.agent }}">{{ agent.agent }} ↗</a></dd>{% endfor %}</dl>
                     {% endif %}
+                </div>
+                <div>
+                    <h2 data-result="choice">{{ view.title }}</h2>
+                    <p>{{ view.meaning }}</p>
+                    {% if view.input is defined %}
+                    <dl class="compare-details"><dt>What they receive</dt><dd>{{ view.input }}</dd><dt>Who answers</dt><dd>{{ view.output }}</dd></dl>
+                    {% endif %}
+                    <p class="compare-check"><strong>What to check</strong>{{ view.check }}</p>
                 </div>
             </div>
         </section>

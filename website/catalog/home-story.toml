@@ -1,0 +1,61 @@
+# Steps append whole top-level keys to the previous file. A unique source line
+# identifies the field that the walkthrough should connect to the result.
+[[steps]]
+key = "chat"
+title = "Start with a conversation"
+summary = "Answers in clear, practical steps"
+note = "A name, a prompt and a model. No tools until you grant them."
+focus = "  Give clear, practical steps."
+guide = "docs/yaml-reference.md"
+anchor = "complete-minimal-example"
+next = "See a minimal file"
+
+[[steps]]
+key = "tools"
+title = "Let the agent take an action"
+summary = "Calls the calculator, then answers"
+note = "The model can request these tools. The runtime checks each call before execution."
+focus = "  - name: calculator"
+guide = "examples/recipe-use-tools.md"
+next = "Try the tools recipe"
+block = '''
+tools:
+  - name: calculator
+  - name: datetime
+  - name: echo
+'''
+
+[[steps]]
+key = "memory"
+title = "Set the conversation window"
+summary = "Keeps up to 50 messages in memory"
+note = "Limit recent history to 50 messages instead of the default 100. This does not save a session across restarts."
+focus = "  max_messages: 50"
+guide = "docs/memory-and-identity.md"
+next = "Choose what to remember"
+block = '''
+memory:
+  type: in-memory
+  max_messages: 50
+'''
+
+[[steps]]
+key = "states"
+title = "Give each phase its own instructions"
+summary = "Switches to technical support in this example"
+note = "A model evaluates the condition. When it matches, the same agent answers with new instructions."
+focus = '          when: "User describes a technical issue"'
+guide = "examples/recipe-support-states.md"
+next = "Try the support recipe"
+block = '''
+states:
+  initial: greeting
+  states:
+    greeting:
+      prompt: "Ask how you can help the customer."
+      transitions:
+        - to: technical_support
+          when: "User describes a technical issue"
+    technical_support:
+      prompt: "Gather details and suggest troubleshooting steps."
+'''
