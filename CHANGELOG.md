@@ -28,7 +28,7 @@
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
-- Autonomous tasks: avoid Debug stack overflows during agent generation, nested message delivery and resuming a child question during host validation
+- Autonomous tasks: avoid Debug stack overflows when generating agents, delivering nested messages or resuming child questions during host validation
 - Ollama usage: preserve available counts as provisional when a decoded non-streaming response fails message or completion checks
 - Repository checks: distinguish an unusable exit report interpretation from a wrong answer instead of automatically rewriting the answer
 - Interactive tasks: surface a failed continuation after an approval is consumed instead of waiting for another answer to a closed prompt

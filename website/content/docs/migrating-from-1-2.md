@@ -16,7 +16,7 @@ lookup = [
 
 ## Update the application
 
-Keep your working source, manifests and lockfile together. Rust 1.94 remains the minimum for the libraries and CLI. For an exact 1.3.0 source build use the [release tag](@/docs/getting-started.md#option-3-from-source). For a registry upgrade, update the framework crates you use together. For example, to stay within the 1.3 series:
+Keep your working source, manifests and lockfile together. Rust 1.94 remains the minimum for the libraries and CLI. For an exact 1.3.0 source build use the [v1.3.0 release tag](https://github.com/geminik23/ai-agents/tree/v1.3.0). For a registry upgrade, update the framework crates you use together. For example, to stay within the 1.3 series:
 
 ```toml
 [dependencies]

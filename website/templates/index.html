@@ -33,7 +33,7 @@
             {% include "partials/agent-demo.html" %}
             <div class="hero-install-bar">
                 <p>Rust 1.94+ · <a href="{{ start }}#option-3-from-source">Build the CLI from source</a> · <a href="#coding-and-order">Compare policies ↓</a></p>
-                <div><span>Install the {{ config.extra.version }} CLI:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
+                <div><span>Install after {{ config.extra.version }} is on crates.io:</span><code>cargo install ai-agents-cli --version '{% if '-' not in config.extra.version %}~{% endif %}{{ config.extra.version }}' --locked</code></div>
             </div>
         </div>
     </section>

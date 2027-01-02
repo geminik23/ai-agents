@@ -38,13 +38,13 @@ memory:
 
 Choose compacting memory when a long conversation should retain a summary of older material. Configure the compression threshold, recent-message protection, summarizer model, and token allocation together. Summarization is a model operation: it consumes model resources and can lose detail. Test the information your application actually needs to retain.
 
-In development, [request compaction](@/docs/yaml-reference.md#request-compaction) can respond to a few large results before a message-count trigger would fire. It reduces the request, not the stored transcript. A reusable chat prefix is local to matching history, actor and conversation generation; reset, restore and a new conversation invalidate it. Tasks first select history under their conversation policy. A pending capacity checkpoint may retain prepared summary text, so protect it like the conversation. If a completed summary or merge did not reduce the input, resuming the same preparation keeps the originals or the last useful summary without repeating the call. This decision is not a durable task summary or proof of work.
+In 1.4, [request compaction](@/docs/yaml-reference.md#request-compaction) can respond to a few large results before a message-count trigger would fire. It reduces the request, not the stored transcript. A reusable chat prefix is local to matching history, actor and conversation generation; reset, restore and a new conversation invalidate it. Tasks first select history under their conversation policy. A pending capacity checkpoint may retain prepared summary text, so protect it like the conversation. If a completed summary or merge did not reduce the input, resuming the same preparation keeps the originals or the last useful summary without repeating the call. This decision is not a durable task summary or proof of work.
 
 The repository has separate [basic](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/memory/memory_basic.yaml), [compacting](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/memory/memory_compacting.yaml), and [token budget](https://github.com/geminik23/ai-agents/blob/main/examples/yaml/memory/memory_budget.yaml) examples.
 
 ## Save a session or recognize an actor
 
-A snapshot restores a conversation. In the development checkout, [start a new conversation](@/docs/cli.md#new-conversation) to discard unsaved chat history and refresh session context without deleting saved conversations. Actor memory lets a new conversation retrieve facts about the same actor. These are separate operations; seeing a preference in recent message history does not prove cross-session recall.
+A snapshot restores a conversation. In 1.4, [start a new conversation](@/docs/cli.md#new-conversation) to discard unsaved chat history and refresh session context without deleting saved conversations. Actor memory lets a new conversation retrieve facts about the same actor. These are separate operations; seeing a preference in recent message history does not prove cross-session recall.
 
 Use a stable actor ID from your application or, for explicit identification, the CLI's `--actor` option. Agents configured with `identification.method: from_context` instead read their configured context path. Facts and relationships are scoped by `(agent_id, actor_id)`. The host must associate that ID with the intended user; memory configuration does not authenticate the person.
 
@@ -60,7 +60,7 @@ Yes. A text snapshot can contain a description of a picture without the original
 
 By contrast, a [SQLite session TTL](@/docs/yaml-reference.md#session-session-metadata) is measured from the last successful save. It determines eligibility for explicit cleanup, not when the session becomes unreadable. For ordinary SQLite sessions the trusted CLI operator must grant cleanup at startup. See [upgrading stored data](@/docs/migrating-from-1-2.md#stored-data) before trying it on a copy.
 
-## Pending actor input (development checkout) {#pending-actor-input}
+## Pending actor input {#pending-actor-input}
 
 Automatic facts and relationship updates consume different parts of the same actor's conversation. A successful empty extraction retires its input even if the relationship model fails. Later jobs wait for earlier jobs with the same actor and purpose, then select only unfinished turns within their original range. They cannot claim later messages or move another conversation's progress. The [facts interval](@/docs/yaml-reference.md#incremental-actor-memory) applies to ordinary chat, including streaming, not to controller instructions or manual history extraction.
 
