@@ -4,7 +4,7 @@
 
 ### Added
 - Task dashboard: inspect progress, independent work, context, output and optional usage warnings in either terminal without answering a pending decision
-- Repository completion: distinguish retained changes from reverted edits and optionally check all resolved file targets and required text
+- Repository completion: distinguish retained changes from reverted edits, optionally check all resolved file targets and required text, and inspect current source ranges in validation results
 - Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
 - Independent work: keep chatting during bounded read-only tasks in a Rust host or opt into selected-file investigations with shared limits and idle results in the Linux repository CLI
 - Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
@@ -21,12 +21,19 @@
 - Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
 
 ### Changed
+- Retained output: explain one-request page visibility and cursor behavior to models using the optional readers
 - Workspace policies: use a canonical local policy path without symbolic links so replacement invalidates validation
 - Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
 - Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
 - Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
 
 ### Fixed
+- Ollama usage: preserve available counts as provisional when a decoded non-streaming response fails message or completion checks
+- Repository checks: distinguish an unusable exit report interpretation from a wrong answer instead of automatically rewriting the answer
+- Interactive tasks: surface a failed continuation after an approval is consumed instead of waiting for another answer to a closed prompt
+- Retained output: keep retired private reader receipts out of later model requests so a corrected task can use a fresh source without replaying the old lookup
+- Task validation: reject incomplete model judgments and unexpected tool requests even when the response contains valid JSON
+- Repository investigations: apply configured search limits before binding a direct lookup so the executor can verify the exact operation
 - Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
 - Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
 - Repository requests: distinguish unclear instructions from missing file contents when deciding whether an edit or test is required

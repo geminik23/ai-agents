@@ -562,7 +562,9 @@ impl Tool for RepositoryTool {
                 }
             }
             let visible = |p: &Path| tree::discoverable(&self.state.root, p);
-            let result = match &self.inner {
+            // Only a single-file search can identify its source from the existing tool event alone.
+            let single_file = id == "grep" && self.state.results.is_some() && path.is_file();
+            let mut result = match &self.inner {
                 RepositoryImplementation::List(tool) => {
                     tool.execute_with_path_filter(args, ctx, &visible).await
                 }
@@ -575,6 +577,12 @@ impl Tool for RepositoryTool {
                 _ => unreachable!("selected discovery tool"),
             };
             return if self.state.current() == version {
+                if single_file && result.success {
+                    result
+                        .metadata
+                        .get_or_insert_with(Default::default)
+                        .insert("_workspace_search".into(), json!(version));
+                }
                 result
             } else {
                 ToolResult::error("workspace changed during discovery")

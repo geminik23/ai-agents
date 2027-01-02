@@ -225,6 +225,117 @@ pub(super) fn fixture(mode: &'static str) -> Fixture {
     fixture_configured(mode, |_| {})
 }
 
+// A well-formed prefix cannot complete a task or advance a managed observation batch.
+#[tokio::test]
+async fn validation_settlement_requires_complete_semantic_text() {
+    use ai_agents_core::{FinishReason, LLMResponse, ToolCall};
+    use ai_agents_llm::mock::MockLLMProvider;
+
+    let mut mismatches = Vec::new();
+    for interpret in [false, true] {
+        let data = if interpret {
+            "{}"
+        } else {
+            r#"{"overall_score":1.0}"#
+        };
+        for (variant, reply) in [
+            ("stop", LLMResponse::new(data, FinishReason::Stop)),
+            ("length", LLMResponse::new(data, FinishReason::Length)),
+            (
+                "filtered",
+                LLMResponse::new(data, FinishReason::ContentFilter),
+            ),
+            ("tool", LLMResponse::new(data, FinishReason::ToolCall)),
+            (
+                "native",
+                LLMResponse::new(data, FinishReason::Stop)
+                    .with_tool_calls(vec![ToolCall {
+                        id: "unexpected".into(),
+                        name: "probe".into(),
+                        arguments: json!({}),
+                    }])
+                    .unwrap(),
+            ),
+        ] {
+            let mut provider = MockLLMProvider::new("semantic");
+            provider.add_response(LLMResponse::new("done", FinishReason::Stop));
+            provider.add_response(reply);
+            let mut config = super::runner_tests::config(4);
+            let mut ext = AutonomyExtensions::builtins();
+            if interpret {
+                ext.register_validator(Arc::new(Validator {
+                    descriptor: AdapterDescriptor {
+                        id: "host.observation".into(),
+                        contract_version: 1,
+                        needs_judge: true,
+                        ..Default::default()
+                    },
+                    mode: "interpret",
+                    callbacks: Arc::new(AtomicUsize::new(0)),
+                }))
+                .unwrap();
+                config.defaults.validation = Some(
+                    serde_yaml::from_str(
+                        "checks: [{id: check, adapter: host.observation, config: {}}]",
+                    )
+                    .unwrap(),
+                );
+                config.defaults.completion = Some(CompletionGate::ValidatorPassed("check".into()));
+                for _ in 0..2 {
+                    provider.add_response(LLMResponse::new(data, FinishReason::Stop));
+                }
+            } else {
+                config.defaults.completion =
+                    Some(serde_yaml::from_str("judge: {criteria: [correct]}").unwrap());
+            }
+            let provider = Arc::new(provider);
+            let agent = Arc::new(
+                AgentBuilder::new()
+                    .system_prompt("test")
+                    .llm(provider.clone())
+                    .autonomy_extensions(ext)
+                    .build()
+                    .unwrap(),
+            );
+            let store = Arc::new(
+                ScopedTaskRunStore::in_memory(agent.info().id, None, "semantic.v1".into()).unwrap(),
+            );
+            let runner = AutonomyRunner::try_new(
+                agent,
+                config,
+                Default::default(),
+                store,
+                "semantic.v1".into(),
+            )
+            .unwrap();
+            let run = runner.run("compare", None).await.unwrap().run;
+            let valid = variant == "stop";
+            let expected = if valid {
+                TaskRunStatus::Completed
+            } else {
+                TaskRunStatus::Failed
+            };
+            let calls = if valid && interpret { 4 } else { 2 };
+            if run.status != expected
+                || run.counters.llm_attempts != calls
+                || provider.call_count() != calls as usize
+                || run.counters.tool_attempts != 0
+                || (!valid && run.stop_reason.as_deref() != Some("validation_invalid_result"))
+            {
+                mismatches.push((
+                    interpret,
+                    variant,
+                    run.status,
+                    run.stop_reason,
+                    run.counters.llm_attempts,
+                    provider.call_count(),
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
 // Only a JSON object crosses the adapter boundary; its domain fields belong to the adapter.
 #[tokio::test]
 async fn validation_settlement_interpretation_shape() {

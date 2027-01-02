@@ -6201,6 +6201,8 @@ impl RuntimeAgent {
         let mut context = self.memory.get_context().await?;
         let incomplete_native = context.incomplete_native_message();
         context.incomplete_native_exchanges.clear();
+        // Select history before computing input anchors and compaction offsets. A retired page cannot recreate its private call.
+        self.omit_retired_lookups(&mut context.messages)?;
         let live_count = if self.request_compaction.is_some()
             && ephemeral_user_message.is_none()
             && (ImageTurn::current(self).is_some()

@@ -86,7 +86,9 @@ def exercise(binary, folder, tui, review=False, transition=False):
                     limit = time.monotonic() + 8
                     while time.monotonic() < limit:
                         tty.send('/task dashboard #1')
-                        state = tty.wait(r'Delivery: (NotReady|Pending)')[1]
+                        # The worker can finish between sampling and the final disclosure check.
+                        # A withheld frame is not a receipt. Request a fresh view within the same wait.
+                        state = tty.wait(r'Delivery: (NotReady|Pending)|Dashboard unavailable')[1]
                         if state == 'Pending':
                             break
                     assert state == 'Pending'

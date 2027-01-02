@@ -91,6 +91,25 @@ async fn private_native_destination_change_stops_before_dispatch() {
     assert_eq!((primary.call_count(), other.call_count()), (1, 0));
     assert_eq!(agent.tool_call_history.read().len(), 1);
     assert!(store.state.lock().pending.is_empty());
+
+    // A consumed page is not a retired exchange. A complete retired pair may disappear only from the request copy.
+    let mut history = agent.memory.get_messages(None).await.unwrap();
+    let committed = history.clone();
+    agent.omit_retired_lookups(&mut history).unwrap();
+    assert_eq!(json!(history), json!(committed));
+    store.retire_exchange();
+    let mut duplicate = committed.clone();
+    duplicate.push(committed.last().unwrap().clone());
+    assert!(agent.omit_retired_lookups(&mut duplicate).is_err());
+    let mut incomplete = committed[..committed.len() - 1].to_vec();
+    agent.omit_retired_lookups(&mut incomplete).unwrap();
+    assert_eq!(incomplete.len(), committed.len() - 1);
+    agent.omit_retired_lookups(&mut history).unwrap();
+    assert_eq!(json!(history), json!(&committed[..1]));
+    assert_eq!(
+        json!(agent.memory.get_messages(None).await.unwrap()),
+        json!(committed)
+    );
 }
 
 // A per-object latch signals only after a real read or the first real stream write, never on queue insertion.

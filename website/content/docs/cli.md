@@ -158,7 +158,7 @@ Omit `--plain` for the TUI. Review each separate startup choice: output retentio
 
 | Typed when idle | Result |
 |---|---|
-| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. Inspect the new job number. |
+| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. The lookup includes the configured search limits. Inspect the new job number and check the reported lines. |
 | `/explore ask 1 Locate the installation instructions` | Allow the primary model to select reads and searches of target 1. This sends the request and may send file text and incur charges. |
 | `/explore status 1` or `/explore wait 1` | Inspect job 1 and its current revision, or wait for up to two seconds. Waiting does not cancel it. |
 | `/explore correct 1 REV TEXT` | Replace `REV` with the observed revision. For a direct search this retires the old selection before a new search of the same file. For model work this requests a correction; check status for application or a missed correction. |
@@ -192,6 +192,8 @@ A successful read does not certify the answer. The final relevance check receive
 
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
 
+For a file question, join each `current_ranges[].call` to its matching `tool` event to check the full path. `start` and `end` are inclusive line numbers from complete file reads or complete content matches on a single file under the current workspace watch. Directory scans and count-only searches supply no ranges. `ranges_omitted: true` means more than 256 ranges qualified; only the first 256 are shown, newest calls first. Missing locations do not prove that a file was never read. These diagnostics include no excerpts, do not establish what a model saw and do not authorize another read.
+
 | `reason_code` | What to inspect |
 |---|---|
 | `missing_execution`, `stale_source`, `stale_artifact`, `latest_failed`, `unverified_execution` | Check the requested target, current inputs and actual execution receipt. A previous pass cannot cover a later failure. |
@@ -199,7 +201,8 @@ With `--results DIR`, both repository modes write a `validation` entry to `DIR/e
 | `failure_report_missing` | The original reply was judged to have omitted a required intermediate report. Later work cannot repair the order of events. |
 | `failure_report_unavailable` | The original reporting obligation or reply could not be established. This is not a confirmed omission. |
 | `artifact_report_missing` | A `fresh_file` check passed, but the reply was judged to be missing requested results. Check which values the agent could actually see. |
-| `exit_report_mismatch` | The answer’s reported exits could not be matched to the observed process results. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_mismatch` | The interpretation identified a missing, ambiguous or conflicting exit claim. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_unavailable` | The interpretation could not be bound to this reply or did not supply one valid slot per requested exit. This leaves the check unknown rather than requesting an automatic answer rewrite. |
 | `insufficient_relevance` | The answer scored below the configured threshold even though the preceding evidence checks passed. Compare `relevance.score` with `relevance.threshold` and review the answer against the objective. |
 | `missing_edit`, `missing_check`, `missing_edit_and_check` | A required effect still lacks eligible evidence. An approval or preview does not supply it. |
 | `unresolved`, `checkpoint_limit` | Inspect the stage and reason before deciding whether to clarify the request or reduce the evidence size. |

@@ -355,6 +355,181 @@ async fn route_review(speculative: bool) {
     assert_private(&checkpoint(&store, &next).await);
 }
 
+// The host advances its input generation on the reviewed effect, not on approval or on a lookup.
+struct ReviewedChange {
+    model: MockLLMProvider,
+    lookup: bool,
+    replay: bool,
+    effects: AtomicUsize,
+}
+
+#[async_trait]
+impl AgentHooks for ReviewedChange {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        if record.canonical_id == "echo" {
+            assert!(record.executed && record.success);
+            self.effects.fetch_add(1, Ordering::SeqCst);
+        } else if record.canonical_id == "command" {
+            let mut model = self.model.clone();
+            model.set_responses(vec![], false);
+            if self.lookup {
+                let reference = record.metadata["_retained_output"]["output_ref"]
+                    .as_str()
+                    .unwrap();
+                model.add_response(native_decision(
+                    "read_output",
+                    json!({"ref":reference,"stream":"stderr","start_line":5002,"limit":1}),
+                    self.replay,
+                ));
+            }
+            model.add_response(native_decision(
+                "echo",
+                json!({"message":"reviewed"}),
+                self.replay,
+            ));
+            model.add_response(LLMResponse::new("done", FinishReason::Stop));
+        }
+    }
+}
+
+// Each decision owns a distinct, complete exchange. The unsigned control uses its own provider from the start.
+fn native_decision(name: &str, arguments: Value, replay: bool) -> LLMResponse {
+    use ai_agents_core::{NativeCallBinding, NativeProviderState, NativeProviderTarget};
+    let call = ToolCall {
+        id: format!("call-{name}"),
+        name: name.into(),
+        arguments,
+    };
+    let mut response = LLMResponse::new("", FinishReason::ToolCall);
+    if replay {
+        let state = NativeProviderState::new(
+            format!("exchange-{name}"), "openai", "responses",
+            NativeProviderTarget::new("https://fixture.invalid/", "fixture").unwrap(),
+            json!({"output":[{"type":"function_call","name":name,"call_id":call.id,"arguments":call.arguments.to_string()}]}),
+            vec![NativeCallBinding::new(&call.id, 0).unwrap()],
+        ).unwrap();
+        response = response.with_provider_state(state).unwrap();
+    }
+    response.with_tool_calls(vec![call]).unwrap()
+}
+
+#[tokio::test]
+async fn reviewed_change_after_lookup_preserves_batch_and_disclosure_boundaries() {
+    use ai_agents_core::{LLMFeature, ToolChoice};
+    for (lookup, replay, advance) in [
+        (true, true, false),
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        for stream in [false, true] {
+            let mut model = MockLLMProvider::new("fixture");
+            model.set_tool_choice(Some(ToolChoice::Auto));
+            model.set_feature_support(LLMFeature::FunctionCalling, true);
+            model.add_response(native_decision(
+                "command",
+                json!({"argv":["fixture"]}),
+                replay,
+            ));
+            let script = Arc::new(ReviewedChange {
+                model: model.clone(),
+                lookup,
+                replay,
+                effects: 0.into(),
+            });
+            let source = script.clone();
+            let host = OutputHost::memory("default", ["command"]).with_revision(move || {
+                Some((advance && source.effects.load(Ordering::SeqCst) != 0).to_string())
+            });
+            let yaml = LOOKUP_YAML
+                .replace("[command,", "[echo, command,")
+                .replace("    read_output: {}", "    echo: {}\n    read_output: {}");
+            let agent = AgentBuilder::from_yaml(&format!(
+                "{yaml}hitl:\n  tools:\n    echo: {{require_approval: true}}\n"
+            ))
+            .unwrap()
+            .llm(Arc::new(model.clone()))
+            .auto_configure_features()
+            .unwrap()
+            .hooks(script.clone())
+            .tool_output_host(host)
+            .build()
+            .unwrap();
+            let producer = Arc::new(CatalogCommand(0.into()));
+            agent.set_command_runner(producer.clone());
+            let (runner, store) = task_runner(agent, "hitl: {on_approval_required: pause_run}\n");
+            let paused = runner.run("inspect", None).await.unwrap().run;
+            assert_eq!(paused.status, TaskRunStatus::Paused);
+            let id = &paused.key.run_id;
+            let request = paused.pending.as_ref().unwrap().id.clone();
+            let input = TaskResumeInput::Approval {
+                request_id: request.clone(),
+                result: ApprovalResult::Approved,
+            };
+            assert_eq!(script.effects.load(Ordering::SeqCst), 0);
+            assert_eq!(model.call_count(), 2 + usize::from(lookup));
+            assert_eq!(
+                model
+                    .last_call()
+                    .unwrap()
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("answer-from-range")),
+                lookup
+            );
+            let result = if stream {
+                let mut events = runner
+                    .stream_operation(
+                        TaskStreamOperation::Resume {
+                            run_id: id.clone(),
+                            revision: paused.revision,
+                            input,
+                        },
+                        Default::default(),
+                    )
+                    .unwrap();
+                while events.next_event().await.is_some() {}
+                events.take_result().unwrap()
+            } else {
+                runner.resume(id, paused.revision, input).await
+            };
+            let saved = store.load(id).await.unwrap().unwrap();
+            assert_private(&saved.payload);
+            assert!(saved.payload["pending"].is_null());
+            assert!(
+                saved.payload["consumed_request_ids"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(request))
+            );
+            assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+            assert_eq!(script.effects.load(Ordering::SeqCst), 1);
+            if lookup && replay && advance {
+                assert!(
+                    matches!(&result, Err(ai_agents_core::AgentError::Config(reason)) if reason.contains("disclosure expired or revoked")),
+                    "unexpected result: {result:?}"
+                );
+                assert_eq!(model.call_count(), 3);
+            } else {
+                assert_eq!(result.unwrap().run.status, TaskRunStatus::Completed);
+                assert_eq!(model.call_count(), 3 + usize::from(lookup));
+                assert!(
+                    !model
+                        .last_call()
+                        .unwrap()
+                        .messages
+                        .iter()
+                        .any(|m| m.content.contains("answer-from-range"))
+                );
+            }
+        }
+    }
+}
+
 // Both pages have completed when an intervening review parks. They belong to one logical batch, not the resume suffix.
 #[tokio::test]
 async fn mixed_private_pages_wait_for_an_ordered_batch_or_retire_on_rejection() {

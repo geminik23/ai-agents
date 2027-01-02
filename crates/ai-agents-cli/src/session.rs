@@ -1479,7 +1479,19 @@ fn record_result(results: &mut BTreeMap<String, TaskRunResult>, result: TaskRunR
     }
 }
 
+// Keep the exact operation error as the cause, even if its type can also describe a bad answer.
+#[derive(Debug)]
+struct InterruptedResponse;
+impl std::fmt::Display for InterruptedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("task response failed without a confirmed reusable prompt")
+    }
+}
+
 fn response_rejection(error: &anyhow::Error) -> bool {
+    if error.is::<InterruptedResponse>() {
+        return false;
+    }
     if error.is::<InputRejection>() {
         return true;
     }
@@ -1933,6 +1945,31 @@ async fn dispatch_control(
     if let Some((observer, prompt)) = observed {
         observer.reply_result(prompt, result.as_ref());
     }
+    // A resumed batch may have consumed the prompt before preparation of the next request failed.
+    // Inspect only the submitted revision for retry eligibility. Never infer an operation result or
+    // transfer an answer to a successor from this read. New published prompts are displayed afresh.
+    if let (Some(prompt), Err(error)) = (prompt, &result)
+        && response_rejection(error)
+    {
+        let current = run
+            .runner
+            .task_interaction(&run.key.run_id, prompt.revision)
+            .await;
+        let reusable = matches!(current, Ok(Some(ref active)) if active.locally_retained
+            && active.key == prompt.key && active.request_id == prompt.request_id
+            && run.published_revision() == Some(prompt.revision));
+        let superseded = matches!(
+            current,
+            Err(ai_agents::error::AgentError::TaskRunStorage(
+                ai_agents::TaskRunStorageError::Conflict
+            ))
+        ) && run
+            .published_revision()
+            .is_some_and(|revision| revision > prompt.revision);
+        if !reusable && !superseded {
+            return result.context(InterruptedResponse);
+        }
+    }
     result
 }
 
@@ -2225,6 +2262,177 @@ mod tests {
                     assert!(output.contains(&format!("({id}) {status}]")), "{output}");
                 }
             }
+        }
+    }
+
+    // Revoke a private native exchange only after an approved tool has actually executed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn automatic_review_error_after_effect_exits_instead_of_waiting_for_input() {
+        use ai_agents_core::{
+            FinishReason, LLMFeature, LLMResponse, NativeCallBinding, NativeProviderState,
+            NativeProviderTarget, ToolCall, ToolChoice,
+        };
+        use ai_agents_llm::mock::MockLLMProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Catalog;
+        #[async_trait]
+        impl ai_agents_core::Tool for Catalog {
+            fn id(&self) -> &str {
+                "catalog"
+            }
+            fn name(&self) -> &str {
+                self.id()
+            }
+            fn description(&self) -> &str {
+                "Read the current catalog"
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type":"object"})
+            }
+            fn safety_metadata(&self) -> ai_agents_core::ToolSafetyMetadata {
+                ai_agents_core::ToolSafetyMetadata::compute()
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                ctx: ai_agents_core::ToolExecutionContext,
+            ) -> ai_agents_core::ToolResult {
+                ai_agents::tools::output::capture_text(&ctx, "entry");
+                ai_agents_core::ToolResult::ok("preview")
+            }
+        }
+        struct Workflow(MockLLMProvider, AtomicUsize);
+        #[async_trait]
+        impl ai_agents::AgentHooks for Workflow {
+            fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+                Some(vec![])
+            }
+            async fn on_tool_execution_record(&self, record: &ai_agents_core::ToolExecutionRecord) {
+                if record.canonical_id == "calculator" {
+                    assert!(record.executed && record.success);
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+                if record.canonical_id != "catalog" {
+                    return;
+                }
+                let reference = record.metadata["_retained_output"]["output_ref"]
+                    .as_str()
+                    .unwrap();
+                let call = ToolCall {
+                    id: "page".into(),
+                    name: "read_output".into(),
+                    arguments: json!({"ref":reference,"stream":"text","start_line":1,"limit":1}),
+                };
+                let state = NativeProviderState::new(
+                    "exchange",
+                    "fixture",
+                    "native-tools",
+                    NativeProviderTarget::new("https://fixture.invalid/", "catalog").unwrap(),
+                    json!({"parts":[{"functionCall":{"name":call.name,"args":call.arguments}}]}),
+                    vec![NativeCallBinding::new("page", 0).unwrap()],
+                )
+                .unwrap();
+                let mut model = self.0.clone();
+                model.set_responses(vec![], false);
+                model.add_response(
+                    LLMResponse::new("", FinishReason::ToolCall)
+                        .with_provider_state(state)
+                        .unwrap()
+                        .with_tool_calls(vec![call])
+                        .unwrap(),
+                );
+                model.add_response(
+                    LLMResponse::new("", FinishReason::ToolCall)
+                        .with_tool_calls(vec![ToolCall {
+                            id: "review".into(),
+                            name: "calculator".into(),
+                            arguments: json!({"expression":"1+1"}),
+                        }])
+                        .unwrap(),
+                );
+                model.add_response(LLMResponse::new("done", FinishReason::Stop));
+            }
+        }
+        for ui in [true, false] {
+            let mut model = MockLLMProvider::new("catalog");
+            model.set_tool_choice(Some(ToolChoice::Auto));
+            model.set_feature_support(LLMFeature::FunctionCalling, true);
+            model.add_response(
+                LLMResponse::new("", FinishReason::ToolCall)
+                    .with_tool_calls(vec![ToolCall {
+                        id: "produce".into(),
+                        name: "catalog".into(),
+                        arguments: json!({}),
+                    }])
+                    .unwrap(),
+            );
+            let hooks = Arc::new(Workflow(model.clone(), 0.into()));
+            let source = hooks.clone();
+            let host = ai_agents::OutputHost::memory("default", ["catalog"])
+                .with_revision(move || Some(source.1.load(Ordering::SeqCst).to_string()));
+            let yaml = "name: Catalog\nsystem_prompt: inspect\ntools: [catalog, read_output, calculator]\ntool_output: {enabled: true}\nhitl:\n  tools:\n    calculator: {require_approval: true}\nstates:\n  initial: work\n  states:\n    work:\n      autonomy:\n        enabled: true\n        mode: state_until_exit\n        hitl: {on_approval_required: pause_run}\n        completion: {response_contains: done}\n";
+            let agent = Arc::new(
+                ai_agents::AgentBuilder::from_yaml(yaml)
+                    .unwrap()
+                    .llm(Arc::new(model.clone()))
+                    .tool(Arc::new(Catalog))
+                    .tool(Arc::new(ai_agents::tools::CalculatorTool::new()))
+                    .auto_configure_features()
+                    .unwrap()
+                    .hooks(hooks.clone())
+                    .tool_output_host(host)
+                    .build()
+                    .unwrap(),
+            );
+            let (mut io, input, mut output) = FrontendSession::embedded();
+            io.ui = ui;
+            let (_guard, failures) = mpsc::channel(1);
+            io.output_failed = failures;
+            let (tx, rx) = mpsc::channel(32);
+            let work = io.drive(
+                chat_work(
+                    agent.clone(),
+                    String::from("inspect").into(),
+                    Default::default(),
+                    tx,
+                ),
+                rx,
+            );
+            let operator = async {
+                while let Some(event) = output.recv().await {
+                    let reply = match event {
+                        Output::Prompt { id, .. } => Input::Reply {
+                            id,
+                            line: "yes".into(),
+                        },
+                        Output::Diagnostic(text) | Output::Text(text)
+                            if text.contains("Approval:") =>
+                        {
+                            Input::Line("yes".into())
+                        }
+                        Output::Diagnostic(text) | Output::Text(text)
+                            if text.contains("[control rejected]") =>
+                        {
+                            panic!("consumed response treated as invalid input: {text}")
+                        }
+                        _ => continue,
+                    };
+                    input.send(reply).await.unwrap();
+                }
+            };
+            let result = tokio::select! {
+                result = work => result,
+                _ = operator => panic!("lost foreground"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("foreground waiting after {} effects", hooks.1.load(Ordering::SeqCst)),
+            };
+            let error = result.err().expect("must preserve the disclosure refusal");
+            assert!(error.is::<ProtectedSession>(), "{error:#}");
+            assert!(
+                matches!(error.downcast_ref::<ai_agents_core::AgentError>(),Some(ai_agents_core::AgentError::Config(reason)) if reason.contains("disclosure expired or revoked"))
+            );
+            assert_eq!(hooks.1.load(Ordering::SeqCst), 1);
+            assert_eq!(model.call_count(), 3);
         }
     }
 

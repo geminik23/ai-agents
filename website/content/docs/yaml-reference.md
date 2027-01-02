@@ -85,7 +85,7 @@ Built-in adapter configuration is strict:
 |---|---|---|
 | `builtin.command` | required `command`; optional `cwd`, `host_binding`, positive `timeout_ms`; `expected_exit: 0` | Exact authorized command result; approved replacement argv/cwd/env or configured timeout cannot validate the original command |
 | `builtin.diagnostics` | optional `path`, `severity`, `host_binding`; severity is `error`, `warning`, `info`, `hint` or `all` | Original path, canonical all-severity observation, completeness and freshness; unavailable capability is not an empty diagnostic result |
-| `builtin.judge` | required nonempty `criteria`; optional `llm`, `pass_threshold` | Managed semantic quality; declared alias and all calls share actual admission |
+| `builtin.judge` | required nonempty `criteria`; optional `llm`, `pass_threshold` | Managed semantic quality; declared alias and all calls share actual admission. Managed judgments and interpretations require a complete text response without tool calls. A length-limited reply cannot establish a result even if its JSON parses. |
 | `builtin.evidence` | required `assertion` path matcher; optional upstream `validator` | Pure current context or eligible upstream metrics; no ambient I/O |
 | `builtin.artifact` | required `path`; optional `host_binding` | Authorized `file_info` observation; existence alone does not validate content |
 | Custom named adapter | installed implementation's validated config | Versioned pure callback returning results, managed observation requests or a typed external wait |
@@ -1498,7 +1498,7 @@ A producer receipt can include `capture`, `bytes`, an opaque `output_ref` and a 
 - `read_output` takes `start_line` (one-based, default 1) and `limit` (default 100, at most `max_lines`). Both default page sizes shrink to configured maxima. Repeat the same selection with the returned `cursor` to continue. Only `complete: true` with no matches across the search establishes absence. A limited page, denial, missing capture or expired entry is not a negative result.
 - Each scan is bounded to 1 MiB and 8,192 lines with time checks. A line or context window too large for the final page produces a limitation instead of a partial match. Each output keeps up to 256 cursor positions. The smaller of the per-call and fixed equal batch share applies, including result framing. This can be smaller than the retrieval ceiling. An unrepresentable result can stop the exchange after execution; it does not undo the work or authorize replay.
 
-The next authorized model request receives the excerpt as untrusted data. It can cost tokens and the model can quote it. The application must protect its own logs, replies and stored previews. See [support limits](@/docs/compatibility.md#output-limits).
+Only the next authorized model request receives the excerpt as untrusted data. Later history retains a receipt, not the page text. For example, a search can return a match with `complete: false`, then finish with an empty page. The cursor advanced past the match; it did not invalidate it. If the actual line is needed again, use an authorized range lookup on the current retained output, not another execution of the producer. Each disclosure can cost tokens and the model can quote it. The application must protect its own logs, replies and stored previews. See [support limits](@/docs/compatibility.md#output-limits).
 
 ### Built-in tool-specific config
 

@@ -20,6 +20,8 @@ pub struct InvestigationEvidence {
 #[derive(Default)]
 struct Observations {
     by_attempt: Mutex<Option<(WorkId, u64, InvestigationEvidence)>>,
+    #[cfg(test)]
+    after_read: Mutex<Option<tests::ReadBarrier>>,
 }
 
 impl InvestigationEvidence {
@@ -96,6 +98,18 @@ impl ai_agents::AgentHooks for Observations {
                 observed.observe(record);
             }
         }
+        // Hold only the selected test worker after evidence capture, never the observation lock.
+        #[cfg(test)]
+        if record.executed
+            && record.success
+            && matches!(record.canonical_id.as_str(), "file_read" | "grep")
+        {
+            let gate = self.after_read.lock().unwrap().take();
+            if let Some(gate) = gate {
+                let _ = gate.entered.send(status);
+                let _ = gate.release.await;
+            }
+        }
     }
 }
 
@@ -107,7 +121,8 @@ pub struct Investigation<'host> {
     agent: Arc<ai_agents::RuntimeAgent>,
     state: Arc<State>,
     observations: Arc<Observations>,
-    readers: std::collections::BTreeSet<String>,
+    readers: BTreeMap<String, ToolPolicyBindings>,
+    security: ai_agents::tool_security::ToolSecurityEngine,
 }
 
 impl<'host> Investigation<'host> {
@@ -161,7 +176,13 @@ impl<'host> Investigation<'host> {
             Watch::for_workspace(&state.root, false)?
         });
         let registry = build_workspace_tools(&state, &grants, true)?;
-        let readers = grants.into_iter().map(str::to_owned).collect();
+        let readers = grants
+            .into_iter()
+            .map(|id| {
+                let tool = registry.get(id).ok_or("missing investigation reader")?;
+                Ok((id.to_owned(), tool.policy_bindings()))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let security =
             ai_agents::tool_security::ToolSecurityEngine::try_new(spec.tool_security.clone())?;
         let observations = Arc::new(Observations::default());
@@ -171,7 +192,7 @@ impl<'host> Investigation<'host> {
             .hooks(observations.clone())
             .llm(provider)
             .auto_configure_features()?
-            .tool_security(security)
+            .tool_security(security.clone())
             .task_interaction_delivery(true)
             .build_task_host()
             .await?;
@@ -188,14 +209,20 @@ impl<'host> Investigation<'host> {
             state,
             observations,
             readers,
+            security,
         })
     }
 
     /// Run one declared reader without a model call. Paths in the arguments must be absolute.
     pub fn lookup(&self, key: &str, tool: &str, arguments: Value) -> ai_agents::Result<WorkId> {
-        if !self.readers.contains(tool) {
-            return Err(ai_agents::AgentError::Config("reader not granted".into()));
-        }
+        let bindings = self
+            .readers
+            .get(tool)
+            .ok_or_else(|| ai_agents::AgentError::Config("reader not granted".into()))?;
+        // Bind the same effective limits the executor will apply. A later change must still fail exact admission.
+        let arguments = self
+            .security
+            .prepare_tool_arguments_with_bindings(tool, &arguments, bindings);
         self.host.submit(
             key,
             WorkOperation::Read {

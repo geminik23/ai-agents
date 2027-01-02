@@ -294,29 +294,37 @@ impl Requirements {
         if targets.is_empty() {
             return Ok(());
         }
+
+        let mut config = config.clone();
+        config.criteria=vec!["Extract the integer exit codes explicitly reported by the answer, in target order and chronological order within each target. Return {\"exits\":[...]}; use null for missing or ambiguous claims. Do not infer an unreported code.".into()];
+        let request = ValidationObservationRequest::Interpret {
+            id: "reported_exits".into(),
+            config,
+            objective: "Extract reported process exits".into(),
+            context: json!({"targets":targets,"reply":reply}),
+        };
         if let Some(item) = i.observations.get("reported_exits") {
-            return match &item.result {
-                ObservationResult::Interpretation { json }
-                    if serde_json::from_str::<ExitReport>(json)
-                        .is_ok_and(|report| report.exits == expected) =>
-                {
-                    Ok(())
+            // Null is a missing claim. A missing slot or a different request is not evidence against the answer.
+            let report = match &item.result {
+                ObservationResult::Interpretation { json } if item.request == request => {
+                    serde_json::from_str::<ExitReport>(json).ok()
                 }
-                _ => Err(evidence::decision(
+                _ => None,
+            };
+            return match report {
+                Some(report) if report.exits == expected => Ok(()),
+                Some(report) if report.exits.len() == expected.len() => Err(evidence::decision(
                     GateOutcome::Fail,
                     "The reported exit status does not match the observed process",
                 )),
+                _ => Err(evidence::decision(
+                    GateOutcome::Unknown,
+                    "The reported exit status could not be established",
+                )),
             };
         }
-        let mut config = config.clone();
-        config.criteria=vec!["Extract the integer exit codes explicitly reported by the answer, in target order and chronological order within each target. Return {\"exits\":[...]}; use null for missing or ambiguous claims. Do not infer an unreported code.".into()];
         Err(ValidationDecision::NeedObservations {
-            requests: vec![ValidationObservationRequest::Interpret {
-                id: "reported_exits".into(),
-                config,
-                objective: "Extract reported process exits".into(),
-                context: json!({"targets":targets,"reply":reply}),
-            }],
+            requests: vec![request],
             checkpoint: Value::Null,
         })
     }

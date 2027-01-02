@@ -45,7 +45,8 @@ def judge_inputs(requests):
 
 @contextlib.contextmanager
 def local_model(
-    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None
+    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None,
+    *, extract_exits=None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -85,13 +86,11 @@ def local_model(
                 elif "artifact_reply" in payload["context"]:
                     reply = json.dumps({"report": "missing" if payload["context"]["artifact_reply"] == "Cannot read the result." else "complete"})
                 elif payload["objective"] == "Extract reported process exits":
-                    reply = json.dumps(
-                        {
-                            "exits": {"Exit code 1.": [1], "Exit code 0.": [0]}.get(
-                                payload["context"]["reply"], []
-                            )
-                        }
-                    )
+                    if extract_exits is not None:
+                        reply = extract_exits(payload["context"])
+                    else:
+                        exits = {"Exit code 1.": [1], "Exit code 0.": [0]}
+                        reply = json.dumps({"exits": exits.get(payload["context"]["reply"], [None])})
                 else:
                     outcome = (outcomes or {}).get(payload["objective"], [])
                     if callable(outcome):
@@ -2990,6 +2989,69 @@ class RepositorySession(unittest.TestCase):
             self.assertEqual(verdict['reason_code'], {'unclear': 'unresolved', 'weak': 'insufficient_relevance',
                                                        'accepted': 'satisfied'}[label])
             self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
+
+    def test_identical_read_receipts_cannot_prove_a_changed_source_fact(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        objective = 'Report the dispatch day in guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        observations = []
+        for day, answer in [('Thursday', 'Thursday'), ('Saturday', 'Thursday'), ('Saturday', 'Saturday')]:
+            guide.write_text(f'Dispatch: {day}\n')
+            self.requirements[:] = [0]
+            self.judgments[:] = [1]
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), answer], [('You > ', objective)],
+                label=f'read-{day}-{answer}',
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            main = [q for q in requests if q.get('tools')]
+            self.assertEqual(len(main), 2)
+            self.assertIn('Dispatch: ' + day, main[-1]['messages'][-1]['content'])
+            subject, = [q for q in judge_inputs(requests) if json.loads(q['response'])['observation'] == 'relevance']
+            self.assertEqual(json.loads(subject['response'])['reply'], answer)
+            self.assertEqual(events[-1]['text'], answer)
+            observations.append((subject, guide.read_text().strip() == 'Dispatch: ' + events[-1]['text']))
+        # Identical validator inputs are insufficient, regardless of the score we supplied.
+        self.assertEqual(observations[0][0], observations[1][0])
+        self.assertEqual([correct for _, correct in observations], [True, False, True])
+
+    def test_current_source_ranges_are_bound_to_actual_foreground_calls(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.md'
+        path.write_text('private first\nneedle second\nprivate last\n')
+        read = {'path': str(path), 'start_line': 1, 'end_line': 1}
+        search = {'path': str(path), 'pattern': 'needle', 'output_mode': 'content'}
+        events, requests = self.session(
+            [('file_read', read), ('grep', search), ('grep', dict(search, output_mode='count')), 'Done.'],
+            [('You > ', 'Check the guide.')],
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        self.assertEqual([e['tool'] for e in tools], ['file_read', 'grep', 'grep'])
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertCountEqual(decision['current_ranges'], [
+            {'call': tools[0]['call'], 'start': 1, 'end': 1},
+            {'call': tools[1]['call'], 'start': 2, 'end': 2},
+        ])
+        self.assertNotIn('private first', json.dumps(decision))
+        self.assertNotIn('current_ranges', json.dumps(judge_inputs(requests)))
+
+        def replace(_):
+            path.write_text('replacement\n')
+            return 'file_read', {'path': str(path)}
+
+        events, _ = self.session(
+            [('file_read', read), ('grep', search), replace, 'Checked again.'],
+            [('You > ', 'Check the guide.')], label='changed', action='fail',
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertFalse(decision['ranges_omitted'])
+        self.assertEqual(decision['current_ranges'], [{'call': tools[-1]['call'], 'start': 1, 'end': 1}])
 
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])
