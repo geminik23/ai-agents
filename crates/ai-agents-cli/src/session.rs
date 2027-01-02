@@ -2266,6 +2266,7 @@ mod tests {
     }
 
     // Revoke a private native exchange only after an approved tool has actually executed.
+    #[cfg(target_os = "linux")]
     #[tokio::test(start_paused = true)]
     async fn automatic_review_error_after_effect_exits_instead_of_waiting_for_input() {
         use ai_agents_core::{
