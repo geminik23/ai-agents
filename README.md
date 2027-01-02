@@ -7,10 +7,9 @@
 
 **One YAML = Any Agent.** Define an agent’s behavior in YAML, run it with the CLI, or embed the same definition in a Rust application with your own tools and data.
 
-> Status: **1.3**
+> Status: **1.4** — Long-Running Agents & Memory Continuity
 >
-> [Upgrading from 1.2?](website/content/docs/migrating-from-1-2.md) Text agents need no image settings. Check session cleanup permissions, tool ordering and usage reports. If you are coming from 1.1.x, first review the [1.2 Rust source changes](website/content/docs/migrating-from-1-1-2.md).
-
+> [Upgrading from 1.3?](website/content/docs/migrating-from-1-3.md) Check required inputs, actor identity and saved sessions before switching. For earlier releases, start with the [1.2](website/content/docs/migrating-from-1-2.md) or [1.1.x](website/content/docs/migrating-from-1-1-2.md) guide.
 
 ## What can you build?
 
@@ -21,11 +20,14 @@
 
 ## Quick Start
 
-Use Rust **1.94 or newer** to install the latest 1.3.x CLI from [crates.io](https://crates.io/crates/ai-agents-cli). For the exact 1.3.0 examples and CLI, [build from the release tag](website/content/docs/getting-started.md#option-3-from-source).
+Use Rust **1.94 or newer**. To try 1.4 before publication, install from the root of a [1.4 source checkout](website/content/docs/getting-started.md#option-3-from-source):
 
 ```sh
-cargo install ai-agents-cli --version '~1.3' --locked
+cargo install --path crates/ai-agents-cli --locked
+ai-agents-cli --version
 ```
+
+Check for `ai-agents-cli 1.4.0`. Once the 1.4 series is available on [crates.io](https://crates.io/crates/ai-agents-cli), you can instead run `cargo install ai-agents-cli --version '~1.4' --locked` without a checkout.
 
 For the example below, set `OPENAI_API_KEY` in your environment. Chat sends your messages to OpenAI and may incur charges. To use a local model instead, follow the [Ollama quick start](https://ai-agents.rs/docs/getting-started/#start-with-a-local-model).
 
@@ -54,11 +56,11 @@ Type a question at the prompt to see the model’s reply. No tools or task profi
 
 ### Use the same YAML from Rust
 
-Add these dependencies to your application’s `Cargo.toml`. The `"1.3"` requirement allows later compatible 1.x releases. Use `"~1.3"` to stay on 1.3.x:
+Add these dependencies to your application’s `Cargo.toml`. Before publication, replace the `ai-agents` line with `ai-agents = { path = "../ai-agents/crates/ai-agents" }` if your application and checkout are sibling directories. For registry installs, use `"~1.4"` to stay on 1.4.x instead of accepting later compatible 1.x releases:
 
 ```toml
 [dependencies]
-ai-agents = "1.3"
+ai-agents = "1.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -97,6 +99,16 @@ Run `ai-agents-cli validate agent.yaml --explain-llms` to [trace declared model 
 A Rust host can [send ordered text and images](website/content/docs/rust-api.md#image-turns) to an explicitly authorized OpenAI binding. The agent does not automatically attach the originals to later turns. The [interactive CLI](website/content/docs/cli.md#image-drafts) can also attach images mid-conversation, ask before sharing them and optionally keep originals in memory for explicit reuse. With [explicit persistent storage](website/content/docs/cli.md#saved-images), save originals in a private SQLite database or registered directory and select them again after restart. Storage consent is separate from sending an image to a model.
 
 The runtime also reuses capacity in [independent tool batches](website/content/docs/yaml-reference.md#parallel-tools). When one call finishes, another can start without waiting for a slower sibling. The model still receives results in request order.
+
+Use [`/session info` and `/new`](website/content/docs/cli.md#new-conversation) to inspect or replace the current conversation without restarting the CLI. Save first if you need the current history. The published 1.3 CLI does not include these commands.
+
+Use [request compaction](website/content/docs/yaml-reference.md#request-compaction) to summarize eligible history before a long request. [Retained tool output](website/content/docs/yaml-reference.md#retained-tool-output) lets an authorized host inspect omitted lines without rerunning a tool. Both features are opt-in.
+
+Rust hosts can [keep chatting during a read-only investigation](website/content/docs/rust-api.md#independent-work). Try the offline `independent-work` example to finish two turns before a seat lookup returns.
+
+The [Linux repository host](website/content/docs/cli.md#repository-discovery) can search files without a command grant and compare selected paths with their task-start, staged and committed versions. Use the [long-running recipe](examples/yaml/code-agent/repository-autonomous.yaml) to [investigate a selected file while chatting](website/content/docs/cli.md#repository-explore) under shared limits.
+
+The [usage report](website/content/docs/yaml-reference.md#usage-fields) separates provider counts, text estimates and unknown values. It also shows which model calls have prices.
 
 ## Documentation
 

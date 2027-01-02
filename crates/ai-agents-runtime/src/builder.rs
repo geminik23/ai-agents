@@ -32,7 +32,7 @@ use ai_agents_tools::{ToolRegistry, ToolSecurityEngine, create_builtin_registry}
 use super::AgentInfo;
 use super::StreamingConfig;
 use super::runtime::{RuntimeAgent, ToolResourceLocks};
-use crate::spec::{AgentSpec, StorageConfig};
+use crate::spec::{AgentSpec, PreparedAgentSpec, PreparedPolicies, StorageConfig};
 
 fn feature_overrides_from_config(config: &crate::spec::LLMConfig) -> HashMap<LLMFeature, bool> {
     let mut overrides = HashMap::new();
@@ -64,6 +64,46 @@ fn observe_provider(
         name,
         model,
     ))
+}
+
+// Storage compaction can run outside a main request. Label its existing managed calls without wrapping providers twice.
+struct ObservedStorageSummary(Arc<dyn Summarizer>);
+
+#[async_trait::async_trait]
+impl Summarizer for ObservedStorageSummary {
+    // The underlying summarizer still owns admission for both models.
+    fn supports_task_admission(&self) -> bool {
+        self.0.supports_task_admission()
+    }
+
+    // Preserve the batch constraint of the installed memory backend.
+    fn max_batch_size(&self) -> usize {
+        self.0.max_batch_size()
+    }
+
+    // Attribute only the work the summarizer actually dispatches.
+    async fn summarize(&self, messages: &[ai_agents_core::ChatMessage]) -> Result<String> {
+        ai_agents_observability::with_observation_purpose(
+            ai_agents_observability::ObservationPurpose::Summarization,
+            self.0.summarize(messages),
+        )
+        .await
+    }
+
+    // A merge can use another model and another price. An empty merge generates no synthetic span.
+    async fn merge_summaries(&self, summaries: &[String]) -> Result<String> {
+        ai_agents_observability::with_observation_purpose(
+            ai_agents_observability::ObservationPurpose::Other("summary_merge".into()),
+            self.0.merge_summaries(summaries),
+        )
+        .await
+    }
+}
+
+// Normalize raw host registries before any auxiliary consumer freezes a handle.
+// The managed layer leaves providers that already own admission, including observed wrappers, intact.
+pub(crate) fn managed_registry(registry: &LLMRegistry) -> LLMRegistry {
+    registry.map_providers(|_, provider| ai_agents_llm::managed_provider(provider))
 }
 
 // Preserve routing and the original bindings when installing the one observation layer.
@@ -103,8 +143,8 @@ pub struct AgentBuilder {
     tools_prompt: Option<String>,
     auto_tools_prompt: bool,
     max_iterations: Option<u32>,
-    task_iteration_policy: crate::spec::TaskIterationPolicy,
-    image_policy: Option<crate::ImagePolicy>,
+    policies: PreparedPolicies,
+    output_host: Option<Box<crate::OutputHost>>,
     image_binding: Option<Box<ImageGrant>>,
     max_context_tokens: Option<u32>,
     recovery_manager: Option<RecoveryManager>,
@@ -143,7 +183,7 @@ pub struct AgentBuilder {
 }
 
 impl AgentBuilder {
-    // Component installers may extend behavior but cannot silently replace the configured host's namespace, ceilings or storage authority.
+    // Component installers must preserve every prepared policy as well as the host namespace, ceilings and storage authority.
     pub(crate) fn verify_configured_host(
         &self,
         options: &crate::autonomy::AutomaticTaskOptions,
@@ -162,7 +202,7 @@ impl AgentBuilder {
             .map(serde_json::to_value)
             .transpose()?;
         if !same_host
-            || self.image_policy != prepared.image_policy()
+            || &self.policies != prepared.policies()
             || self.automatic_options.store.is_some()
             || self.storage.is_some()
             || self.automatic_options.config_identity != options.config_identity
@@ -182,7 +222,7 @@ impl AgentBuilder {
         }
         Ok(())
     }
-    /// Starts ordinary construction without installing a restoration factory or changing task defaults.
+    /// A fresh builder retains unbounded task loops until the host supplies an explicit limit.
     pub fn new() -> Self {
         Self {
             autonomy_extensions: None,
@@ -208,8 +248,8 @@ impl AgentBuilder {
             tools_prompt: None,
             auto_tools_prompt: true,
             max_iterations: None,
-            task_iteration_policy: crate::spec::TaskIterationPolicy::unbounded(),
-            image_policy: None,
+            policies: PreparedPolicies::new(crate::spec::TaskIterationPolicy::unbounded()),
+            output_host: None,
             image_binding: None,
             max_context_tokens: None,
             recovery_manager: None,
@@ -310,9 +350,17 @@ impl AgentBuilder {
         self
     }
 
-    /// Keeps typed source configuration while leaving restoration authority to explicit host construction.
-    /// Owns the parsed specification across all subsequent builder and transport stages.
+    /// Typed declarations have no source-presence information. Their numeric limits remain configured.
     pub fn from_spec(spec: AgentSpec) -> Self {
+        Self::from_prepared_spec(PreparedAgentSpec::new(
+            spec,
+            crate::spec::TaskIterationPolicy::configured(),
+        ))
+    }
+
+    /// Consume the complete policy set alongside the stable schema, without a legacy round trip.
+    pub fn from_prepared_spec(prepared: PreparedAgentSpec) -> Self {
+        let (spec, policies) = prepared.into_builder_parts();
         let system_prompt = spec.system_prompt.clone();
         let max_iterations = Some(spec.max_iterations);
         let max_context_tokens = Some(spec.max_context_tokens);
@@ -341,8 +389,8 @@ impl AgentBuilder {
             tools_prompt: None,
             auto_tools_prompt: true,
             max_iterations,
-            task_iteration_policy: crate::spec::TaskIterationPolicy::configured(),
-            image_policy: None,
+            policies,
+            output_host: None,
             image_binding: None,
             max_context_tokens,
             recovery_manager: None,
@@ -380,13 +428,10 @@ impl AgentBuilder {
         builder
     }
 
-    /// Builds from a source-aware specification without changing the stable typed schema or ordinary chat defaults.
-    pub fn from_prepared_spec(prepared: crate::spec::PreparedAgentSpec) -> Self {
-        let (spec, policy, images) = prepared.into_complete_parts();
-        let mut builder = Self::from_spec(spec);
-        builder.image_policy = images;
-        builder.task_iteration_policy = policy;
-        builder
+    /// Grant storage and disclosure to one destination. YAML must also select the feature and grant the reader tools.
+    pub fn tool_output_host(mut self, host: crate::OutputHost) -> Self {
+        self.output_host = Some(Box::new(host));
+        self
     }
 
     /// Resolves relative resources while retaining the source-aware task loop policy.
@@ -431,7 +476,7 @@ impl AgentBuilder {
 
     /// Explicitly sets task-loop semantics for typed callers; numeric chat settings and host resource ceilings are unchanged.
     pub fn task_iteration_policy(mut self, policy: crate::spec::TaskIterationPolicy) -> Self {
-        self.task_iteration_policy = policy;
+        self.policies.iterations = policy;
         self
     }
 
@@ -777,13 +822,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Set a raw LLM registry that may still need observability wrapping.
+    /// Install admission for raw providers before any optional observation layer.
     pub fn llm_registry(mut self, registry: LLMRegistry) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.llm_registry =
-            Some(registry.map_providers(|_, provider| ai_agents_llm::managed_provider(provider)));
+        self.llm_registry = Some(managed_registry(&registry));
         self.llm_registry_observed = false;
         self
     }
@@ -884,8 +928,9 @@ impl AgentBuilder {
         self
     }
 
+    /// A numeric host override explicitly limits both ordinary chat and the task root loop.
     pub fn max_iterations(mut self, max: u32) -> Self {
-        self.task_iteration_policy = self.task_iteration_policy.with_root_limit(true);
+        self.policies.iterations = self.policies.iterations.with_root_limit(true);
         self.max_iterations = Some(max);
         self
     }
@@ -932,12 +977,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Updates configured local routing inputs before the hierarchy consuming gate freezes them.
+    /// Replacing the machine invalidates source limits keyed by the previous state paths.
     pub fn state_machine(mut self, machine: Arc<StateMachine>) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.task_iteration_policy.forget_state_sources();
+        self.policies.iterations.forget_state_sources();
         self.state_machine = Some(machine);
         self
     }
@@ -980,12 +1025,12 @@ impl AgentBuilder {
         self
     }
 
-    /// Updates configured local routing inputs before the hierarchy consuming gate freezes them.
+    /// A typed replacement explicitly configures the reasoning limit, including its numeric default.
     pub fn reasoning(mut self, config: ReasoningConfig) -> Self {
         if self.routing_frozen.is_some() {
             self.routing_dirty = true;
         }
-        self.task_iteration_policy = self.task_iteration_policy.with_reasoning_limit(true);
+        self.policies.iterations = self.policies.iterations.with_reasoning_limit(true);
         self.reasoning = Some(config);
         self
     }
@@ -1481,7 +1526,8 @@ impl AgentBuilder {
     }
 
     /// Binds an authorized declarative namespace to the definitions actually prepared by this builder, without constructing providers or starting work.
-    /// Definitions are loaded once and retained for final construction; this is not opaque implementation binding, caller authentication or restart authority.
+    /// Check the complete policy set and load definitions once from the selected base directory.
+    /// A matching scope does not authenticate a caller or authorize a restart.
     pub fn task_host_scope(mut self, scope: crate::autonomy::TaskHostScope) -> Result<Self> {
         if !self.skills_prepared {
             if let Some(spec) = &self.spec {
@@ -1496,12 +1542,8 @@ impl AgentBuilder {
         let spec = self.spec.as_ref().ok_or_else(|| {
             AgentError::Config("declarative task scope requires an agent spec".into())
         })?;
-        self.automatic_options.config_identity = Some(scope.validate_prepared(
-            spec,
-            &self.skills,
-            &self.task_iteration_policy,
-            self.image_policy,
-        )?);
+        self.automatic_options.config_identity =
+            Some(scope.validate_prepared(spec, &self.skills, &self.policies)?);
         self.bound_task_scope = Some(scope);
         self.task_hosting_requested = true;
         Ok(self)
@@ -1532,6 +1574,8 @@ impl AgentBuilder {
     // Both public construction paths consume this exact finalized runtime; asynchronous preparation never replays builder effects.
     // A misspelled or alias-only guard key must not silently leave a registered action unprotected.
     // A late default binding needs its own observation wrapper only when the inherited registry is already wrapped.
+    // Recheck the policies bound to the task scope before installing them alongside the captured provider handles.
+    // Storage compaction labels the same managed provider calls without creating a second observation span.
     fn build_prepared(mut self) -> Result<(RuntimeAgent, Option<PreparedTaskHosting>)> {
         if let Some(error) = self.tool_registration_error.take() {
             return Err(AgentError::Config(error));
@@ -1557,12 +1601,7 @@ impl AgentBuilder {
             let spec = self.spec.as_ref().ok_or_else(|| {
                 AgentError::Config("declarative task scope requires an agent spec".into())
             })?;
-            scope.validate_prepared(
-                spec,
-                &self.skills,
-                &self.task_iteration_policy,
-                self.image_policy,
-            )?;
+            scope.validate_prepared(spec, &self.skills, &self.policies)?;
             let reasoning_matches = self
                 .reasoning
                 .as_ref()
@@ -1615,6 +1654,13 @@ impl AgentBuilder {
             .ok_or_else(|| AgentError::Config("System prompt is required".into()))?;
 
         let mut tools = self.tools.unwrap_or_default();
+        if self.policies.output.enabled {
+            for id in crate::runtime::tool_output::READERS {
+                tools
+                    .register(Arc::new(crate::runtime::tool_output::Reader(id)))
+                    .map_err(|e| AgentError::Config(e.to_string()))?;
+            }
+        }
 
         if self
             .llm_registry
@@ -1721,37 +1767,78 @@ impl AgentBuilder {
         } else {
             (None, None)
         };
-        // Create memory after LLM registry is ready (needed for CompactingMemory summarizer)
-        let memory = self.memory.unwrap_or_else(|| {
-            if let Some(ref spec) = self.spec {
-                if spec.memory.is_compacting() {
-                    let summarizer_llm = role_summary.or_else(|| {
-                        spec.memory
-                            .summarizer_llm
-                            .as_ref()
-                            .and_then(|alias| llm_registry.get(alias).ok())
-                            .or_else(|| llm_registry.router().ok())
-                            .or_else(|| llm_registry.default().ok())
-                    });
+        // Bind the same managed summary and merge roles for storage and request-local compaction.
+        // A custom backend must not silently ignore the declaration or acquire new model calls.
+        let mut request_compaction = None;
+        if self.policies.compaction != Default::default() && self.memory.is_some() {
+            return Err(AgentError::Config(
+                "memory compaction settings require built-in compacting memory".into(),
+            ));
+        }
+        let memory: Arc<dyn Memory> = if let Some(memory) = self.memory {
+            memory
+        } else if let Some(ref spec) = self.spec {
+            if spec.memory.is_compacting() {
+                let summarizer_llm = role_summary.or_else(|| {
+                    spec.memory
+                        .summarizer_llm
+                        .as_ref()
+                        .and_then(|alias| llm_registry.get(alias).ok())
+                        .or_else(|| llm_registry.router().ok())
+                        .or_else(|| llm_registry.default().ok())
+                });
 
-                    let summarizer: Arc<dyn Summarizer> = match summarizer_llm {
-                        Some(llm) => {
-                            let mut summarizer = LLMSummarizer::new(llm);
-                            if let Some(merge) = role_merge {
-                                summarizer = summarizer.with_merge_llm(merge);
+                let config = self.policies.compaction.storage_config(&spec.memory)?;
+                let summarizer: Arc<dyn Summarizer> = match summarizer_llm {
+                    Some(llm) => {
+                        let mut summarizer = LLMSummarizer::new(llm);
+                        if let Some(merge) = role_merge {
+                            summarizer = summarizer.with_merge_llm(merge);
+                        }
+                        if let Some(percent) = self.policies.compaction.compress_at_context_percent
+                        {
+                            let limit = self.max_context_tokens.unwrap_or(spec.max_context_tokens);
+                            if limit == 0
+                                || memory_local.is_some_and(|alias| !llm_registry.has(alias))
+                            {
+                                return Err(AgentError::Config("request compaction needs a positive limit and a bound summarizer".into()));
                             }
+                            let bound = Arc::new(summarizer.with_input_limit(limit));
+                            request_compaction =
+                                Some(Box::new(crate::runtime::RequestCompaction::new(
+                                    percent,
+                                    &spec.memory,
+                                    bound.clone(),
+                                )));
+                            bound
+                        } else {
                             Arc::new(summarizer)
                         }
-                        None => Arc::new(NoopSummarizer),
-                    };
-                    let config = spec.memory.to_compacting_config();
-                    return Arc::new(CompactingMemory::new(summarizer, config));
-                }
-                Arc::new(InMemoryStore::new(spec.memory.max_messages))
+                    }
+                    None if self
+                        .policies
+                        .compaction
+                        .compress_at_context_percent
+                        .is_some() =>
+                    {
+                        return Err(AgentError::Config(
+                            "request compaction requires a summary model".into(),
+                        ));
+                    }
+                    None => Arc::new(NoopSummarizer),
+                };
+                let summarizer: Arc<dyn Summarizer> = if observability_manager.is_some() {
+                    Arc::new(ObservedStorageSummary(summarizer))
+                } else {
+                    summarizer
+                };
+                Arc::new(CompactingMemory::new(summarizer, config))
             } else {
-                Arc::new(InMemoryStore::new(100))
+                Arc::new(InMemoryStore::new(spec.memory.max_messages))
             }
-        });
+        } else {
+            Arc::new(InMemoryStore::new(100))
+        };
 
         // Configure persona before freezing tools (evolve tool may need registration).
         let persona_manager: Option<Arc<ai_agents_persona::PersonaManager>> =
@@ -1954,7 +2041,8 @@ impl AgentBuilder {
                 }
             }
         }
-        let mut agent = RuntimeAgent::try_new(
+        // The builder has already frozen the handles used by routing, tools and memory.
+        let mut agent = RuntimeAgent::from_prepared_registry(
             info,
             llm_registry_arc.clone(),
             memory,
@@ -1967,6 +2055,13 @@ impl AgentBuilder {
         .with_shared_resource_locks(resource_locks)
         .with_declared_tool_ids(declared_tool_ids);
 
+        crate::runtime::tool_output::Store::install(
+            &mut agent,
+            self.policies.output,
+            self.output_host.map(|v| *v),
+        )?;
+        agent.set_fact_interval(self.policies.fact_interval);
+        agent.set_compaction(self.policies.compaction, request_compaction);
         if let Some(tokens) = self.max_context_tokens {
             agent = agent.with_max_context_tokens(tokens);
         }
@@ -2166,9 +2261,9 @@ impl AgentBuilder {
         }
 
         // Install the source policy after typed component setters, which conservatively mark their numeric inputs explicit.
-        agent = agent.with_task_iteration_policy(self.task_iteration_policy);
+        agent = agent.with_task_iteration_policy(self.policies.iterations);
         agent = agent.with_image_binding(
-            self.image_policy,
+            self.policies.images,
             self.image_binding.map(|grant| (grant.alias, grant.limits)),
         )?;
         if let Some(source) = self.configured_task_source {

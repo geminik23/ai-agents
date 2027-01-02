@@ -1099,9 +1099,7 @@ fn parse_response(
         metadata: HashMap::new(),
     };
     // Display usage may synthesize a missing total; only explicit complete billing reports may release a priced bound.
-    if crate::current_invocation_admission()
-        .is_some_and(|admission| admission.requires_priced_llm())
-    {
+    if crate::pricing_required() {
         normalized.metadata.insert(
             "_ai_agents_complete_priced_usage".into(),
             Value::Bool(
@@ -1292,22 +1290,55 @@ fn parse_usage(value: Option<&Value>) -> Result<Option<TokenUsage>, LLMError> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let prompt = optional_u32(value, "promptTokenCount")?;
-    let candidates = optional_u32(value, "candidatesTokenCount")?;
-    let thoughts = optional_u32(value, "thoughtsTokenCount")?;
-    let (Some(prompt), Some(candidates)) = (prompt, candidates) else {
+    use ai_agents_core::usage::{self, UsageCount, UsageField, UsageFields};
+    let prompt = optional_u32(value, "promptTokenCount");
+    let candidates = optional_u32(value, "candidatesTokenCount");
+    let thoughts = optional_u32(value, "thoughtsTokenCount");
+    let total = optional_u32(value, "totalTokenCount");
+    let cached = optional_u32(value, "cachedContentTokenCount");
+    let valid = |v: &Result<Option<u32>, LLMError>| v.as_ref().ok().copied().flatten();
+    // An invalid thought count cannot stand for zero, even temporarily during aggregate validation.
+    let output = thoughts.as_ref().ok().and_then(|thinking| {
+        valid(&candidates).and_then(|count| count.checked_add(thinking.unwrap_or(0)))
+    });
+    let mut fields = UsageFields::reported(valid(&prompt), output, valid(&total));
+    fields.candidate_output = valid(&candidates);
+    if prompt.is_err() {
+        fields.invalid.insert(UsageField::Input);
+    }
+    if candidates.is_err()
+        || thoughts.is_err()
+        || (valid(&candidates).is_some() && output.is_none())
+    {
+        fields.invalid.insert(UsageField::Output);
+        fields.output = None;
+        if valid(&total).is_none() {
+            fields.total = None;
+        }
+    } else if let (Some(sum), Some(_)) = (output, valid(&thoughts)) {
+        fields.output = Some(UsageCount::derived(sum.into()));
+    }
+    if total.is_err() {
+        fields.invalid.insert(UsageField::Total);
+        fields.total = None;
+    }
+    if cached.is_err() {
+        fields.invalid.insert(UsageField::CachedInput);
+    }
+    usage::observe(fields, valid(&cached), None, valid(&thoughts));
+    // The public provider and its strict settlement retain the original presence and error requirements.
+    let (Some(prompt), Some(candidates), thoughts) = (prompt?, candidates?, thoughts?) else {
         return Ok(None);
     };
     let completion = candidates
         .checked_add(thoughts.unwrap_or(0))
         .ok_or_else(|| protocol_error("Google completion token count overflow"))?;
-    let total = match optional_u32(value, "totalTokenCount")? {
-        Some(value) => value,
+    let total = match total? {
+        Some(n) => n,
         None => prompt
             .checked_add(completion)
             .ok_or_else(|| protocol_error("Google total token count overflow"))?,
     };
-    ai_agents_core::usage::token_details(None, thoughts);
     Ok(Some(TokenUsage {
         prompt_tokens: prompt,
         completion_tokens: completion,
@@ -1395,8 +1426,7 @@ fn google_sse_stream(
     response: Response,
 ) -> impl futures::Stream<Item = Result<LLMChunk, LLMError>> + Send {
     // Capture the opening request class; a returned stream can be polled outside its task-local opening scope.
-    let priced = crate::current_invocation_admission()
-        .is_some_and(|admission| admission.requires_priced_llm());
+    let priced = crate::pricing_required();
     async_stream::stream! {
         let mut bytes_stream = response.bytes_stream();
         let mut pending = Vec::<u8>::new();
@@ -1426,9 +1456,11 @@ fn google_sse_stream(
                     Ok(None) => {}
                     Ok(Some(event)) => {
                         if event.has_usage {
-                            if priced || event.usage.is_some() { latest_usage = event.usage; }
-                            // Early cumulative counters are not final billing evidence; later partial reports invalidate older totals.
-                            complete_final_usage = event.complete_usage && (terminal_reason.is_some() || event.finish_reason.is_some());
+                            let terminal = terminal_reason.is_some() || event.finish_reason.is_some();
+                            if !terminal { ai_agents_core::usage::demote_sample(); }
+                            // A pre-finish frame remains provisional even when it was the only full split.
+                            latest_usage = event.usage.filter(|_|terminal);
+                            complete_final_usage = event.complete_usage && terminal;
                         }
                         if terminal_reason.is_some()
                             && (!event.text.is_empty()
@@ -1502,6 +1534,9 @@ fn parse_sse_frame(frame: &[u8]) -> Result<Option<SseEvent>, LLMError> {
     }
     let value: Value = serde_json::from_str(&data)
         .map_err(|error| protocol_error(format!("invalid Google SSE JSON: {error}")))?;
+    if let Some(model) = value.get("modelVersion").and_then(Value::as_str) {
+        ai_agents_core::usage::reported_model(model);
+    }
     let usage = parse_usage(value.get("usageMetadata"))?;
     let has_usage = value.get("usageMetadata").is_some();
     let complete_usage = usage.is_some()
@@ -1699,6 +1734,41 @@ mod tests {
         let declaration = &value[0]["functionDeclarations"][0];
         assert_eq!(declaration["parametersJsonSchema"], schema);
         assert!(declaration.get("parameters").is_none());
+    }
+
+    #[test]
+    fn google_usage_preserves_partial_counters_without_releasing_a_billable_total() {
+        use ai_agents_core::usage::{UsageCount, UsageDetails, UsageField};
+        let mut details = UsageDetails::default();
+        let sample = json!({"promptTokenCount":30,"cachedContentTokenCount":20});
+        assert!(
+            details
+                .during(|| parse_usage(Some(&sample)))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(details.fields.input, Some(UsageCount::reported(30)));
+        assert_eq!(details.cached_input, Some(20));
+        assert!(details.fields.output.is_none() && details.fields.total.is_none());
+        let sample = json!({"promptTokenCount":30,"candidatesTokenCount":5,"thoughtsTokenCount":3});
+        let result = details
+            .during(|| parse_usage(Some(&sample)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.total_tokens, 38);
+        assert_eq!(details.fields.output, Some(UsageCount::derived(8)));
+        assert_eq!(details.fields.total, Some(UsageCount::derived(38)));
+        assert!(details.cached_input.is_none());
+        let bad = json!({"promptTokenCount":30,"candidatesTokenCount":-1,"totalTokenCount":42});
+        assert!(details.during(|| parse_usage(Some(&bad))).is_err());
+        assert!(details.fields.invalid.contains(&UsageField::Output));
+        assert_eq!(details.fields.input, Some(UsageCount::reported(30)));
+        assert_eq!(details.fields.total, Some(UsageCount::reported(42)));
+        let bad_thought = json!({"promptTokenCount":30,"candidatesTokenCount":5,"thoughtsTokenCount":-1,"totalTokenCount":40});
+        assert!(details.during(|| parse_usage(Some(&bad_thought))).is_err());
+        assert_eq!(details.fields.candidate_output, Some(5));
+        assert!(details.fields.output.is_none());
+        assert_eq!(details.fields.total, Some(UsageCount::reported(40)));
     }
 
     #[test]

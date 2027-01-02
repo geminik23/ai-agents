@@ -10,52 +10,54 @@ group = "start"
 
 Choose a path: [CLI conversation](#your-first-agent-cli), [Rust application](#your-first-agent-rust), [local Ollama](#start-with-a-local-model), or [mocked evaluation](#start-with-a-mocked-evaluation).
 
-> **Upgrading?** See [what changes for 1.2 users](@/docs/migrating-from-1-2.md). Coming from 1.1.x? Check [model defaults and Rust source-breaking changes](@/docs/migrating-from-1-1-2.md) before updating your dependencies.
+> **Upgrading?** Start with the guide for your current version: [1.3](@/docs/migrating-from-1-3.md), [1.2](@/docs/migrating-from-1-2.md) or [1.1.x](@/docs/migrating-from-1-1-2.md).
 
 ## Prerequisites
 
-- **Rust 1.94+ for 1.3** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
+- **Rust 1.94+ for 1.4** - install from [rust-lang.org](https://rust-lang.org/tools/install) if you don't have it
 - **A model for live conversations** - the hosted quickstart uses an OpenAI API key; [local Ollama](#start-with-a-local-model) needs no hosted provider key.
 - **No model or API key for mocked evaluation** - the [evaluation path](#start-with-a-mocked-evaluation) supplies fixed model responses.
 
 ## Installation
 
-For a conversation, you only need the CLI. If you already have it, check `ai-agents-cli --version` for the 1.3 series, then [save your first file](#your-first-agent-cli). For the full example catalog and fixed tests, use the [tagged source](#option-3-from-source).
+For a conversation, you only need the CLI. If `ai-agents-cli --version` shows 1.4.x, [save your first file](#your-first-agent-cli). Before publication, or for the full example catalog and fixed tests, [build from source](#option-3-from-source).
 
 ### Option 1: CLI only (fastest)
 
-Install the latest 1.3.x patch from crates.io without a repository checkout:
+Once [crates.io lists the 1.4 CLI](https://crates.io/crates/ai-agents-cli), install the latest 1.4.x patch without a checkout:
 
 ```sh
-cargo install ai-agents-cli --version '~1.3' --locked
+cargo install ai-agents-cli --version '~1.4' --locked
 ```
 
 ### Option 2: As a library
 
-Add this to your `Cargo.toml`. Use `"~1.3"` instead of `"1.3"` if you want only 1.3.x patches rather than later compatible 1.x releases:
+Before publication, place your application next to the [source checkout](#option-3-from-source) and use `ai-agents = { path = "../ai-agents/crates/ai-agents" }`. Once [the library is published](https://crates.io/crates/ai-agents), use the registry dependency below. Choose `"~1.4"` instead of `"1.4"` to stay on 1.4.x.
 
 ```toml
 [dependencies]
-ai-agents = "1.3"
+ai-agents = "1.4"
 ```
 
 ### Option 3: From source
 
+Use the integration branch before publication. Record the commit because the branch can move. Once the `v1.4.0` tag exists, use that tag instead of `release/v1.4.0` for the exact release.
+
 ```sh
-git clone --branch v1.3.0 https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.4.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
 target/release/ai-agents-cli --version
 ```
 
-For this checkout, expect `ai-agents-cli 1.3.0`. For the commands below, put `target/release` on your `PATH` or use the absolute path to this binary. The mocked test runs from the checkout root; the first conversation can run anywhere.
+Check for `ai-agents-cli 1.4.0` before continuing. For the commands below, put `target/release` on your `PATH` or use the absolute path to this binary. The mocked test runs from the checkout root; the first conversation can run anywhere.
 
 ---
 
 ## Your First Agent (CLI)
 
-Start in an empty directory with the [1.3 CLI](#option-1-cli-only-fastest). **Downloaded a homepage agent?** Use its filename (`assistant.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
+Start in an empty directory with the [1.4 CLI](#installation). **Downloaded a homepage agent?** Use its filename (for example, `assistant.yaml`, `assistant-tools.yaml`, `assistant-memory.yaml`, `assistant-states.yaml`, `translator.yaml` or `tutor.yaml`) in both commands below instead of creating `agent.yaml`. The homepage shows a recorded mock; running your copy uses a real model.
 
 
 ### 1. Create `agent.yaml`
@@ -112,13 +114,13 @@ Using the complete file above, replace just `system_prompt` with `"Answer in exa
 
 ## Your First Agent (Rust)
 
-This example uses the 1.3 library from crates.io. Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header.
+Use a Rust 1.94+ binary project (`cargo new my-agent`, then `cd my-agent`). No CLI installation is needed. Add both entries to the existing dependencies section; don’t duplicate its header. For a local build, replace the `ai-agents` line with the [path dependency](#option-2-as-a-library).
 
 **Cargo.toml · dependencies**
 
 ```toml
 [dependencies]
-ai-agents = "1.3"
+ai-agents = "1.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

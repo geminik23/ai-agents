@@ -2343,6 +2343,10 @@ impl RecordingLLMProvider {
 
 #[async_trait]
 impl LLMProvider for RecordingLLMProvider {
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
+    }
+
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }

@@ -728,3 +728,59 @@ async fn task_loop_omission_and_explicit_ten_differ_without_changing_ordinary_ch
         }
     }
 }
+
+// Changing unrelated declaration fields must preserve both sides of each real task loop boundary.
+#[tokio::test]
+async fn prepared_edit_keeps_root_and_nested_reasoning_loop_boundaries() {
+    use ai_agents_runtime::spec::PreparedAgentSpec;
+    for level in ["root", "agent", "nested"] {
+        let default = if level == "root" { 10 } else { 5 };
+        for limit in [None, Some(default), Some(3)] {
+            let field = limit
+                .map(|n| format!("max_iterations: {n}"))
+                .unwrap_or_default();
+            let reasoning = if field.is_empty() {
+                "{mode: cot}".to_string()
+            } else {
+                format!("{{mode: cot, {field}}}")
+            };
+            let declaration = match level {
+                "root" => field,
+                "agent" => format!("reasoning: {reasoning}"),
+                _ => format!(
+                    "reasoning: {{mode: cot, max_iterations: 2}}\nstates:\n  initial: work\n  states:\n    work:\n      initial: review\n      states:\n        review:\n          reasoning: {reasoning}"
+                ),
+            };
+            let yaml =
+                format!("name: Initial\nsystem_prompt: Test\ntools: [probe]\n{declaration}\n");
+            let original = PreparedAgentSpec::from_yaml_strict(&yaml).unwrap();
+            let mut change = original.spec().clone();
+            change.name = "Edited".into();
+            let prepared = original.with_edited_spec(change).unwrap();
+            let mut replies = (0..default)
+                .map(|n| tool_response(vec![call(format!("check-{n}"), "probe")]))
+                .collect::<Vec<_>>();
+            replies.push(LLMResponse::new("done", FinishReason::Stop));
+            let provider = mock(replies);
+            let effects = Arc::new(AtomicUsize::new(0));
+            let agent = Arc::new(
+                AgentBuilder::from_prepared_spec(prepared)
+                    .llm(provider.clone())
+                    .tool(Arc::new(Probe(effects.clone())))
+                    .build()
+                    .unwrap(),
+            );
+            let (runner, _) = runner(agent, AutonomyHostCeilings::default());
+            let result = runner.run("objective", None).await.unwrap();
+            let actual = provider.call_count();
+            assert_eq!(actual, limit.unwrap_or(default + 1), "{level} {limit:?}");
+            assert_eq!(result.run.counters.llm_attempts, actual as u64);
+            assert_eq!(effects.load(Ordering::SeqCst), limit.unwrap_or(default));
+            assert_eq!(
+                result.run.status == TaskRunStatus::Completed,
+                limit.is_none(),
+                "{level} {limit:?}"
+            );
+        }
+    }
+}

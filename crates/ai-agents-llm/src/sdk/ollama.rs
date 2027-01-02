@@ -353,9 +353,19 @@ async fn complete(
             Error::Transport
         }
     })?;
+    // A decoded blocking record can carry valid counters even when its tool turn is rejected.
+    // Keep them diagnostic only: never publish a model binding, billable receipt or partial tool batch.
+    let counts = (wire.prompt_eval_count, wire.eval_count);
     let mut assembly = Assembly::new(request, finish_policy);
-    assembly.accept(wire)?;
-    assembly.finish()
+    assembly
+        .accept(wire)
+        .and_then(|_| assembly.finish())
+        .inspect_err(|_| {
+            if counts != (None, None) {
+                use ai_agents_core::usage::{self, UsageFields};
+                usage::provisional(UsageFields::reported(counts.0, counts.1, None));
+            }
+        })
 }
 
 async fn stream<T: Send + 'static>(
@@ -374,6 +384,7 @@ async fn stream<T: Send + 'static>(
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "RawRecord")]
 struct Record {
     model: Option<String>,
     message: Option<Message>,
@@ -385,8 +396,63 @@ struct Record {
     error: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RawRecord {
+    model: Option<String>,
+    message: Option<Message>,
+    done: Option<bool>,
+    done_reason: Option<String>,
+    prompt_eval_count: Option<Value>,
+    eval_count: Option<Value>,
+    prompt_eval_cached_count: Option<Value>,
+    error: Option<String>,
+}
+
+impl TryFrom<RawRecord> for Record {
+    type Error = &'static str;
+    fn try_from(record: RawRecord) -> Result<Self, Self::Error> {
+        use ai_agents_core::usage::{self, UsageField::*, UsageFields};
+        let mut invalid = std::collections::BTreeSet::new();
+        let prompt_eval_count =
+            super::wire::counter(record.prompt_eval_count.as_ref(), Input, &mut invalid);
+        let eval_count = super::wire::counter(record.eval_count.as_ref(), Output, &mut invalid);
+        let prompt_eval_cached_count = super::wire::counter(
+            record.prompt_eval_cached_count.as_ref(),
+            CachedInput,
+            &mut invalid,
+        );
+        if !invalid.is_empty() {
+            let mut fields = UsageFields::reported(prompt_eval_count, eval_count, None);
+            fields.invalid = invalid;
+            usage::provisional(fields);
+            usage::invalid_usage();
+            return Err("invalid Ollama usage field");
+        }
+        Ok(Self {
+            model: record.model,
+            message: record.message,
+            done: record.done,
+            done_reason: record.done_reason,
+            error: record.error,
+            prompt_eval_count,
+            eval_count,
+            prompt_eval_cached_count,
+        })
+    }
+}
+
 impl Record {
     fn usage(&self) -> Option<Usage> {
+        use ai_agents_core::usage::{self, UsageFields};
+        if let Some(model) = &self.model {
+            usage::reported_model(model);
+        }
+        usage::observe(
+            UsageFields::reported(self.prompt_eval_count, self.eval_count, None),
+            self.prompt_eval_cached_count,
+            None,
+            None,
+        );
         let prompt_tokens = self.prompt_eval_count?;
         let completion_tokens = self.eval_count?;
         Some(Usage {

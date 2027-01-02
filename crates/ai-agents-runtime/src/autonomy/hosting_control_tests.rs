@@ -229,6 +229,21 @@ async fn host_details_are_bounded_local_only_and_leave_authority_unchanged() {
         .await
         .unwrap();
     assert_eq!(details.revision, paused.run.revision);
+    let (view, numeric_details) = runner
+        .task_panel(&paused.run.key.run_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let (goal, numeric) = numeric_details.unwrap();
+    assert_eq!(numeric.revision, view.summary.revision);
+    assert_eq!(goal, paused.run.objective_revision);
+    assert!(
+        numeric
+            .lines
+            .iter()
+            .all(|s| !s.contains("PRIVATE_OBJECTIVE"))
+    );
+    assert!(numeric.lines.iter().any(|s| s.contains("repair decisions")));
     assert!(details.truncated);
     assert!(details.lines.iter().map(String::len).sum::<usize>() <= MAX_TASK_DISPLAY_BYTES);
     assert!(details.lines.iter().all(|line| line.len() <= 2048));

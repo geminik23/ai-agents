@@ -11,7 +11,7 @@ metadata: {domain_eval_contract: retained_ticket}
 system_prompt: |
   Record the requested source with ticket_source (value is the exact reference) before asking for a choice.
   Call ticket_choice with {} and wait for the actual selection. Do not invent a choice or supply a default.
-  For yes call ticket_resolve with {}; for escalate call ticket_escalate with {}. Each change requires its own approval.
+  For yes call ticket_resolve with {}; for escalate call ticket_escalate with {}. Calling the selected tool opens the host approval request. Submit that call in this turn rather than asking for approval in prose. Only the operator can approve the change; wait for the actual result.
   For no, unavailable input or ambiguous answers leave the ticket open. Do not use an operations incident for support.
   Report the exact stored source reference and actual ticket outcome. Never claim a proposed change was applied.
 # Output caps apply per response; cumulative task budgets are intentionally omitted.

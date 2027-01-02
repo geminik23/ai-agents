@@ -83,6 +83,9 @@ impl Tool for Probe {
     }
     // Hold only the first body so both premature entry and a missed refill are observable.
     async fn execute(&self, args: Value, ctx: ToolExecutionContext) -> ToolResult {
+        if args["capture"] == true {
+            ai_agents_tools::output::capture_text(&ctx, self.0);
+        }
         let id = ctx.call_id;
         let op = if ctx.classification.concurrency_safe {
             self.0
@@ -543,6 +546,140 @@ async fn parallel_tools_fallback_grant() {
     }
 }
 
+// A safe retry and its authorized fallback share an ID but not retained bytes or a result reference.
+#[tokio::test]
+async fn output_attempts_do_not_overwrite_their_predecessor() {
+    let trace = Arc::new(Trace::default());
+    let model = model(&[("same", "fail", json!({"capture":true}))], false);
+    let host = ai_agents_runtime::OutputHost::memory("default", ["fail", "dependent"]);
+    let agent = builder(&trace, &model, "fail, dependent", "tool_output: {enabled: true}\nerror_recovery:\n  tools:\n    fail: {max_retries: 1, on_failure: {action: fallback, fallback_tool: dependent}}\n")
+        .tool_output_host(host.clone()).build().unwrap();
+    run(&agent, false).await;
+    assert_eq!(host.used_bytes(), 2 * "fail".len() + "dependent".len());
+    let records = trace.records.lock();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0].call_id, records[1].call_id);
+    let first = records[0].metadata["_retained_output"]["output_ref"]
+        .as_str()
+        .unwrap();
+    let second = records[1].metadata["_retained_output"]["output_ref"]
+        .as_str()
+        .unwrap();
+    assert_ne!(first, second);
+    let request = model.last_call().unwrap();
+    let result = &request.messages.last().unwrap().content;
+    assert!(result.contains(second) && !result.contains(first));
+}
+
+// Compaction at both model positions must not replace the pending operation or the live objective.
+#[tokio::test]
+async fn pressure_across_approval_does_not_replay_a_tool_or_adopt_an_old_objective() {
+    use ai_agents_runtime::autonomy::*;
+    for revise in [false, true] {
+        let trace = Arc::new(Trace::default());
+        let main = model(&[("pending", "review", json!({}))], true);
+        let mut helper = MockLLMProvider::new("summary");
+        helper.set_response("four guests at 20:00");
+        let agent = Arc::new(builder(&trace, &main, "review", "hitl:\n  tools:\n    review: {require_approval: true}\nmax_context_tokens: 4096\nmemory: {type: compacting, summarizer_llm: summary, compress_at_context_percent: 25, summarize_batch_size: 2, max_recent_messages: 2}\n")
+            .llm_alias("summary", Arc::new(helper.clone()))
+            .hooks(Arc::new(ai_agents_hooks::NoopHooks)).build().unwrap());
+        let mut saved = agent.save_state().await.unwrap();
+        for marker in ["four guests", "19:00", "instead 20:00", "protected text"] {
+            saved
+                .memory
+                .messages
+                .push(ai_agents_core::ChatMessage::user(format!(
+                    "{marker} {}",
+                    "x".repeat(2400)
+                )));
+            saved
+                .memory
+                .messages
+                .push(ai_agents_core::ChatMessage::assistant("ack"));
+        }
+        agent.restore_state(saved).await.unwrap();
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "pressure.v1".into()).unwrap(),
+        );
+        let config: AutonomyConfig = serde_yaml::from_str("enabled: true\nmax_turns: 3\nhitl: {on_approval_required: pause_run}\ncompletion: {response_contains: done}\n").unwrap();
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store,
+            "pressure.v1".into(),
+        )
+        .unwrap();
+        let paused = runner.run("S1-current", None).await.unwrap().run;
+        assert_eq!(
+            paused.status,
+            TaskRunStatus::Paused,
+            "{:?}",
+            paused.stop_reason
+        );
+        assert!(trace.events.lock().is_empty());
+        assert_eq!(helper.call_count(), 5);
+        assert_eq!(main.call_count(), 1);
+        let id = &paused.key.run_id;
+        let (revision, input, objective) = if revise {
+            let revised = runner
+                .modify_objective_paused(id, paused.revision, "S2-current", "new target")
+                .await
+                .unwrap();
+            (
+                revised.run.revision,
+                TaskResumeInput::Continue,
+                "S2-current",
+            )
+        } else {
+            (
+                paused.revision,
+                TaskResumeInput::Approval {
+                    request_id: paused.pending.unwrap().id,
+                    result: ApprovalResult::Approved,
+                },
+                "S1-current",
+            )
+        };
+        let finished = runner.resume(id, revision, input).await.unwrap().run;
+        assert_eq!(
+            finished.status,
+            TaskRunStatus::Completed,
+            "{:?}",
+            finished.stop_reason
+        );
+        assert_eq!(main.call_count(), 2);
+        assert_eq!(
+            finished.counters.llm_attempts,
+            (main.call_count() + helper.call_count()) as u64
+        );
+        assert_eq!(
+            trace
+                .events
+                .lock()
+                .iter()
+                .filter(|e| e.as_str() == "pending:review")
+                .count(),
+            usize::from(!revise)
+        );
+        let request = main.last_call().unwrap();
+        for marker in ["four guests at 20:00", "protected text", objective] {
+            assert!(
+                request.messages.iter().any(|m| m.content.contains(marker)),
+                "missing {marker}"
+            );
+        }
+        for call in helper.call_history() {
+            let input = &call.messages[0].content;
+            assert!(
+                !input.contains("-current")
+                    && !input.contains("protected text")
+                    && !input.contains("Autonomy controller")
+            );
+        }
+    }
+}
+
 // The third call is outside the initial wave. A pause must not leave a fake checkpoint hole or replay B/C.
 #[tokio::test]
 async fn parallel_tools_resume_keeps_completed_siblings() {
@@ -987,5 +1124,72 @@ async fn parallel_tools_changed_operation() {
         };
         assert!(pos("A:end") < pos("B:write"), "{events:?}");
         assert_eq!(events.iter().filter(|e| *e == "B:write").count(), 1);
+    }
+}
+
+// Unlike a pause in slot zero, this has both a committed prefix and a parked completed suffix.
+#[tokio::test]
+async fn output_slots_survive_a_middle_approval_without_repeating_the_prefix() {
+    use ai_agents_runtime::autonomy::*;
+    let trace = Arc::new(Trace::default());
+    let model = model(
+        &[
+            ("first", "probe", json!({})),
+            ("middle", "review", json!({})),
+            ("last", "probe", json!({})),
+        ],
+        true,
+    );
+    let agent=Arc::new(builder(&trace,&model,"probe, review","tool_output: {enabled: true, preview: {max_batch_chars: 900}}\nhitl: {tools: {review: {require_approval: true}}}\n")
+        .tool_output_host(ai_agents_runtime::OutputHost::memory("default",["probe"]))
+        .hooks(Arc::new(ai_agents_hooks::NoopHooks)).build().unwrap());
+    let store =
+        Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "slots.v1".into()).unwrap());
+    let config:AutonomyConfig=serde_yaml::from_str("enabled: true\nmax_turns: 3\nhitl: {on_approval_required: pause_run}\ncompletion: {response_contains: done}\n").unwrap();
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store.clone(),
+        "slots.v1".into(),
+    )
+    .unwrap();
+    let paused = runner.run("batch", None).await.unwrap();
+    assert_eq!(paused.run.status, TaskRunStatus::Paused);
+    let id = &paused.run.key.run_id;
+    let snapshot = store.load(id).await.unwrap().unwrap();
+    let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload).unwrap();
+    assert_eq!(payload.counters.tool_attempts, 2);
+    let result = runner
+        .resume(
+            id,
+            snapshot.revision,
+            TaskResumeInput::Approval {
+                request_id: payload.pending.unwrap().id,
+                result: ApprovalResult::Approved,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    let events = trace.events.lock();
+    for call in ["first:end", "middle:end", "last:end"] {
+        assert_eq!(events.iter().filter(|event| *event == call).count(), 1);
+    }
+    let history = model.call_history();
+    assert_eq!(history.len(), 2);
+    let bodies: Vec<_> = history[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == ai_agents_core::Role::Function)
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    for (message, id) in bodies.iter().zip(["first", "middle", "last"]) {
+        assert!(message.content.chars().count() <= 300);
+        let value: Value = serde_json::from_str(&message.content).unwrap();
+        assert_eq!(value["id"], id);
+        if id != "middle" {
+            assert_eq!(value["output"]["capture"], "unsupported");
+        }
     }
 }

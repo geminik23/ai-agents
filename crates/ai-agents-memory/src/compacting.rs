@@ -68,7 +68,7 @@ pub struct CompactingMemoryConfig {
     #[serde(default = "default_summarize_batch_size")]
     pub summarize_batch_size: usize,
 
-    // FIXME: unlimited length as default value?
+    /// Stored Unicode scalar limit including retained incomplete-exchange observations.
     #[serde(default = "default_max_summary_length")]
     pub max_summary_length: usize,
 }
@@ -125,6 +125,36 @@ impl Default for CompactingMemoryConfig {
 }
 
 impl CompactingMemory {
+    // Both restore paths hold the operation lock through summary normalization and history replacement.
+    fn install_snapshot(&self, snapshot: MemorySnapshot) {
+        *self.messages.write() = snapshot.messages;
+        let mut text = snapshot.summary;
+        let mut incomplete = snapshot.incomplete_native_exchanges;
+        if incomplete.is_empty() {
+            (text, incomplete) = extract_legacy_incomplete(text);
+        } else {
+            let observations = format_incomplete_native_exchanges(&incomplete);
+            if let Some(summary) = text.as_mut() {
+                if summary == &observations {
+                    text = None;
+                } else if let Some(prefix) = summary.strip_suffix(&format!("\n{observations}")) {
+                    *summary = prefix.to_string();
+                }
+            }
+        }
+        *self.summary.write() = SummaryState { text, incomplete };
+        *self.summarized_count.write() = snapshot.summarized_count;
+        self.compression_history.write().clear();
+    }
+
+    // Caller holds operation_lock so an older summary cannot publish after the history is cleared.
+    fn clear_locked(&self) {
+        *self.summary.write() = SummaryState::default();
+        self.messages.write().clear();
+        *self.summarized_count.write() = 0;
+        self.compression_history.write().clear();
+    }
+
     pub fn new(summarizer: Arc<dyn Summarizer>, config: CompactingMemoryConfig) -> Self {
         Self {
             operation_lock: AsyncMutex::new(()),
@@ -189,10 +219,7 @@ impl ai_agents_core::Memory for CompactingMemory {
 
     async fn clear(&self) -> Result<()> {
         let _operation = self.operation_lock.lock().await;
-        *self.summary.write() = SummaryState::default();
-        self.messages.write().clear();
-        *self.summarized_count.write() = 0;
-        self.compression_history.write().clear();
+        self.clear_locked();
         Ok(())
     }
 
@@ -217,24 +244,7 @@ impl ai_agents_core::Memory for CompactingMemory {
 
     async fn restore(&self, snapshot: MemorySnapshot) -> Result<()> {
         let _operation = self.operation_lock.lock().await;
-        *self.messages.write() = snapshot.messages;
-        let mut text = snapshot.summary;
-        let mut incomplete = snapshot.incomplete_native_exchanges;
-        if incomplete.is_empty() {
-            (text, incomplete) = extract_legacy_incomplete(text);
-        } else {
-            let observations = format_incomplete_native_exchanges(&incomplete);
-            if let Some(summary) = text.as_mut() {
-                if summary == &observations {
-                    text = None;
-                } else if let Some(prefix) = summary.strip_suffix(&format!("\n{observations}")) {
-                    *summary = prefix.to_string();
-                }
-            }
-        }
-        *self.summary.write() = SummaryState { text, incomplete };
-        *self.summarized_count.write() = snapshot.summarized_count;
-        self.compression_history.write().clear();
+        self.install_snapshot(snapshot);
         Ok(())
     }
 
@@ -266,6 +276,39 @@ impl ai_agents_core::Memory for CompactingMemory {
 
 #[async_trait]
 impl Memory for CompactingMemory {
+    fn prepare_session_restore(
+        &self,
+        snapshot: &MemorySnapshot,
+    ) -> Result<Option<super::SessionRestoreCommit<'_>>> {
+        NativeRetentionInspection::inspect(&snapshot.messages)?;
+        let operation = self.operation_lock.try_lock().map_err(|_| {
+            ai_agents_core::AgentError::MemoryError("memory is busy during session restore".into())
+        })?;
+        let snapshot = snapshot.clone();
+        Ok(Some(Box::new(move || {
+            let _operation = operation;
+            self.install_snapshot(snapshot);
+        })))
+    }
+
+    async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
+        let _operation = self.operation_lock.lock().await;
+        let summary = self.summary.read();
+        let fixed = ConversationContext::new()
+            .with_incomplete_native_exchanges(summary.incomplete.clone())
+            .estimated_tokens()
+            .saturating_add(summary.text.as_deref().map_or(0, estimate_tokens));
+        super::trim_stored_prefix(&mut self.messages.write(), fixed, budget)
+    }
+
+    fn try_clear_for_new_session(&self) -> Result<()> {
+        let _operation = self.operation_lock.try_lock().map_err(|_| {
+            ai_agents_core::AgentError::MemoryError("conversation memory is busy".into())
+        })?;
+        self.clear_locked();
+        Ok(())
+    }
+
     /// Captured summarizer handles must already use admission; replacing them after construction is not safe.
     fn supports_task_admission(&self) -> bool {
         self.summarizer.supports_task_admission()
@@ -472,6 +515,25 @@ mod tests {
         encode_native_tool_result_marker,
     };
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn new_session_cannot_clear_while_compaction_owns_the_store() {
+        let memory = CompactingMemory::with_default_config(Arc::new(NoopSummarizer));
+        let snapshot = MemorySnapshot::new(vec![make_message("keep")])
+            .with_summary("earlier".to_owned())
+            .with_summarized_count(2);
+        memory.restore(snapshot).await.unwrap();
+        let operation = memory.operation_lock.lock().await;
+        assert!(memory.try_clear_for_new_session().is_err());
+        drop(operation);
+        let old = memory.snapshot().await.unwrap();
+        assert_eq!(old.summary.as_deref(), Some("earlier"));
+        assert_eq!(old.messages.len(), 1);
+        memory.try_clear_for_new_session().unwrap();
+        let new = memory.snapshot().await.unwrap();
+        assert!(new.messages.is_empty() && new.summary.is_none());
+        assert_eq!(new.summarized_count, 0);
+    }
 
     fn make_message(content: &str) -> ChatMessage {
         ChatMessage {

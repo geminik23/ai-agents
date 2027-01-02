@@ -6,7 +6,7 @@
 
 use ai_agents::AgentBuilder;
 use ai_agents::context::ContextSource;
-use ai_agents::spec::{AgentSpec, PreparedAgentSpec, TaskIterationPolicy};
+use ai_agents::spec::PreparedAgentSpec;
 use ai_agents::tool_security::CommandRuleConfig;
 use serde_json::json;
 use std::fs::{self, OpenOptions};
@@ -32,8 +32,7 @@ static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct PreparedConfiguration {
-    spec: AgentSpec,
-    task_iteration_policy: TaskIterationPolicy,
+    declaration: PreparedAgentSpec,
     root: PathBuf,
     cargo: PathBuf,
     rustc: PathBuf,
@@ -42,10 +41,7 @@ pub struct PreparedConfiguration {
 impl PreparedConfiguration {
     // The caller supplies providers and runners later; this does not replace an existing eval registry.
     pub fn builder(&self) -> AgentBuilder {
-        AgentBuilder::from_prepared_spec(PreparedAgentSpec::new(
-            self.spec.clone(),
-            self.task_iteration_policy.clone(),
-        ))
+        AgentBuilder::from_prepared_spec(self.declaration.clone())
     }
 
     // Add a document check to the same task as the independent sample verifier.
@@ -94,7 +90,7 @@ impl PreparedConfiguration {
             ],
             language_id: "rust".into(),
             initialization_options: serde_json::Value::Null,
-            timeout_ms: self.spec.tool_security.default_timeout_ms,
+            timeout_ms: self.declaration.spec().tool_security.default_timeout_ms,
         };
         let revision = guard.clone();
         tools.set_diagnostics_provider(Arc::new(LspDiagnostics::rust_analyzer(
@@ -103,20 +99,19 @@ impl PreparedConfiguration {
         )?));
         let mut extensions = AutonomyExtensions::builtins();
         extensions.register_validation_target("document", "sample-workspace", guard)?;
-        self.spec
-            .tools
+        let mut spec = self.declaration.spec().clone();
+        spec.tools
             .as_mut()
             .ok_or("missing sample grants")?
             .push(ai_agents::spec::ToolEntry::Simple("diagnostics".into()));
-        let policy = self
-            .spec
+        let policy = spec
             .tool_security
             .tools
             .entry("diagnostics".into())
             .or_default();
         policy.read_paths = vec![command_word(&source)?];
         policy.allow_without_confirmation = true;
-        let defaults = &mut self.spec.autonomy.defaults;
+        let defaults = &mut spec.autonomy.defaults;
         defaults
             .validation
             .as_mut()
@@ -129,7 +124,7 @@ impl PreparedConfiguration {
             return Err("missing sample completion conditions".into());
         };
         gates.push(CompletionGate::ValidatorPassed("document".into()));
-        self.spec.validate()?;
+        self.declaration = self.declaration.with_edited_spec(spec)?;
         Ok((self.builder().tools(tools), extensions))
     }
 
@@ -140,7 +135,7 @@ impl PreparedConfiguration {
 
     // The offline host consumes the same YAML task profile and canonical source binding.
     pub fn task_profile(&self) -> ai_agents::autonomy::AutonomyConfig {
-        self.spec.autonomy.clone()
+        self.declaration.spec().autonomy.clone()
     }
 
     pub fn source_file(&self) -> PathBuf {
@@ -329,8 +324,8 @@ pub fn prepare_configuration(
         command_word(&rustc)?,
     ];
     let command = argv.join(" ");
-    let (mut spec, task_iteration_policy) =
-        PreparedAgentSpec::from_yaml_strict(AGENT_YAML)?.into_parts();
+    let declaration = PreparedAgentSpec::from_yaml_strict(AGENT_YAML)?;
+    let mut spec = declaration.spec().clone();
     let root_string = root
         .to_str()
         .ok_or("workspace path must be UTF-8")?
@@ -385,10 +380,8 @@ pub fn prepare_configuration(
             _ => return Err(format!("missing runtime context: {key}").into()),
         }
     }
-    spec.validate()?;
     Ok(PreparedConfiguration {
-        spec,
-        task_iteration_policy,
+        declaration: declaration.with_edited_spec(spec)?,
         root,
         cargo,
         rustc,
@@ -569,21 +562,23 @@ mod tests {
         let (host, cargo, rustc) = executables();
         let prepared = prepare_configuration(&root, &host, &cargo, &rustc).unwrap();
         assert_eq!(
-            prepared.spec.tool_security.tools["file_edit"].write_paths,
+            prepared.declaration.spec().tool_security.tools["file_edit"].write_paths,
             vec![root.join("src/lib.rs").to_str().unwrap()]
         );
-        assert!(prepared.spec.tool_security.tools["file_edit"].require_read_before_write);
+        assert!(
+            prepared.declaration.spec().tool_security.tools["file_edit"].require_read_before_write
+        );
         assert_eq!(
-            prepared.spec.tool_security.tools["command"].working_dirs,
+            prepared.declaration.spec().tool_security.tools["command"].working_dirs,
             vec![root.to_str().unwrap()]
         );
         assert!(
-            prepared.spec.tool_security.tools["command"]
+            prepared.declaration.spec().tool_security.tools["command"]
                 .env_passthrough
                 .is_empty()
         );
         assert!(
-            matches!(&prepared.spec.context["instruction_snapshot"], ContextSource::Runtime { default: Some(value), .. } if value.as_str() == std::str::from_utf8(INSTRUCTIONS).ok())
+            matches!(&prepared.declaration.spec().context["instruction_snapshot"], ContextSource::Runtime { default: Some(value), .. } if value.as_str() == std::str::from_utf8(INSTRUCTIONS).ok())
         );
         prepared.builder().auto_configure_features().unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -667,7 +662,8 @@ mod tests {
         let root = fixture();
         let (host, cargo, rustc) = executables();
         let prepared = prepare_configuration(&root, &host, &cargo, &rustc).unwrap();
-        let engine = ToolSecurityEngine::try_new(prepared.spec.tool_security).unwrap();
+        let engine =
+            ToolSecurityEngine::try_new(prepared.declaration.spec().tool_security.clone()).unwrap();
         for path in [
             root.join("Cargo.toml"),
             root.join("tests/acceptance.rs"),
@@ -697,7 +693,8 @@ mod tests {
         let (host, cargo, rustc) = executables();
         let prepared = prepare_configuration(&root, &host, &cargo, &rustc).unwrap();
         let config = prepared
-            .spec
+            .declaration
+            .spec()
             .autonomy
             .defaults
             .validation
@@ -710,7 +707,8 @@ mod tests {
             .as_ref()
             .unwrap();
         let command = config["command"].as_str().unwrap();
-        let engine = ToolSecurityEngine::try_new(prepared.spec.tool_security.clone()).unwrap();
+        let engine =
+            ToolSecurityEngine::try_new(prepared.declaration.spec().tool_security.clone()).unwrap();
         let allowed = engine
             .check_tool_execution("command", &json!({"command":command,"cwd":root}))
             .await

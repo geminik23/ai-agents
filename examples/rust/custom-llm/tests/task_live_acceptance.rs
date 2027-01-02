@@ -1795,7 +1795,7 @@ async fn application_fixture_child() {
     assert!(endpoint.starts_with("http://127.0.0.1:"));
     let path = root().join(format!("examples/yaml/autonomy/{}.yaml", filename(&case)));
     let prepared = task_live::load_application(&path).unwrap();
-    let (mut spec, policy) = prepared.into_parts();
+    let mut spec = prepared.spec().clone();
     let mut configs = spec.llms.values_mut().collect::<Vec<_>>();
     if configs.is_empty()
         && let ai_agents::spec::LLMConfigOrSelector::Config(config) = &mut spec.llm
@@ -1806,7 +1806,7 @@ async fn application_fixture_child() {
         config.base_url = Some(endpoint.clone());
         config.api_key_env = Some("TASK_APPLICATION_FIXTURE_KEY".into());
     }
-    task_live::run_application(ai_agents::spec::PreparedAgentSpec::new(spec, policy), &path)
+    task_live::run_application(prepared.with_edited_spec(spec).unwrap(), &path)
         .await
         .unwrap();
 }

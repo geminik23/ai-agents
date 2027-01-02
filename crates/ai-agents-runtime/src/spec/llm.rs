@@ -125,7 +125,10 @@ pub struct LLMConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_calling: Option<bool>,
 
-    /// Opt in to provider-native or runtime-enforced tool selection.
+    /// Select provider-native or runtime-enforced tool handling for a model decision.
+    /// Omission and YAML null leave the provider default.
+    /// Explicit `none` disables tool-call parsing for the decision.
+    /// A tool grant controls execution separately and never selects a response parser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
 
@@ -237,12 +240,28 @@ impl LLMConfig {
 }
 
 impl super::AgentSpec {
-    // Include only declared restrictions in the identity, keeping prior hashes unchanged for plain agents.
-    pub(crate) fn identity_with_images(
+    // Keep the historical identity fields and defaults. Task iterations are encoded separately by the owner.
+    pub(crate) fn identity_with_policies(
         &self,
-        images: Option<crate::ImagePolicy>,
+        policies: &super::PreparedPolicies,
     ) -> ai_agents_core::Result<serde_json::Value> {
+        let &super::PreparedPolicies {
+            images,
+            compaction,
+            fact_interval,
+            output,
+            iterations: _,
+        } = policies;
         let mut value = self.identity_value()?;
+        if output.enabled {
+            value["tool_output"] = serde_json::to_value(output)?;
+        }
+        if fact_interval != 1 {
+            value["fact_interval"] = fact_interval.into();
+        }
+        if compaction != super::CompactionPolicy::default() {
+            value["memory_compaction"] = serde_json::to_value(compaction)?;
+        }
         if let Some(images) = images {
             value["attachments"] = serde_json::json!({"images": images});
         }

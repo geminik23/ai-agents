@@ -1,14 +1,25 @@
 {% extends "base.html" %}
+{% block scripts %}<script src="{{ get_url(path='js/wires.js') }}" defer></script>{% endblock scripts %}
 {% block content %}
 {% set docs_section = section %}
 {% set start = get_url(path='@/docs/getting-started.md') %}
 <div class="container learning-hub">
+    <div class="guide-rail"><details><summary>All guides</summary>{% include "partials/docs-navigation.html" %}</details>
+        <aside>{% include "partials/docs-navigation.html" %}</aside></div>
+    <div class="guide-intro">
     <h1>{{ section.title }}</h1>
+    <p id="start-heading">Run a YAML agent from the CLI in four steps.</p>
+    <div class="walk-links">
+        <a href="{{ start }}#your-first-agent-rust">Embed in Rust</a>
+        <a href="{{ start }}#start-with-a-local-model">Local model</a>
+        <a href="{{ start }}#start-with-a-mocked-evaluation">No-key check</a>
+        <a href="{{ get_url(path='@/docs/migrating-from-1-3.md') }}">Upgrade from 1.3</a>
+        <a href="#reference-heading">Quick lookup</a>
+    </div>
+    {% include "partials/first-run.html" %}
     <div class="learning-start">
-        <section aria-labelledby="start-heading">
-            <h2 id="start-heading">Run a YAML agent from the CLI</h2>
-            <p>Start in an empty folder. Install with Rust 1.94+ and Cargo. The first chat sends your message to OpenAI and can incur charges.</p>
-            <div class="learning-actions"><a class="btn btn-primary" href="{{ start }}#installation">Install and run →</a><a href="{{ start }}#your-first-agent-rust">Embed in Rust →</a></div>
+        <section><h2>Other ways to start</h2>
+            <p><a href="{{ start }}#your-first-agent-rust">Use the same definition in Rust</a> or <a href="{{ get_url(path='@/docs/rust-api.md') }}#agentbuilder">build directly with AgentBuilder</a>.</p>
             {{ section.content | safe }}
         </section>
         <nav aria-labelledby="reference-heading">
@@ -18,6 +29,7 @@
             <a href="{{ get_url(path='@/docs/rust-api.md') }}">Rust API</a>
             <a href="{{ get_url(path='@/docs/built-in-tools.md') }}">Built-in tools</a>
             <a href="{{ get_url(path='@/explore/roles.md') }}">Explore model selection</a>
+            <a href="{{ get_url(path='@/docs/migrating-from-1-3.md') }}">Upgrading from 1.3?</a>
             <a href="{{ get_url(path='@/docs/migrating-from-1-2.md') }}">Upgrading from 1.2?</a>
             <a href="{{ get_url(path='@/docs/migrating-from-1-1-2.md') }}">Upgrading from 1.1.x?</a>
         </nav>
@@ -44,7 +56,7 @@
         </ol>
         <p>Building your own integration? <a href="{{ get_url(path='@/docs/concepts.md') }}#architecture">Decide what belongs in YAML and what needs a host.</a></p>
     </section>
-    <section class="learning-section"><h2>All guides and references</h2>{% include "partials/docs-navigation.html" %}</section>
+    </div>
 </div>
 <template id="section-index">
     {% for doc in section.pages %}

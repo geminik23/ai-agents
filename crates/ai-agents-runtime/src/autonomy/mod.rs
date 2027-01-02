@@ -26,8 +26,16 @@ pub use configured_restore::{
     ConfiguredTaskRestoreHost, TaskRestoreComponentState, TaskRestoreComponents,
 };
 pub(crate) mod host_session;
+pub(crate) mod independent;
+pub use independent::{
+    DeliveryAttempt, DeliveryGoal, DeliveryNotice, DeliveryProgress, DeliveryRecipient,
+    DeliverySession, IndependentWorkHost, ReceiptState, WorkId, WorkObservation, WorkOperation,
+    WorkOutcome, WorkPhase, WorkStatus,
+};
 #[cfg(test)]
 mod host_session_tests;
+#[cfg(test)]
+mod independent_tests;
 pub use host_scope::TaskHostScope;
 pub use host_session::{TaskHostRun, TaskHostSession};
 pub(crate) mod automatic;
@@ -175,6 +183,7 @@ mod retained_boundary_tests;
 #[cfg(test)]
 mod retained_proof_tests;
 pub use host_evidence::{ExternalUnavailablePolicy, HostRevisionSource};
+mod attempts;
 #[cfg(test)]
 mod fallback_acceptance_tests;
 mod gate;
@@ -192,11 +201,17 @@ mod observations;
 #[cfg(test)]
 mod paused_limit_tests;
 mod progress;
+pub use attempts::VerifiedAttempt;
 #[cfg(test)]
 mod registry_tests;
 mod replanning;
 mod rework;
+mod working_context;
 pub use rework::{ReworkCall, ValidationRework};
+pub(crate) use working_context::WorkingSet;
+pub use working_context::{
+    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext, ValidationReason,
+};
 pub(crate) mod response;
 #[cfg(test)]
 mod rg_tests;

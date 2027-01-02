@@ -122,7 +122,7 @@ async fn validation_settlement_witness_requires_one_matching_receipt() {
 }
 
 /// Rechecks continuing restrictions after dispatch without reopening admission-only gates or undoing acknowledged effects.
-/// Host proof is sampled before clocks so synchronous validation cannot make a late result eligible.
+/// Host proof is sampled before both shared and per-run clocks so a late result cannot earn completion credit.
 pub(crate) fn check_dispatched_invocation() -> ai_agents_core::Result<()> {
     for guard in ai_agents_llm::current_invocation_evidence() {
         guard.validate_dispatched()?;
@@ -130,6 +130,9 @@ pub(crate) fn check_dispatched_invocation() -> ai_agents_core::Result<()> {
     if super::current_execution().is_some_and(|execution| {
         ai_agents_core::autonomy::InvocationAdmission::execution_stopped(execution.as_ref())
     }) || current_invocation_bounds().is_some_and(|bounds| bounds.remaining().is_zero())
+        || ai_agents_llm::BudgetScope::capture()
+            .remaining()
+            .is_some_and(|time| time.is_zero())
     {
         return Err(ai_agents_core::AgentError::Other(
             "invocation result exceeded its original authority".into(),
@@ -141,6 +144,8 @@ pub(crate) fn check_dispatched_invocation() -> ai_agents_core::Result<()> {
 /// Captured live context is propagated explicitly across framework-spawned tasks, never serialized.
 #[derive(Clone, Default)]
 pub(crate) struct InvocationScope {
+    budgets: ai_agents_llm::BudgetScope,
+    host_admission: Option<ai_agents_llm::CapturedInvocationAdmission>,
     bounds: Option<InvocationBounds>,
     #[cfg(test)]
     clock: Option<Arc<super::invocation_clock::ManualClock>>,
@@ -149,11 +154,14 @@ pub(crate) struct InvocationScope {
     child_operation: Option<String>,
     child_required: Option<bool>,
     host_session: Option<super::TaskHostSession>,
+    independent: Option<std::sync::Weak<super::independent::Job>>,
 }
 
 impl InvocationScope {
     /// Captures the restriction tree and composition cut before a spawn without replacing ledger or fixed-operation authority.
+    /// Managed runs reinstall their own ledger. Ordinary workers retain the initiating host and its live scope.
     /// Test captures retain the original clock along with its absolute composition deadline.
+    /// A spawned participant inherits its job's read-only restriction, not another execution slot.
     pub(crate) fn capture() -> Self {
         #[cfg(test)]
         let clock = super::invocation_clock::MANUAL.try_with(Arc::clone).ok();
@@ -174,6 +182,12 @@ impl InvocationScope {
             (parent, child) => parent.or(child),
         };
         Self {
+            budgets: ai_agents_llm::BudgetScope::capture(),
+            host_admission: if super::current_execution().is_none() {
+                ai_agents_llm::CapturedInvocationAdmission::capture()
+            } else {
+                None
+            },
             bounds,
             #[cfg(test)]
             clock,
@@ -182,6 +196,18 @@ impl InvocationScope {
             child_operation: super::current_child_operation(),
             child_required: Some(super::child_required()),
             host_session: super::host_session::current_session(),
+            independent: super::independent::capture(),
+        }
+    }
+
+    // A new host operation inherits restrictions, never the submitting turn's participant catalogue or authority.
+    pub(super) fn independent() -> Self {
+        Self {
+            host_session: None,
+            child_operation: None,
+            child_required: None,
+            mutations: None,
+            ..Self::capture()
         }
     }
 
@@ -194,7 +220,7 @@ impl InvocationScope {
 
     /// Nested restrictions intersect; child attribution, host delivery and failure policy survive spawned callbacks without minting another operation.
     /// Inherited mutation tracking observes actual child/fallback hops rather than only the outer record.
-    /// A spawned task must install the captured clock before any child or provider can inspect the bound.
+    /// A spawned task must install the original host, independent read restrictions and clock before dispatch.
     pub(crate) async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
         let future = Box::pin(future);
         let attributed = Box::pin(async {
@@ -221,9 +247,20 @@ impl InvocationScope {
             self.evidence,
             scope_invocation_bounds(
                 self.bounds,
-                Box::pin(super::host_session::scope_session(self.host_session, work)),
+                Box::pin(super::independent::scoped(
+                    self.independent,
+                    super::host_session::scope_session(self.host_session, work),
+                )),
             ),
         ));
+        // Shared ceilings restrict both ordinary and task-owned workers, independently of local admission.
+        let scoped = Box::pin(self.budgets.scope(scoped));
+        let scoped = Box::pin(async move {
+            match self.host_admission {
+                Some(admission) => admission.scope(scoped).await,
+                None => scoped.await,
+            }
+        });
         #[cfg(test)]
         if let Some(clock) = self.clock {
             return clock.scope(scoped).await;

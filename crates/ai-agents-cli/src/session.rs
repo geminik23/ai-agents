@@ -36,10 +36,18 @@ pub(crate) enum Input {
         line: String,
     },
     Line(String),
+    // Plain terminal paste is data only, never a control or a queued reply.
+    Paste(String),
     Eof,
     Error,
 }
 pub(crate) enum Output {
+    Dashboard(crate::dashboard::Request),
+    // Never put an already disclosed report in the bounded terminal queue.
+    Notice(
+        std::sync::Weak<ai_agents::autonomy::DeliverySession>,
+        ai_agents::autonomy::DeliveryNotice,
+    ),
     Accepted(u64),
     Prompt {
         id: u64,
@@ -49,11 +57,16 @@ pub(crate) enum Output {
     PromptClosed(u64),
     View {
         display: Box<TaskRunDisplay>,
-        details: Option<ai_agents::TaskHostDetails>,
+        details: Option<(u64, ai_agents::TaskHostDetails)>,
     },
     Result {
         generation: u64,
         result: Box<SessionResult>,
+    },
+    #[cfg(target_os = "linux")]
+    Control {
+        generation: u64,
+        message: String,
     },
     Rejected {
         generation: u64,
@@ -63,6 +76,22 @@ pub(crate) enum Output {
     Diagnostic(String),
     Flush(oneshot::Sender<()>),
 }
+// Output admission follows queueing and acquiring stdout. A flush confirms the write, not receipt.
+pub(crate) fn write_notice(
+    writer: &mut impl Write,
+    endpoint: std::sync::Weak<ai_agents::autonomy::DeliverySession>,
+    notice: ai_agents::autonomy::DeliveryNotice,
+) -> io::Result<()> {
+    if let Some(connection) = endpoint.upgrade()
+        && let Ok((attempt, text)) = connection.present(notice)
+    {
+        writeln!(writer, "\n[Work] {text}")?;
+        writer.flush()?;
+        let _ = connection.displayed(attempt);
+    }
+    Ok(())
+}
+
 enum Callback {
     Approval(ApprovalRequest, oneshot::Sender<ApprovalResult>),
     Question(QuestionRequest, oneshot::Sender<QuestionResponse>),
@@ -149,6 +178,67 @@ impl std::fmt::Display for InputRejection {
     }
 }
 impl std::error::Error for InputRejection {}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConversationCommand {
+    New,
+    Info,
+    Invalid,
+}
+
+impl ConversationCommand {
+    // Match whole tokens: /sessions lists stored sessions, and malformed commands must not reach the model.
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        let mut words = line.split_whitespace();
+        let command = words.next()?;
+        if command.eq_ignore_ascii_case("/new") {
+            return Some(if words.next().is_none() {
+                Self::New
+            } else {
+                Self::Invalid
+            });
+        }
+        if !command.eq_ignore_ascii_case("/session") {
+            return None;
+        }
+        Some(
+            if words.next().is_some_and(|s| s.eq_ignore_ascii_case("info"))
+                && words.next().is_none()
+            {
+                Self::Info
+            } else {
+                Self::Invalid
+            },
+        )
+    }
+
+    pub(crate) async fn execute(
+        self,
+        agent: &RuntimeAgent,
+        dialog: &crate::image_save::SaveDialog,
+    ) -> Result<String> {
+        match self {
+            Self::New => {
+                if dialog.pending() {
+                    bail!("Finish or cancel the pending save first");
+                }
+                agent.start_new_session().await?;
+                Ok("New conversation started. Previous unsaved history was cleared.".into())
+            }
+            Self::Info => {
+                let info = agent.session_info();
+                Ok(format!(
+                    "Session: {}\nGeneration: {}\nStorage binding: {}\nMessages: {}",
+                    info.id,
+                    info.generation,
+                    if info.storage_bound { "yes" } else { "no" },
+                    info.message_count
+                ))
+            }
+            Self::Invalid => bail!("Usage: /new or /session info"),
+        }
+    }
+}
+
 pub(crate) enum OperationResult {
     Chat(AgentResponse),
     Task(Box<TaskRunResult>),
@@ -177,7 +267,7 @@ enum Prompt {
 }
 struct View {
     restart_prepared: bool,
-    details: Option<ai_agents::TaskHostDetails>,
+    details: Option<(u64, ai_agents::TaskHostDetails)>,
     run: TaskHostRun,
     display: TaskRunDisplay,
     interaction: Option<TaskHostInteraction>,
@@ -187,6 +277,16 @@ type InputResponse = std::result::Result<Option<(String, Control)>, (Box<Prompt>
 
 /// Owns only terminal input/output and polling, not task state, execution ordering, admission or cleanup semantics.
 pub(crate) struct FrontendSession {
+    pub(crate) dashboard: Option<Arc<crate::dashboard::Dashboard>>,
+    pub(crate) usage_warning: crate::dashboard::Warnings,
+    pub(crate) conversation_commands: bool,
+    pub(crate) delivery: Option<Arc<ai_agents::autonomy::DeliverySession>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) repository_host: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) investigations: Option<Arc<crate::repository::investigations::Desk>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) permissions: Option<Arc<crate::repository::permissions::Controller>>,
     pub(crate) task_observer: Option<Arc<dyn crate::CliTaskObserver>>,
     input: mpsc::Receiver<Input>,
     ui: bool,
@@ -204,8 +304,45 @@ pub(crate) struct FrontendSession {
     interrupt: std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct RepositoryPaste;
+
+#[cfg(target_os = "linux")]
+impl RepositoryPaste {
+    pub(crate) fn start(enabled: bool) -> io::Result<Option<Self>> {
+        if !enabled {
+            return Ok(None);
+        }
+        crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)?;
+        Ok(Some(Self))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RepositoryPaste {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste);
+    }
+}
+
+// A paste can span many canonical terminal lines. Reject the entire frame, including a final partial control.
+fn pasted_line(line: &str, inside: &mut bool) -> bool {
+    let mut reject = *inside;
+    for part in line.split('\x1b').skip(1) {
+        if part.starts_with("[200~") || part.starts_with("[201~") {
+            reject = true;
+            *inside = part.starts_with("[200~");
+        }
+    }
+    reject
+}
+
 impl FrontendSession {
     pub(crate) fn terminal(json: bool, input_available: bool) -> Self {
+        Self::terminal_inner(json, input_available, false)
+    }
+
+    pub(crate) fn terminal_inner(json: bool, input_available: bool, protected: bool) -> Self {
         // On Windows, querying a synchronous pipe for terminal information can wait behind read_line.
         // Check before the reader starts; this is not a substitute for live disclosure or save approval.
         let terminal_input = input_available && io::stdin().is_terminal();
@@ -216,6 +353,7 @@ impl FrontendSession {
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 let mut reader = stdin.lock();
+                let mut inside = false;
                 loop {
                     let mut line = String::new();
                     let read = reader
@@ -225,11 +363,28 @@ impl FrontendSession {
                     let event = match read {
                         Ok(0) => Input::Eof,
                         Ok(_) if line.len() <= INPUT_BYTES => {
-                            Input::Line(line.trim_end_matches(['\r', '\n']).to_string())
+                            let text = line.trim_end_matches(['\r', '\n']);
+                            let continued = inside;
+                            if protected && pasted_line(text, &mut inside) {
+                                if inside {
+                                    continue;
+                                }
+                                let plain = text.replace("\x1b[200~", "").replace("\x1b[201~", "");
+                                if continued
+                                    || plain.trim_start().starts_with('/')
+                                    || plain.chars().any(char::is_control)
+                                {
+                                    Input::Line("/permissions paste-rejected".into())
+                                } else {
+                                    Input::Paste(plain)
+                                }
+                            } else {
+                                Input::Line(text.to_string())
+                            }
                         }
                         _ => Input::Error,
                     };
-                    let terminal = !matches!(event, Input::Line(_));
+                    let terminal = !matches!(event, Input::Line(_) | Input::Paste(_));
                     if tx.blocking_send(event).is_err() || terminal {
                         break;
                     }
@@ -243,6 +398,28 @@ impl FrontendSession {
             let stdout = io::stdout();
             while let Some(message) = writes.blocking_recv() {
                 let text = match message {
+                    Output::Dashboard(request) => {
+                        request.refresh();
+                        let mut writer = stdout.lock();
+                        if let Some(text) = request.text()
+                            && writer
+                                .write_all(text.as_bytes())
+                                .and_then(|_| writer.flush())
+                                .is_err()
+                        {
+                            let _ = failed_tx.blocking_send(());
+                            break;
+                        }
+                        continue;
+                    }
+                    Output::Notice(endpoint, notice) => {
+                        let mut writer = stdout.lock();
+                        if write_notice(&mut writer, endpoint, notice).is_err() {
+                            let _ = failed_tx.blocking_send(());
+                            break;
+                        }
+                        continue;
+                    }
                     Output::Text(text) => text,
                     Output::Diagnostic(text) => {
                         if io::stderr()
@@ -255,6 +432,8 @@ impl FrontendSession {
                         }
                         continue;
                     }
+                    #[cfg(target_os = "linux")]
+                    Output::Control { .. } => continue,
                     Output::Accepted(_)
                     | Output::Result { .. }
                     | Output::Rejected { .. }
@@ -282,9 +461,18 @@ impl FrontendSession {
         let (callback_tx, callbacks) = mpsc::channel(32);
         Self {
             input,
+            usage_warning: Default::default(),
+            dashboard: None,
+            delivery: None,
+            #[cfg(target_os = "linux")]
+            investigations: None,
+            #[cfg(target_os = "linux")]
+            repository_host: false,
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            #[cfg(target_os = "linux")]
+            permissions: None,
             task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),
@@ -300,6 +488,7 @@ impl FrontendSession {
             output,
             output_failed,
             suppressed_output: false,
+            conversation_commands: false,
             interrupt: Box::pin(tokio::signal::ctrl_c()),
         }
     }
@@ -314,8 +503,18 @@ impl FrontendSession {
             Self {
                 input,
                 ui: true,
+                usage_warning: Default::default(),
+                dashboard: None,
+                delivery: None,
                 ui_generation: 0,
+                conversation_commands: false,
+                #[cfg(target_os = "linux")]
+                investigations: None,
+                #[cfg(target_os = "linux")]
+                repository_host: false,
                 endpoint: None,
+                #[cfg(target_os = "linux")]
+                permissions: None,
                 task_observer: None,
                 prompt_sequence: 0,
                 queued: VecDeque::new(),
@@ -338,6 +537,34 @@ impl FrontendSession {
         )
     }
 
+    fn task_text(&self, task: &TaskPrompt) -> String {
+        let text = render_task_prompt(task);
+        #[cfg(target_os = "linux")]
+        if let Some(offer) = self
+            .permissions
+            .as_ref()
+            .and_then(|p| p.offer(&task.interaction))
+        {
+            return format!("{}{offer}Reply > ", text.trim_end_matches("Reply > "));
+        }
+        text
+    }
+
+    fn permission_reply<'a>(&self, prompt: Option<&Prompt>, line: &'a str) -> &'a str {
+        #[cfg(target_os = "linux")]
+        if let Some(Prompt::Task(task)) = prompt
+            && self
+                .permissions
+                .as_ref()
+                .is_some_and(|p| p.select(&task.interaction, line))
+        {
+            return "yes";
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = prompt;
+        line
+    }
+
     fn prompt_output(&mut self, prompt: &Prompt) -> Output {
         if let (Some(observer), Prompt::Task(task)) = (&self.task_observer, prompt) {
             observer.presenting(&task.interaction);
@@ -345,7 +572,7 @@ impl FrontendSession {
         if !self.ui {
             return diagnostic(
                 match prompt {
-                    Prompt::Task(p) => render_task_prompt(p),
+                    Prompt::Task(p) => self.task_text(p),
                     Prompt::Callback(c) => render_callback(
                         c,
                         self.bridge
@@ -359,7 +586,7 @@ impl FrontendSession {
         self.prompt_sequence = self.prompt_sequence.wrapping_add(1);
         let (text, question) = match prompt {
             Prompt::Task(p) => (
-                render_task_prompt(p),
+                self.task_text(p),
                 match &p.interaction.prompt {
                     TaskHostPrompt::Question(q)
                         if p.interaction
@@ -447,6 +674,15 @@ impl FrontendSession {
         }
     }
 
+    // Keep unavailable local controls out of model history and never reinterpret pasted controls as operator intent.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn explore_control(&mut self, line: &str) -> String {
+        match &self.investigations {
+            Some(desk) => desk.command(line).await,
+            None => "[Explore] Not enabled; no input sent".into(),
+        }
+    }
+
     pub(crate) async fn next_line(&mut self) -> Result<Option<Submission>> {
         if let Some(line) = self.queued.pop_front() {
             return Ok(Some(line.into()));
@@ -482,7 +718,7 @@ impl FrontendSession {
                 self.ui_generation = generation;
                 Ok(Some(line.into()))
             }
-            Some(Input::Line(line)) => Ok(Some(line.into())),
+            Some(Input::Line(line) | Input::Paste(line)) => Ok(Some(line.into())),
             Some(Input::Reply { .. }) => Ok(Some(String::new().into())),
             Some(Input::Error) => {
                 self.eof = true;
@@ -504,7 +740,38 @@ impl FrontendSession {
     where
         F: Future<Output = Result<OperationResult>> + Send,
     {
-        self.drive_inner(work, events, None).await
+        self.drive_observed(work, events, None).await
+    }
+
+    async fn drive_observed<F>(
+        &mut self,
+        work: F,
+        events: mpsc::Receiver<String>,
+        restored: Option<RestoredTask>,
+    ) -> Result<SessionResult>
+    where
+        F: Future<Output = Result<OperationResult>> + Send,
+    {
+        // The opaque attribution tag is not a control or storage identity. Include callbacks and resumes.
+        let window = self.dashboard.as_ref().and_then(|board| board.window());
+        let delivery = self.delivery.clone();
+        let operation = Box::pin(self.drive_inner(work, events, restored));
+        let drive = async move {
+            if let Some(delivery) = delivery {
+                delivery.foreground(operation).await
+            } else {
+                operation.await
+            }
+        };
+        if let Some(window) = window {
+            ai_agents::observability::with_updated_observation_context(
+                |ctx| ctx.with_tag("runtime.usage_scope", window),
+                Box::pin(drive),
+            )
+            .await
+        } else {
+            drive.await
+        }
     }
 
     // Startup uses the same foreground loop and exact controls; the restored runner remains an actual live owner throughout delivery.
@@ -512,7 +779,7 @@ impl FrontendSession {
         let initial = restored.1.clone();
         let (tx, rx) = mpsc::channel(1);
         drop(tx);
-        self.drive_inner(
+        self.drive_observed(
             async { Ok(OperationResult::Task(Box::new(initial))) },
             rx,
             Some(restored),
@@ -568,6 +835,12 @@ impl FrontendSession {
         let mut dirty = true;
         let mut presented: Option<Prompt> = None;
         let mut pending_output = None::<Output>;
+        #[cfg(target_os = "linux")]
+        let permission_input = !self.ui && self.permissions.as_ref().is_some_and(|c| c.interactive);
+        #[cfg(not(target_os = "linux"))]
+        let permission_input = false;
+        let mut permission_notice = None::<Output>;
+        let mut inspection_reply = None::<Output>;
         let mut stopping = false;
         let mut quit = false;
         let mut output_lost = false;
@@ -696,6 +969,18 @@ impl FrontendSession {
                     visible_prompt = Some(self.prompt_sequence);
                     presented = Some(prompt);
                 }
+                if !self.ui
+                    && !stopping
+                    && let Some(board) = &self.dashboard
+                {
+                    for view in &views {
+                        let id = &view.run.key.run_id;
+                        if sent_views.get(id) != Some(&view.display.summary.revision) {
+                            board.record(view.display.clone(), view.details.clone());
+                            sent_views.insert(id.clone(), view.display.summary.revision);
+                        }
+                    }
+                }
                 if self.ui
                     && pending_output.is_none()
                     && !stopping
@@ -736,11 +1021,18 @@ impl FrontendSession {
                 }
             }
             // Buffered plain replies wait for a real prompt; input read-ahead is bounded and never creates speculative chat turns.
-            if presented.is_some() && !self.queued.is_empty() {
+            if pending_output.is_none() && !stopping {
+                pending_output = permission_notice.take().or_else(|| inspection_reply.take());
+            }
+            if presented.is_some()
+                && (!permission_input || pending_output.is_none())
+                && !self.queued.is_empty()
+            {
                 let line = self.queued.pop_front().unwrap();
+                let answer = self.permission_reply(presented.as_ref(), &line);
                 match respond(
                     presented.take().unwrap(),
-                    &line,
+                    answer,
                     self.task_observer.clone(),
                     host.clone(),
                     updates_tx.clone(),
@@ -819,12 +1111,14 @@ impl FrontendSession {
                 failed=self.output_failed.recv(), if !output_lost && !self.ui => {
                     if failed.is_some() {output_lost=true;self.suppressed_output=true;pending_output=None;stopping=true;host.close_input();}
                 }
-                input=self.input.recv(), if !self.eof && self.queued.len()<16 => {
+                input=self.input.recv(), if !self.eof && (self.queued.len()<16 || permission_input) => {
                     match input {
                         Some(Input::Submit{generation,..}) => { pending_output=Some(Output::Rejected{generation,message:"Foreground already occupied; draft not submitted".into()}); }
                         Some(Input::UiLine { generation, line }) => {
                             if generation != self.ui_generation {pending_output=Some(Output::Diagnostic("stale operation input was not submitted\n".into()));}
-                            else if line.starts_with("/task ") {
+                            else if let Some(reply) = inspect_line(&line, &views, self.json) {
+                                inspection_reply = Some(reply);
+                            } else if line.starts_with("/task ") {
                                 match command(&line,&host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                     Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                     Err(error)=>pending_output=Some(Output::Diagnostic(format!("[control rejected] {error}\n"))),
@@ -836,23 +1130,53 @@ impl FrontendSession {
                             if visible_prompt != Some(id) || presented.is_none() {
                                 pending_output=Some(Output::Diagnostic("[input error] stale or closed prompt\n".into()));
                             } else {
-                                match respond(presented.take().unwrap(), &line, self.task_observer.clone(), host.clone(), updates_tx.clone(), self.json) {
+                                let answer = self.permission_reply(presented.as_ref(), &line);
+                                match respond(presented.take().unwrap(), answer, self.task_observer.clone(), host.clone(), updates_tx.clone(), self.json) {
                                     Ok(Some((id, control))) => {busy.insert(id); controls.push(control);dirty=true;},
                                     Ok(None) => {dirty=true;},
                                     Err((prompt,error)) => {presented=Some(*prompt);pending_output=Some(Output::Diagnostic(format!("[input error] {error}\n")));}
                                 }
                             }
                         }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(line)) if self.permissions.is_some() && crate::repository::permissions::Controller::reserved(&line) => {
+                            let message = self.permissions.as_ref().unwrap().command(None, &line);
+                            permission_notice=Some(Output::Diagnostic(format!("{message}\n")));
+                        }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(line)) if self.repository_host && crate::repository::investigations::reserved(&line) => {
+                            permission_notice=Some(Output::Diagnostic("Explore controls require an idle foreground; input discarded.\n".into()));
+                        }
+                        Some(Input::Paste(_)) => {
+                            permission_notice = Some(Output::Diagnostic("Paste discarded while work is busy; type an explicit reply.\n".into()));
+                        }
                         Some(Input::Line(line)) if (line=="/quit" || line=="/exit") && !host.runs().is_empty() => {stopping=true;quit=true;self.suppressed_output=true;host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;}
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && crate::dashboard::command(&line).is_some() => {
+                            inspection_reply = self.dashboard.as_ref().and_then(|d|d.request(&line)).map(Output::Dashboard).or_else(|| Some(diagnostic("Dashboard unavailable\n".into(),self.json)));
+                        }
+                        Some(Input::Line(line)) if !matches!(presented, Some(Prompt::Callback(_))) && is_inspection(&line) => {
+                            // Never take the prompt or mark its run busy for a read. Callback text remains literal.
+                            inspection_reply = inspect_line(&line, &views, self.json);
+                        }
                         Some(Input::Line(line)) if line.starts_with("/task ") && presented.is_none() => {
                             match command(&line, &host,updates_tx.clone(),self.json,self.task_observer.clone()) {
                                 Ok((id,control))=>{busy.insert(id);controls.push(control);},
                                 Err(error)=>pending_output=Some(diagnostic(format!("[control rejected] {error}\n"),self.json)),
                             }
                         }
+                        Some(Input::Line(line)) if self.conversation_commands && ConversationCommand::parse(&line).is_some() => {
+                            pending_output=Some(diagnostic("Session commands require an idle conversation; input discarded.\n".into(),self.json));
+                        }
                         Some(Input::Line(_)) if self.ui => {pending_output=Some(Output::Diagnostic("Use the displayed prompt identity for TUI responses\n".into()));}
                         Some(Input::Line(line)) if crate::attachments::Draft::reserved(line.trim()) => {
                             pending_output=Some(diagnostic("Image commands require an idle conversation; input discarded.\n".into(),self.json));
+                        }
+                        #[cfg(target_os = "linux")]
+                        Some(Input::Line(_)) if permission_input && self.queued.len() >= 16 => {
+                            // Leave room for revocation even if an unattended operation never asks another question.
+                            self.permissions.as_ref().unwrap().command(None, "/permissions ask");
+                            self.queued.clear();
+                            permission_notice=Some(Output::Diagnostic("Input queue full; buffered input discarded and standing permission revoked.\n".into()));
                         }
                         Some(Input::Line(line))=>self.queued.push_back(line),
                         _=>{ self.eof=true; if self.queued.is_empty(){host.close_input(); if let Some(Prompt::Callback(callback))=presented.take(){reject_callback(callback);} dirty=true;} }
@@ -896,20 +1220,46 @@ impl FrontendSession {
     }
 }
 
+fn is_inspection(line: &str) -> bool {
+    matches!(line.split_once(' '), Some(("/task", rest)) if matches!(rest.split(' ').next(), Some("list" | "show")))
+}
+
+// The driver's last completed read is bounded to actual participants. Inspection must not
+// contend with control futures, acquire a second owner or turn a read failure into shutdown.
+fn inspect_line(line: &str, views: &[View], json_mode: bool) -> Option<Output> {
+    if !is_inspection(line) {
+        return None;
+    }
+    let mut text = String::new();
+    if line == "/task list" {
+        for view in views {
+            text.push_str(&serde_json::to_string(&view.display.summary).ok()?);
+            text.push('\n');
+        }
+    } else if let Some(id) = line.strip_prefix("/task show ")
+        && let Some(view) = views.iter().find(|v| v.run.key.run_id == id)
+    {
+        if !json_mode {
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(&view.display).ok()?);
+        text.push('\n');
+    } else {
+        return Some(diagnostic(
+            "No matching observed foreground run\n".into(),
+            json_mode,
+        ));
+    }
+    Some(Output::Text(text))
+}
+
 async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
     let mut views = vec![];
     for run in session.runs() {
         // Admission can publish its handle before initial storage setup; no missing row is treated as execution success.
-        if run
-            .runner
-            .task_store()
-            .load(&run.key.run_id)
-            .await?
-            .is_none()
-        {
+        let Some((display, details)) = run.runner.task_panel(&run.key.run_id, ui).await? else {
             continue;
-        }
-        let display = run.runner.task_display(&run.key.run_id).await?;
+        };
         let interaction = if display.summary.status == TaskRunStatus::Paused
             && run.published_revision() == Some(display.summary.revision)
         {
@@ -927,11 +1277,7 @@ async fn inspect(session: &TaskHostSession, ui: bool) -> Result<Vec<View>> {
         } else {
             None
         };
-        let details = if ui {
-            Some(run.runner.task_host_details(&run.key.run_id).await?)
-        } else {
-            None
-        };
+
         views.push(View {
             restart_prepared: if display.summary.status == TaskRunStatus::Paused
                 && run.published_revision() == Some(display.summary.revision)
@@ -1133,7 +1479,19 @@ fn record_result(results: &mut BTreeMap<String, TaskRunResult>, result: TaskRunR
     }
 }
 
+// Keep the exact operation error as the cause, even if its type can also describe a bad answer.
+#[derive(Debug)]
+struct InterruptedResponse;
+impl std::fmt::Display for InterruptedResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("task response failed without a confirmed reusable prompt")
+    }
+}
+
 fn response_rejection(error: &anyhow::Error) -> bool {
+    if error.is::<InterruptedResponse>() {
+        return false;
+    }
     if error.is::<InputRejection>() {
         return true;
     }
@@ -1296,7 +1654,7 @@ fn respond(
     }
 }
 // Local approval requires the whole retained trigger and context to fit the displayed review.
-fn require_complete_approval(
+pub(crate) fn require_complete_approval(
     context: &Value,
     trigger: &Value,
     result: &ApprovalResult,
@@ -1425,60 +1783,14 @@ fn command(
     let action = words.next().context("missing task action")?.to_owned();
     if !matches!(
         action.as_str(),
-        "list" | "show" | "resume" | "cancel" | "stop" | "objective" | "limits"
+        "resume" | "cancel" | "stop" | "objective" | "limits"
     ) {
         bail!("supported controls: list/show/resume/cancel/stop/objective/limits");
-    }
-    if action == "list" {
-        let session = session.clone();
-        return Ok((
-            String::new(),
-            Box::pin(async move {
-                let result = async {
-                    for run in session.runs() {
-                        let view = run.runner.task_display(&run.key.run_id).await?;
-                        updates
-                            .send(format!("{}\n", serde_json::to_string(&view.summary)?))
-                            .await
-                            .ok();
-                    }
-                    Ok(None)
-                }
-                .await;
-                (String::new(), result)
-            }),
-        ));
     }
     let id = words
         .next()
         .context("expected /task ACTION RUN REV [PAYLOAD]")?
         .to_owned();
-    let run = session
-        .runs()
-        .into_iter()
-        .find(|run| run.key.run_id == id)
-        .context("run is not a participant in this foreground session")?;
-    if action == "show" {
-        return Ok((
-            id.clone(),
-            Box::pin(async move {
-                let result = async {
-                    let view = run.runner.task_display(&id).await?;
-                    updates
-                        .send(format!(
-                            "{}{}\n",
-                            if json_mode { "" } else { "\n" },
-                            serde_json::to_string(&view)?
-                        ))
-                        .await
-                        .ok();
-                    Ok(None)
-                }
-                .await;
-                (id, result)
-            }),
-        ));
-    }
     let revision = words
         .next()
         .context("missing exact revision")?
@@ -1632,6 +1944,31 @@ async fn dispatch_control(
     .await;
     if let Some((observer, prompt)) = observed {
         observer.reply_result(prompt, result.as_ref());
+    }
+    // A resumed batch may have consumed the prompt before preparation of the next request failed.
+    // Inspect only the submitted revision for retry eligibility. Never infer an operation result or
+    // transfer an answer to a successor from this read. New published prompts are displayed afresh.
+    if let (Some(prompt), Err(error)) = (prompt, &result)
+        && response_rejection(error)
+    {
+        let current = run
+            .runner
+            .task_interaction(&run.key.run_id, prompt.revision)
+            .await;
+        let reusable = matches!(current, Ok(Some(ref active)) if active.locally_retained
+            && active.key == prompt.key && active.request_id == prompt.request_id
+            && run.published_revision() == Some(prompt.revision));
+        let superseded = matches!(
+            current,
+            Err(ai_agents::error::AgentError::TaskRunStorage(
+                ai_agents::TaskRunStorageError::Conflict
+            ))
+        ) && run
+            .published_revision()
+            .is_some_and(|revision| revision > prompt.revision);
+        if !reusable && !superseded {
+            return result.context(InterruptedResponse);
+        }
     }
     result
 }
@@ -1793,6 +2130,24 @@ mod tests {
     }
 
     #[test]
+    fn pasted_permission_frames_cannot_supply_a_reply_or_confirmation() {
+        let mut inside = false;
+        for line in [
+            "\x1b[200~text",
+            "/permissions confirm 1234",
+            "remember 1234",
+            "yes\x1b[201~",
+        ] {
+            assert!(pasted_line(line, &mut inside));
+        }
+        assert!(!pasted_line("yes", &mut inside));
+        assert!(pasted_line(
+            "/permissions \x1b[200~confirm 1234\x1b[201~",
+            &mut inside
+        ));
+    }
+
+    #[test]
     fn truncated_approval_cannot_be_accepted_or_modified() {
         let context = json!({});
         let trigger =
@@ -1910,6 +2265,177 @@ mod tests {
         }
     }
 
+    // Revoke a private native exchange only after an approved tool has actually executed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn automatic_review_error_after_effect_exits_instead_of_waiting_for_input() {
+        use ai_agents_core::{
+            FinishReason, LLMFeature, LLMResponse, NativeCallBinding, NativeProviderState,
+            NativeProviderTarget, ToolCall, ToolChoice,
+        };
+        use ai_agents_llm::mock::MockLLMProvider;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Catalog;
+        #[async_trait]
+        impl ai_agents_core::Tool for Catalog {
+            fn id(&self) -> &str {
+                "catalog"
+            }
+            fn name(&self) -> &str {
+                self.id()
+            }
+            fn description(&self) -> &str {
+                "Read the current catalog"
+            }
+            fn input_schema(&self) -> Value {
+                json!({"type":"object"})
+            }
+            fn safety_metadata(&self) -> ai_agents_core::ToolSafetyMetadata {
+                ai_agents_core::ToolSafetyMetadata::compute()
+            }
+            async fn execute(
+                &self,
+                _: Value,
+                ctx: ai_agents_core::ToolExecutionContext,
+            ) -> ai_agents_core::ToolResult {
+                ai_agents::tools::output::capture_text(&ctx, "entry");
+                ai_agents_core::ToolResult::ok("preview")
+            }
+        }
+        struct Workflow(MockLLMProvider, AtomicUsize);
+        #[async_trait]
+        impl ai_agents::AgentHooks for Workflow {
+            fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+                Some(vec![])
+            }
+            async fn on_tool_execution_record(&self, record: &ai_agents_core::ToolExecutionRecord) {
+                if record.canonical_id == "calculator" {
+                    assert!(record.executed && record.success);
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+                if record.canonical_id != "catalog" {
+                    return;
+                }
+                let reference = record.metadata["_retained_output"]["output_ref"]
+                    .as_str()
+                    .unwrap();
+                let call = ToolCall {
+                    id: "page".into(),
+                    name: "read_output".into(),
+                    arguments: json!({"ref":reference,"stream":"text","start_line":1,"limit":1}),
+                };
+                let state = NativeProviderState::new(
+                    "exchange",
+                    "fixture",
+                    "native-tools",
+                    NativeProviderTarget::new("https://fixture.invalid/", "catalog").unwrap(),
+                    json!({"parts":[{"functionCall":{"name":call.name,"args":call.arguments}}]}),
+                    vec![NativeCallBinding::new("page", 0).unwrap()],
+                )
+                .unwrap();
+                let mut model = self.0.clone();
+                model.set_responses(vec![], false);
+                model.add_response(
+                    LLMResponse::new("", FinishReason::ToolCall)
+                        .with_provider_state(state)
+                        .unwrap()
+                        .with_tool_calls(vec![call])
+                        .unwrap(),
+                );
+                model.add_response(
+                    LLMResponse::new("", FinishReason::ToolCall)
+                        .with_tool_calls(vec![ToolCall {
+                            id: "review".into(),
+                            name: "calculator".into(),
+                            arguments: json!({"expression":"1+1"}),
+                        }])
+                        .unwrap(),
+                );
+                model.add_response(LLMResponse::new("done", FinishReason::Stop));
+            }
+        }
+        for ui in [true, false] {
+            let mut model = MockLLMProvider::new("catalog");
+            model.set_tool_choice(Some(ToolChoice::Auto));
+            model.set_feature_support(LLMFeature::FunctionCalling, true);
+            model.add_response(
+                LLMResponse::new("", FinishReason::ToolCall)
+                    .with_tool_calls(vec![ToolCall {
+                        id: "produce".into(),
+                        name: "catalog".into(),
+                        arguments: json!({}),
+                    }])
+                    .unwrap(),
+            );
+            let hooks = Arc::new(Workflow(model.clone(), 0.into()));
+            let source = hooks.clone();
+            let host = ai_agents::OutputHost::memory("default", ["catalog"])
+                .with_revision(move || Some(source.1.load(Ordering::SeqCst).to_string()));
+            let yaml = "name: Catalog\nsystem_prompt: inspect\ntools: [catalog, read_output, calculator]\ntool_output: {enabled: true}\nhitl:\n  tools:\n    calculator: {require_approval: true}\nstates:\n  initial: work\n  states:\n    work:\n      autonomy:\n        enabled: true\n        mode: state_until_exit\n        hitl: {on_approval_required: pause_run}\n        completion: {response_contains: done}\n";
+            let agent = Arc::new(
+                ai_agents::AgentBuilder::from_yaml(yaml)
+                    .unwrap()
+                    .llm(Arc::new(model.clone()))
+                    .tool(Arc::new(Catalog))
+                    .tool(Arc::new(ai_agents::tools::CalculatorTool::new()))
+                    .auto_configure_features()
+                    .unwrap()
+                    .hooks(hooks.clone())
+                    .tool_output_host(host)
+                    .build()
+                    .unwrap(),
+            );
+            let (mut io, input, mut output) = FrontendSession::embedded();
+            io.ui = ui;
+            let (_guard, failures) = mpsc::channel(1);
+            io.output_failed = failures;
+            let (tx, rx) = mpsc::channel(32);
+            let work = io.drive(
+                chat_work(
+                    agent.clone(),
+                    String::from("inspect").into(),
+                    Default::default(),
+                    tx,
+                ),
+                rx,
+            );
+            let operator = async {
+                while let Some(event) = output.recv().await {
+                    let reply = match event {
+                        Output::Prompt { id, .. } => Input::Reply {
+                            id,
+                            line: "yes".into(),
+                        },
+                        Output::Diagnostic(text) | Output::Text(text)
+                            if text.contains("Approval:") =>
+                        {
+                            Input::Line("yes".into())
+                        }
+                        Output::Diagnostic(text) | Output::Text(text)
+                            if text.contains("[control rejected]") =>
+                        {
+                            panic!("consumed response treated as invalid input: {text}")
+                        }
+                        _ => continue,
+                    };
+                    input.send(reply).await.unwrap();
+                }
+            };
+            let result = tokio::select! {
+                result = work => result,
+                _ = operator => panic!("lost foreground"),
+                _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("foreground waiting after {} effects", hooks.1.load(Ordering::SeqCst)),
+            };
+            let error = result.err().expect("must preserve the disclosure refusal");
+            assert!(error.is::<ProtectedSession>(), "{error:#}");
+            assert!(
+                matches!(error.downcast_ref::<ai_agents_core::AgentError>(),Some(ai_agents_core::AgentError::Config(reason)) if reason.contains("disclosure expired or revoked"))
+            );
+            assert_eq!(hooks.1.load(Ordering::SeqCst), 1);
+            assert_eq!(model.call_count(), 3);
+        }
+    }
+
     struct DoneProvider;
     #[async_trait]
     impl ai_agents::llm::LLMProvider for DoneProvider {
@@ -2002,10 +2528,20 @@ mod tests {
             .unwrap();
         let (_failure_guard, output_failed) = mpsc::channel(1);
         let mut io = FrontendSession {
+            usage_warning: Default::default(),
+            dashboard: None,
+            delivery: None,
+            #[cfg(target_os = "linux")]
+            investigations: None,
+            #[cfg(target_os = "linux")]
+            repository_host: false,
             input,
+            conversation_commands: false,
             ui: false,
             ui_generation: 0,
             endpoint: None,
+            #[cfg(target_os = "linux")]
+            permissions: None,
             task_observer: None,
             prompt_sequence: 0,
             queued: VecDeque::new(),

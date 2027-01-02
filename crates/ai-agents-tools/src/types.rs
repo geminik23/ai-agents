@@ -210,6 +210,11 @@ pub struct FileVersionStore {
 }
 
 impl FileVersionStore {
+    /// Forget session-local reads so a new conversation must inspect a file before writing it.
+    pub fn clear(&self) {
+        self.inner.write().clear();
+    }
+
     /// Captures remembered reads as recovery data; restored writes must still compare actual current file contents.
     pub fn snapshot(&self) -> Vec<FileVersionEvidence> {
         let mut values: Vec<_> = self.inner.read().values().cloned().collect();
@@ -1043,15 +1048,18 @@ impl CommandRunner for ProcessCommandRunner {
                 };
             }
         };
+        let tap = parking_lot::Mutex::new(crate::output::Pipes::new(&ctx));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let result = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
-            collect_process_output(child.wait(), stdout, stderr, max_output_chars),
+            collect_observed_output(child.wait(), stdout, stderr, max_output_chars, Some(&tap)),
         )
         .await;
         match result {
             Ok(Ok((status, stdout, stderr))) => {
+                tap.into_inner()
+                    .finish(status.code(), !stdout.read_failed, !stderr.read_failed);
                 command_output_response(status, stdout, stderr, request, max_output_chars)
             }
             interrupted => {
@@ -1092,6 +1100,7 @@ pub type CommandRunnerSlot = Arc<RwLock<Arc<dyn CommandRunner>>>;
 
 // The wait and both readers are owned by this future, so wait failure or cancellation closes the read ends synchronously.
 // Reader I/O failures stay partial captures rather than aborting otherwise running work or implying uncertain effects.
+#[cfg(test)]
 async fn collect_process_output<W, O, E>(
     wait: W,
     stdout: Option<O>,
@@ -1107,10 +1116,29 @@ where
     O: tokio::io::AsyncRead + Unpin,
     E: tokio::io::AsyncRead + Unpin,
 {
+    collect_observed_output(wait, stdout, stderr, limit, None).await
+}
+
+async fn collect_observed_output<W, O, E>(
+    wait: W,
+    stdout: Option<O>,
+    stderr: Option<E>,
+    limit: usize,
+    tap: Option<&parking_lot::Mutex<crate::output::Pipes>>,
+) -> std::io::Result<(
+    std::process::ExitStatus,
+    BoundedProcessOutput,
+    BoundedProcessOutput,
+)>
+where
+    W: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+    O: tokio::io::AsyncRead + Unpin,
+    E: tokio::io::AsyncRead + Unpin,
+{
     tokio::try_join!(
         wait,
-        async { Ok(read_pipe_bounded(stdout, limit).await) },
-        async { Ok(read_pipe_bounded(stderr, limit).await) },
+        async { Ok(drain_pipe(stdout, limit, tap, 0).await) },
+        async { Ok(drain_pipe(stderr, limit, tap, 1).await) },
     )
 }
 
@@ -1233,12 +1261,27 @@ fn decode_process_output(output: &mut BoundedProcessOutput, pending: &mut Vec<u8
     }
 }
 
+#[cfg(test)]
 async fn read_pipe_bounded<R>(pipe: Option<R>, max_chars: usize) -> BoundedProcessOutput
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    drain_pipe(pipe, max_chars, None, 0).await
+}
+
+// Offer raw chunks before lossy decoding. Both pipes share one budget; no storage I/O runs here.
+async fn drain_pipe<R>(
+    pipe: Option<R>,
+    max_chars: usize,
+    tap: Option<&parking_lot::Mutex<crate::output::Pipes>>,
+    stream: usize,
+) -> BoundedProcessOutput
 where
     R: tokio::io::AsyncRead + Unpin,
 {
     let mut output = BoundedProcessOutput::new(max_chars);
     let Some(mut pipe) = pipe else {
+        output.read_failed = tap.is_some();
         return output;
     };
     let mut pending = Vec::new();
@@ -1252,6 +1295,9 @@ where
                 break;
             }
         };
+        if let Some(tap) = tap {
+            tap.lock().push(stream, &buffer[..read]);
+        }
         pending.extend_from_slice(&buffer[..read]);
         decode_process_output(&mut output, &mut pending, false);
     }
@@ -1408,6 +1454,11 @@ pub fn current_task_todo_store() -> ai_agents_core::Result<Option<TodoStore>> {
 }
 
 impl TodoStore {
+    /// A session change must not discard the coordinating run's canonical list.
+    pub fn is_run_bound(&self) -> bool {
+        self.inner.read().binding.is_some()
+    }
+
     /// Return a snapshot of all todo items.
     pub fn list(&self) -> Vec<TodoItem> {
         self.inner.read().items.clone()
@@ -1631,6 +1682,37 @@ mod tests {
         assert!(truncated);
         assert!(output.contains("FINAL-ERROR"));
         assert!(output.chars().count() <= 20);
+    }
+
+    #[tokio::test]
+    async fn capture_middle_before_preview_and_keep_proof_after_quota_loss() {
+        use crate::output::{Capture, Pipes, capture_attempt, observe_process};
+        let ctx = crate::ToolExecutionContext::test("command");
+        let text = format!("{}middle\r\n{}", "row\n".repeat(5000), "row\n".repeat(4999));
+        for budget in [text.len(), text.len() + 3] {
+            let ((preview, proof), capture) = capture_attempt(
+                &ctx,
+                Some(budget),
+                observe_process(&ctx, Some("middle"), async {
+                    let tap = parking_lot::Mutex::new(Pipes::new(&ctx));
+                    let result = drain_pipe(Some(text.as_bytes()), 64, Some(&tap), 0).await;
+                    let error = drain_pipe(Some(&b"err"[..]), 0, Some(&tap), 1).await;
+                    tap.into_inner()
+                        .finish(Some(0), !result.read_failed, !error.read_failed);
+                    result.render()
+                }),
+            )
+            .await;
+            assert!(preview.1 && !preview.0.contains("middle"));
+            assert_eq!(proof.unwrap().stdout_line, Some(true));
+            if budget == text.len() {
+                assert!(matches!(capture, Capture::Limit));
+            } else {
+                assert!(
+                    matches!(capture,Capture::Process{stdout,stderr} if stdout == text && stderr == "err")
+                );
+            }
+        }
     }
 
     #[tokio::test]

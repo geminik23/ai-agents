@@ -1,5 +1,59 @@
 # Changelog
 
+## 1.4.0 - 2027-01-02
+
+### Added
+- Task dashboard: inspect progress, independent work, context, output and optional usage warnings in either terminal without answering a pending decision
+- Repository completion: distinguish retained changes from reverted edits, optionally check all resolved file targets and required text, and inspect current source ranges in validation results
+- Session permissions: choose individual review, remember exact commands or enable and revoke trusted local access in the Linux repository CLI and TUI
+- Independent work: keep chatting during bounded read-only tasks in a Rust host or opt into selected-file investigations with shared limits and idle results in the Linux repository CLI
+- Result delivery: receive current authorized notices in Rust and embedded terminal hosts and retry unconfirmed notices on reconnect without rerunning work
+- Shared budgets: limit model, tool and command calls, time and verified provider costs across chat and tasks in one Rust host, with separate usage warnings
+- Usage reports: inspect the source of each token count, role-specific totals, simulated calls and partial cost estimates with optional cache creation rates
+- Repository discovery: search in either Linux repository mode and opt into scoped instructions, task change ranges and file-specific Git comparisons
+- Task recovery: compare verified attempts and show selected failure reasons while retaining the existing repair and replanning limits
+- Task working context: share selected verification facts and source visibility with the next primary request through a Rust validator or the Linux repository host
+- Prepared configurations: edit agent names, prompts and host bindings in Rust while retaining YAML iteration limits, image restrictions, memory settings and tool output policy
+- Tool output: opt into bounded retention, literal search and line reads from a previous execution with a Rust host or Linux repository session
+- Private lookups: resume approval and capacity waits with the live task owner and keep native replay material out of saved history
+- Actor memory: batch automatic fact extraction by turn and resume pending input from named SQLite sessions
+- Conversations: start a new conversation and inspect its identity in Rust, the plain CLI or TUI without changing how reset and saved sessions work
+- Memory: configure retained summary length and opt into estimated context-based compaction before chat and task requests, including single-model Linux repository sessions with separate consent
+
+### Changed
+- Retained output: explain one-request page visibility and cursor behavior to models using the optional readers
+- Workspace policies: use a canonical local policy path without symbolic links so replacement invalidates validation
+- Memory extensions: report extraction failures as errors, reserve empty success for completed input and return an explicit changes array for relationship evaluation
+- Custom memory: provide atomic budget trimming to support automatic eviction when the stored history exceeds its budget
+- Task history: scoped tasks skip whole-store summarization and report any remaining storage budget overflow
+
+### Fixed
+- Autonomous tasks: avoid Debug stack overflows when generating agents, delivering nested messages or resuming child questions during host validation
+- Ollama usage: preserve available counts as provisional when a decoded non-streaming response fails message or completion checks
+- Repository checks: distinguish an unusable exit report interpretation from a wrong answer instead of automatically rewriting the answer
+- Interactive tasks: surface a failed continuation after an approval is consumed instead of waiting for another answer to a closed prompt
+- Retained output: keep retired private reader receipts out of later model requests so a corrected task can use a fresh source without replaying the old lookup
+- Task validation: reject incomplete model judgments and unexpected tool requests even when the response contains valid JSON
+- Repository investigations: apply configured search limits before binding a direct lookup so the executor can verify the exact operation
+- Stream usage: require a clean transport end after the Chat or OpenRouter marker before accepting final usage
+- Search pages: preserve complete JSON rows after an offset and distinguish skipped files from a complete scan
+- Repository requests: distinguish unclear instructions from missing file contents when deciding whether an edit or test is required
+- Repository visibility: exclude nested repositories from direct reads, listings, discovery and restricted test inputs
+- Edit recovery: respect repository read exclusions in edit diagnostics and allow a fresh foreground read without renewing stale approvals or checks
+- Task evidence: prevent a replacement host implementation from consuming an operation selected for the previous one
+- Tool records: preserve the executor's classification and admission details when a tool returns conflicting metadata
+- Repository evidence: distinguish incomplete command receipts and pre-existing artifacts from failed checks and recheck replaced artifacts before suggesting repairs
+- Model limits: enforce the Rust host's admission across background memory work, concurrent children and broadcasts. Keep the host scope open until queued calls have started.
+- Session restore: keep the current conversation when a snapshot is rejected and block reuse after an interrupted or unverified custom memory restore
+- Context writes: reject empty paths and report non-object parents without replacing their values. The plain CLI now reports failed nested writes instead of printing a success message.
+- State transitions: check required inputs and select the current actor before timeout actions. Supply required keys before entry and move any initial values to host input or defaults.
+- Private lookups: reject expired reviews and model waits before consuming the pause so the host can still cancel it
+- Repository checks: verify named Cargo tests through a separate libtest result pipe instead of accepting success lines printed to stdout
+- Personal memory: separate failed and completed input and avoid repeating relationship changes when retrying storage
+- Summarization: reject incomplete or empty model summaries before replacing history
+- Task recovery: avoid repeating completed compaction calls and start hooks when resuming after a capacity pause
+- Memory budgets: remove the smallest safe prefix needed for the estimated excess and report unsatisfied limits
+
 ## 1.3.0 - 2026-12-26
 
 ### Added

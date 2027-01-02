@@ -40,7 +40,7 @@ agent.yaml
 
 ## Task evaluation foundation {#development-task-evaluation-foundation}
 
-Version 1.3 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
+Version 1.4 supports typed task operations through the same configured runtime/controller used by explicit tasks and automatic state/skill entry. This is not part of the published 1.1.2 contract, and supports typed operations, exact retained controls, shared domain host integration and bounded redacted reports for the documented development paths. Task evaluation is not a second executor and does not decide completion from response wording or UI strings.
 
 Run the current no-key task suites from the repository root:
 
@@ -147,7 +147,7 @@ Sequential steps support returned foreground pauses and task-owned coordinating 
 
 ### Report and Rust migration {#development-report-and-rust-migration}
 
-1.2 and 1.3 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
+1.2 through 1.4 reports use `schema_version: 3`. Per-operation `task` contains a bounded redacted display, category-only event list and up to 64 validation summaries with hashed check IDs, outcome and observed identity. Exact inspection, prompts, checkpoint/native data and validator metrics stay assertion-only; task path details also hide dynamic map keys. Markdown/JUnit task observations are separate from scenario status. Truncation is explicit and never cuts the exact runtime result.
 
 Suite observability now aggregates de-duplicated retained post-cursor events across observed turns/attempts, rather than returning only the last report. It is measured observed data, not proof of complete billing or execution authority; dropped/conflicting observations remain explicit. `observed_task_*` metrics use the latest observed revision per distinct run and do not sum cumulative resume snapshots twice or imply later cleanup state.
 
@@ -370,6 +370,12 @@ When suite-level `observability:` or CLI `--observability` is enabled, `summary.
 - `priced` counts applicable estimates, not zero placeholders. `partial` flags incomplete totals, including failed calls, unknown prices and retries without earlier receipts. `observations_incomplete` flags detected loss in the retained observations. A timeout before evidence capture can leave a turn absent entirely. Neither complete coverage of retained rows nor a passing cost assertion proves the invoice amount.
 - Use the [pricing example](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) to check cache discounts and the actual pricing key. Raw prompt and response export is not required.
 
+**Usage in 1.4.** The `provider` and `simulation` rows are another partition of the calls. Provider includes recorded runs. Simulation contains mock and replay runs. A provider row can include a failed attempt with no proof of a charge. Use `by_purpose` to inspect individual roles. A task's `validation_judge` belongs to the agent. An assertion judge is counted under `evaluation_judge`.
+
+The [per-field view](@/docs/yaml-reference.md#usage-fields) keeps measured and estimated input and output separate. A call with both sources counts once as reported and also contributes to the `mixed` subset. Each of `cached_input`, `cache_creation_input` and `reasoning_output` has its own reporting call count and optional token sum. Missing data stays unknown. If prices cover four calls out of five, interpret the amount as a partial estimate. Check `observations_incomplete` before drawing conclusions about an entire run.
+
+An Eval scenario with a cost ceiling cannot assume a cache discount at admission. If a creation premium is configured and the split is unknown, the scenario estimator uses the higher of the ordinary and creation rates for input. Its token and cost estimates serve the existing scenario limits. A partial report never releases a strict task reservation.
+
 For [Rust image turns](@/docs/rust-api.md#image-turns), reported input tokens already include any image tokens counted by the provider. A missing receipt remains missing, not an estimate from the text alone. A tool follow-up or retry can send the images again. Strict evaluation token/cost budgets reject these requests without an audited bound. Text cassettes and YAML scenario inputs do not support image replay or recording.
 
 Use it to answer questions such as:
@@ -513,6 +519,8 @@ scenarios:
 Set `settings.default_max_tokens` to supply a positive per-request output limit for this suite. An explicit agent or named role limit takes precedence. A per-call replacement configuration must carry its own wire limit when a token or cost budget applies. Ordinary runs of the same agent continue to use its original declaration. A call-count-only budget permits an omitted output limit.
 
 The reservation uses the limit sent by the selected transport. For native local Ollama, declare `provider_options.options.num_predict` or let the suite supply it. The legacy top-level `max_tokens` on that preset never reaches the daemon. An unlimited native setting or a legacy transport without a transmitted bound cannot admit a token- or cost-budgeted call. This includes the current DeepSeek, Phind and resilient local Ollama paths.
+
+The [shared Rust host budget](@/docs/rust-api.md#shared-budgets) is a separate opt-in execution limit. A scenario estimate cannot settle a strict host reservation, and a scenario does not acquire a host account from YAML.
 
 A scenario budget is independent of the development task controller's optional cumulative defaults: it still applies when the task itself has no configured count limit. `max_llm_calls` limits calls across every alias, child agent using the shared registry, turn, agent reset, and retry in that scenario. Token and cost limits reserve a conservative maximum before each provider call, then settle against provider usage or a fallback estimate. A call is rejected before it starts when its reservation would exceed a configured limit; if reported usage exceeds the reservation, the response fails and no later provider call may start.
 
@@ -1237,7 +1245,7 @@ response metadata is omitted from JSON and JSONL
 
 Set `settings.redact_outputs: false` only for trusted local debugging.
 
-Version 1.3 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
+Version 1.4 emits machine-readable `schema_version: 3`; published 1.1.2 reports use schema 1. See [migrating report readers](@/docs/migrating-from-1-1-2.md#evaluations-and-reports) for a before-and-after check.
 
 ---
 

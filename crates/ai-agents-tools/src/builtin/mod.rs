@@ -28,7 +28,7 @@ pub use fs_mutation::{
     CopyPathTool, DeletePathTool, FileEditTool, FileWriteTool, MovePathTool, PatchTool,
 };
 pub use fs_readonly::{FileInfoTool, FileListTool, FileReadTool, GlobTool, GrepTool};
-pub use git::{GitDiffTool, GitStatusTool};
+pub use git::{GitDiffTool, GitFile, GitFileVersions, GitStatusTool};
 pub use host::{AskUserTool, DiagnosticsTool, SleepTool, TodoTool};
 pub use http::HttpTool;
 pub use json::JsonTool;

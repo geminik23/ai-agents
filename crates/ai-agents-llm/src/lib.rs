@@ -2,6 +2,8 @@
 
 use sdk::MAX_SSE_FRAME_BYTES;
 
+mod budget;
+pub use budget::{BudgetScope, BudgetSnapshot, SharedBudget, SharedBudgetLimits, ToolReservation};
 pub mod capability;
 mod invocation_bounds;
 mod managed;
@@ -12,8 +14,8 @@ pub use invocation_bounds::{
     scope_invocation_bounds, scope_invocation_evidence, validate_invocation_evidence,
 };
 pub use managed::{
-    current_invocation_admission, managed_choice, managed_completion, managed_provider,
-    scope_invocation_admission,
+    CapturedInvocationAdmission, current_invocation_admission, managed_choice, managed_completion,
+    managed_provider, pricing_required, scope_invocation_admission,
 };
 pub mod mock;
 pub mod multi;

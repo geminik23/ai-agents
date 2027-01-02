@@ -259,7 +259,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/tools/http_tool.yaml
 cargo run -p ai-agents-cli -- run examples/yaml/tools/mcp_agent.yaml
 ```
 
-In 1.3, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
+In 1.4, independent calls from a single response can reuse a free slot. To see this with a deterministic three-call batch and a limit of two, run `cargo test -p ai-agents-runtime --locked --test parallel_tools parallel_tools_body_order` from the repository root. This uses a mock provider and checks actual tool entry and ordered follow-up results without an API key. Running the live example alone does not guarantee a multi-call response.
 
 ### `yaml/process/`
 
@@ -550,7 +550,7 @@ Choose what to keep across sessions: actor facts, conversation metadata or expli
 | `cross_session.yaml` | Full cross-session memory with `actor_memory` + `facts` + `session` blocks. Demonstrates `injection.mode`, `privacy`, token budget allocation for facts, and session TTL. Run twice with `--actor customer_42` to see prior facts loaded on the second session. |
 | `multi_actor.yaml` | NPC guard that tracks facts about each player independently using `identification.method: from_context`. Custom categories (suspicion, favor, contraband) show how to extend the built-in category set for domain-specific extraction. |
 
-**Compare pictures and reuse one (1.3).** Copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs named `before.png` and `after.png` into a new private folder. Use an interactive terminal in that folder. The example creates `review.db` locally. It uses OpenAI Responses; approved originals and metadata leave your machine and calls can incur charges. Set `OPENAI_API_KEY` only for live use.
+**Compare pictures and reuse one (1.4).** Copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs named `before.png` and `after.png` into a new private folder. Use an interactive terminal in that folder. The example creates `review.db` locally. It uses OpenAI Responses; approved originals and metadata leave your machine and calls can incur charges. Set `OPENAI_API_KEY` only for live use.
 
 ```sh
 ai-agents-cli validate pictures.yaml --explain-llms
@@ -559,7 +559,7 @@ ai-agents-cli run pictures.yaml --plain
 
 Enter `/attach before.png`, `/attach after.png`, then `/compose Before: @image:1 After: @image:2 What changed?`. Review the destination before confirming with the displayed code. After the answer, enter `/save review` and explicitly confirm originals. Restart in the same folder, `/load review`, then `/images`. Within one hour of the first save, enter `/reuse 2` and ask a new question. Check that the prompt names just one image. Loading alone does not share it. The `examples/fixtures/provider-consumer/tests/image_storage.rs` consumer exercises binary persistence without a local path or a service SDK.
 
-In the actor facts examples, automatic extraction uses the router LLM. The image comparison example does not enable fact extraction. SQLite is the only built-in backend that persists facts and generic session metadata. File and Redis are snapshot-only, and configurations requiring unsupported capabilities fail explicitly before execution. The `--actor` flag sets the actor ID explicitly; `identification.method: from_context` reads it from a dotted context path on every turn so a game engine or multi-tenant app can switch actors by updating the context value. Use `/facts` or `/actor facts` in the REPL to inspect extracted facts. For ordinary SQLite sessions, `/cleanup` requires a trusted startup grant with `--allow-session-cleanup --actor ID`. Persistent image sessions use a separate partition; do not combine the grant with image storage.
+In the actor facts examples, automatic extraction uses the router LLM. The image comparison example does not enable fact extraction. SQLite is the only built-in backend that persists facts and generic session metadata. File and Redis are snapshot-only, and configurations requiring unsupported capabilities fail explicitly before execution. The `--actor` flag sets a startup actor. With `identification.method: from_context`, ordinary chat reads the dotted path unless the host supplies a turn-specific actor. Switching actors preserves the shared transcript. Use `/facts` or `/actor facts` in the REPL to inspect extracted facts. For ordinary SQLite sessions, `/cleanup` requires a trusted startup grant with `--allow-session-cleanup --actor ID`. Persistent image sessions use a separate partition; do not combine the grant with image storage.
 
 Examples:
 
@@ -609,7 +609,7 @@ cargo run -p ai-agents-cli -- run examples/yaml/orchestration/team_coordinator.y
 
 ### `yaml/autonomy/`
 
-The 1.3 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
+The 1.4 task profiles use the shared controller, not a coding-specific execution loop. The no-key suites provide their actual fixtures; normal application hosts must supply authorized providers/tools/domain bindings and any requested resource ceilings. A runnable example does not by itself configure safe restart for your application.
 
 | File | Description |
 |------|-------------|
@@ -666,12 +666,13 @@ The helper's fixed host marker selects that Rust application only where adapters
 | File | Description |
 |------|-------------|
 | `repository.yaml` | Discuss and implement work in one repository session, with reviewed edits, isolated Cargo tests or explicitly trusted local commands |
+| `repository-autonomous.yaml` | Linux CLI 1.4: opt into shared limits, read-only investigation, compaction, output lookup and final-change checks with explicit workspace targets |
 | `agent.yaml` | Offline scripted code task using the included sample project |
 | `workspace.yaml` | Host-bound task for explicitly selected files and a trusted external checker |
 | `workspace-read-only.yaml` | Host-bound question over selected files without edit or checker authority |
 | `workspace-root.yaml` | Host-bound task over a whole workspace root with protected checker inputs and a trusted external checker |
 
-The standard CLI owns the `repository.yaml` host; the example binary also exposes a compatibility wrapper. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
+The standard CLI owns both repository recipes; the example binary also exposes a compatibility wrapper for `repository.yaml`. The other definitions below use the companion Rust host. They do not replace the separate command-and-diagnostics contract in `yaml/autonomy/code_fix.yaml`.
 
 ## Rust Examples
 
@@ -716,6 +717,8 @@ Open `$trial/session.md` for requests, answers, approvals, applied diffs and tes
 By default the host supports UTF-8 text edits and a read-only source projection for offline Cargo tests. Use a project whose dependencies are available in the projection, such as this dependency-free sample. Tests run in bubblewrap with the installed toolchain and a disposable target directory. Hidden entries, links and target directories are excluded from the test inputs. The example assumes a trusted local workspace and trustworthy tests. A named passing case and a complete command receipt attest to execution; their relevance to the request is judged separately. Asking for two passes requires two distinct successful calls for that target, not a repeated report of the first pass. In a copy of the YAML, change `premature_finish.action` from `ask_user` to `continue` to request rework after a failed completion check. Further edits and test execution still require approval.
 
 For a trusted project that needs its own tools or dependencies, pass `--trusted-workspace /absolute/path/to/operator.yaml` to the CLI's `validate` and `run` commands. The operator file must be outside the workspace. Local processes run with your OS privileges after review. An empty policy permits proposals without pre-registering programs; register checks separately to verify named test output or fresh artifacts. Asking for two passes requires two distinct current executions, while a request just to report the exit code can be satisfied by accurately reporting a nonzero exit. See the [CLI policy example](https://ai-agents.rs/docs/cli/#trusted-local-commands-development-linux-cli). Omitting the flag keeps the restricted runner.
+
+**Read-only discovery in 1.4.** In a copy of the repository recipe, replace the top-level tool list with `[file_read, file_list, grep, glob]`. Run the CLI in the sample workspace without the local command flag and ask where `merge_ranges` is called. Check the matching paths and lines. For instructions and comparisons on explicitly selected files, see the [repository discovery walkthrough](https://ai-agents.rs/docs/cli/#repository-discovery).
 
 #### Fixed-checker integrations
 
@@ -781,6 +784,7 @@ Beginner Rust entrypoints that show embedding and code-first usage after the YAM
 | `simple-chat` | Smallest Rust-first agent using `AgentBuilder::new()` and a single LLM |
 | `tool-agent` | Rust-built agent that demonstrates built-in tools and interactive tool-call visibility |
 | `yaml-loader` | Minimal Rust example that loads and runs a YAML-defined agent |
+| `prepared-edits` | Rename a YAML agent offline and compare Task limits and fact intervals with legacy projections |
 | `streaming-chat` | Minimal Rust example that enables streaming mode from the builder and streams output in the REPL |
 
 Run from:
@@ -790,6 +794,7 @@ cd examples/rust/basic-api
 cargo run --bin simple-chat
 cargo run --bin tool-agent
 cargo run --bin yaml-loader
+cargo run --bin prepared-edits
 cargo run --bin streaming-chat
 ```
 
@@ -829,7 +834,7 @@ cargo run --bin sqlite-persistence
 
 ### `rust/observability/`
 
-Programmatic observability access from a Rust host.
+The 1.4 example compares reported token fields, missing usage and estimates for the registered model. It sends two prompts with the configured provider and writes a private local report. Set `OPENAI_API_KEY` before running. The known component subtotal can overlap the full-call estimate.
 
 | Binary | Description |
 |--------|-------------|
@@ -884,9 +889,12 @@ Custom LLM provider examples - from implementing `LLMProvider` from scratch to m
 
 | Binary | Description |
 |--------|-------------|
+| `ordinary-turns` | Offline single-writer streams and five JSON replies showing the difference between a tool proposal, rejection and execution |
+| `output-lookup` | Offline: search and read a retained catalog page, then check one producer call and release the session bytes |
 | `custom-provider` | Implement `LLMProvider` from scratch with an offline echo/rule-based provider - no API key needed |
 | `openai-compatible` | HTTP adapter for any OpenAI-compatible server (LM Studio, Ollama, vLLM, LocalAI, TGI) |
 | `multi-provider` | Multi-provider routing with `MultiLLMRouter` - expensive model for users, cheap model for internal tasks |
+| `independent-work` | Offline: finish two chat turns during a seat lookup, change the hour and recover the current notice on reconnect without a third lookup (offline) |
 | `task-events` | Offline task events with run-local settings, a retained question and explicit resume; no API key or tools |
 | `automatic-tasks` | YAML state/skill automatic task entry, safe events and explicit host resume through the same controller; offline with no tools or API key |
 | `task-domain-live` | Explicitly authorized provider-backed task REPL with the same synthetic domain and user-configured limits; provider-free dry checking |
@@ -903,8 +911,11 @@ cd examples/rust/custom-llm
 
 # No API key needed - runs entirely offline
 cargo run --bin custom-provider
+cargo run --bin ordinary-turns
+cargo run --offline --bin output-lookup
 
 # Task API: offline, finite and no external effects
+cargo run --offline --bin independent-work
 cargo run --bin task-events
 cargo run --bin automatic-tasks
 

@@ -25,5 +25,9 @@ name = "yaml-loader"
 path = "src/yaml_loader.rs"
 
 [[bin]]
+name = "prepared-edits"
+path = "src/prepared_edits.rs"
+
+[[bin]]
 name = "streaming-chat"
 path = "src/streaming_chat.rs"

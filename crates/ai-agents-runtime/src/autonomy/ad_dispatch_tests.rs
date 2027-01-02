@@ -38,21 +38,32 @@ async fn ad_final_tool_last_proof_rechecks_cancellation() {
     let safety = agent.runtime_safety_snapshot();
     context.runtime_control_version = safety.version;
     context.policy_version = safety.tool_security.policy_version();
-    let result = scope_execution(
-        execution.clone(),
-        ai_agents_llm::scope_invocation_evidence(
-            vec![proof.clone()],
-            agent.execute_resolved_tool_once(
-                tool,
-                json!({}),
-                context,
-                RuntimeAgent::validated_tool_timeout(10_000).unwrap(),
-                None,
-            ),
-        ),
-    )
-    .await
+    let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+        max_tool_calls: Some(1),
+        ..Default::default()
+    })
     .unwrap();
+    let result = budget
+        .scope(async {
+            scope_execution(
+                execution.clone(),
+                ai_agents_llm::scope_invocation_evidence(
+                    vec![proof.clone()],
+                    agent.execute_resolved_tool_once(
+                        tool,
+                        json!({}),
+                        context,
+                        RuntimeAgent::validated_tool_timeout(10_000).unwrap(),
+                        None,
+                        ai_agents_llm::BudgetScope::capture().tool(false).unwrap(),
+                    ),
+                ),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(budget.snapshot().tool_calls, 0);
     assert!(proof.calls.load(Ordering::SeqCst) >= 2);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(!result.3);

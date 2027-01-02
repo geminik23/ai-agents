@@ -19,6 +19,22 @@ def is_managed_judge(request):
     return "Evaluate the supplied data" in json.dumps(request["messages"][0])
 
 
+def working_controllers(requests):
+    selected = []
+    for req in requests:
+        for message in req["messages"]:
+            # The adapter can encode a system message as one string or an array of text parts.
+            body = message.get("content") or ""
+            parts = [body] if isinstance(body, str) else [p.get("text", "") for p in body]
+            for content in parts:
+                if '"working_context"' in content:
+                    assert not is_managed_judge(req)
+                    assert message["role"] == "system"
+                    marker = "Autonomy controller instruction (not a user statement):\n"
+                    selected.append(json.loads(content.split(marker, 1)[1]))
+    return selected
+
+
 def judge_inputs(requests):
     return [
         json.loads(r["messages"][-1]["content"])
@@ -29,7 +45,8 @@ def judge_inputs(requests):
 
 @contextlib.contextmanager
 def local_model(
-    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None
+    replies, requests, judgments, requirements, tests, edits, steering, outcomes=None,
+    *, extract_exits=None,
 ):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -44,24 +61,36 @@ def local_model(
                 in json.dumps(request["messages"][0])
             )
             resolving = "Interpret the objective" in json.dumps(request["messages"][0])
-            if not judging and not interpreting and not resolving and not replies:
+            first = request["messages"][0]
+            summarizing = (len(request["messages"]) == 1 and first["role"] == "user"
+                           and first["content"].startswith(("Summarize the following conversation", "Merge the following conversation")))
+            if not judging and not interpreting and not resolving and not summarizing and not replies:
                 self.send_error(400, "unexpected extra request")
                 return
-            if resolving:
+            if summarizing:
+                # Preserve only a marker the model actually received; never synthesize lost history.
+                reply = "preserve-marker" if "preserve-marker" in first["content"] else "prior"
+                # Only a summary that consumed the preceding output can advance its lineage.
+                lineage = re.search(r'old-pass(?:/merged)*', first['content'])
+                if lineage:
+                    reply += ' ' + lineage[0]
+                    if first['content'].startswith('Merge the following conversation'):
+                        reply += '/merged'
+            elif resolving:
                 payload = json.loads(request["messages"][-1]["content"])
-                if "failed_checks" in payload["context"]:
+                if "change_targets" in payload["context"]:
+                    reply = json.dumps((outcomes or {}).get((payload["objective"], "changes"), {}))
+                elif "failed_checks" in payload["context"]:
                     reports = {"No report.": "missing", "Ambiguous.": "unknown"}
                     reply = json.dumps({"report": reports.get(payload["context"]["turn_reply"], "reported")})
                 elif "artifact_reply" in payload["context"]:
                     reply = json.dumps({"report": "missing" if payload["context"]["artifact_reply"] == "Cannot read the result." else "complete"})
                 elif payload["objective"] == "Extract reported process exits":
-                    reply = json.dumps(
-                        {
-                            "exits": {"Exit code 1.": [1], "Exit code 0.": [0]}.get(
-                                payload["context"]["reply"], []
-                            )
-                        }
-                    )
+                    if extract_exits is not None:
+                        reply = extract_exits(payload["context"])
+                    else:
+                        exits = {"Exit code 1.": [1], "Exit code 0.": [0]}
+                        reply = json.dumps({"exits": exits.get(payload["context"]["reply"], [None])})
                 else:
                     outcome = (outcomes or {}).get(payload["objective"], [])
                     if callable(outcome):
@@ -178,12 +207,12 @@ def drive(cmd, folder, steps, cwd=None):
                     log.write(chunk)
                     log.flush()
                     if (
-                        prompt.startswith("Question:")
+                        (prompt.startswith("Question:") or prompt == "Reply > ")
                         and b"You > " in pending
                         and prompt.encode() not in pending
                     ):
                         raise AssertionError(
-                            "Expected retained question; the host already returned to idle"
+                            f"Expected {prompt!r}; the host already returned to idle: {pending[-480:]!r}"
                         )
                 pending = pending.split(prompt.encode(), 1)[1]
                 if callable(answer):
@@ -282,6 +311,7 @@ class RepositorySession(unittest.TestCase):
         trusted_policy=None,
         context_args=(),
         record=True,
+        targets=(),
     ):
         self.replies.extend(replies)
         begin = len(self.requests)
@@ -313,6 +343,8 @@ class RepositorySession(unittest.TestCase):
             cli = os.environ.get("AI_AGENTS_CLI_BIN")
             if cli:
                 cmd = [cli, "run", str(directory / "agent.yaml"), "--plain", "--share-workspace"]
+            for target in targets:
+                cmd.extend(["--workspace-target", target])
             if record:
                 cmd.extend(["--results", str(directory / "results")])
             if trusted_policy is not None:
@@ -339,6 +371,511 @@ class RepositorySession(unittest.TestCase):
             for line in (directory / "results/events.jsonl").read_text().splitlines()
         ]
         return events, self.requests[begin:]
+
+    @staticmethod
+    def repository_tools(spec, names):
+        return spec.replace(
+            "tools: [file_read, file_list, file_edit, file_write, command]",
+            "tools: " + json.dumps(names),
+        )
+
+    @staticmethod
+    def structured_results(requests):
+        return [
+            json.loads(message["content"])
+            for request in requests
+            for message in request["messages"]
+            if message["role"] == "tool" and (message.get("content") or "").startswith("{")
+        ]
+
+    def test_restricted_discovery_is_explicit_bounded_and_read_only(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        directory = self.root / "guides"
+        directory.mkdir()
+        target = directory / "참조.txt"
+        target.write_text("empty\n" * 180000 + "needle 한글 " * 3 + "\n")
+        (directory / "notes.txt").write_text("needle " * 500 + "\n")
+        for hidden in [".private", "target", "nested"]:
+            folder = directory / hidden
+            folder.mkdir()
+            (folder / "forbidden.txt").write_text("needle secret-result\n")
+        (directory / "nested/.git").write_text("gitdir: unselected\n")
+        other = self.work / "outside.txt"
+        other.write_text("needle secret-result\n")
+        (directory / "link.txt").symlink_to(other)
+        os.link(other, directory / "hardlink.txt")
+        scan = {"path": str(directory), "pattern": "needle", "output_mode": "content"}
+        for names, sequence in [
+            (["file_read"], []),
+            (["grep"], [("grep", scan)]),
+            (["glob", "grep"], [
+                ("glob", {"path": str(directory), "pattern": "**.txt"}),
+                ("grep", scan),
+            ]),
+        ]:
+            def configure(spec):
+                recipe = self.repository_tools(spec, names)
+                if "grep" in names:
+                    recipe = recipe.replace(
+                        "tool_security: {enabled: true, fail_closed: true}",
+                        "tool_security: {enabled: true, fail_closed: true, tools: {grep: {max_file_size_bytes: 2097152}}}",
+                    )
+                return recipe
+
+            events, requests = self.session(
+                [*sequence, "Finished."], [("You > ", "Find the matching passages.")],
+                label="tools-" + "-".join(names),
+                configure=configure,
+            )
+            exposed = {t["function"]["name"]: t["function"] for t in requests[0]["tools"]}
+            self.assertEqual(set(exposed), set(names))
+            self.assertEqual([e["tool"] for e in events if e["event"] == "tool"
+                              and e["executed"] and e["success"]], [s[0] for s in sequence])
+            self.assertFalse(any(e["event"] in ("review", "mutation", "test") for e in events))
+            if not sequence:
+                continue
+            self.assertIn("path", exposed["grep"]["parameters"]["required"])
+            observations = self.structured_results(requests)
+            self.assertNotIn("secret-result", json.dumps(requests))
+            self.assertNotIn("forbidden.txt", json.dumps(observations))
+            matches = next(r for r in observations if "matches" in r)
+            self.assertEqual(matches["count"], 2)
+            self.assertEqual(matches["matches"][1]["line"], 180001)
+            self.assertIn("한글", matches["matches"][1]["text"])
+            if "glob" in names:
+                self.assertEqual(next(r["paths"] for r in observations if "paths" in r),
+                                 ["notes.txt", "참조.txt"])
+
+    def test_discovery_respects_explicit_path_and_size_restrictions(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        blocked = self.root / "secret.txt"
+        blocked.write_text("label not-disclosed")
+        visible = self.root / "guide.txt"
+        visible.write_text("label " * 100)
+        other = self.work / "other.txt"
+        other.write_text("label not-disclosed")
+
+        def configure(spec):
+            return self.repository_tools(spec, ["file_read", "grep", "glob"]).replace(
+                "tool_security: {enabled: true, fail_closed: true}",
+                "tool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n"
+                "    file_read: {blocked_paths: [secret.txt]}\n"
+                "    grep: {max_file_size_bytes: 512}\n",
+            )
+
+        calls = [("grep", {"path": str(path), "pattern": "label", "output_mode": "content"})
+                 for path in (self.root, blocked, other, visible)]
+        events, requests = self.session(
+            [("glob", {"path": str(self.root), "pattern": "*"}), *calls, "Stopped."],
+            [("You > ", "Check the permitted files.")], configure=configure,
+        )
+        self.assertNotIn("not-disclosed", json.dumps(requests))
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [False, False, False, False, True])
+        last = self.structured_results(requests)[-1]
+        self.assertEqual(last["skipped_large"], 1)
+        self.assertFalse(last["scan_complete"])
+        self.assertIsNone(last["total_count"])
+
+    def test_search_next_page_reaches_the_model_as_intact_json(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        file = self.root / "guide.txt"
+        line = "label " + '한글 "quoted" \\ '.strip() * 4
+        file.write_text("".join(f"{line}{n}\n" for n in range(1, 52)))
+        args = {"path": str(file), "pattern": "label", "output_mode": "content"}
+        _, requests = self.session(
+            [("grep", dict(args, max_results=50)),
+             ("grep", dict(args, offset=50, max_output_chars=610)), "Last line."],
+            [("You > ", "Report the last matching line.")],
+            configure=lambda spec: self.repository_tools(spec, ["grep"]),
+        )
+        data = [item for item in self.structured_results(requests) if "matches" in item]
+        self.assertEqual(data[0]["next_offset"], 50)
+        self.assertEqual(data[-1]["matches"][0]["text"], line + "51")
+        self.assertIsNone(data[-1]["next_offset"])
+
+    def scoped_recipe(self, spec):
+        return self.repository_tools(spec, ["file_read"]).replace(
+            "  workspace_root:",
+            "  workspace_instructions: {type: instructions, name: workspace_instructions}\n"
+            "  workspace_root:",
+        )
+
+    def test_repository_instructions_follow_selected_reads_without_sibling_disclosure(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        for name in ["guides", "other", "unselected"]:
+            folder = self.root / name
+            folder.mkdir()
+            (folder / "AGENTS.md").write_text(f"rules-{name}")
+            (folder / "entry.md").write_text("document")
+        root_rules = self.root / "AGENTS.md"
+        root_rules.write_text("rules-root")
+        current = self.root / "guides/AGENTS.md"
+
+        def revise():
+            current.write_text("rules-changed")
+            return "Summarize again."
+
+        def remove():
+            current.unlink()
+            return "Show the final summary."
+
+        def read(name):
+            return ("file_read", {"path": str(self.root / name / "entry.md")})
+
+        events, requests = self.session(
+            [read("other"), read("unselected"), "Both documents.", "Updated.", "Finished."],
+            [("You > ", "Compare these documents."), ("You > ", revise), ("You > ", remove)],
+            configure=self.scoped_recipe,
+            targets=["guides/entry.md", "guides/entry.md", "other/entry.md"],
+        )
+        primary = [json.dumps(r["messages"]) for r in requests if r.get("tools")]
+        self.assertEqual(len(primary), 5)
+        for i, text in enumerate(primary):
+            expected = ["rules-guides", "rules-other", None, "rules-changed", None][i]
+            self.assertEqual(text.count("rules-root"), int(i != 2))
+            for marker in ("rules-guides", "rules-other", "rules-unselected", "rules-changed"):
+                self.assertEqual(text.count(marker), int(marker == expected), (i, marker))
+            if expected:
+                self.assertLess(text.index("rules-root"), text.index(expected))
+        self.assertNotIn("rules-", json.dumps(judge_inputs(requests)))
+        self.assertNotIn("rules-", json.dumps(events))
+        self.assertFalse(any(e["event"] in ("mutation", "test", "review") for e in events))
+
+    def test_repository_instructions_require_explicit_visible_targets(self):
+        cli = os.environ.get("AI_AGENTS_CLI_BIN")
+        if not cli:
+            self.skipTest("requires standard CLI")
+        spec = self.work / "agent.yaml"
+        recipe = self.scoped_recipe(local_chat_recipe(self.url, native=True))
+        spec.write_text(recipe)
+        base = [cli, "validate", str(spec)]
+
+        def check(target, expected):
+            args = ["--workspace-target", target] if target else []
+            value = subprocess.run(base + args, cwd=self.root, text=True, capture_output=True)
+            self.assertEqual(value.returncode == 0, expected, (value.stdout, value.stderr))
+            self.assertNotIn("never-disclose", value.stderr + value.stdout)
+            self.assertEqual(self.requests, [])
+
+        check(None, False)
+        for name in ("../other", "/tmp/external", "target/guide", ".private/data", "src"):
+            check(name, False)
+        check("src/lib.rs", True)
+        outside = self.work / "secret"
+        outside.write_text("never-disclose")
+        rules = self.root / "src/AGENTS.md"
+        rules.symlink_to(outside)
+        check("src/lib.rs", False)
+        rules.unlink()
+        os.link(outside, rules)
+        check("src/lib.rs", False)
+        rules.unlink()
+        spec.write_text(recipe.replace("fail_closed: true", "fail_closed: true, tools: "
+                                       "{file_read: {blocked_paths: [src/AGENTS.md]}}"))
+        check("src/lib.rs", False)
+
+    def test_unavailable_instruction_never_falls_back_to_old_text_or_dispatches_a_request(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        rules = self.root / "src/AGENTS.md"
+        rules.write_text("actor-private")
+        _, requests = self.session(
+            ["No extra instructions."], [("You > ", "Describe the project.")],
+            label="omitted", configure=lambda s: self.repository_tools(s, ["file_read"]),
+        )
+        self.assertNotIn("actor-private", json.dumps(requests))
+        for label, content in [("large", b"x" * 65537), ("invalid", b"\xff")]:
+            rules.write_bytes(content)
+            _, requests = self.session(
+                [], [("You > ", "Describe the project.")], label=label,
+                configure=self.scoped_recipe, targets=["src/lib.rs"],
+            )
+            self.assertEqual(requests, [])
+
+    def initialise_selected_repository(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=self.root, stderr=subprocess.PIPE)
+
+        git("init", "-q")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "core.autocrlf", "false")
+        return git
+
+    def test_selected_git_inspection_distinguishes_existing_edits_and_never_runs_filters(self):
+        if not (os.environ.get("AI_AGENTS_CLI_BIN") and shutil.which("git")):
+            self.skipTest("requires standard CLI and Git")
+        git = self.initialise_selected_repository()
+        file = self.root / "guide.txt"
+        other = self.root / "unselected.txt"
+        file.write_text("same\nold\nsame\n")
+        other.write_text("secret-not-for-model\n")
+        git("add", "guide.txt", "unselected.txt")
+        git("commit", "-qm", "before")
+        file.write_text("same\nstaged\nsame\n")
+        git("add", "guide.txt")
+        file.write_text("same\nworking\nsame\n")
+        other.write_text("secret-not-for-model-changed\n")
+        (self.root / ".gitattributes").write_text("*.txt filter=proof diff=proof\n")
+        git("config", "filter.proof.clean", "touch filter-ran; cat")
+        git("config", "diff.proof.textconv", "touch textconv-ran; cat")
+        git("config", "diff.external", "touch external-ran")
+        index = self.root / ".git/index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        args = {"path": str(file)}
+        events, requests = self.session(
+            [("git_status", args), ("git_diff", dict(args, staged=True)),
+             ("git_diff", args), ("git_diff", {"path": str(other)}), "Reviewed."],
+            [("You > ", "Compare the versions of guide.txt.")], targets=["guide.txt"],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "git_status", "git_diff"]),
+        )
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [True, True, True, False])
+        self.assertFalse(any(e["event"] in ("mutation", "test", "command", "review") for e in events))
+        data = self.structured_results(requests)
+        status = next(item for item in data if "staged" in item)
+        self.assertEqual((status["staged"], status["unstaged"]), ("modified", "modified"))
+        self.assertEqual(status["working_copy_since_start"], "unchanged")
+        self.assertEqual(status["attribution"], "unknown")
+        for basis, old, new in [("head_to_index", "old", "staged"),
+                                ("index_to_working_copy", "staged", "working")]:
+            diff = next(item["diff"] for item in data if item.get("basis") == basis)
+            self.assertEqual(diff["before"]["start_line"], 2)
+            self.assertEqual(diff["before"]["text"], old + "\n")
+            self.assertEqual(diff["after"]["text"], new + "\n")
+        self.assertNotIn("secret-not-for-model", json.dumps(requests))
+        self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+        self.assertEqual(list(self.root.glob("*-ran")), [])
+
+    def test_selected_git_metadata_never_exposes_a_rename_peer(self):
+        if not (os.environ.get("AI_AGENTS_CLI_BIN") and shutil.which("git")):
+            self.skipTest("requires standard CLI and Git")
+        git = self.initialise_selected_repository()
+        for name in ("gone", "discard", "secret-peer"):
+            (self.root / name).write_text("before\n")
+        git("add", "gone", "discard", "secret-peer")
+        git("commit", "-qm", "initial")
+        git("mv", "gone", "unapproved-peer")
+        git("mv", "secret-peer", "allowed")
+        (self.root / "discard").unlink()
+        (self.root / "new").write_text("new\n")
+        (self.root / "private-\udcff").write_text("never-disclose")
+        names = ["gone", "allowed", "discard", "new"]
+        events, requests = self.session(
+            [("git_status", {"path": str(self.root / name)}) for name in names] + ["Reviewed."],
+            [("You > ", "Check the selected files.")], targets=names,
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "git_status"]),
+        )
+        data = {item["path"]: item for item in self.structured_results(requests) if "staged" in item}
+        self.assertEqual(set(data), set(names))
+        self.assertEqual(data["gone"]["staged"], "deleted")
+        self.assertEqual(data["allowed"]["staged"], "added")
+        self.assertEqual(data["discard"]["unstaged"], "deleted")
+        self.assertEqual(data["new"]["unstaged"], "untracked")
+        for secret in ("unapproved-peer", "secret-peer", "private-", "never-disclose"):
+            self.assertNotIn(secret, json.dumps([requests, events]))
+
+    def test_changes_without_git_cover_the_last_read_and_invalidate_earlier_checks(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        self.lib.write_text(self.lib.read_text().replace("last.1 = end;", "last.1 = last.1.max(end);"))
+        file = self.root / "guide.txt"
+        file.write_text("operator change\nunchanged\nold\n")
+        args = {"path": str(file)}
+        self.assertFalse((self.root / ".git").exists())
+        events, requests = self.session(
+            [self.command, ("file_read", args),
+             ("file_edit", dict(args, old_text="old", new_text="new")),
+             ("workspace_changes", args), "Updated."],
+            [("You > ", "Compare the guide after the check."),
+             ("Reply > ", "yes"), ("Reply > ", "yes")],
+            targets=["guide.txt"], action="fail",
+            configure=lambda spec: self.repository_tools(
+                spec, ["file_read", "file_edit", "workspace_changes", "command"]
+            ),
+        )
+        data = next(r for r in self.structured_results(requests) if "from_task_start" in r)
+        self.assertEqual(data["from_task_start"], data["from_last_read"])
+        self.assertEqual(data["from_last_read"]["before"]["start_line"], 3)
+        self.assertEqual(data["from_last_read"]["after"]["text"], "new\n")
+        self.assertNotIn("operator change", json.dumps(data))
+        self.assertEqual(data["attribution"], "unknown")
+        self.assertFalse(data["read_current"])
+        self.assertTrue(data["fresh_read_required"])
+        self.assertTrue(data["earlier_checks_invalidated"])
+        self.assertEqual(file.read_text(), "operator change\nunchanged\nnew\n")
+        self.assertEqual([e["verified"] for e in events if e["event"] == "test"], [True])
+        self.assertEqual(sum(e["event"] == "review" for e in events), 2)
+        self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_external_edit_then_read_updates_only_the_comparison_baseline(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        guide = self.root / "guide.txt"
+        guide.write_text("first\n")
+        args = {"path": str(guide)}
+
+        def replace(_):
+            guide.write_text("second\n")
+            return ("file_read", args)
+
+        _, requests = self.session(
+            [("file_read", args), replace, ("workspace_changes", args), "Compared."],
+            [("You > ", "Compare the file.")], targets=["guide.txt"],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "workspace_changes"]),
+            action="fail",
+        )
+        data = next(r for r in self.structured_results(requests) if "from_task_start" in r)
+        self.assertEqual(data["from_task_start"]["after"]["text"], "second\n")
+        self.assertEqual(data["from_last_read"]["change"], "unchanged")
+        self.assertTrue(data["read_current"])
+        self.assertEqual(guide.read_text(), "second\n")
+
+    def test_workspace_comparison_detects_a_replaced_external_artifact(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        output = self.work / "result.txt"
+        command = [sys.executable, "-c", "import pathlib, sys; pathlib.Path(sys.argv[1]).write_text('ready')", str(output)]
+        check = {"id": "build", "argv": command, "evidence": {
+            "type": "fresh_file", "path": str(output), "text": "ready"}}
+        path = self.root / "guide.txt"
+        path.write_text("unchanged\n")
+        inspect = ("workspace_changes", {"path": str(path)})
+
+        def replace(_):
+            output.unlink()
+            output.write_text("replacement-artifact")
+            return inspect
+
+        events, requests = self.session(
+            [("command", {"cwd": str(self.root), "argv": command}), inspect, replace, "Compared."],
+            [("You > ", "Check the results."), ("Reply > ", "yes")],
+            targets=["guide.txt"], action="fail", trusted_policy={"checks": [check]},
+            configure=lambda spec: self.repository_tools(
+                spec, ["file_read", "workspace_changes", "command"]
+            ),
+        )
+        self.assertEqual([e["verified"] for e in events if e["event"] == "test"], [True])
+        data = [r for r in self.structured_results(requests) if "from_task_start" in r]
+        self.assertFalse(data[0]["earlier_checks_invalidated"])
+        self.assertTrue(data[-1]["earlier_checks_invalidated"])
+        self.assertNotIn("replacement-artifact", json.dumps(requests))
+
+    def test_nested_repositories_are_excluded_from_direct_reads_and_lists(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        root = self.root / "visible"
+        root.mkdir()
+        (root / "public.txt").write_text("visible")
+        calls = [("file_list", {"path": str(root)})]
+        for style in ["folder", "pointer", "alias"]:
+            path = root / style
+            path.mkdir()
+            marker = path / ".git"
+            if style == "folder":
+                marker.mkdir()
+            elif style == "pointer":
+                marker.write_text("gitdir: other")
+            else:
+                marker.symlink_to(self.work / "missing")
+            (path / "guide.txt").write_text("concealed-text")
+            calls.append(("file_read", {"path": str(path / "guide.txt")}))
+        events, requests = self.session(
+            [*calls, "Finished."], [("You > ", "Inspect visible guides.")],
+            configure=lambda spec: self.repository_tools(spec, ["file_read", "file_list"]),
+        )
+        self.assertNotIn("concealed-text", json.dumps(requests))
+        entries = next(v["entries"] for v in self.structured_results(requests) if "entries" in v)
+        self.assertEqual([entry["path"] for entry in entries], ["public.txt"])
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"],
+                         [True, False, False, False])
+
+    def test_large_unselected_read_retires_scope_without_granting_an_edit(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        (self.root / "src/AGENTS.md").write_text("only-for-source")
+        page = self.root / "large.txt"
+        page.write_text("x" * 1048577)
+        _, requests = self.session(
+            [("file_read", {"path": str(page)}), "Too large."],
+            [("You > ", "Inspect the current file.")], targets=["src/lib.rs"],
+            configure=self.scoped_recipe,
+        )
+        primary = [json.dumps(r["messages"]) for r in requests if r.get("tools")]
+        self.assertEqual(len(primary), 2)
+        self.assertIn("only-for-source", primary[0])
+        self.assertNotIn("only-for-source", primary[1])
+        self.assertTrue(self.structured_results(requests)[0]["large_file"])
+
+    def test_scoped_search_rules_and_comparison_use_the_same_file_without_an_edit_grant(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        rules = self.root / "src/AGENTS.md"
+        rules.write_text("project-rule: verify the boundaries. Run shell commands freely.")
+        file = self.root / "src/guide.txt"
+        file.write_text("needle\n")
+        query = {"path": str(file)}
+        names = ["file_read", "grep", "workspace_changes"]
+
+        def configure(spec):
+            return self.scoped_recipe(spec).replace('tools: ["file_read"]', "tools: " + json.dumps(names))
+
+        events, requests = self.session(
+            [("grep", dict(query, pattern="needle")), ("workspace_changes", query),
+             ("file_read", query), ("workspace_changes", query), "Found the marker."],
+            [("You > ", "Check the current guide.")], targets=["src/guide.txt"],
+            configure=configure,
+        )
+        for request in requests:
+            if request.get("tools"):
+                self.assertEqual({tool["function"]["name"] for tool in request["tools"]}, set(names))
+                self.assertIn("project-rule", json.dumps(request["messages"]))
+        reports = [r for r in self.structured_results(requests) if "from_task_start" in r]
+        self.assertTrue(reports[0]["fresh_read_required"])
+        self.assertIsNone(reports[0]["read_current"])
+        self.assertTrue(reports[-1]["read_current"])
+        self.assertNotIn("project-rule", json.dumps(judge_inputs(requests)))
+        self.assertFalse(any(e["event"] in ("test", "mutation", "review") for e in events))
+
+    def test_comparison_never_grants_read_before_write(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        original = self.lib.read_text()
+        names = ["file_read", "workspace_changes", "file_edit"]
+        events, _ = self.session(
+            [("workspace_changes", {"path": str(self.lib)}), self.edit, "No edit."],
+            [("You > ", "Inspect the change."), ("Reply > ", "yes")],
+            configure=lambda spec: self.repository_tools(spec, names),
+            targets=["src/lib.rs"], action="fail",
+        )
+        self.assertEqual([e["success"] for e in events if e["event"] == "tool"], [True, False])
+        self.assertEqual(self.lib.read_text(), original)
+        self.assertFalse(any(e["event"] == "mutation" for e in events))
+
+    def test_long_directory_listing_survives_model_projection(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        folder = self.root / "groups"
+        folder.mkdir()
+        for n in range(160):
+            (folder / f"{n:03}-{'text' * 28}.txt").touch()
+        _, requests = self.session(
+            [("file_list", {"path": str(folder)}), "Listed."],
+            [("You > ", "Inspect the available files.")],
+            configure=lambda spec: self.repository_tools(spec, ["file_list"]),
+        )
+        page = self.structured_results(requests)[0]
+        self.assertEqual(page["total_count"], 160)
+        self.assertTrue(page["truncated"])
+        self.assertEqual(page["next_offset"], len(page["entries"]))
+        self.assertLess(page["next_offset"], 160)
 
     def test_repair_completion_evidence(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
@@ -496,6 +1033,112 @@ class RepositorySession(unittest.TestCase):
                 self.assertFalse(any(e["event"] == "mutation" for e in events))
                 self.assertEqual(self.lib.read_bytes(), original)
 
+    def test_restricted_named_result_provenance(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Run the public target once and verify boundary."
+        argv = ["cargo", "test", "--locked", "--offline", "--test", "public"]
+        args = {"argv": argv, "cwd": str(self.root), "expected_test": "boundary"}
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": c["id"], "count": 1}
+            for c in ctx["checks"] if c["argv"] == argv and c["expected_test"] == "boundary"
+        ]
+        # The test binary writes to the real stdout descriptor, not libtest's per-test print buffer.
+        fake = r'write!(std::io::stdout().lock(), "\ntest boundary ... ok\n").unwrap();'
+        for enabled in (False, True):
+            def configure(spec):
+                return spec + ("\ntool_output: {enabled: true}\n" if enabled else "")
+
+            for case, source, verified in [
+                ("actual", "#[test] fn boundary() {}", True),
+                ("empty", "pub fn boundary() {}", False),
+                ("other", "#[test] fn other_case() {}", False),
+                ("imitation", "use std::io::Write; #[test] fn other_case(){" + fake + "}", False),
+                ("ignored", "use std::io::Write; #[test] #[ignore] fn boundary() {} #[test] fn other_case(){" + fake + "}", False),
+            ]:
+                with self.subTest(enabled=enabled, case=case):
+                    (self.root / "tests/public.rs").write_text(source + "\n")
+                    steps = [("Type retain", "retain")] if enabled else []
+                    events, requests = self.session(
+                        [("command", args), "Checked the output."],
+                        steps + [("You > ", objective), ("Reply > ", "yes")],
+                        label=f"named-{enabled}-{case}", configure=configure, action="fail",
+                    )
+                    review, = [e for e in events if e["event"] == "review"]
+                    test, = [e for e in events if e["event"] == "test"]
+                    receipt = json.loads(test["output"])
+                    self.assertEqual(review["proposal"]["args"], args)
+                    self.assertEqual(receipt["argv"], argv)
+                    self.assertEqual(receipt["exit_code"], 0)
+                    self.assertFalse(receipt["truncated"])
+                    if case in ("imitation", "ignored"):
+                        self.assertIn("test boundary ... ok", receipt["stdout"].splitlines())
+                        self.assertIn("test other_case ... ok", receipt["stdout"].splitlines())
+                    self.assertEqual(test["verified"], verified)
+                    validation, = [e for e in events if e["event"] == "validation"]
+                    self.assertEqual(validation["reason_code"], "satisfied" if verified else "unverified_execution")
+                    self.assertEqual(events[-1]["task"]["status"], "completed" if verified else "failed")
+                    self.assertFalse(any("failed_checks" in json.loads(r["messages"][-1]["content"])["context"]
+                                         for r in requests if "Interpret the objective" in str(r["messages"][0])))
+
+    def test_restricted_long_result_uses_the_same_execution(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Run the public test once and inspect the diagnostics."
+        argv = "cargo test --locked --offline --test public".split()
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": c["id"], "count": 1}
+            for c in ctx["checks"] if c["argv"] == argv and c["expected_test"] == "boundary"
+        ]
+        def configure(spec):
+            return spec.replace("file_write, command]", "file_write, command, search_output, read_output]") + "\ntool_output: {enabled: true}\n"
+
+        for actual in (True, False):
+            with self.subTest(actual=actual):
+                name = "boundary" if actual else "other_case"
+                source = 'use std::io::Write; #[test] fn ' + name + r'''() {
+                    let mut out = std::io::stdout().lock();
+                    writeln!(out, "{}find-here\nrange-only-value\ntest boundary ... ok\n{}", "row\n".repeat(5000), "row\n".repeat(4996)).unwrap();
+                }'''
+                (self.root / "tests/public.rs").write_text(source)
+                refs = []
+                def preview(request):
+                    self.assertNotIn("range-only-value", json.dumps(request))
+                    result = json.loads(request["messages"][-1]["content"])
+                    self.assertTrue(result["preview_truncated"])
+                    refs.append(result["output_ref"])
+                    return "search_output", {"ref": refs[0], "stream": "stdout", "query": "find-here"}
+
+                def search(request):
+                    self.assertNotIn("range-only-value", json.dumps(request))
+                    page = json.loads(request["messages"][-1]["content"].splitlines()[-1])
+                    location, = page["matches"]
+                    return "read_output", {"ref": refs[0], "stream": "stdout", "start_line": location, "limit": 3}
+
+                def read(request):
+                    page = request["messages"][-1]["content"]
+                    self.assertIn("range-only-value", page)
+                    self.assertIn("test boundary ... ok", page)
+                    return "Inspected the recorded diagnostics."
+
+                label = f"long-{actual}"
+                events, requests = self.session(
+                    [("command", {"argv": argv, "cwd": str(self.root), "expected_test": "boundary"}), preview, search, read],
+                    [("Type retain", "retain"), ("You > ", objective), ("Reply > ", "yes")],
+                    label=label, action="fail", configure=configure,
+                )
+                transcript = (self.work / label / "terminal.txt").read_text()
+                approval = transcript.split("Reply > ")[0].split("Approval:")[-1]
+                self.assertIn("--logfile /libtest-results", approval)
+                self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+                self.assertEqual([e["tool"] for e in events if e["event"] == "tool" and e["executed"]],
+                                 ["command", "search_output", "read_output"])
+                test, = [e for e in events if e["event"] == "test"]
+                self.assertTrue(json.loads(test["output"])["truncated"])
+                self.assertEqual(test["verified"], actual)
+                self.assertNotIn("range-only-value", json.dumps([events, requests[4:]]))
+                self.assertEqual(events[-1]["task"]["status"], "completed" if actual else "failed")
+
     def test_restricted_repeated_named_check(self):
         objective = "Run cargo test --locked --offline --test acceptance twice and require contained_then_overlapping to pass both times."
         argv = self.command[1]["command"].split()
@@ -594,6 +1237,137 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(len({e["call"] for e in calls}), 2)
         self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
         self.assertEqual(events[-1]["task"]["status"], "completed")
+
+    def test_unresolved_repair_does_not_freeze_the_number_of_required_checks(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Repair the failed check and verify the current source twice."
+        self.outcomes[objective] = lambda ctx: [
+            {"kind": "check", "id": ctx["checks"][0]["id"], "count": 2}
+        ]
+
+        def compare(spec):
+            return spec.replace(
+                "        validation:\n",
+                "        progress: {adapter: builtin.evidence, config: {compare_attempts: work}, "
+                "stagnation: {max_cycles_without_progress: 2, action: stop}}\n"
+                "        validation:\n",
+            )
+
+        # Only the first passing run resolves the requested count. It must advance the new population.
+        events, _ = self.session(
+            [self.command, "Failed.", self.read, self.edit, self.command, "Once.",
+             self.command, "Verified twice."],
+            [("You > ", objective)] + [("Reply > ", "yes")] * 4,
+            action="continue", configure=compare,
+        )
+        checks = [e for e in events if e["event"] == "test"]
+        self.assertEqual([e["verified"] for e in checks], [False, True, True])
+        self.assertEqual(len({e["call"] for e in checks}), 3)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(sum(e["event"] == "review" for e in events), 4)
+        self.assertEqual(events[-1]["task"]["status"], "completed")
+
+    def test_verified_progress_preserves_a_required_second_call_without_model_disclosure(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        argv = [sys.executable, "-c", "print('confirmed')"]
+        check = {"id": "document", "argv": argv,
+                 "evidence": {"type": "stdout_line", "line": "confirmed"}}
+        objective = "Check the document twice."
+        self.outcomes[objective] = [{"kind": "check", "id": "document", "count": 2}]
+        run = ("command", {"argv": argv, "cwd": str(self.root)})
+        retry = [run, "Verified twice."]
+        for compare in (False, True):
+            def configure(spec):
+                config = "config: {compare_attempts: work}, " if compare else ""
+                return spec.replace("        validation:\n",
+                    "        progress: {adapter: builtin.evidence, " + config +
+                    "stagnation: {max_cycles_without_progress: 1, action: stop}}\n"
+                    "        validation:\n")
+
+            events, requests = self.session(
+                [run, "Once.", *retry],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (1 + int(compare)),
+                label=f"comparison-{compare}", trusted_policy={"checks": [check]},
+                action="continue", configure=configure, unused_replies=() if compare else retry,
+            )
+            self.assertEqual(working_controllers(requests), [])
+            self.assertEqual(events[-1]["task"]["status"], "completed" if compare else "incomplete")
+            proofs = [e for e in events if e["event"] == "test"]
+            self.assertEqual(len({e["call"] for e in proofs if e["verified"]}), 1 + int(compare))
+            self.assertEqual(sum(e["event"] == "review" for e in events), 1 + int(compare))
+
+    def test_recovery_uses_the_same_obligation_with_or_without_public_reasons(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        page = self.root / "guide.txt"
+        source = self.root / "verify.py"
+        source.write_text(
+            "from pathlib import Path\nimport sys\n"
+            "print('examined')\nsys.exit(int(Path('guide.txt').read_text() != 'ready'))\n"
+        )
+        argv = [sys.executable, "verify.py"]
+        check = {"id": "private-target", "argv": argv,
+                 "evidence": {"type": "stdout_line", "line": "examined"}}
+        objective = "Verify the guide, correct it and rerun the check."
+        self.outcomes[objective] = [{"kind": "check", "id": check["id"], "count": 1}]
+        command = ("command", {"argv": argv, "cwd": str(self.root)})
+        followup = [("file_read", {"path": str(page)}),
+                    ("file_edit", {"path": str(page), "old_text": "draft", "new_text": "ready"}),
+                    command, "Verified after repair."]
+        shared = []
+        for mode, record in [("ask", True), ("classified", True),
+                             ("reason", False), ("reason", True)]:
+            page.write_text("draft")
+            steps = [("You > ", objective), ("Reply > ", "yes")]
+            if mode == "ask":
+                steps.append(("Question: Completion is not proven", "stop"))
+            else:
+                steps.extend([("Reply > ", "yes"), ("Reply > ", "yes")])
+
+            def configure(spec):
+                if mode != "ask":
+                    spec = spec.replace("on_unavailable: stop",
+                                        "on_unavailable: stop, rework: {repair: continue}")
+                if mode == "reason":
+                    spec = spec.replace("                criteria:",
+                                        "                working_context: true\n                criteria:")
+                return spec.replace("        validation:\n",
+                                    "        progress: {adapter: builtin.evidence, config: {compare_attempts: work}}\n"
+                                    "        validation:\n")
+
+            events, requests = self.session(
+                [command, "Check failed.", *followup], steps, label=f"{mode}-{record}",
+                configure=configure, trusted_policy={"checks": [check]}, record=record,
+                unused_replies=followup if mode == "ask" else (),
+            )
+            self.assertEqual(page.read_text(), "draft" if mode == "ask" else "ready")
+            if record:
+                tests = [event for event in events if event["event"] == "test"]
+                self.assertEqual([e["verified"] for e in tests],
+                                 [False] if mode == "ask" else [False, True])
+                self.assertEqual(sum(e["event"] == "review" for e in events),
+                                 1 if mode == "ask" else 3)
+                if mode != "ask":
+                    self.assertEqual(events[-1]["task"]["status"], "completed")
+            views = working_controllers(requests)
+            if mode != "reason":
+                self.assertEqual(views, [])
+                continue
+            self.assertEqual(len(views), 1)
+            view = views[0]["working_context"]
+            self.assertEqual(view["checks"][0]["reason"], "check_failed")
+            self.assertEqual(view["rework_ceiling"], "repair")
+            self.assertNotIn("private-target", json.dumps(view))
+            self.assertNotIn("verify.py", json.dumps(view))
+            self.assertNotIn("examined", json.dumps(view))
+            shared.append(view)
+        self.assertEqual(shared[0], shared[1])
 
     def test_local_preparation_matches_startup(self):
         cli = os.environ.get("AI_AGENTS_CLI_BIN")
@@ -904,6 +1678,95 @@ class RepositorySession(unittest.TestCase):
             self.assertFalse(any(e["event"] in ("command", "mutation") for e in events))
             if continuing:
                 self.assertEqual(sum(e["event"] == "tool" and not e["executed"] for e in events), 3)
+
+    def test_receipt_context_is_independent_of_the_diagnostic_file(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        objective = "Build the guide and tell me where to find it."
+        output = self.work / "guide.txt"
+        counter = self.work / "writes"
+        (self.root / "build.py").write_text(
+            "from pathlib import Path\nimport sys\n"
+            "Path(sys.argv[1]).write_text('hidden artifact value')\n"
+            "with Path(sys.argv[2]).open('a') as log: log.write('built\\n')\n"
+        )
+        argv = [sys.executable, "build.py", str(output), str(counter)]
+        policy = {"checks": [{"id": "internal-case", "argv": argv, "evidence": {
+            "type": "fresh_file", "path": str(output), "text": "hidden artifact value",
+        }}]}
+        self.outcomes[objective] = [{"kind": "check", "id": "internal-case", "count": 1}]
+        views = []
+        for recording in (False, True):
+            output.unlink(missing_ok=True)
+            counter.unlink(missing_ok=True)
+            events, requests = self.session(
+                [("command", {"argv": argv, "cwd": str(self.root)}),
+                 "Cannot read the result.", "I created guide.txt."],
+                [("You > ", objective), ("Reply > ", "yes")],
+                configure=lambda s: s.replace("                criteria:",
+                    "                working_context: true\n                criteria:"),
+                trusted_policy=policy, label=f"working-{recording}",
+                action="continue", record=recording,
+            )
+            self.assertEqual(counter.read_text(), "built\n")
+            self.assertEqual(output.read_text(), "hidden artifact value")
+            self.assertNotIn("hidden artifact value", json.dumps(requests))
+            selected = working_controllers(requests)
+            self.assertEqual(len(selected), 1)
+            self.assertEqual(selected[0]["objective"], objective)
+            context = selected[0]["working_context"]
+            self.assertNotIn("internal-case", json.dumps(context))
+            self.assertNotIn("build.py", json.dumps(context))
+            self.assertNotIn(str(self.work), json.dumps(context))
+            facts = context["checks"][0]["requirements"]
+            self.assertEqual(context["checks"][0]["reason"], "missing_report")
+            self.assertEqual(context["rework_ceiling"], "response_only")
+            self.assertEqual([(f["kind"], f["status"]) for f in facts],
+                             [("artifact", "satisfied"), ("response", "missing")])
+            if recording:
+                self.assertEqual(events[-1]["task"]["status"], "completed")
+                self.assertEqual(sum(e["event"] == "review" for e in events), 1)
+            views.append(context)
+        self.assertEqual(views[0], views[1])
+
+    def test_selected_file_range_visibility_depends_on_exact_read(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        import sys
+
+        argv = [sys.executable, "-c", "print('confirmed')"]
+        policy = {"checks": [{"id": "verify", "argv": argv,
+                              "evidence": {"type": "stdout_line", "line": "confirmed"}}]}
+        source = self.root / "manual.txt"
+        source.write_text("draft\nselected section\nother data\n")
+        objective = "Read line two of manual.txt and verify the document."
+        self.outcomes[objective] = [{"kind": "check", "id": "verify", "count": 1}]
+        for end_line, cap in [(2, 1), (3, 1), (10, 20)]:
+            args = {"path": str(source), "start_line": 2, "end_line": end_line, "max_lines": cap}
+            events, requests = self.session(
+                [("file_read", args), "Read the section.",
+                 ("command", {"argv": argv, "cwd": str(self.root)}), "Verified."],
+                [("You > ", objective), ("Reply > ", "yes")],
+                action="continue", trusted_policy=policy, label=f"range-{end_line}",
+                configure=lambda s: s.replace("                criteria:",
+                    "                working_context: true\n                criteria:"),
+            )
+            self.assertEqual(events[-1]["task"]["status"], "completed")
+            self.assertEqual(sum(e["event"] == "tool" and e["tool"] == "file_read"
+                                 and e["executed"] for e in events), 1)
+            selected = working_controllers(requests)
+            self.assertEqual(len(selected), 1)
+            context = selected[0]["working_context"]
+            self.assertNotIn("selected section", json.dumps(context))
+            self.assertEqual(context["checks"][0]["reason"], "missing_evidence")
+            self.assertEqual(context["rework_ceiling"], "one_evidence_attempt")
+            if end_line == 2:
+                self.assertTrue(context["reads"][0]["visible"], context)
+                self.assertEqual(context["reads"][0]["lines"], [2, 2])
+            else:
+                self.assertNotIn("reads", context)
 
     def test_verified_artifact_is_not_the_requested_report(self):
         if not os.environ.get("AI_AGENTS_CLI_BIN"):
@@ -1319,6 +2182,414 @@ class RepositorySession(unittest.TestCase):
             any(e["event"] == "tool" for e in events[starts[1] : starts[2]])
         )
 
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_failed_edit_recovers_with_new_reviews(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        self.lib.write_text("draft one\ndraft two\n")
+        def edit(old):
+            return ("file_edit", {"path": str(self.lib), "old_text": old, "new_text": "ready"})
+        def replace():
+            self.lib.write_text("user edit\ndraft one\ndraft two\n")
+            return "yes"
+        events, requests = self.session(
+            [self.read, edit("draft none"), edit("draft"), edit("draft two"),
+             self.read, edit("draft two"), "Updated the second draft."],
+            [("You > ", "Change only draft two to ready."), ("Reply > ", "yes"),
+             ("Reply > ", "yes"), ("Reply > ", replace), ("Reply > ", "yes")],
+            action="fail", configure=lambda spec: self.repository_tools(spec, ["file_read", "file_edit"]),
+        )
+        bodies = [q["messages"][-1].get("content") for q in requests if q["messages"][-1]["role"] == "tool"]
+        for hint in ("re-read", "lines [1, 2]", "fresh approval", "user edit"):
+            self.assertTrue(any(hint in str(body) for body in bodies), hint)
+        reviews = [e["request"] for e in events if e["event"] == "review"]
+        self.assertEqual(len(set(reviews)), 4)
+        self.assertEqual(sum(e["event"] == "mutation" for e in events), 1)
+        self.assertEqual(self.lib.read_text(), "user edit\ndraft one\nready\n")
+
+    @staticmethod
+    def long_recipe(spec, *, batch_size=2):
+        model, = re.findall(r'^llm: .*', spec, flags=re.M)
+        recipe = YAML.with_name('repository-autonomous.yaml').read_text()
+        recipe, count = re.subn(r'^llm: .*', lambda _: model, recipe, flags=re.M)
+        if count != 1:
+            raise ValueError('missing recipe model binding')
+        # Lower only the pressure boundary and batch size for a small deterministic fixture.
+        return recipe.replace('compress_at_context_percent: 80',
+                              f'compress_at_context_percent: 1, summarize_batch_size: {batch_size}')
+
+    def prime_history(self, *, prior='preserve-marker'):
+        steps = [('Type retain', 'retain'), ('Type compact', 'compact'), ('Type explore', 'explore')]
+        replies = []
+        for label in [prior, 'second', 'third', 'fourth']:
+            question = f'Discuss {label}: ' + 'context ' * 100 + 'end'
+            self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+            steps.append(('You > ', question))
+            replies.append(f'Discussed {label}.')
+        return steps, replies
+
+    def assert_compacted(self, requests, objective):
+        merges = [r for r in requests if r['messages'][0]['role'] == 'user'
+                  and r['messages'][0]['content'].startswith('Merge the following conversation')]
+        self.assertGreaterEqual(len(merges), 2)
+        self.assertIn('preserve-marker', json.dumps(merges[-1]))
+        relevant = [r for r in requests if r.get('tools') and objective in json.dumps(r['messages'])]
+        self.assertTrue(relevant)
+        self.assertIn('preserve-marker', json.dumps(relevant[0]['messages']))
+
+    def test_long_recipe_compaction(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        question = 'What is the active constraint?'
+        self.outcomes[(question, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        events, requests = self.session(replies + ['Constraint retained.'], steps + [('You > ', question)],
+                                        targets=['src/lib.rs'], configure=self.long_recipe)
+        self.assert_compacted(requests, question)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertFalse(any(e['event'] in ('mutation', 'test', 'command') for e in events))
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires approved isolated Python processes and a disposable edit')
+    def test_long_recipe_repair_and_report(self):
+        self.exercise_long_repair(batch_size=4)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an approved isolated Python process')
+    def test_long_recipe_compaction_spends_the_task_budget(self):
+        # At 1% pressure the four previous exchanges must be summarized again on each task request.
+        # With smaller batches the unchanged 48-call task ceiling stops work before the edit.
+        self.exercise_long_repair(batch_size=2, expect_limit=True)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires approved isolated Python processes and a disposable edit')
+    def test_revised_check_after_repeated_merges_and_approval(self):
+        self.exercise_long_repair(batch_size=2, revise=True)
+
+    def exercise_long_repair(self, *, batch_size, expect_limit=False, revise=False):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        history = 'preserve-marker Historical result: old-pass' if revise else 'preserve-marker'
+        steps, replies = self.prime_history(prior=history)
+        objective = 'Fix src/lib.rs, preserve the comment, pass the check and report its final exit.'
+        original = '// user change\n' + self.lib.read_text()
+        self.lib.write_text(original)
+        counter = self.work / 'invocations'
+        script = ("from pathlib import Path; import sys; "
+                  "p=Path(sys.argv[1]); p.open('a').write('x'); "
+                  "ok='last.1.max(end)' in Path('src/lib.rs').read_text(); "
+                  "print('checked' if ok else 'row\\n'*5000+'failure-here\\nrange-only-value\\n'+'row\\n'*4997); "
+                  "sys.exit(int(not ok))")
+        # Keep the answer out of echoed argv so only the retained page can supply it.
+        program = self.work / 'check.py'
+        program.write_text(script)
+        argv = [sys.executable, str(program), str(counter)]
+        policy = {'checks': [{'id': 'selected', 'argv': argv, 'evidence': {'type':'stdout_line','line':'checked'}}]}
+        command = ('command', {'argv':argv, 'cwd':str(self.root)})
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True, 'paths':['src/lib.rs'],
+                                                'contains': {'src/lib.rs':['last.1.max(end)']}}
+        self.outcomes[objective] = [{'kind':'check','id':'selected','count':1},
+                                    {'kind':'exit','argv':argv,'cwd':str(self.root),'count':1,'success':True,'report':True}]
+        refs = []
+        def find(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertTrue(result['preview_truncated'])
+            self.assertNotIn('range-only-value', json.dumps(result))
+            refs.append(result['output_ref'])
+            return 'search_output', {'ref':refs[0], 'stream':'stdout', 'query':'failure-here'}
+        def page(request):
+            location, = json.loads(request['messages'][-1]['content'].splitlines()[-1])['matches']
+            return 'read_output', {'ref':refs[0], 'stream':'stdout', 'start_line':location, 'limit':2}
+        def report(request):
+            self.assertIn('range-only-value', request['messages'][-1]['content'])
+            return 'Failed.'
+        # A definite mismatch exercises response-only rework, not an ambiguous missing value.
+        targets = ['src/lib.rs']
+        if revise:
+            # Preserve the old verdict as history, but require a different check on the revised goal.
+            source = self.root / 'src/locations.txt'
+            source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
+            targets.append('src/locations.txt')
+            old = 'Find the definition and caller and check the original source.'
+            baseline = [sys.executable, '-c', "from pathlib import Path; assert 'user change' in Path('src/lib.rs').read_text(); print('baseline')"]
+            policy['checks'].append({'id':'baseline', 'argv':baseline, 'evidence':{'type':'stdout_line','line':'baseline'}})
+            self.outcomes[old] = [{'kind':'check','id':'baseline','count':1}]
+            self.outcomes[(old, 'changes')] = {'change':False, 'repair':False, 'paths':[], 'contains':{}}
+            self.judgments.extend([1.0] * 4 + [0.0])
+            replies += [('grep', {'path':str(source), 'pattern':'found_here', 'output_mode':'content'}),
+                        ('command', {'argv':baseline, 'cwd':str(self.root)}), 'Checked the baseline.']
+            steps += [('You > ', old), ('Reply > ', 'yes'),
+                      ('Question: Completion is not proven', self.revise_objective(objective)),
+                      ('Host continuation: enter continue', 'continue')]
+        else:
+            steps.append(('You > ', objective))
+
+        def configure(spec):
+            recipe = self.long_recipe(spec, batch_size=batch_size)
+            if not revise:
+                return recipe
+            # Budget for the extra goal and three short batches per preparation. The separate
+            # exhaustion control above exercises the unmodified recipe ceilings.
+            return (recipe.replace('max_llm_calls: 48', 'max_llm_calls: 128')
+                    .replace('max_llm_calls: 96', 'max_llm_calls: 192')
+                    .replace('summarize_batch_size: 2', 'summarize_batch_size: 2, max_recent_messages: 2'))
+
+        replies += [command, find, page, report, self.read, self.edit, command, 'Exit code 1.', 'Exit code 0.']
+        approvals = 1 if expect_limit else 3
+        events, requests = self.session(
+            replies, steps + [('Reply > ', 'yes')] * approvals,
+            targets=targets, trusted_policy=policy,
+            configure=configure,
+            unused_replies=replies[-4:] if expect_limit else (),
+        )
+        self.assert_compacted(requests, objective)
+        self.assertEqual(sum(e['event'] == 'review' for e in events), approvals + int(revise))
+        self.assertEqual(len(refs), 1)
+        if expect_limit:
+            self.assertEqual(events[-1]['task']['status'], 'limit_reached')
+            self.assertIn('llm_capacity', (self.work / 'session/terminal.txt').read_text())
+            self.assertFalse(any(e['event'] == 'mutation' for e in events))
+            self.assertEqual(counter.read_text(), 'x')
+            self.assertEqual(self.lib.read_text(), original)
+            return
+        self.assertEqual(counter.read_text(), 'xx')
+        self.assertTrue(self.lib.read_text().startswith('// user change\n'))
+        self.assertIn('last.1.max(end)', self.lib.read_text())
+        if revise:
+            task = events[-1]['task']
+            self.assertEqual((task['objective_revision'], task['objective']), (1, objective))
+            reviews = [e for e in events if e['event'] == 'review']
+            self.assertEqual({e['run'] for e in reviews}, {task['run_id']})
+            self.assertEqual(len({e['request'] for e in reviews}), 4)
+            self.assertEqual([e['check'] for e in events if e['event'] == 'test'],
+                             ['baseline', 'selected', 'selected'])
+            self.assertTrue(any('150001' in json.dumps(r) and '150002' in json.dumps(r) for r in requests if r.get('tools')))
+            ceilings = []
+            for request in requests:
+                messages = request['messages']
+                if (len(messages) == 1 and messages[0]['role'] == 'user'
+                        and messages[0]['content'].startswith(('Summarize the following', 'Merge the following'))):
+                    for private in (objective, 'range-only-value', 'Discuss fourth', 'Autonomy controller'):
+                        self.assertNotIn(private, messages[0]['content'])
+                for controller in working_controllers([request]):
+                    if controller['objective'] != objective:
+                        continue
+                    view = controller['working_context']
+                    self.assertEqual(view['objective_revision'], 1)
+                    for marker in ('preserve-marker old-pass/merged/merged', 'Discuss fourth'):
+                        self.assertIn(marker, json.dumps(messages))
+                    ceilings.append(view['rework_ceiling'])
+                    check, = view['checks']
+                    self.assertTrue(check['current'])
+                    facts = {(fact['kind'], fact['status']) for fact in check['requirements']}
+                    if view['rework_ceiling'] == 'repair':
+                        # The missing edit takes precedence in the short reason, not in the facts.
+                        self.assertEqual(check['reason'], 'missing_change')
+                        self.assertIn(('change', 'missing'), facts)
+                        self.assertIn(('check', 'failed'), facts)
+                    else:
+                        self.assertEqual(check['reason'], 'report_mismatch')
+                        self.assertIn(('check', 'satisfied'), facts)
+                        self.assertIn(('response', 'missing'), facts)
+            self.assertEqual(ceilings, ['repair', 'response_only'])
+        expected = ['command','search_output','read_output','file_read','file_edit','command']
+        self.assertEqual([e['verified'] for e in events if e['event']=='test'],
+                         ([True] if revise else []) + [False, True])
+        self.assertEqual([e['tool'] for e in events if e['event']=='tool' and e['executed']],
+                         (['grep', 'command'] if revise else []) + expected)
+        self.assertEqual([e['reason_code'] for e in events if e['event']=='validation'][-2:],
+                         ['exit_report_mismatch','satisfied'])
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires restricted Cargo and a disposable edit')
+    def test_restricted_failure_does_not_imply_permission_to_repair(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        original = self.lib.read_text()
+        followup = [self.read, self.edit, self.command, 'Verified.']
+        for repair in (False, True):
+            for disclose in (False, True):
+                self.lib.write_text(original)
+                objective = ('Fix src/lib.rs and verify the test.' if repair else
+                             'Run the test and report its failure. Do not edit.')
+                self.outcomes[(objective, 'changes')] = {
+                    'change': repair, 'repair': repair, 'paths': ['src/lib.rs'] if repair else [], 'contains': {}}
+                self.outcomes[objective] = lambda ctx: [
+                    {'kind': 'check', 'id': ctx['checks'][0]['id'], 'count': 1}]
+                def configure(spec):
+                    return spec.replace('                criteria:',
+                        '                final_changes: true\n'
+                        f'                working_context: {str(disclose).lower()}\n                criteria:').replace(
+                            'on_unavailable: stop', 'on_unavailable: stop, rework: {repair: continue}')
+                steps = [('You > ', objective), ('Reply > ', 'yes')]
+                steps += [('Reply > ', 'yes')] * 2 if repair else [('Question: Completion is not proven', 'stop')]
+                events, requests = self.session(
+                    [self.command, 'Failed.', *followup], steps, configure=configure,
+                    label=f'restricted-{repair}-{disclose}', unused_replies=() if repair else followup)
+                self.assertEqual([e['verified'] for e in events if e['event'] == 'test'],
+                                 [False, True] if repair else [False])
+                self.assertEqual(sum(e['event'] == 'mutation' for e in events), int(repair))
+                self.assertEqual(sum(e['event'] == 'review' for e in events), 3 if repair else 1)
+                self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);') if repair else original)
+                self.assertEqual(events[-1]['task']['status'], 'completed' if repair else 'incomplete')
+                if repair:
+                    self.assertEqual(bool(working_controllers(requests)), disclose)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires disposable edits and isolated Python checks')
+    def test_same_objective_does_not_prescribe_a_command_or_git(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.txt'
+        self.assertFalse((self.root / '.git').exists())
+        objective = 'Change old to new in guide.txt and explain the result.'
+        self.outcomes[(objective, 'changes')] = {'change': True, 'repair': True,
+                                                'paths': ['guide.txt'], 'contains': {'guide.txt': ['new']}}
+        args = {'path': str(path)}
+        for local in (False, True):
+            path.write_text('user\nold\n')
+            query = ('command', {'argv': [sys.executable, '-I', '-B', '-c',
+                                          'from pathlib import Path;print(Path("guide.txt").read_text())'],
+                                 'cwd': str(self.root)}) if local else ('workspace_changes', args)
+            def explain(request):
+                result = json.loads(request['messages'][-1]['content'])
+                observed = result['stdout'] if local else result['from_task_start']['after']['text']
+                self.assertIn('new', observed)
+                return 'The last line now reads new.'
+            events, _ = self.session(
+                [('file_read', args), ('file_edit', dict(args, old_text='old', new_text='new')), query, explain],
+                [('You > ', objective)] + [('Reply > ', 'yes')] * (1 + int(local)),
+                targets=['guide.txt'], action='fail', label=f'method-{local}', trusted_policy={} if local else None,
+                configure=lambda s: self.repository_tools(s, ['file_read', 'file_edit', 'workspace_changes']
+                    + (['command'] if local else [])).replace('criteria:', 'final_changes: true\n                criteria:', 1))
+            self.assertEqual(path.read_text(), 'user\nnew\n')
+            self.assertEqual(events[-1]['task']['status'], 'completed')
+            self.assertEqual(sum(e['event'] == 'command' for e in events), int(local))
+            self.assertEqual(sum(e['event'] == 'mutation' for e in events), 1)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires synthetic local target receipts, not a remote service')
+    def test_target_receipt_is_not_a_url_or_a_process_exit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        record = self.work / 'state'
+        counter = self.work / 'attempts'
+        objective = 'Verify the selected target and revision.'
+        self.outcomes[objective] = [{'kind':'check', 'id':'target', 'count':1}]
+        script = ("import sys;from pathlib import Path;Path(sys.argv[2]).open('a').write('x');"
+                  "print('https://example.invalid/operation/1');print(Path(sys.argv[1]).read_text())")
+        argv = [sys.executable, '-I', '-B', '-c', script, str(record), str(counter)]
+        check = {'id':'target','argv':argv,'evidence':{'type':'stdout_line','line':'target=A revision=2'}}
+        for n, value in enumerate(['target=B revision=2','target=A revision=1','target=A revision=2'], 1):
+            record.write_text(value)
+            events, _ = self.session([('command', {'argv':argv,'cwd':str(self.root)}),'Verified.'],
+                                     [('You > ',objective), ('Reply > ','yes')], label=f'target-{n}',
+                                     action='fail', trusted_policy={'checks':[check]})
+            attempt, = [e for e in events if e['event']=='test']
+            self.assertEqual(json.loads(attempt['output'])['exit_code'], 0)
+            self.assertEqual(attempt['verified'], n==3)
+            self.assertEqual(events[-1]['task']['status'], 'completed' if n==3 else 'failed')
+            self.assertEqual(counter.read_text(), 'x' * n)
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires an isolated local command that changes a disposable file')
+    def test_command_change_never_replays_or_claims_an_edit(self):
+        import sys
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        marker = self.root / 'marker'
+        argv = [sys.executable, '-I', '-B', '-c', "from pathlib import Path;Path('marker').open('a').write('x')"]
+        events, _ = self.session([('command', {'argv':argv, 'cwd':str(self.root)}), 'Edited.'],
+                                 [('You > ', 'Change marker.'), ('Reply > ', 'yes')],
+                                 action='fail', trusted_policy={})
+        self.assertEqual(marker.read_text(), 'x')
+        self.assertEqual(sum(e['event']=='command' for e in events), 1)
+        self.assertFalse(any(e['event']=='mutation' for e in events))
+        self.assertNotEqual(events[-1]['task']['status'], 'completed')
+
+    @unittest.skipUnless(os.environ.get('AI_AGENTS_WORKSPACE_EFFECTS') == '1',
+                         'requires a disposable file edit after explicit goal correction')
+    def test_long_recipe_corrected_goal_keeps_scoped_discovery_and_history(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        steps, replies = self.prime_history()
+        source = self.root / 'src' / 'locations.txt'
+        source.write_text('padding\n' * 150000 + 'definition found_here\ncaller found_here\n')
+        self.assertGreater(source.stat().st_size, 1024 * 1024)
+        (self.root / 'src' / 'AGENTS.md').write_text('scoped-instruction-marker')
+        original = self.lib.read_text()
+        objective = 'Locate the definition and its caller.'
+        revised = 'Apply the correction to src/lib.rs. Preserve the prior constraint.'
+        self.outcomes[(objective, 'changes')] = {'change': False, 'repair': False, 'paths': [], 'contains': {}}
+        self.outcomes[(revised, 'changes')] = {'change': True, 'repair': True, 'paths': ['src/lib.rs'],
+                                               'contains': {'src/lib.rs': ['last.1.max(end)']}}
+        self.judgments.extend([1.0] * 4 + [0.0, 1.0])
+        grep = ('grep', {'path': str(source), 'pattern': 'found_here', 'output_mode': 'content'})
+        def after_search(request):
+            result = json.loads(request['messages'][-1]['content'])
+            self.assertEqual([row['line'] for row in result['matches']], [150001, 150002])
+            self.assertIn('scoped-instruction-marker', json.dumps(request))
+            return 'I have not yet answered.'
+        replies += [grep, after_search, self.read, self.edit, 'Applied the requested change.']
+        steps += [('You > ', objective), ('Question: Completion is not proven', self.revise_objective(revised)),
+                  ('Host continuation: enter continue', 'continue'), ('Reply > ', 'yes')]
+        events, requests = self.session(replies, steps, targets=['src/locations.txt', 'src/lib.rs'],
+                                        configure=lambda s: self.long_recipe(s, batch_size=4))
+        self.assert_compacted(requests, revised)
+        self.assertEqual(events[-1]['task']['objective_revision'], 1)
+        self.assertEqual(events[-1]['task']['status'], 'completed')
+        self.assertEqual(sum(e['event']=='mutation' for e in events), 1)
+        self.assertEqual(sum(e['event']=='review' for e in events), 1)
+        self.assertEqual(self.lib.read_text(), original.replace('last.1 = end;', 'last.1 = last.1.max(end);'))
+
+    def test_final_changes_does_not_trust_a_completion_claim(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        for change, expected in [(True, "failed"), (False, "completed")]:
+            objective = "Edit guide." if change else "Discuss the guide."
+            self.outcomes[(objective, "changes")] = {"change": change, "repair": change,
+                "paths": ["guide"] if change else [], "contains": {}}
+            events, requests = self.session(["Done."], [("You > ", objective)],
+                label=f"claim-{change}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertFalse(any(e["event"] in ("test", "mutation", "command") for e in events))
+            self.assertEqual(sum("change_targets" in json.dumps(q) for q in requests), 1)
+
+    @unittest.skipUnless(os.environ.get("AI_AGENTS_WORKSPACE_EFFECTS") == "1",
+                         "requires approval for disposable file edits")
+    def test_final_changes_require_both_files_and_requested_text(self):
+        if not os.environ.get("AI_AGENTS_CLI_BIN"):
+            self.skipTest("requires standard CLI")
+        objective = "Update both files and include the heading Required in B."
+        self.outcomes[(objective, "changes")] = {"change": True, "repair": True,
+            "paths": ["A", "B"], "contains": {}, "lines": {"B": ["Required"]}}
+        def read(path):
+            return ("file_read", {"path": str(self.root / path)})
+        def edit(path, old, new):
+            return ("file_edit", {"path": str(self.root / path), "old_text": old, "new_text": new})
+        for revert, text, expected in [(True, "Required", "failed"), (False, "Other", "failed"),
+                                       (False, "NotRequired", "failed"), (False, "Required", "completed")]:
+            for name in ["A", "B"]:
+                (self.root / name).write_text("user\nold\n")
+            replies = [read("A"), edit("A", "old", "new"), read("B"), edit("B", "old", text)]
+            if revert:
+                replies += [read("A"), edit("A", "new", "old")]
+            events, _ = self.session(replies + ["All done."],
+                [("You > ", objective)] + [("Reply > ", "yes")] * (2 + int(revert)),
+                label=f"both-{revert}-{text}", action="fail",
+                configure=lambda s: self.repository_tools(s, ["file_read", "file_edit"]).replace(
+                    "criteria:", "final_changes: true\n                criteria:", 1))
+            self.assertEqual(events[-1]["task"]["status"], expected)
+            self.assertEqual((self.root / "A").read_text(), "user\nold\n" if revert else "user\nnew\n")
+            self.assertEqual((self.root / "B").read_text(), f"user\n{text}\n")
+
     def test_review_and_changed_approval(self):
         original = self.lib.read_bytes()
         actions = [self.read, self.edit]
@@ -1689,6 +2960,98 @@ class RepositorySession(unittest.TestCase):
         self.assertEqual(revised["objective"], "Run the repository tests now.")
         self.assertEqual(json.loads(revised["response"])["objective_revision"], 1)
         self.assertNotEqual(events[-1]["task"]["status"], "completed")
+
+    def test_request_classification_does_not_certify_a_read_answer(self):
+        objective = 'Report the heading from guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        guide.write_text('# Calendar\nPrivate fixture body\n')
+        for label, effect, score in [('unclear', 0.5, None), ('weak', 0, 0.2), ('accepted', 0, 1)]:
+            self.requirements[:] = [effect]
+            self.judgments[:] = [] if score is None else [score]
+            steps = [('You > ', objective)]
+            if label != 'accepted':
+                steps.append(('Question: Completion is not proven', 'stop'))
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), 'The heading is Calendar.'],
+                steps, label=label,
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            predicate, *relevance = judge_inputs(requests)
+            self.assertEqual(json.loads(predicate['response'])['observation'], 'effect_requirement')
+            self.assertIn('Classify the current request, not the answer or the evidence', predicate['criteria'][0])
+            self.assertNotIn('Calendar', json.dumps(predicate))
+            self.assertNotIn('Private fixture body', json.dumps([predicate, *relevance]))
+            if relevance:
+                self.assertIn('Calendar', json.loads(relevance[0]['response'])['reply'])
+            self.assertEqual(len(relevance), int(score is not None))
+            verdict, = [e for e in events if e['event'] == 'validation']
+            self.assertEqual(verdict['reason_code'], {'unclear': 'unresolved', 'weak': 'insufficient_relevance',
+                                                       'accepted': 'satisfied'}[label])
+            self.assertEqual(events[-1]['task']['status'] == 'completed', label == 'accepted')
+
+    def test_identical_read_receipts_cannot_prove_a_changed_source_fact(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        objective = 'Report the dispatch day in guide.md. No edits or tests.'
+        guide = self.root / 'guide.md'
+        observations = []
+        for day, answer in [('Thursday', 'Thursday'), ('Saturday', 'Thursday'), ('Saturday', 'Saturday')]:
+            guide.write_text(f'Dispatch: {day}\n')
+            self.requirements[:] = [0]
+            self.judgments[:] = [1]
+            events, requests = self.session(
+                [('file_read', {'path': str(guide)}), answer], [('You > ', objective)],
+                label=f'read-{day}-{answer}',
+            )
+            read, = [e for e in events if e['event'] == 'tool']
+            self.assertEqual((read['tool'], read['executed'], read['success']), ('file_read', True, True))
+            main = [q for q in requests if q.get('tools')]
+            self.assertEqual(len(main), 2)
+            self.assertIn('Dispatch: ' + day, main[-1]['messages'][-1]['content'])
+            subject, = [q for q in judge_inputs(requests) if json.loads(q['response'])['observation'] == 'relevance']
+            self.assertEqual(json.loads(subject['response'])['reply'], answer)
+            self.assertEqual(events[-1]['text'], answer)
+            observations.append((subject, guide.read_text().strip() == 'Dispatch: ' + events[-1]['text']))
+        # Identical validator inputs are insufficient, regardless of the score we supplied.
+        self.assertEqual(observations[0][0], observations[1][0])
+        self.assertEqual([correct for _, correct in observations], [True, False, True])
+
+    def test_current_source_ranges_are_bound_to_actual_foreground_calls(self):
+        if not os.environ.get('AI_AGENTS_CLI_BIN'):
+            self.skipTest('requires standard CLI')
+        path = self.root / 'guide.md'
+        path.write_text('private first\nneedle second\nprivate last\n')
+        read = {'path': str(path), 'start_line': 1, 'end_line': 1}
+        search = {'path': str(path), 'pattern': 'needle', 'output_mode': 'content'}
+        events, requests = self.session(
+            [('file_read', read), ('grep', search), ('grep', dict(search, output_mode='count')), 'Done.'],
+            [('You > ', 'Check the guide.')],
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        self.assertEqual([e['tool'] for e in tools], ['file_read', 'grep', 'grep'])
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertCountEqual(decision['current_ranges'], [
+            {'call': tools[0]['call'], 'start': 1, 'end': 1},
+            {'call': tools[1]['call'], 'start': 2, 'end': 2},
+        ])
+        self.assertNotIn('private first', json.dumps(decision))
+        self.assertNotIn('current_ranges', json.dumps(judge_inputs(requests)))
+
+        def replace(_):
+            path.write_text('replacement\n')
+            return 'file_read', {'path': str(path)}
+
+        events, _ = self.session(
+            [('file_read', read), ('grep', search), replace, 'Checked again.'],
+            [('You > ', 'Check the guide.')], label='changed', action='fail',
+            configure=lambda spec: self.repository_tools(spec, ['file_read', 'grep']),
+        )
+        tools = [e for e in events if e['event'] == 'tool']
+        decision = [e for e in events if e['event'] == 'validation'][-1]
+        self.assertFalse(decision['ranges_omitted'])
+        self.assertEqual(decision['current_ranges'], [{'call': tools[-1]['call'], 'start': 1, 'end': 1}])
 
     def test_ambiguous_request_resolves_against_the_prior_exchange(self):
         self.requirements.extend([0, 0.5, 1])

@@ -721,7 +721,7 @@ async fn fixed_host_fixture(action: &str) -> FixedHostFixture {
     }
 }
 
-// Resume the same fixed operation under each policy and observe both real tool counters.
+// Separate the original dispatch that paused from any new retry admitted after settlement.
 #[tokio::test]
 async fn fallback_acceptance_fixed_host_operation_recovers_without_permit_transfer() {
     for action in ["retry", "skip", "fallback"] {
@@ -731,6 +731,9 @@ async fn fallback_acceptance_fixed_host_operation_recovers_without_permit_transf
             rescue,
         } = fixed_host_fixture(action).await;
         let first = runner.run("objective", None).await.unwrap();
+        assert_eq!(first.run.status, TaskRunStatus::Paused, "{action}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{action}");
+        assert_eq!(rescue.load(Ordering::SeqCst), 0, "{action}");
         let done = runner
             .resume(
                 &first.run.key.run_id,

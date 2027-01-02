@@ -4,9 +4,39 @@ template = "page.html"
 description = "What's shipped, what's next, and where the framework is headed."
 +++
 
-**Documentation series: 1.3.** [Upgrade from 1.2](@/docs/migrating-from-1-2.md) or check [platform and host support](@/docs/compatibility.md#task-support-boundaries). For published packages, see [crates.io](https://crates.io/crates/ai-agents).
+**Documentation series: 1.4.** [Upgrade from 1.3](@/docs/migrating-from-1-3.md) or check [platform and host support](@/docs/compatibility.md#task-support-boundaries). For published packages, see [crates.io](https://crates.io/crates/ai-agents).
 
-[Highlights](#highlights-of-v1-3) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
+[1.4 highlights](#in-development) · [1.3 highlights](#highlights-of-v1-3) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
+
+## Long-running agents and memory continuity in 1.4 {#in-development}
+
+These features are implemented in the [1.4 source checkout](@/docs/getting-started.md#option-3-from-source). Check package availability separately before using a registry dependency.
+
+The [task dashboard](@/docs/cli.md#task-dashboard) shows foreground progress, authorized investigations, request pressure, output availability and optional usage in both terminals. Inspecting another job leaves the original decision pending.
+
+[Independent work](@/docs/rust-api.md#independent-work) lets Rust hosts keep chatting during a bounded investigation, wait for one job and inspect its current result. Linux hosts can bind the repository readers without installing editing or command tools. [Idle notifications](@/docs/rust-api.md#idle-delivery) deliver current authorized results to connected Rust or embedded terminal hosts without replaying work.
+
+[Shared budgets](@/docs/rust-api.md#shared-budgets) let a Rust host reserve capacity across chat and tasks before dispatch. An uncertain charge remains protected even after the corresponding usage event leaves the reporting window.
+
+[Usage accounting](@/docs/yaml-reference.md#usage-fields) preserves partial counts and shows the rates behind known costs. Compare provider activity with mock and replay calls, including separate summary and merge roles.
+
+[Session permissions](@/docs/cli.md#session-permissions) let Linux repository operators choose individual review, remember exact commands or explicitly switch to trusted local access in either terminal interface.
+
+[Repository discovery](@/docs/cli.md#repository-discovery) lets you search a trusted workspace without local command execution, load instructions for selected files and inspect changes since the task began. The [long-running Linux CLI recipe](@/docs/cli.md#repository-explore) connects independent reads and idle results with shared limits, optional compaction and final change checks.
+
+[Task recovery](@/docs/yaml-reference.md#verified-attempts) can compare verified attempts, explain a failed check and use the existing bounded replan policy.
+
+[Task working context](@/docs/rust-api.md#task-working-context) carries selected verification facts into the next primary request. The [Linux repository host](@/docs/cli.md#repository-evidence) can distinguish a missing report from a check that needs fresh evidence.
+
+[Turn preparation](@/docs/compatibility.md#turn-preparation) checks required inputs and selects the current actor before timeout actions. A rejected input leaves the pending transition available for a corrected request.
+
+[Retained tool output](@/docs/yaml-reference.md#retained-tool-output) lets a participating host search and read omitted lines without running the producer again. Private lookups can [resume in the same process](@/docs/compatibility.md#output-limits) after approval or a capacity wait. This opt-in API is not in the 1.3 packages.
+
+[Incremental actor memory](@/docs/yaml-reference.md#incremental-actor-memory) tracks facts and relationship evaluation separately. Ordinary chat can batch facts by turn while managed tasks settle their own input.
+
+[Request compaction](@/docs/yaml-reference.md#request-compaction) lets chat and autonomous tasks summarize eligible history at a configured percentage of the active input allowance. Stored summary length and memory eviction are separate controls.
+
+[Explicit conversation changes](@/docs/cli.md#new-conversation) separate starting a new conversation from resetting or loading one. The 1.4 CLI and [Rust runtime](@/docs/rust-api.md#new-conversation) expose the live conversation identity without using a saved name as proof of ownership.
 
 ## Highlights of v1.3
 
@@ -123,6 +153,7 @@ Done means implemented in the indicated series. Check the support table for prer
 | **v1.1.1–v1.1.2** | Maintenance releases for embedded evaluations and Redis snapshot cleanup |
 | **v1.2.0** | Autonomy Runner with reviewed actions and resumable tasks, native provider integrations, workspace diagnostics and two end-to-end examples. [Rust 1.94 and source migration](@/docs/migrating-from-1-1-2.md) |
 | **v1.2.1** | 2026-12-19 · [Maintenance update](#1-2-1-maintenance): Rust API documentation builds, parallel tool limit validation, streaming fallback fixes and updated OpenAI examples. |
-| **v1.3.0** | 2026-12-26 · [Image attachments, provider diagnostics and parallel tools](#highlights-of-v1-3). Review [migration steps](@/docs/migrating-from-1-2.md) or [build from the release tag](@/docs/getting-started.md#option-3-from-source). |
+| **v1.3.0** | 2026-12-26 · [Image attachments, provider diagnostics and parallel tools](#highlights-of-v1-3). Review [migration steps](@/docs/migrating-from-1-2.md) or [use the 1.3.0 source tag](https://github.com/geminik23/ai-agents/tree/v1.3.0). |
+| **v1.4.0** | 2027-01-02 · [Long-running agents and memory continuity](#in-development). Review the [upgrade guide for 1.3 users](@/docs/migrating-from-1-3.md). |
 
 ---

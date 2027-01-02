@@ -6,6 +6,89 @@ use ai_agents_facts::{ActorMemoryConfig, FactsConfig, SessionConfig};
 use ai_agents_memory::{CompactingMemoryConfig, MemoryTokenBudget};
 use ai_agents_relationships::RelationshipConfig;
 
+/// Source-aware additions kept outside existing complete MemoryConfig literals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CompactionPolicy {
+    /// Maximum retained Unicode scalar values, including incomplete exchange notices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_summary_length: Option<usize>,
+    /// Start request-local summarization at this percentage of the available input limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compress_at_context_percent: Option<u8>,
+}
+
+impl CompactionPolicy {
+    // Remove only these declared keys; the stable schema still rejects all other unknown fields.
+    pub(super) fn take(raw: &mut serde_yaml::Value) -> ai_agents_core::Result<Self> {
+        let Some(map) = raw
+            .get_mut("memory")
+            .and_then(serde_yaml::Value::as_mapping_mut)
+        else {
+            return Ok(Self::default());
+        };
+        // Explicit nulls and numeric strings must not be interpreted as omitted settings.
+        fn positive<T: TryFrom<u64>>(
+            map: &mut serde_yaml::Mapping,
+            key: &str,
+        ) -> ai_agents_core::Result<Option<T>> {
+            map.remove(key)
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|v| *v > 0)
+                        .and_then(|v| T::try_from(v).ok())
+                        .ok_or_else(|| {
+                            ai_agents_core::AgentError::InvalidSpec(format!(
+                                "memory.{key} requires a positive integer in range"
+                            ))
+                        })
+                })
+                .transpose()
+        }
+        Ok(Self {
+            max_summary_length: positive(map, "max_summary_length")?,
+            compress_at_context_percent: positive(map, "compress_at_context_percent")?,
+        })
+    }
+
+    /// Resolve storage settings without changing the legacy count-only defaults.
+    pub fn storage_config(
+        self,
+        memory: &MemoryConfig,
+    ) -> ai_agents_core::Result<CompactingMemoryConfig> {
+        use ai_agents_core::AgentError;
+        if !memory.is_compacting() {
+            return Err(AgentError::InvalidSpec(
+                "memory compaction settings require type: compacting".into(),
+            ));
+        }
+        if self
+            .compress_at_context_percent
+            .is_some_and(|v| !(1..=99).contains(&v))
+        {
+            return Err(AgentError::InvalidSpec(
+                "memory.compress_at_context_percent must be 1..99".into(),
+            ));
+        }
+        if self.max_summary_length == Some(0) {
+            return Err(AgentError::InvalidSpec(
+                "memory.max_summary_length must be positive".into(),
+            ));
+        }
+        if self.compress_at_context_percent.is_some()
+            && (memory.compress_threshold == Some(0) || memory.summarize_batch_size == Some(0))
+        {
+            return Err(AgentError::InvalidSpec(
+                "memory compression threshold and batch size must be positive".into(),
+            ));
+        }
+        let mut config = memory.to_compacting_config();
+        if let Some(length) = self.max_summary_length {
+            config.max_summary_length = length;
+        }
+        Ok(config)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryConfig {
     #[serde(rename = "type", default = "default_memory_type")]

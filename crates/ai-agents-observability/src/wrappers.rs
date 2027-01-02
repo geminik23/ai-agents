@@ -1,6 +1,4 @@
-use crate::event::{
-    EventType, ObservationError, ObservationPurpose, ObservationTokenUsage, TokenUsageSource,
-};
+use crate::event::{EventType, ObservationError, ObservationPurpose, TokenUsageSource};
 use crate::manager::ObservabilityManager;
 use crate::span::SpanGuard;
 use ai_agents_core::usage::{UsageDetails, UsageOrigin};
@@ -16,6 +14,17 @@ use serde_json::Value;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+
+tokio::task_local! { static PRIVATE_PAYLOAD: (); }
+
+/// Keep transient tool excerpts out of first-party prompt, argument and error capture, without suppressing accounting.
+pub async fn private_payload<F: std::future::Future>(future: F) -> F::Output {
+    PRIVATE_PAYLOAD.scope((), future).await
+}
+
+fn private() -> bool {
+    PRIVATE_PAYLOAD.try_with(|_| ()).is_ok()
+}
 
 /// LLMProvider wrapper that measures calls while preserving the inner provider API.
 pub struct ObservedLLMProvider {
@@ -92,6 +101,9 @@ impl ObservedLLMProvider {
         span: &mut SpanGuard,
         messages: &[ChatMessage],
     ) -> Result<(), LLMError> {
+        if private() {
+            return Ok(());
+        }
         let projected = Self::observation_messages(messages)?;
         if self.manager.config().privacy.include_prompts {
             span.set_payload(serde_json::json!({"messages": projected}));
@@ -113,6 +125,9 @@ impl ObservedLLMProvider {
 impl LLMProvider for ObservedLLMProvider {
     fn image_destination(&self) -> Option<String> {
         self.inner.image_destination()
+    }
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
     }
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
@@ -177,9 +192,21 @@ impl LLMProvider for ObservedLLMProvider {
                 if let Some(tokens) = response.usage {
                     span.set_reported_tokens(tokens, TokenUsageSource::Provider);
                 } else if self.manager.config().tokens.estimate_when_missing {
-                    span.set_tokens(estimate_usage(messages, &response.content));
+                    let policy = &self.manager.config().tokens;
+                    span.estimate_text(
+                        if policy.count_input {
+                            estimate_messages(messages)
+                        } else {
+                            0
+                        },
+                        if policy.count_output {
+                            estimate_chars(response.content.chars().count())
+                        } else {
+                            0
+                        },
+                    );
                 }
-                if self.manager.config().privacy.include_responses {
+                if !private() && self.manager.config().privacy.include_responses {
                     span.set_payload(serde_json::json!({"response": response.content}));
                 }
                 Ok(response)
@@ -187,7 +214,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 Err(error)
             }
@@ -218,9 +249,21 @@ impl LLMProvider for ObservedLLMProvider {
                 if let Some(tokens) = response.usage {
                     span.set_reported_tokens(tokens, TokenUsageSource::Provider);
                 } else if self.manager.config().tokens.estimate_when_missing {
-                    span.set_tokens(estimate_usage(messages, &response.content));
+                    let policy = &self.manager.config().tokens;
+                    span.estimate_text(
+                        if policy.count_input {
+                            estimate_messages(messages)
+                        } else {
+                            0
+                        },
+                        if policy.count_output {
+                            estimate_chars(response.content.chars().count())
+                        } else {
+                            0
+                        },
+                    );
                 }
-                if self.manager.config().privacy.include_responses {
+                if !private() && self.manager.config().privacy.include_responses {
                     span.set_payload(serde_json::json!({"response": response.content}));
                 }
                 Ok(response)
@@ -228,7 +271,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 Err(error)
             }
@@ -291,7 +338,13 @@ impl LLMProvider for ObservedLLMProvider {
         }
         let mut span = self.start_call(true);
         self.record_prompt_payload(&mut span, messages)?;
-        let estimated_input_tokens = estimate_messages(messages);
+        let estimated_input_tokens = if self.manager.config().tokens.estimate_when_missing
+            && self.manager.config().tokens.count_input
+        {
+            estimate_messages(messages)
+        } else {
+            0
+        };
         let inner = match span
             .capture(self.inner.complete_stream(messages, config))
             .await
@@ -300,7 +353,11 @@ impl LLMProvider for ObservedLLMProvider {
             Err(error) => {
                 span.set_error(ObservationError::new(
                     llm_error_kind(&error),
-                    error.to_string(),
+                    if private() {
+                        "private request failed".to_string()
+                    } else {
+                        error.to_string()
+                    },
                 ));
                 return Err(error);
             }
@@ -475,7 +532,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args":args.clone()}));
         }
         let result = self.inner.execute_task_question(args, answer, ctx).await;
@@ -538,7 +595,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args":args.clone()}));
         }
         let result = self.inner.execute_task(args, ctx).await;
@@ -566,7 +623,7 @@ impl Tool for ObservedTool {
             },
             current_purpose(),
         );
-        if self.manager.config().privacy.include_tool_args {
+        if !private() && self.manager.config().privacy.include_tool_args {
             span.set_payload(serde_json::json!({"args": args.clone()}));
         }
         let result = self.inner.execute(args, ctx).await;
@@ -608,6 +665,16 @@ impl ObservedLLMStream {
         let Some(mut span) = self.span.take() else {
             return;
         };
+        if let Some(details) = &mut span.usage {
+            details.stream_terminal = Some(self.saw_final);
+            details.clean_eof = Some(completed);
+            if !completed
+                && let Some(usage) = self.final_usage
+                && !details.fields.has_counts()
+            {
+                details.provisional = Some(ai_agents_core::usage::UsageFields::from_usage(usage));
+            }
+        }
         if completed {
             span.set_status(crate::EventStatus::Success);
             if !self.saw_final
@@ -619,11 +686,10 @@ impl ObservedLLMStream {
             if let Some(usage) = self.final_usage {
                 span.set_reported_tokens(usage, TokenUsageSource::StreamFinalChunk);
             } else if self.estimate_when_missing {
-                span.set_tokens(ObservationTokenUsage::new(
+                span.estimate_text(
                     self.estimated_input_tokens,
                     estimate_chars(self.output_chars),
-                    TokenUsageSource::Estimated,
-                ));
+                );
             }
         } else if let Some(details) = &mut span.usage {
             details.partial_usage = true;
@@ -646,23 +712,45 @@ impl Stream for ObservedLLMStream {
         };
         match &next {
             Poll::Ready(Some(Ok(chunk))) => {
-                this.output_chars += chunk.delta.chars().count();
+                if this.estimate_when_missing
+                    && this.span.as_ref().is_some_and(SpanGuard::counts_output)
+                {
+                    this.output_chars = this
+                        .output_chars
+                        .saturating_add(chunk.delta.chars().count());
+                }
                 // The managed layer can still return an error after a final frame.
                 if this.saw_final {
                     this.final_usage = None;
                     if let Some(details) = this.span.as_mut().and_then(|s| s.usage.as_mut()) {
                         details.invalid_usage = true;
+                        details.partial_usage = true;
+                        if details.fields.has_counts() {
+                            details.provisional = Some(std::mem::take(&mut details.fields));
+                        }
+                        details.cached_input = None;
+                        details.cache_creation_input = None;
+                        details.reasoning_output = None;
                     }
                 } else if chunk.is_final {
                     this.saw_final = true;
                     this.final_usage = chunk.usage;
+                } else if let Some(usage) = chunk.usage
+                    && let Some(details) = this.span.as_mut().and_then(|s| s.usage.as_mut())
+                {
+                    details.provisional =
+                        Some(ai_agents_core::usage::UsageFields::from_usage(usage));
                 }
             }
             Poll::Ready(Some(Err(error))) => {
                 if let Some(span) = &mut this.span {
                     span.set_error(ObservationError::new(
                         llm_error_kind(error),
-                        error.to_string(),
+                        if private() {
+                            "private request failed".to_string()
+                        } else {
+                            error.to_string()
+                        },
                     ));
                 }
                 this.finish(false);
@@ -688,23 +776,28 @@ fn current_purpose() -> ObservationPurpose {
         .unwrap_or_default()
 }
 
-fn estimate_usage(messages: &[ChatMessage], output: &str) -> ObservationTokenUsage {
-    ObservationTokenUsage::new(
-        estimate_messages(messages),
-        estimate_chars(output.chars().count()),
-        TokenUsageSource::Estimated,
-    )
-}
-
 fn estimate_messages(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .map(|message| estimate_chars(message.content.chars().count()))
-        .sum()
+        .map(|message| {
+            // Opaque replay state and private reasoning are never a proxy for text token counts.
+            if matches!(
+                message.role,
+                ai_agents_core::Role::Assistant
+                    | ai_agents_core::Role::Tool
+                    | ai_agents_core::Role::Function
+            ) {
+                native_observation_projection(&message.content)
+                    .map_or(0, |text| estimate_chars(text.chars().count()))
+            } else {
+                estimate_chars(message.content.chars().count())
+            }
+        })
+        .fold(0, u64::saturating_add)
 }
 
 fn estimate_chars(chars: usize) -> u64 {
-    ((chars as f64) / 4.0).ceil().max(1.0) as u64
+    chars.div_ceil(4) as u64
 }
 
 fn llm_error_kind(error: &LLMError) -> &'static str {
@@ -745,9 +838,18 @@ mod tests {
             &self,
             _messages: &[ChatMessage],
             _config: Option<&LLMConfig>,
-            _request: &LLMToolRequest,
+            request: &LLMToolRequest,
         ) -> Result<LLMResponse, LLMError> {
             self.called.store(true, Ordering::SeqCst);
+            if request.choice == ToolChoice::Required {
+                let mut response = LLMResponse::new("", FinishReason::ToolCall);
+                response.set_tool_calls(vec![ai_agents_core::ToolCall {
+                    id: "lookup".into(),
+                    name: "search".into(),
+                    arguments: serde_json::json!({"text":"private-argument"}),
+                }])?;
+                return Ok(response);
+            }
             Ok(LLMResponse::new("native", FinishReason::Stop))
         }
 
@@ -826,6 +928,29 @@ mod tests {
             let usage = manager.provider_usage();
             assert_eq!(usage.total.calls, 1);
             let call = &usage.calls[0];
+            assert_eq!(call.details.stream_terminal, Some(mode != "early"));
+            assert_eq!(
+                call.details.clean_eof,
+                Some(!matches!(mode, "drop" | "error"))
+            );
+            let expected = if matches!(mode, "drop" | "error") {
+                7
+            } else {
+                3
+            };
+            assert_eq!(
+                call.details
+                    .provisional
+                    .as_ref()
+                    .unwrap()
+                    .total
+                    .unwrap()
+                    .value,
+                expected
+            );
+            if mode != "ok" {
+                assert_eq!(usage.total.reported_tokens, 0);
+            }
             match mode {
                 "ok" => assert_eq!(call.tokens.as_ref().unwrap().total_tokens, 7),
                 "missing" | "early" => assert_eq!(
@@ -834,6 +959,52 @@ mod tests {
                 ),
                 _ => assert!(call.details.partial_usage && call.tokens.is_none()),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_usage_on_a_tool_only_response_never_creates_an_output_count() {
+        for estimate in [true, false] {
+            let mut cfg = ObservabilityConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            cfg.tokens.estimate_when_missing = estimate;
+            let manager = ObservabilityManager::new(cfg);
+            let provider = ObservedLLMProvider::new(
+                Arc::new(NativeProvider {
+                    called: AtomicBool::new(false),
+                }),
+                manager.clone(),
+                None,
+                "host",
+                "model",
+            );
+            let request = LLMToolRequest {
+                tools: vec![LLMToolDefinition {
+                    name: "search".into(),
+                    description: "Find".into(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                }],
+                choice: ToolChoice::Required,
+            };
+            let response = provider
+                .complete_with_tools(&[ChatMessage::user("text")], None, &request)
+                .await
+                .unwrap();
+            assert!(response.content.is_empty() && response.tool_calls().unwrap().is_some());
+            let report = manager.provider_usage();
+            let fields = &report.calls[0].details.fields;
+            assert_eq!(
+                fields.input,
+                estimate.then_some(crate::UsageCount::estimated(1))
+            );
+            assert!(fields.output.is_none() && fields.total.is_none());
+            assert!(
+                !serde_json::to_string(&report)
+                    .unwrap()
+                    .contains("private-argument")
+            );
         }
     }
 

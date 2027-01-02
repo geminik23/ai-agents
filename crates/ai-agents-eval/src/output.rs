@@ -63,34 +63,39 @@ fn render_summary(result: &EvalResult) -> String {
         result.duration_ms, result.metrics.avg_latency_ms
     ));
     if let Some(usage) = result.provider_usage() {
-        out.push_str("## Observed provider usage\n\nEstimates only, not invoices. Simulated calls include mock and replay.\n\n| Scope | Calls | Reported / estimated / missing | Simulated | Priced | Known HTTP attempts | Calls with unknown attempts | Estimated USD |\n|---|---|---|---|---|---|---|---|\n");
+        out.push_str("## Observed provider usage\n\nEach call counts once. Mixed calls are included in Reported. Provider includes live and recorded invocations. Simulation includes mock and replay. These groups overlap the Agent and Judge rows.\n\n");
+        out.push_str("| Scope | Calls | Reported / estimated / missing | Mixed | Priced | HTTP attempts | Unknown attempts | Estimated USD | Known components USD |\n|---|---|---|---|---|---|---|---|---|\n");
+        let money = |amount: Option<f64>| {
+            amount.map_or_else(|| "unknown".to_owned(), |value| format!("{value:.8}"))
+        };
         for (name, row) in [
-            ("Agent", usage.agent),
-            ("Judge", usage.judge),
-            ("Total", usage.total),
+            ("Agent", &usage.agent),
+            ("Judge", &usage.judge),
+            ("Provider", &usage.provider),
+            ("Simulation", &usage.simulation),
+            ("Total", &usage.total),
         ] {
-            let cost = row
-                .estimated_usd
-                .map_or_else(|| "unknown".to_string(), |value| format!("{value:.8}"));
             let partial = if row.partial || usage.observations_incomplete {
                 " (partial)"
             } else {
                 ""
             };
             out.push_str(&format!(
-                "| {name} | {} | {} / {} / {} | {} | {}/{} | {} | {} | {cost}{partial} |\n",
+                "| {name} | {} | {} / {} / {} | {} | {}/{} | {} | {} | {}{partial} | {} |\n",
                 row.calls,
                 row.reported,
                 row.estimated,
                 row.missing,
-                row.simulated,
+                row.mixed,
                 row.priced,
                 row.calls,
                 row.known_http_attempts,
-                row.unknown_attempt_calls
+                row.unknown_attempt_calls,
+                money(row.estimated_usd),
+                money(row.subtotal_usd)
             ));
         }
-        out.push('\n');
+        out.push_str("\nKnown components are a subtotal of eligible counts at configured rates. They can overlap the estimate and exclude simulated calls, text estimates and model mismatches. Do not add the two columns. Neither represents an invoice.\n\n");
     }
     out.push_str("## Scenarios\n\n| Scenario | Status | Attempts | Duration |\n|----------|--------|----------|----------|\n");
     for scenario in &result.scenarios {

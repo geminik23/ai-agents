@@ -419,14 +419,18 @@ mod tests {
         assert!(registry.remove("target").await.is_some());
     }
 
-    // Registry retirement and independent run owner installation share the existing mutation barrier.
+    // Retirement holds both gates. Admission waits for the root gate but must reject a busy mutation barrier.
     #[tokio::test]
     async fn independent_owner_admission_and_registry_retirement_are_exclusive() {
         let (registry, agent) = fixture().await;
-        let guard = agent.try_registry_retirement().unwrap();
-        assert!(agent.reserve_autonomy_run("blocked".into()).await.is_err());
+        let (root, mutations) = agent.try_registry_retirement().unwrap();
+        let mut admission = std::pin::pin!(agent.reserve_autonomy_run("blocked".into()));
+        assert!(futures::poll!(&mut admission).is_pending());
         assert!(!agent.has_task_owner());
-        drop(guard);
+        drop(root);
+        assert!(admission.await.is_err());
+        assert!(!agent.has_task_owner());
+        drop(mutations);
         let owner = agent.reserve_autonomy_run("admitted".into()).await.unwrap();
         assert!(registry.remove("target").await.is_none());
         assert!(

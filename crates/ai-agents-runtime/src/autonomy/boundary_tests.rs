@@ -27,7 +27,7 @@ async fn autonomy_resource_guards_retain_uncertain_locks_without_an_owner_cycle(
     assert!(lock.try_lock().is_ok());
 }
 
-// Composite restoration protects both state and actor/session identity before the next run reserves them.
+// Reserve against the published session and reject direct replacement for the entire active run.
 #[tokio::test]
 async fn autonomy_reservation_observes_complete_restored_session_identity() {
     let agent = boundary_agent();
@@ -40,18 +40,29 @@ async fn autonomy_reservation_observes_complete_restored_session_identity() {
         actor_id: Some("restored-actor".into()),
         ..Default::default()
     };
-    agent
-        .apply_session_restore(
-            "restored-session",
+    let prepared = agent
+        .reserve_session_restore()
+        .unwrap()
+        .prepare(
+            Some("restored-session"),
             StoredSessionRestore {
+                pending: Default::default(),
                 images: None,
                 snapshot,
                 metadata: Some(metadata),
             },
         )
+        .unwrap();
+    session_restore::Prepared::apply(vec![prepared], None)
         .await
         .unwrap();
     let owner = agent.reserve_autonomy_run("run".into()).await.unwrap();
+    let protected = agent.session_info();
+    let attempted = agent.save_state().await.unwrap();
+    assert!(agent.restore_state(attempted).await.is_err());
+    assert!(protected.storage_bound);
+    assert!(agent.start_new_session().await.is_err());
+    assert_eq!(agent.session_info(), protected);
     assert_eq!(owner.actor_id.as_deref(), Some("restored-actor"));
     assert_eq!(
         agent.current_session_id.read().as_deref(),
@@ -102,7 +113,7 @@ fn autonomy_history_projection_survives_message_round_trip() {
     assert_eq!(exact[1].content, "controller-only material");
 }
 
-// Scoped task ownership must survive persistence without erasing the actual operator's authorship.
+// Preserve the live completion through rejection but never reconstruct it from serialized authorship.
 #[tokio::test]
 async fn context_regression_operator_input_remains_actor_evidence() {
     use crate::autonomy::{AutonomyRunner, ScopedTaskRunStore};
@@ -125,9 +136,30 @@ async fn context_regression_operator_input_remains_actor_evidence() {
         .unwrap();
         runner.run("actual operator objective", None).await.unwrap();
         let snapshot = agent.save_state_full().await.unwrap();
+        let link = || {
+            agent
+                .completed_exchange
+                .read()
+                .as_deref()
+                .map(std::ptr::from_ref)
+        };
+        let original = link().expect("completed run must retain its live receipt");
+        let mut invalid = snapshot.clone();
+        invalid
+            .memory
+            .incomplete_native_exchanges
+            .push(ai_agents_core::IncompleteNativeExchange {
+                exchange_id: Some("unsupported".into()),
+                run_id: None,
+                missing_result_ids: vec!["unfinished".into()],
+                unverified_legacy: false,
+            });
+        assert!(agent.restore_state(invalid).await.is_err());
+        assert_eq!(link(), Some(original));
         for restored in [false, true] {
             if restored {
                 agent.restore_state(snapshot.clone()).await.unwrap();
+                assert!(link().is_none());
             }
             let stored = agent.memory.get_messages(None).await.unwrap();
             assert!(stored.iter().all(|m| m.provenance.is_some()));
@@ -215,4 +247,151 @@ async fn autonomy_reservation_blocks_direct_host_operations() {
     );
     assert!(agent.transition_to("unrelated").await.is_err());
     agent.release_autonomy_run(&owner).await.unwrap();
+}
+
+// Direct setters share path validation, but a foreign task reservation must reject before touching the manager.
+#[tokio::test]
+async fn context_write_respects_ownership_and_allows_retry_after_repair() {
+    let agent = boundary_agent();
+    agent.set_context("item", Value::from("existing")).unwrap();
+    let before = agent.context_manager().revision();
+    let owner = agent.reserve_autonomy_run("run".into()).await.unwrap();
+    let error = agent
+        .update_context("item.total", Value::from(7))
+        .unwrap_err();
+    assert!(error.to_string().contains("reserved"));
+    assert_eq!(agent.context_manager().revision(), before);
+    agent.release_autonomy_run(&owner).await.unwrap();
+
+    for result in [
+        agent.set_context("item.total", Value::from(7)),
+        agent.update_context("item.total", Value::from(8)),
+    ] {
+        assert!(matches!(result, Err(AgentError::InvalidSpec(_))));
+    }
+    assert_eq!(agent.get_context()["item"], "existing");
+    assert_eq!(agent.context_manager().revision(), before + 2);
+
+    agent
+        .set_context("item", serde_json::json!({"currency":"USD"}))
+        .unwrap();
+    agent.update_context("item.total", Value::from(7)).unwrap();
+    assert_eq!(
+        agent.context_manager().get_path("item.total"),
+        Some(Value::from(7))
+    );
+    assert_eq!(agent.remove_context("item.total").unwrap(), None);
+    assert_eq!(
+        agent.get_context()["item"],
+        serde_json::json!({"currency":"USD","total":7})
+    );
+}
+
+// A committed transition keeps its state and literal action keys even if a staged extractor path is blocked.
+#[tokio::test]
+async fn context_write_staged_collision_does_not_claim_a_nested_result() {
+    let agent = crate::AgentBuilder::from_yaml(
+        r#"name: Review
+system_prompt: Review settings
+states:
+  initial: editing
+  states:
+    editing: {}
+    approved:
+      on_enter:
+        - set_context: {preferences.color: blue}
+"#,
+    )
+    .unwrap()
+    .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new(
+        "review",
+    )))
+    .build()
+    .unwrap();
+    agent.set_context("preferences", Value::Null).unwrap();
+    let staged = HashMap::from([
+        ("preferences.color".into(), Value::from("red")),
+        ("review.accepted".into(), Value::from(true)),
+    ]);
+    assert!(
+        agent
+            .apply_transition_target("editing", "approved", "test", Some(&staged))
+            .await
+            .unwrap()
+    );
+    assert_eq!(agent.current_state().as_deref(), Some("approved"));
+    assert_eq!(agent.context_manager().get_path("preferences.color"), None);
+    assert_eq!(agent.get_context()["preferences"], Value::Null);
+    assert_eq!(
+        agent.context_manager().get_path("review.accepted"),
+        Some(Value::from(true))
+    );
+    assert_eq!(
+        agent.remove_context("preferences.color").unwrap(),
+        Some(Value::from("blue"))
+    );
+}
+
+// The prepared pause carries the admitted operator, not authority to replay input under a new binding.
+#[tokio::test]
+async fn incremental_reconstruction_requires_the_original_actor_and_run() {
+    // Resolve an actual managed evaluator so reconstruction exercises the same admission as a live task.
+    let agent = crate::AgentBuilder::from_yaml(
+        "name: Room\nsystem_prompt: restore\nmemory:\n  relationships:\n    enabled: true\n    persistence: {enabled: false}\n    auto_update: {enabled: true, llm: router}\n",
+    )
+    .unwrap()
+    .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new("default")))
+    .llm_alias("router", Arc::new(ai_agents_llm::mock::MockLLMProvider::new("router")))
+    .auto_configure_features()
+    .unwrap()
+    .build()
+    .unwrap();
+    agent.set_actor_id("one").unwrap();
+    let owner = agent.reserve_autonomy_run("original".into()).await.unwrap();
+    let input = AutonomyTurnInput {
+        owner: owner.clone(),
+        objective: "original question".into(),
+        controller_message: String::new(),
+        source: AutonomyTurnSource::InitialObjective,
+    };
+    scope_turn(input, async {
+        agent.begin_root_turn();
+        agent.pre_turn_session_lifecycle().await.unwrap();
+        agent
+            .commit_root_user_message("original question")
+            .await
+            .unwrap();
+        agent.end_root_turn();
+    })
+    .await;
+    let saved = agent.task_restore_session().await.unwrap();
+    assert_eq!(
+        saved["personal_draft"]["messages"][0]["content"],
+        "original question"
+    );
+    let snapshot =
+        crate::autonomy::TaskRuntimeCheckpoint::between_turns(agent.save_state().await.unwrap())
+            .unwrap();
+    assert!(
+        agent
+            .restore_personal_input(&saved, "other", Some("one"))
+            .is_err()
+    );
+    assert!(
+        agent
+            .restore_personal_input(&saved, "original", Some("other"))
+            .is_err()
+    );
+    agent.release_autonomy_run(&owner).await.unwrap();
+    assert!(!agent.capture.owned_by(&owner));
+    let restored = agent
+        .reserve_reconstructed_owner("original".into(), Some("one".into()))
+        .await
+        .unwrap();
+    agent
+        .apply_task_reconstruction(&restored, &snapshot, &saved)
+        .await
+        .unwrap();
+    assert!(agent.capture.owned_by(&restored));
+    agent.release_autonomy_run(&restored).await.unwrap();
 }

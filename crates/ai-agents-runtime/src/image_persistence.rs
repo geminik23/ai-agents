@@ -488,7 +488,9 @@ impl RuntimeAgent {
         Ok(record)
     }
     /// Prepare disclosure-independent storage consent without reading any originals from disk.
+    /// A review must read one usable history, never a partially restored custom store.
     pub async fn review_image_save(&self, name: &str) -> Result<ImageSaveReview> {
+        let _session = self.session_read()?;
         let h = self.image_host()?;
         if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
             return Err(invalid("invalid session name"));
@@ -594,6 +596,7 @@ impl RuntimeAgent {
         self.check_autonomy_access()?;
         let h = self.image_host()?;
         let name = &review.name;
+        self.require_settled_inputs()?;
         let snapshot = if children.is_some() {
             self.save_state_full().await?
         } else {
@@ -784,6 +787,7 @@ impl RuntimeAgent {
                 }
                 let changed = self.current_session_id.read().as_ref() != Some(name);
                 *self.current_session_id.write() = Some(name.clone());
+                self.conversation.write().storage_bound = true;
                 *self.session_metadata.write() = request.record.metadata;
                 // A save does not replace the conversation. Never recycle a visible number within this epoch.
                 current.publish(name, generation, request.record.manifest, handles);
@@ -806,12 +810,12 @@ impl RuntimeAgent {
             *s.write() = ImageSession::from_record(name, g, m);
         }
     }
-    // Revert catalog references, never the old consent or epoch.
-    pub(in crate::runtime) fn rollback_images(&self, previous: Option<ImageSession>) {
-        if let (Some(s), Some(mut previous)) = (&self.image_session, previous) {
-            previous.prune();
-            previous.renew();
-            *s.write() = previous;
+    // A late topology conflict invalidates disclosure choices without reinstalling a possibly revoked catalog.
+    pub(in crate::runtime) fn invalidate_restore_selections(&self) {
+        if let Some(session) = &self.image_session {
+            let mut live = session.write();
+            live.prune();
+            live.renew();
         }
     }
     // Resolve a deletion against the loaded instance when possible, never silently replace it with a new one.

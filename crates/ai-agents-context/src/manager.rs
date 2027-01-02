@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -14,6 +15,9 @@ use super::source::{ContextSource, RefreshPolicy};
 pub struct ContextManager {
     schema: HashMap<String, ContextSource>,
     values: RwLock<HashMap<String, Value>>,
+    // Only values returned by once sources can cross an explicit boundary, never same-key overrides.
+    once_sources: RwLock<HashMap<String, Value>>,
+    revision: AtomicU64,
     providers: RwLock<HashMap<String, Arc<dyn ContextProvider>>>,
     agent_name: String,
     agent_version: String,
@@ -29,6 +33,8 @@ impl ContextManager {
         Self {
             schema,
             values: RwLock::new(HashMap::new()),
+            once_sources: Default::default(),
+            revision: AtomicU64::new(0),
             providers: RwLock::new(HashMap::new()),
             agent_name,
             agent_version,
@@ -36,46 +42,53 @@ impl ContextManager {
         }
     }
 
+    /// Detect context or provider changes while the runtime prepares a new conversation outside its mutation lock.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
     pub fn set(&self, key: &str, value: Value) -> Result<()> {
         self.values.write().insert(key.to_string(), value);
+        self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
+    /// Write a dotted path, creating missing parents but never replacing an existing non-object parent.
+    /// Every attempt invalidates prepared readers, including a rejected write or a repeated value.
     pub fn update(&self, path: &str, value: Value) -> Result<()> {
-        let parts: Vec<&str> = path.split('.').collect();
-        if parts.is_empty() {
+        let mut values = self.values.write();
+        self.revision.fetch_add(1, Ordering::Release);
+        if path.is_empty() {
             return Err(AgentError::InvalidSpec("Empty path".into()));
         }
-
-        let mut values = self.values.write();
-        let root_key = parts[0];
-
-        if parts.len() == 1 {
-            values.insert(root_key.to_string(), value);
+        let Some((root_key, tail)) = path.split_once('.') else {
+            values.insert(path.to_owned(), value);
             return Ok(());
-        }
+        };
 
-        let root = values
-            .entry(root_key.to_string())
+        // Once a parent is missing, its entire suffix is new and cannot collide with existing data.
+        // Keep the same lock through insertion so a failed traversal never leaves partial changes.
+        let mut current = values
+            .entry(root_key.to_owned())
             .or_insert_with(|| json!({}));
-
-        let mut current = root;
-        for part in &parts[1..parts.len() - 1] {
-            current = current
-                .as_object_mut()
-                .ok_or_else(|| AgentError::InvalidSpec(format!("Path {} is not an object", path)))?
-                .entry(*part)
-                .or_insert_with(|| json!({}));
+        let mut prefix_len = root_key.len();
+        for field in tail.split('.') {
+            let parent = current.as_object_mut().ok_or_else(|| {
+                AgentError::InvalidSpec(format!(
+                    "Cannot set context path '{path}': '{}' is not an object",
+                    &path[..prefix_len]
+                ))
+            })?;
+            current = parent.entry(field).or_insert_with(|| json!({}));
+            prefix_len += 1 + field.len();
         }
-
-        if let Some(obj) = current.as_object_mut() {
-            obj.insert(parts[parts.len() - 1].to_string(), value);
-        }
-
+        *current = value;
         Ok(())
     }
 
     pub fn remove(&self, key: &str) -> Option<Value> {
+        self.once_sources.write().remove(key);
+        self.revision.fetch_add(1, Ordering::Release);
         self.values.write().remove(key)
     }
 
@@ -92,6 +105,18 @@ impl ContextManager {
         self.values.read().clone()
     }
 
+    fn store_source(&self, key: &str, source: &ContextSource, value: Value) {
+        if !matches!(source, ContextSource::Runtime { .. })
+            && source.refresh_policy() == RefreshPolicy::Once
+        {
+            self.once_sources
+                .write()
+                .insert(key.to_owned(), value.clone());
+        }
+        self.values.write().insert(key.to_owned(), value);
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
     pub async fn refresh(&self, key: &str) -> Result<()> {
         let source = self
             .schema
@@ -100,7 +125,7 @@ impl ContextManager {
 
         let value = self.resolve_source(key, source).await?;
         if let Some(v) = value {
-            self.values.write().insert(key.to_string(), v);
+            self.store_source(key, source, v);
         }
         Ok(())
     }
@@ -110,7 +135,7 @@ impl ContextManager {
             if source.refresh_policy() == RefreshPolicy::PerTurn
                 && let Some(value) = self.resolve_source(key, source).await?
             {
-                self.values.write().insert(key.clone(), value);
+                self.store_source(key, source, value);
             }
         }
         Ok(())
@@ -124,13 +149,75 @@ impl ContextManager {
             match source.refresh_policy() {
                 RefreshPolicy::PerSession | RefreshPolicy::Once => {
                     if let Some(value) = self.resolve_source(key, source).await? {
-                        self.values.write().insert(key.clone(), value);
+                        self.store_source(key, source, value);
                     }
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Prepare a one-shot commit without publishing partial values or passing old session data to providers.
+    /// The runtime must check the revision under exclusive mutation admission before invoking the commit.
+    /// Only declared once sources survive. Runtime values must be supplied again by the trusted host.
+    /// Instructions keep their separate request-time binding, and per-turn sources wait for the next turn.
+    pub async fn prepare_new_session(
+        &self,
+        initialized: bool,
+        runtime_values: HashMap<String, Value>,
+    ) -> Result<impl FnOnce() + '_> {
+        for key in runtime_values.keys() {
+            if !matches!(self.schema.get(key), Some(ContextSource::Runtime { .. })) {
+                return Err(AgentError::InvalidSpec(format!(
+                    "Not a runtime context key: {key}"
+                )));
+            }
+        }
+        let staged = Self::new(
+            self.schema.clone(),
+            self.agent_name.clone(),
+            self.agent_version.clone(),
+        );
+        *staged.providers.write() = self.providers.read().clone();
+        let mut values = runtime_values;
+        if initialized {
+            values.extend(self.once_sources.read().clone());
+        }
+        for (key, source) in &self.schema {
+            if let ContextSource::Runtime {
+                default: Some(default),
+                ..
+            } = source
+            {
+                values.entry(key.clone()).or_insert_with(|| default.clone());
+            }
+        }
+        staged.restore(values);
+        // Reject missing host inputs before a callback or HTTP source can see an incomplete tenant scope.
+        staged.validate()?;
+        for policy in [RefreshPolicy::Once, RefreshPolicy::PerSession] {
+            if initialized && policy == RefreshPolicy::Once {
+                continue;
+            }
+            for (key, source) in &self.schema {
+                if !matches!(
+                    source,
+                    ContextSource::Runtime { .. } | ContextSource::Instructions { .. }
+                ) && source.refresh_policy() == policy
+                {
+                    staged.refresh(key).await?;
+                }
+            }
+        }
+        let prepared = staged.values.into_inner();
+        let once = staged.once_sources.into_inner();
+        Ok(move || {
+            if !initialized {
+                *self.once_sources.write() = once;
+            }
+            self.restore(prepared);
+        })
     }
 
     pub async fn initialize(&self) -> Result<()> {
@@ -147,7 +234,7 @@ impl ContextManager {
                         .insert(key.clone(), default_value.clone());
                 }
             } else if let Some(value) = self.resolve_source(key, source).await? {
-                self.values.write().insert(key.clone(), value);
+                self.store_source(key, source, value);
             }
         }
         Ok(())
@@ -266,6 +353,7 @@ impl ContextManager {
 
     pub fn register_provider(&self, name: &str, provider: Arc<dyn ContextProvider>) {
         self.providers.write().insert(name.to_string(), provider);
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     /// Checks required runtime keys for top-level presence, including values supplied by defaults.
@@ -288,6 +376,7 @@ impl ContextManager {
 
     pub fn restore(&self, snapshot: HashMap<String, Value>) {
         *self.values.write() = snapshot;
+        self.revision.fetch_add(1, Ordering::Release);
     }
 
     async fn resolve_source(&self, key: &str, source: &ContextSource) -> Result<Option<Value>> {
@@ -436,6 +525,66 @@ mod tests {
         assert!(manager.refresh("rules").await.is_err());
     }
 
+    #[tokio::test]
+    async fn new_session_only_preserves_source_values_and_publishes_on_commit() {
+        let schema = HashMap::from([
+            (
+                "stable".into(),
+                ContextSource::Builtin {
+                    source: BuiltinSource::Session,
+                    refresh: RefreshPolicy::Once,
+                },
+            ),
+            (
+                "visit".into(),
+                ContextSource::Builtin {
+                    source: BuiltinSource::Session,
+                    refresh: RefreshPolicy::PerSession,
+                },
+            ),
+            (
+                "turn".into(),
+                ContextSource::Builtin {
+                    source: BuiltinSource::Session,
+                    refresh: RefreshPolicy::PerTurn,
+                },
+            ),
+            (
+                "rules".into(),
+                ContextSource::Instructions {
+                    name: "host".into(),
+                },
+            ),
+        ]);
+        let manager = ContextManager::new(schema, "test".into(), "1".into());
+        let commit = manager
+            .prepare_new_session(false, HashMap::new())
+            .await
+            .unwrap();
+        assert!(manager.snapshot().is_empty());
+        commit();
+        let stable = manager.get("stable").unwrap();
+        let visit = manager.get("visit").unwrap();
+        assert_eq!(manager.snapshot().len(), 2);
+        manager.set("stable", json!("host override")).unwrap();
+        assert!(
+            manager
+                .prepare_new_session(true, HashMap::from([("rules".into(), json!(true))]))
+                .await
+                .is_err()
+        );
+        let commit = manager
+            .prepare_new_session(true, HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(manager.get("stable"), Some(json!("host override")));
+        commit();
+        assert_eq!(manager.get("stable"), Some(stable));
+        assert_ne!(manager.get("visit"), Some(visit));
+        assert!(manager.get("turn").is_none());
+        assert!(manager.get("rules").is_none());
+    }
+
     #[test]
     fn test_set_and_get() {
         let manager = ContextManager::new(HashMap::new(), "Test".into(), "1.0".into());
@@ -452,6 +601,92 @@ mod tests {
         let user = manager.get("user").unwrap();
         assert_eq!(user.get("tier").unwrap(), "premium");
         assert_eq!(user.get("name").unwrap(), "Alice");
+    }
+
+    #[test]
+    fn dotted_updates_reject_every_non_object_parent_without_mutation() {
+        for parent in [
+            json!("private-old-value"),
+            json!(7),
+            json!(false),
+            json!([]),
+            Value::Null,
+        ] {
+            for prefix in ["item", "item.price", "item.price.usd"] {
+                let manager = ContextManager::new(HashMap::new(), "Quote".into(), "1".into());
+                manager.update(prefix, parent.clone()).unwrap();
+                let before = manager.snapshot();
+                let revision = manager.revision();
+                for suffix in ["total", "line.total"] {
+                    let path = format!("{prefix}.{suffix}");
+                    let error = manager
+                        .update(&path, json!("private-new-value"))
+                        .unwrap_err();
+                    assert!(matches!(error, AgentError::InvalidSpec(_)));
+                    let message = error.to_string();
+                    assert!(
+                        message.contains(&path) && message.contains(&format!("'{prefix}'")),
+                        "{message}"
+                    );
+                    assert!(!message.contains("private-"));
+                    assert_eq!(manager.snapshot(), before);
+                    assert_eq!(manager.get_path(&path), None);
+                }
+                assert_eq!(manager.revision(), revision + 2);
+                manager.update(prefix, json!({"currency":"won"})).unwrap();
+                let path = format!("{prefix}.total");
+                for _ in 0..2 {
+                    manager.update(&path, json!(12)).unwrap();
+                    assert_eq!(manager.get_path(&path), Some(json!(12)));
+                    assert_eq!(
+                        manager.get_path(prefix),
+                        Some(json!({"currency":"won","total":12}))
+                    );
+                }
+                assert_eq!(manager.revision(), revision + 5);
+            }
+        }
+    }
+
+    #[test]
+    fn dotted_updates_preserve_literal_keys_and_readable_empty_segments() {
+        let manager = ContextManager::new(HashMap::new(), "Example".into(), "1".into());
+        manager.set("item.total", json!(8)).unwrap();
+        manager.update("item.total", json!(7)).unwrap();
+        assert_eq!(manager.remove("item.total"), Some(json!(8)));
+        assert_eq!(manager.remove("item.total"), None);
+        assert_eq!(manager.get_path("item.total"), Some(json!(7)));
+        for path in [".leading", "inner..leaf", "trailing."] {
+            manager.update(path, json!("ok")).unwrap();
+            assert_eq!(manager.get_path(path), Some(json!("ok")));
+        }
+        manager.set("", json!("literal")).unwrap();
+        let revision = manager.revision();
+        assert!(manager.update("", json!(0)).is_err());
+        assert_eq!(manager.get(""), Some(json!("literal")));
+        assert_eq!(manager.revision(), revision + 1);
+    }
+
+    #[tokio::test]
+    async fn rejected_dotted_update_preserves_once_source_for_the_next_session() {
+        let schema = HashMap::from([(
+            "session".into(),
+            ContextSource::Builtin {
+                source: BuiltinSource::Session,
+                refresh: RefreshPolicy::Once,
+            },
+        )]);
+        let manager = ContextManager::new(schema, "Example".into(), "1".into());
+        manager.initialize().await.unwrap();
+        let original = manager.get("session").unwrap();
+        manager.set("session", json!(null)).unwrap();
+        assert!(manager.update("session.color", json!("blue")).is_err());
+        assert_eq!(manager.get("session"), Some(Value::Null));
+        manager
+            .prepare_new_session(true, HashMap::new())
+            .await
+            .unwrap()();
+        assert_eq!(manager.get("session"), Some(original));
     }
 
     #[test]

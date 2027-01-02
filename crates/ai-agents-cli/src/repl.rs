@@ -9,6 +9,8 @@ use serde_json;
 #[cfg(test)]
 use crate::stream_terminal::{INCOMPLETE_STREAM_ERROR, StreamDriveOutcome};
 
+use crate::session::ConversationCommand;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplMode {
     Chat,
@@ -162,6 +164,9 @@ pub struct CliRepl {
     command_handler: Option<CommandHandler>,
     task_observer: Option<std::sync::Arc<dyn CliTaskObserver>>,
     startup_task: Option<crate::session::RestoredTask>,
+    delivery: Option<std::sync::Arc<ai_agents::autonomy::DeliverySession>>,
+    // After explicit replacement, an actor-scoped store can still contain runs from the old conversation.
+    conversation_runs: Option<std::collections::HashSet<String>>,
 }
 
 // Manual Debug impl because CommandHandler (a boxed closure) doesn't implement Debug.
@@ -190,6 +195,8 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: None,
+            delivery: None,
+            conversation_runs: None,
         }
     }
 
@@ -201,7 +208,26 @@ impl CliRepl {
             command_handler: None,
             task_observer: None,
             startup_task: Some(restored),
+            delivery: None,
+            conversation_runs: None,
         }
+    }
+
+    /// Embed the live foreground and its authenticated delivery connection. The caller retains worker cleanup.
+    pub fn with_delivery(
+        agent: std::sync::Arc<RuntimeAgent>,
+        delivery: ai_agents::autonomy::DeliverySession,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(delivery.belongs_to(&agent), "different delivery host");
+        Ok(Self {
+            agent,
+            config: CliReplConfig::default(),
+            command_handler: None,
+            task_observer: None,
+            startup_task: None,
+            delivery: Some(std::sync::Arc::new(delivery)),
+            conversation_runs: None,
+        })
     }
 
     pub fn with_config(mut self, config: CliReplConfig) -> Self {
@@ -284,7 +310,10 @@ impl CliRepl {
 
     // Polls operations in the original task so the terminal session and foreground work share one lifetime.
     async fn run_loop(mut self, mut io: crate::session::FrontendSession) -> anyhow::Result<()> {
+        io.delivery.clone_from(&self.delivery);
+        io.dashboard = Some(crate::dashboard::Dashboard::new(&self.agent, Some(&io)));
         io.task_observer.clone_from(&self.task_observer);
+        io.conversation_commands = self.config.builtin_commands;
         if let Some(ref welcome) = self.config.welcome {
             println!("{}", welcome);
             println!();
@@ -342,6 +371,14 @@ impl CliRepl {
         }
         loop {
             draft.sync(&self.agent);
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &io.permissions {
+                control.sync(&self.agent)?;
+                if control.interactive {
+                    io.write(format!("[{}] /permissions\n", control.status()))
+                        .await?;
+                }
+            }
             let prompt_str = match self.config.prompt {
                 PromptStyle::Simple => "You > ".to_string(),
                 PromptStyle::WithState => {
@@ -352,7 +389,22 @@ impl CliRepl {
 
             io.write(prompt_str).await?;
             io.finish().await?;
-            let Some(line) = io.next_line().await? else {
+            let line = if let Some(delivery) = &self.delivery
+                && !draft.waiting()
+                && !save_dialog.pending()
+            {
+                tokio::select! { biased;
+                    line = io.next_line() => line?,
+                    Ok(notice) = delivery.wait() => {
+                        io.send_ui(crate::session::Output::Notice(std::sync::Arc::downgrade(delivery),notice)).await?;
+                        io.finish().await?;
+                        continue;
+                    }
+                }
+            } else {
+                io.next_line().await?
+            };
+            let Some(line) = line else {
                 break;
             };
             let input = line.text.trim();
@@ -360,6 +412,51 @@ impl CliRepl {
                 continue;
             }
 
+            if crate::dashboard::command(input).is_some() {
+                if draft.has_items() || draft.waiting() || save_dialog.pending() {
+                    io.write("Finish the pending input before inspection.\n")
+                        .await?;
+                } else if let Some(board) = io.dashboard.clone()
+                    && let Some(request) = board.request(input)
+                {
+                    // Only the idle command samples memory. A slow custom store cannot block cancellation.
+                    let Some(reading) = io
+                        .observe(tokio::time::timeout(
+                            std::time::Duration::from_millis(250),
+                            self.agent.memory_context(),
+                        ))
+                        .await
+                    else {
+                        break;
+                    };
+                    board.retained(
+                        reading
+                            .ok()
+                            .and_then(Result::ok)
+                            .map(|ctx| (ctx.messages.len(), ctx.estimated_tokens())),
+                    );
+                    io.send_ui(crate::session::Output::Dashboard(request))
+                        .await?;
+                } else {
+                    io.write("Dashboard unavailable\n").await?;
+                }
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(control) = &io.permissions {
+                if crate::repository::permissions::Controller::reserved(input) {
+                    io.write(format!("{}\n", control.command(Some(&self.agent), input)))
+                        .await?;
+                    continue;
+                }
+                control.cancel();
+            }
+            #[cfg(target_os = "linux")]
+            if io.repository_host && crate::repository::investigations::reserved(input) {
+                let message = io.explore_control(input).await;
+                io.write(format!("{message}\n")).await?;
+                continue;
+            }
             // Attachment commands must not become model text on unsupported terminals or malformed input.
             let mut prepared = None;
             let command = input
@@ -423,6 +520,34 @@ impl CliRepl {
                     continue;
                 }
 
+                if self.config.builtin_commands
+                    && let Some(cmd) = ConversationCommand::parse(input)
+                {
+                    if cmd == ConversationCommand::New && (draft.waiting() || draft.has_items()) {
+                        io.write(
+                            "Finish or cancel the image draft before starting a new session.\n",
+                        )
+                        .await?;
+                        continue;
+                    }
+                    let Some(result) = io
+                        .observe(Box::pin(cmd.execute(&self.agent, &save_dialog)))
+                        .await
+                    else {
+                        break;
+                    };
+                    match result {
+                        Ok(text) => {
+                            if cmd == ConversationCommand::New {
+                                self.conversation_runs = Some(Default::default());
+                                draft = Draft::new(self.config.builtin_commands && terminal_input);
+                            }
+                            io.write(format!("{text}\n")).await?;
+                        }
+                        Err(error) => io.write(format!("[Error] {error}\n")).await?,
+                    }
+                    continue;
+                }
                 // Task commands retain the same runtime; they are not routed back into model input.
                 if let Some(rest) = input.strip_prefix("/task run ") {
                     let (profile, objective) = if let Some(rest) = rest.strip_prefix("--profile ") {
@@ -483,7 +608,13 @@ impl CliRepl {
                         );
                         break;
                     }
+                    if let Some(runs) = &mut self.conversation_runs {
+                        runs.extend(result.results.keys().cloned());
+                    }
                     if let crate::session::OperationResult::Task(initial) = result.primary {
+                        if let Some(runs) = &mut self.conversation_runs {
+                            runs.insert(initial.run.key.run_id.clone());
+                        }
                         let done = result
                             .results
                             .get(&initial.run.key.run_id)
@@ -578,6 +709,9 @@ impl CliRepl {
                 );
                 break;
             }
+            if let Some(runs) = &mut self.conversation_runs {
+                runs.extend(result.results.keys().cloned());
+            }
             if let crate::session::OperationResult::Chat(response) = result.primary {
                 if let Some(message) = suggestion(&self.agent, &response.content) {
                     io.write(format!("\n{message}\n")).await?;
@@ -639,12 +773,27 @@ impl CliRepl {
                 let runner = self.agent.task_runner()?;
                 if input == "/task list" {
                     for row in runner.task_store().list().await? {
+                        if self
+                            .conversation_runs
+                            .as_ref()
+                            .is_some_and(|runs| !runs.contains(&row.key.run_id))
+                        {
+                            continue;
+                        }
                         println!("{} {} {:?}", row.key.run_id, row.revision, row.status);
                     }
                 } else {
-                    let view = runner
-                        .task_display(input.trim_start_matches("/task show ").trim())
-                        .await?;
+                    let id = input.trim_start_matches("/task show ").trim();
+                    if self
+                        .conversation_runs
+                        .as_ref()
+                        .is_some_and(|runs| !runs.contains(id))
+                    {
+                        return Err(ai_agents::error::AgentError::Other(
+                            "No observed run in this conversation".into(),
+                        ));
+                    }
+                    let view = runner.task_display(id).await?;
                     println!("{}", serde_json::to_string_pretty(&view)?);
                 }
                 Ok::<_, ai_agents::error::AgentError>(())
@@ -778,13 +927,22 @@ impl CliRepl {
         println!("Commands:");
         println!("  /task run [--profile ID] OBJECTIVE  Run an explicit task on this same host");
         println!("  /task list | /task show RUN         Inspect retained task metadata");
+        println!(
+            "  /task dashboard [RUN|#JOB]          Inspect this conversation without answering a task"
+        );
         println!("  During work: /task resume RUN REV REQUEST ANSWER, /task cancel RUN REV");
         println!(
             "  During pauses: /task stop RUN REV, /task objective RUN REV TEXT, /task limits RUN REV JSON"
         );
         println!("  /help, ?             Show this help message");
         println!("  /quit, /exit         Exit the REPL");
-        println!("  /reset               Clear memory and reset state");
+        println!("  /new                 Start a new conversation; discard unsaved history");
+        println!(
+            "  /session info        Show conversation identity, generation, binding and message count"
+        );
+        println!(
+            "  /reset               Clear memory and reset state without refreshing session context"
+        );
         println!("  /state               Show current state");
         println!("  /history             Show state transition history");
         println!("  /info                Show agent information");
@@ -1897,6 +2055,179 @@ mod tests {
         assert_eq!(child.load(key).await.unwrap().unwrap().agent_id, "nested");
         assert_eq!(db.load(key).await.unwrap().unwrap().agent_id, "foreign");
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn plain_idle_delivery_rechecks_before_write_without_input() {
+        use crate::session::{FrontendSession, Input, Output, write_notice};
+        use ai_agents::autonomy::{
+            DeliveryRecipient, HostRevisionSource, IndependentWorkHost, WorkOperation, WorkStatus,
+        };
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        struct Policy(AtomicBool);
+        impl HostRevisionSource for Policy {
+            fn revision(&self) -> ai_agents::Result<String> {
+                Ok("immutable".into())
+            }
+        }
+        impl DeliveryRecipient for Policy {
+            fn authorize(
+                &self,
+                _: ai_agents::ConversationInfo,
+                _: Option<&str>,
+                _: Option<WorkStatus>,
+            ) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn disclosure_revision(&self, _: WorkStatus) -> u64 {
+                0
+            }
+        }
+        for revoke in [false, true] {
+            let scenario = async {
+                let agent = Arc::new(
+                    ai_agents::AgentBuilder::new()
+                        .system_prompt("foreground")
+                        .llm(Arc::new(TaskProvider))
+                        .build()
+                        .unwrap(),
+                );
+                let host = Arc::new(
+                    IndependentWorkHost::new(
+                        agent.clone(),
+                        ai_agents::llm::SharedBudget::new(Default::default()).unwrap(),
+                        1,
+                        1,
+                    )
+                    .unwrap(),
+                );
+                let policy = Arc::new(Policy(AtomicBool::new(true)));
+                let session = host.connect_delivery(policy.clone(), 1).unwrap();
+                let repl = CliRepl::with_delivery(agent, session).unwrap();
+                let (io, input, mut output) = FrontendSession::embedded();
+                let yaml = "name: Work\nsystem_prompt: Read\nautonomy:\n  enabled: true\n  completion: {response_not_empty: true}\n";
+                let worker = host
+                    .worker_builder(ai_agents::AgentBuilder::from_yaml(yaml).unwrap())
+                    .llm(Arc::new(TaskProvider))
+                    .build_task_host()
+                    .await
+                    .unwrap();
+                let reader = async {
+                    let mut started = false;
+                    let mut received = false;
+                    let mut bytes = Vec::new();
+                    while let Some(message) = output.recv().await {
+                        match message {
+                            Output::Flush(ack) => {
+                                let _ = ack.send(());
+                                if !started {
+                                    started = true;
+                                    let goal = host
+                                        .delivery_goal(
+                                            None,
+                                            std::time::Instant::now()
+                                                + std::time::Duration::from_secs(30),
+                                        )
+                                        .unwrap();
+                                    let id = host
+                                        .submit(
+                                            "work",
+                                            WorkOperation::Task {
+                                                runner: worker.task_runner().unwrap(),
+                                                objective: "private objective".into(),
+                                            },
+                                            policy.clone(),
+                                        )
+                                        .unwrap();
+                                    host.bind_delivery(goal, id).unwrap();
+                                }
+                            }
+                            Output::Notice(endpoint, notice) => {
+                                assert!(!received);
+                                received = true;
+                                policy.0.store(!revoke, Ordering::SeqCst);
+                                write_notice(&mut bytes, endpoint, notice).unwrap();
+                                input
+                                    .send(Input::Line("next question".into()))
+                                    .await
+                                    .unwrap();
+                            }
+                            Output::Text(line) if line.contains("done") => {
+                                input.send(Input::Line("/quit".into())).await.unwrap();
+                            }
+                            _ => (),
+                        }
+                    }
+                    assert!(received);
+                    let text = String::from_utf8(bytes).unwrap();
+                    assert_eq!(
+                        text.contains("Execution: Completed - no verified report"),
+                        !revoke
+                    );
+                    assert!(!text.contains("private objective"));
+                    if revoke {
+                        assert!(text.is_empty());
+                    }
+                };
+                let (result, ()) = tokio::join!(repl.run_with_io(io), reader);
+                result.unwrap();
+                assert_eq!(host.budget().snapshot().llm_calls, 2);
+                assert!(host.shutdown().await.is_empty());
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(10), scenario)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn new_session_plain_commands_are_local_and_distinct_from_sessions() {
+        use crate::session::{FrontendSession, Input, Output};
+        use ai_agents::Agent;
+        assert!(ConversationCommand::parse("/sessions").is_none());
+        let agent = ai_agents::AgentBuilder::new()
+            .system_prompt("test")
+            .llm(std::sync::Arc::new(TaskProvider))
+            .build()
+            .unwrap();
+        agent.chat("before").await.unwrap();
+        let old = agent.session_info();
+        let repl = CliRepl::new(agent);
+        let live = repl.agent.clone();
+        let (io, input, mut output) = FrontendSession::embedded();
+        for command in [
+            "/new extra",
+            "/session info",
+            "/new",
+            "/session info",
+            "/quit",
+        ] {
+            input.send(Input::Line(command.into())).await.unwrap();
+        }
+        let reader = async move {
+            let mut text = String::new();
+            while let Some(event) = output.recv().await {
+                match event {
+                    Output::Flush(ack) => {
+                        let _ = ack.send(());
+                    }
+                    Output::Text(s) => text.push_str(&s),
+                    _ => {}
+                }
+            }
+            text
+        };
+        let (result, output) = tokio::join!(repl.run_with_io(io), reader);
+        result.unwrap();
+        let new = live.session_info();
+        assert_eq!(new.generation, old.generation + 1);
+        assert_eq!(new.message_count, 0);
+        assert!(output.contains("Usage: /new"));
+        assert!(output.contains(&old.id.to_string()) && output.contains(&new.id.to_string()));
+        assert!(output.contains("Messages: 2") && output.contains("Messages: 0"));
     }
 
     #[tokio::test]

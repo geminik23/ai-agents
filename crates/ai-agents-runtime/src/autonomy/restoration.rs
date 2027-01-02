@@ -601,6 +601,7 @@ fn capture_deadline(deadline: Instant, host: &dyn TaskRestoreHost) -> Result<Dat
 
 // A capture contains every actual catalogue and current runtime, including unstarted entries and tool-specific auxiliary registries.
 // The installed host and its UTC history remain immutable authorities; a rollback cannot be recaptured as an ordinary expiry.
+// Never copy a private approval request or a live-only continuation into a restart manifest.
 async fn capture_manifest(
     runner: &AutonomyRunner,
     paused: &PausedTask,
@@ -611,6 +612,17 @@ async fn capture_manifest(
     cleanup_only: bool,
 ) -> Result<TaskRestoreManifest> {
     paused.owner.check()?;
+    // A process-local shared account cannot be reconstructed from a serialized task counter.
+    if !paused.owner.budgets.is_empty() {
+        return Err(AgentError::Config(
+            "shared budget requires its live task owner".into(),
+        ));
+    }
+    if !paused.owner.output_pauses.lock().is_empty() {
+        return Err(AgentError::Config(
+            "private output continuation requires its live owner".into(),
+        ));
+    }
     // A writable store cannot replace the exact executable cursor retained by the actual source owner.
     let acknowledged = if let Some(controller) = &paused.controller {
         controller_checkpoint(payload)?.is_some_and(|stored| {
@@ -778,6 +790,15 @@ async fn capture_manifest(
     let mut nodes = BTreeMap::new();
     for (id, runtime) in &graph.runtimes {
         let actual_owner = runtime.captured_task_owner();
+        if runtime.needs_live_output()
+            || actual_owner
+                .as_ref()
+                .is_some_and(|owner| !owner.output_pauses.lock().is_empty())
+        {
+            return Err(AgentError::Config(
+                "private output transfer cannot survive restart".into(),
+            ));
+        }
         let expected = if runtime.same_runtime(&runner.agent) {
             Some(&paused.owner)
         } else {

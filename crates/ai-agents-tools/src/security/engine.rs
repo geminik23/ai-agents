@@ -81,10 +81,17 @@ impl ToolSecurityEngine {
         })
     }
 
-    /// Allow a trusted host to request individual review of unlisted argv, never unattended execution.
+    /// Permit unlisted argv to reach confirmation. This alone never grants unattended execution.
+    /// Individual review remains required unless the host separately installs a live confirmation policy.
     /// This live opt-in is not a serialized YAML grant and does not relax configured denials or exact lists.
     pub fn with_reviewed_workspace_argv(mut self) -> Self {
         self.review_workspace_argv = true;
+        self
+    }
+
+    /// Retain this engine's live host choices and admission accounting under a new control generation.
+    pub fn with_policy_version(mut self, version: u64) -> Self {
+        self.policy_version = version;
         self
     }
 
@@ -268,49 +275,66 @@ impl ToolSecurityEngine {
         args: &serde_json::Value,
         bindings: &ToolPolicyBindings,
     ) -> Result<SecurityCheckResult> {
+        Ok(self.validation_origin(tool_id, args, bindings).0)
+    }
+
+    /// Only the final blanket confirmation is eligible for an explicit live host decision.
+    /// Earlier policy results, including operation-specific reviews and escalation, always remain individual.
+    pub fn validation_origin(
+        &self,
+        tool_id: &str,
+        args: &Value,
+        bindings: &ToolPolicyBindings,
+    ) -> (SecurityCheckResult, bool) {
         if !self.config.enabled {
-            return Ok(SecurityCheckResult::Allow);
+            return (SecurityCheckResult::Allow, false);
         }
 
         let tool_config = match self.config.tools.get(tool_id) {
             Some(config) => config,
             None if self.config.fail_closed => {
-                return Ok(SecurityCheckResult::Block {
-                    reason: format!("Tool '{}' has no explicit security policy", tool_id),
-                });
+                return (
+                    SecurityCheckResult::Block {
+                        reason: format!("Tool '{}' has no explicit security policy", tool_id),
+                    },
+                    false,
+                );
             }
             None => {
                 debug!(tool_id = %tool_id, "Tool execution allowed by legacy open policy");
-                return Ok(SecurityCheckResult::Allow);
+                return (SecurityCheckResult::Allow, false);
             }
         };
 
         if !tool_config.enabled {
-            return Ok(SecurityCheckResult::Unavailable {
-                reason: format!("Tool '{}' is disabled", tool_id),
-            });
+            return (
+                SecurityCheckResult::Unavailable {
+                    reason: format!("Tool '{}' is disabled", tool_id),
+                },
+                false,
+            );
         }
 
         if let Some(result) =
             validate_policy_bindings(tool_id, tool_config, bindings, self.config.fail_closed)
         {
-            return Ok(result);
+            return (result, false);
         }
 
         if let Some(result) = self.check_domain_policy(tool_id, tool_config, args, bindings) {
-            return Ok(result);
+            return (result, false);
         }
 
         if let Some(result) = self.check_path_policy(tool_id, tool_config, args, bindings) {
-            return Ok(result);
+            return (result, false);
         }
 
         if let Some(result) = self.check_operation_policy(tool_id, tool_config, args, bindings) {
-            return Ok(result);
+            return (result, false);
         }
 
         if let Some(result) = self.check_command_policy(tool_id, tool_config, args, bindings) {
-            return Ok(result);
+            return (result, false);
         }
 
         if tool_config.require_confirmation {
@@ -318,11 +342,11 @@ impl ToolSecurityEngine {
                 .confirmation_message
                 .clone()
                 .unwrap_or_else(|| format!("Confirm execution of tool '{}' ?", tool_id));
-            return Ok(SecurityCheckResult::RequireConfirmation { message });
+            return (SecurityCheckResult::RequireConfirmation { message }, true);
         }
 
         debug!(tool_id = %tool_id, "Tool execution allowed by policy validation");
-        Ok(SecurityCheckResult::Allow)
+        (SecurityCheckResult::Allow, false)
     }
 
     pub fn admit_tool_execution(&self, tool_id: &str) -> SecurityCheckResult {
@@ -866,10 +890,10 @@ fn legacy_policy_bindings(tool_id: &str) -> ToolPolicyBindings {
     match tool_id {
         "glob" => ToolPolicyBindings {
             path_fields: vec![PathPolicyBinding::read("path").with_default_path(".")],
-            result_limit_fields: vec![ResultLimitBinding::new(
-                "max_results",
-                ResultLimitKind::MaxResults,
-            )],
+            result_limit_fields: vec![
+                ResultLimitBinding::new("max_results", ResultLimitKind::MaxResults),
+                ResultLimitBinding::new("max_output_chars", ResultLimitKind::MaxOutputChars),
+            ],
             ..Default::default()
         },
         "grep" => ToolPolicyBindings {
@@ -1553,6 +1577,33 @@ mod tests {
         ToolSecurityConfig {
             enabled: true,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_blanket_confirmation_is_delegable() {
+        let mut config = enabled_security_config();
+        config.tools.insert("command".into(), serde_json::from_value(serde_json::json!({
+            "require_confirmation":true, "working_dirs":[std::env::current_dir().unwrap()],
+            "commands":{"requires_approval":["manual"],"deny":["blocked"],"unavailable":["absent"]}
+        })).unwrap());
+        let engine = ToolSecurityEngine::new(config).with_reviewed_workspace_argv();
+        for (program, eligible) in [
+            ("check", true),
+            ("manual", false),
+            ("blocked", false),
+            ("absent", false),
+        ] {
+            let (decision, routine) = engine.validation_origin(
+                "command",
+                &serde_json::json!({"argv":[program],"cwd":std::env::current_dir().unwrap()}),
+                &legacy_policy_bindings("command"),
+            );
+            assert_eq!(routine, eligible, "{program}: {decision:?}");
+            assert_eq!(
+                decision.is_blocked(),
+                matches!(program, "blocked" | "absent")
+            );
         }
     }
 

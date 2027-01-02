@@ -14,6 +14,8 @@ pub(super) struct Policy {
     #[serde(skip)]
     source: PathBuf,
     #[serde(skip)]
+    guard: Option<Watch>,
+    #[serde(skip)]
     identity: (u64, u64, i64, i64),
     #[serde(default)]
     env: HashMap<String, String>,
@@ -42,6 +44,9 @@ impl Policy {
     pub fn load(path: &Path, root: &Path) -> Result<Self> {
         let selected = std::path::absolute(path)?;
         let path = path.canonicalize()?;
+        if selected != path {
+            return Err("use the canonical operator policy path without symbolic links".into());
+        }
         if selected.starts_with(root) || path.starts_with(root) || !path.is_file() {
             return Err("choose a trusted operator policy file outside the workspace".into());
         }
@@ -53,6 +58,7 @@ impl Policy {
         let mut text = String::new();
         file.read_to_string(&mut text)?;
         let mut policy: Self = serde_yaml::from_str(&text)?;
+        policy.guard = Some(Watch::external(&path)?);
         policy.source = selected;
         policy.identity = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
         if !policy.is_current() {
@@ -95,6 +101,14 @@ impl Policy {
         Ok(policy)
     }
 
+    pub(super) fn same_source(&self, other: &Self) -> bool {
+        self.source == other.source && self.identity == other.identity && self.is_current()
+    }
+
+    pub fn observed(&self) -> bool {
+        self.guard.as_ref().is_some_and(|w| w.current().is_some())
+    }
+
     pub fn is_current(&self) -> bool {
         fs::metadata(&self.source).is_ok_and(|m| {
             m.is_file()
@@ -110,7 +124,7 @@ impl Policy {
             .map(|c| json!({"id":c.id,"argv":c.argv}))
             .collect::<Vec<_>>();
         format!(
-            "Propose non-interactive argv with the absolute workspace cwd for individual operator approval. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
+            "Propose non-interactive argv with the absolute workspace cwd under the current operator policy. Runs with local OS privileges. No shell command string or model environment. Registered checks (exact argv at root): {}. Other argv can be reviewed but exit zero alone does not prove a test or artifact.",
             json!(checks)
         )
     }
@@ -137,6 +151,12 @@ impl Check {
     }
 
     // External artifacts are not watched workspace inputs. Track replacement even with identical content.
+    pub fn artifact_watch(&self) -> Option<Watch> {
+        let Proof::FreshFile { path, .. } = &self.evidence else {
+            return None;
+        };
+        Watch::external(path).ok()
+    }
     pub fn artifact_version(&self) -> Option<(u64, u64, i64, i64)> {
         let Proof::FreshFile { path, .. } = &self.evidence else {
             return None;
@@ -154,15 +174,19 @@ impl Check {
             Proof::FreshFile { path, text } => matches!(artifact_matches(path, text), Ok(false)),
         }
     }
-    pub fn matches(&self, receipt: &Value) -> bool {
-        if !command::finished(receipt) {
-            return false;
-        }
+    pub(super) fn stdout_target(&self) -> Option<&str> {
         match &self.evidence {
-            Proof::StdoutLine { line } => receipt["stdout"]
-                .as_str()
-                .is_some_and(|s| s.lines().any(|l| l == line)),
-            Proof::FreshFile { path, text } => artifact_matches(path, text).unwrap_or(false),
+            Proof::StdoutLine { line } => Some(line),
+            Proof::FreshFile { .. } => None,
+        }
+    }
+
+    // I/O failure is not a negative observation. A pre-existing matching file proves no fresh effect.
+    pub(super) fn verified(&self, fresh: bool, line: Option<bool>) -> Option<bool> {
+        match &self.evidence {
+            Proof::StdoutLine { .. } => line,
+            Proof::FreshFile { path, text } if fresh => artifact_matches(path, text).ok(),
+            _ => None,
         }
     }
 }
@@ -207,10 +231,9 @@ impl CommandRunner for LocalRunner {
         ctx: ToolExecutionContext,
     ) -> CommandResponse {
         let state = &self.0;
-        let policy = state
-            .local
-            .as_ref()
-            .expect("local runner has an operator policy");
+        let Some(policy) = state.local.as_ref() else {
+            return command::unavailable("local execution binding expired");
+        };
         let cwd = req.cwd.as_deref().map(Path::new);
         if !cwd
             .is_some_and(|p| p.starts_with(&state.root) && p.canonicalize().is_ok_and(|v| v == p))
@@ -222,6 +245,6 @@ impl CommandRunner for LocalRunner {
             );
         }
         req.env.clone_from(&policy.env);
-        ProcessCommandRunner.run_command(req, ctx).await
+        state.spawn_checked(req, ctx).await
     }
 }

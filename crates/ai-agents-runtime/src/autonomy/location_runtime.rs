@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::autonomy::TaskBatchState;
-use crate::autonomy::location::{TaskLocation, TaskSkillLocation};
+use crate::autonomy::location::{TaskLocation, TaskSkillLocation, TaskStateReturn};
 use crate::autonomy::suspension::{BatchAuthorization, BatchResponse};
 use ai_agents_core::ToolInvoker;
 use ai_agents_skills::{SkillExecutionCursor, SkillExecutionObserver};
@@ -421,7 +421,16 @@ impl RuntimeAgent {
     }
 
     /// A non-model tool batch carries its actual source and location rather than inventing model loop/history state.
-    pub(super) async fn retain_location_batch(&self, location: TaskLocation) -> Result<()> {
+    /// A selected transition can park its actions, but it no longer needs executable losing drafts.
+    pub(super) async fn retain_location_batch(&self, mut location: TaskLocation) -> Result<()> {
+        let actions = match &mut location {
+            TaskLocation::Actions(actions) => Some(actions.as_mut()),
+            TaskLocation::Skill(skill) => skill.actions.as_deref_mut(),
+            TaskLocation::Observation(_) => None,
+        };
+        if let Some(actions) = actions {
+            self.project_output_route(&mut actions.return_to, None)?;
+        }
         location.validate()?;
         let request = location.request()?.clone();
         let execution = crate::autonomy::current_execution()
@@ -505,7 +514,49 @@ impl RuntimeAgent {
         }
     }
 
-    /// Resumes one exact non-model operation under its retained root owner, then advances the original driver.
+    // Restore both skill and timeout restrictions at final dispatch without transferring the original approval.
+    fn location_invocation_guards(
+        &self,
+        location: &TaskLocation,
+    ) -> Vec<Arc<dyn TaskFinalAdmission>> {
+        let mut guards: Vec<Arc<dyn TaskFinalAdmission>> = Vec::new();
+        let actions = match location {
+            TaskLocation::Skill(state) => {
+                guards.push(Arc::new(SkillGeneration {
+                    machine: self.state_machine.clone(),
+                    expected: state.state_generation,
+                }));
+                state.actions.as_deref()
+            }
+            TaskLocation::Actions(state) => Some(state.as_ref()),
+            TaskLocation::Observation(_) => None,
+        };
+        if let Some(guard) = actions.and_then(|state| self.task_timeout_phase(state)) {
+            guards.push(guard);
+        }
+        guards
+    }
+
+    // Older timeout cursors predate input preparation before exit and entry actions.
+    // Upgrade the live cursor before the pending tool so another pause cannot repeat the refresh.
+    async fn prepare_legacy_timeout(&self, location: &mut TaskLocation) -> Result<()> {
+        let actions = match location {
+            TaskLocation::Actions(state) => Some(state.as_mut()),
+            TaskLocation::Skill(state) => state.actions.as_deref_mut(),
+            TaskLocation::Observation(_) => None,
+        };
+        if let Some(actions) = actions
+            && let TaskStateReturn::ReadyContext { input } = &mut actions.return_to
+        {
+            self.context_manager.refresh_per_turn().await?;
+            actions.return_to = TaskStateReturn::ContextRefreshed {
+                input: std::mem::take(input),
+            };
+        }
+        self.validate_task_location(location)
+    }
+
+    /// Resume one exact non-model operation after preparing any legacy timeout under the original owner.
     /// Location binding is rechecked under the root gate before effects; erasure bounds nested polling stack construction.
     pub(super) fn resume_task_location_batch(
         &self,
@@ -582,6 +633,7 @@ impl RuntimeAgent {
                             ))
                             .await;
                         }
+                        self.prepare_legacy_timeout(&mut location).await?;
                         let mut receipts = batch.authorized.clone();
                         if let BatchResponse::Approval(result) = &response {
                             receipts.push(BatchAuthorization {
@@ -600,16 +652,7 @@ impl RuntimeAgent {
                                 receipts.clone(),
                                 crate::autonomy::scope_task_batch(
                                     ai_agents_llm::scope_invocation_evidence(
-                                        match &location {
-                                            TaskLocation::Skill(state) => {
-                                                vec![Arc::new(SkillGeneration {
-                                                    machine: self.state_machine.clone(),
-                                                    expected: state.state_generation,
-                                                })
-                                                    as Arc<dyn crate::autonomy::TaskFinalAdmission>]
-                                            }
-                                            _ => vec![],
-                                        },
+                                        self.location_invocation_guards(&location),
                                         self.execute_tool_record(request),
                                     ),
                                 ),
@@ -741,5 +784,88 @@ impl RuntimeAgent {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use crate::autonomy::location::{TaskActionsLocation, TaskTransitionLocation};
+    use std::sync::atomic::AtomicUsize;
+
+    struct Counter(AtomicUsize);
+
+    #[async_trait]
+    impl ContextProvider for Counter {
+        // Count dynamic reads independently from the stored input and the transition's tool results.
+        async fn get(&self, _: &str, _: &Value) -> Result<Value> {
+            Ok(serde_json::json!(self.0.fetch_add(1, Ordering::SeqCst)))
+        }
+    }
+
+    // Deserialize the historical return tag so a newly introduced default cannot skip legacy preparation.
+    #[tokio::test]
+    async fn timeout_resume_upgrades_legacy_position_once_and_rechecks_live_input() {
+        let spec = r#"name: Legacy
+system_prompt: Review the document
+context:
+  version: {type: callback, name: counter, refresh: per_turn}
+  document: {type: runtime, required: true}
+states:
+  initial: draft
+  states:
+    draft:
+      max_turns: 1
+      timeout_to: review
+      on_exit:
+        - set_context: {submitted: true}
+    review: {}
+"#;
+        let agent = crate::AgentBuilder::from_yaml(spec)
+            .unwrap()
+            .llm(Arc::new(ai_agents_llm::mock::MockLLMProvider::new(
+                "review",
+            )))
+            .build()
+            .unwrap();
+        let counter = Arc::new(Counter(AtomicUsize::new(0)));
+        agent
+            .context_manager
+            .register_provider("counter", counter.clone());
+        agent.set_context("document", Value::from("draft")).unwrap();
+        let machine = agent.state_machine().unwrap();
+        let mut location = TaskLocation::Actions(Box::new(TaskActionsLocation {
+            actions: machine.current_definition().unwrap().on_exit.clone(),
+            next_action: 0,
+            completed: Vec::new(),
+            pending: None,
+            state: machine.current(),
+            transition: TaskTransitionLocation {
+                execution_id: "legacy".into(),
+                from_state: machine.current(),
+                target: "review".into(),
+                reason: "max_turns exceeded".into(),
+                staged: None,
+                history_before: Vec::new(),
+                entering: false,
+                expected_generation: machine.generation(),
+                expected_epoch: agent.disambiguation_epoch.load(Ordering::SeqCst),
+            },
+            return_to: serde_json::from_value(
+                serde_json::json!({"kind":"ready_context","input":"review"}),
+            )
+            .unwrap(),
+            source: crate::autonomy::AutonomyTurnSource::InitialObjective,
+            user_message_committed: false,
+            native_exchanges: Vec::new(),
+        }));
+        agent.prepare_legacy_timeout(&mut location).await.unwrap();
+        let mut restored: TaskLocation =
+            serde_json::from_value(serde_json::to_value(&location).unwrap()).unwrap();
+        agent.prepare_legacy_timeout(&mut restored).await.unwrap();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        agent.remove_context("document").unwrap();
+        assert!(agent.validate_task_location(&restored).is_err());
+        assert!(!agent.get_context().contains_key("submitted"));
     }
 }

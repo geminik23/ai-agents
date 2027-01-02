@@ -915,3 +915,528 @@ async fn failed_edit_context_reaches_the_model() {
         );
     }
 }
+
+// This runner exercises the command adapter and both logical streams, without launching a process.
+struct CatalogCommand(AtomicUsize);
+#[async_trait]
+impl CommandRunner for CatalogCommand {
+    async fn run_command(&self, _: CommandRequest, ctx: ToolExecutionContext) -> CommandResponse {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let stderr = format!(
+            "{}lookup-key: middle-diagnostic\nanswer-from-range\n{}",
+            "line\n".repeat(5000),
+            "line\n".repeat(4998)
+        );
+        ai_agents_tools::output::capture_command(&ctx, "separate-stream", &stderr);
+        CommandResponse {
+            success: false,
+            exit_code: Some(1),
+            termination: "exited".into(),
+            execution_state: ai_agents_tools::CommandExecutionState::Finished,
+            truncated: true,
+            stderr: "line ... line".into(),
+            ..Default::default()
+        }
+    }
+}
+
+const LOOKUP_YAML: &str = "name: CommandLookup\nsystem_prompt: inspect\ntools: [command, read_output, search_output]\ntool_output: {enabled: true}\ntool_security:\n  enabled: true\n  fail_closed: true\n  tools:\n    read_output: {}\n    search_output: {}\n    command:\n      allow_without_confirmation: true\n      max_output_chars: 1024\n      allowed_commands: [{argv: [fixture]}]\n      working_dirs: [.]\n";
+
+#[tokio::test]
+async fn command_search_and_read_use_original_stream_without_replay() {
+    let yaml = LOOKUP_YAML;
+    let mut provider = MockLLMProvider::new("command-search");
+    let calls = Arc::new(CatalogCommand(0.into()));
+    let trace = Arc::new(RecordHooks::default());
+    let agent = AgentBuilder::from_yaml(yaml)
+        .unwrap()
+        .llm(Arc::new(provider.clone()))
+        .auto_configure_features()
+        .unwrap()
+        .tool_output_host(ai_agents_runtime::OutputHost::memory(
+            "default",
+            ["command"],
+        ))
+        .hooks(trace.clone())
+        .build()
+        .unwrap();
+    agent.set_command_runner(calls.clone());
+    let run = |model: &mut MockLLMProvider, tool: &str, args: Value| {
+        model.set_responses(
+            vec![
+                json!({"tool":tool,"arguments":args}).to_string(),
+                "done".into(),
+            ],
+            false,
+        )
+    };
+    run(&mut provider, "command", json!({"argv":["fixture"]}));
+    agent.chat("inspect").await.unwrap();
+    let preview = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(!preview.contains("middle-diagnostic"));
+    let receipt: Value = serde_json::from_str(&preview).unwrap();
+    let id = receipt["output_ref"].as_str().unwrap();
+    run(
+        &mut provider,
+        "search_output",
+        json!({"ref":id,"stream":"stderr","query":"lookup-key"}),
+    );
+    agent.chat("find").await.unwrap();
+    let search = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(
+        search.contains("middle-diagnostic") && !search.contains("answer-from-range"),
+        "last response: {search}; calls: {:?}",
+        trace
+            .0
+            .lock()
+            .iter()
+            .map(|r| (&r.canonical_id, r.executed, r.success, &r.policy.outcome))
+            .collect::<Vec<_>>()
+    );
+    let found: Value = serde_json::from_str(search.lines().last().unwrap()).unwrap();
+    assert_eq!(found["matches"], json!([5001]));
+    run(
+        &mut provider,
+        "read_output",
+        json!({"ref":id,"stream":"stderr","start_line":found["matches"][0],"limit":2}),
+    );
+    agent.chat("read").await.unwrap();
+    let read = provider
+        .last_call()
+        .unwrap()
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .clone();
+    assert!(read.contains("answer-from-range") && !read.contains("separate-stream"));
+    let saved = serde_json::to_string(&agent.save_state().await.unwrap()).unwrap();
+    for secret in ["lookup-key", "middle-diagnostic", "answer-from-range"] {
+        assert!(!saved.contains(secret));
+    }
+    assert_eq!(calls.0.load(Ordering::SeqCst), 1);
+    let records = trace.0.lock();
+    assert_eq!(records.len(), 3);
+    for (record, tool) in records
+        .iter()
+        .zip(["command", "search_output", "read_output"])
+    {
+        assert_eq!(record.canonical_id, tool);
+        assert!(record.executed && record.success);
+        assert!(
+            !serde_json::to_string(record)
+                .unwrap()
+                .contains("lookup-key")
+        );
+    }
+}
+
+#[path = "support/output_continuation.rs"]
+mod output_continuation;
+
+// A synthetic operator sets the next mock decision from the actual receipt, never from a guessed reference.
+struct ReceiptScript(MockLLMProvider);
+#[async_trait]
+impl AgentHooks for ReceiptScript {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        if record.canonical_id == "command" {
+            let reference = record.metadata["_retained_output"]["output_ref"]
+                .as_str()
+                .unwrap();
+            self.0.clone().set_responses(vec![json!({"id":"search","tool":"search_output","arguments":{"ref":reference,"stream":"stderr","query":"lookup-key"}}).to_string(),"done".into()],false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_output_page_is_not_checkpoint_or_hook_payload() {
+    let mut model = MockLLMProvider::new("task-output");
+    model.set_response(
+        json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}}).to_string(),
+    );
+    let producer = Arc::new(CatalogCommand(0.into()));
+    let agent = Arc::new(
+        AgentBuilder::from_yaml(LOOKUP_YAML)
+            .unwrap()
+            .llm(Arc::new(model.clone()))
+            .auto_configure_features()
+            .unwrap()
+            .hooks(Arc::new(ReceiptScript(model.clone())))
+            .tool_output_host(ai_agents_runtime::OutputHost::memory(
+                "default",
+                ["command"],
+            ))
+            .build()
+            .unwrap(),
+    );
+    agent.set_command_runner(producer.clone());
+    let store =
+        Arc::new(ScopedTaskRunStore::in_memory(agent.info().id, None, "lookup.v1".into()).unwrap());
+    let config = serde_yaml::from_str(
+        "enabled: true\nmax_turns: 3\nmax_llm_calls: 4\ncompletion: {response_contains: done}\n",
+    )
+    .unwrap();
+    let runner = AutonomyRunner::try_new(
+        agent,
+        config,
+        Default::default(),
+        store.clone(),
+        "lookup.v1".into(),
+    )
+    .unwrap();
+    let result = runner.run("inspect", None).await.unwrap();
+    assert_eq!(result.run.status, TaskRunStatus::Completed);
+    assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+    assert_eq!(result.run.evidence.tool_calls.len(), 2);
+    let search = &result.run.evidence.tool_calls[1].record;
+    assert!(search.executed && search.success && search.canonical_id == "search_output");
+    let history = model.call_history();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("middle-diagnostic"))
+    );
+    let checkpoint = store
+        .load(&result.run.key.run_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .payload
+        .to_string();
+    for marker in ["middle-diagnostic", "lookup-key", "answer-from-range"] {
+        assert!(
+            !checkpoint.contains(marker),
+            "unexpected private marker: {marker}"
+        );
+    }
+}
+
+// Fail only after the read completed, not before the original command or its lookup.
+struct FailPage(ReceiptScript);
+#[async_trait]
+impl AgentHooks for FailPage {
+    async fn on_tool_execution_record(&self, record: &ToolExecutionRecord) {
+        self.0.on_tool_execution_record(record).await;
+        if record.canonical_id == "search_output" {
+            assert!(record.executed && record.success);
+            self.0.0.clone().set_error("page transport failed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_page_error_cannot_retry_or_disclose_to_backup() {
+    let mut main = MockLLMProvider::new("main");
+    main.set_response(
+        json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}}).to_string(),
+    );
+    let mut backup = MockLLMProvider::new("backup");
+    backup.set_response("backup reply");
+    let producer = Arc::new(CatalogCommand(0.into()));
+    let yaml = format!(
+        "{LOOKUP_YAML}error_recovery:\n  default: {{max_retries: 1}}\n  llm:\n    on_failure: {{action: fallback_llm, fallback_llm: backup}}\n"
+    );
+    let agent = AgentBuilder::from_yaml(&yaml)
+        .unwrap()
+        .llm_alias("default", Arc::new(main.clone()))
+        .llm_alias("backup", Arc::new(backup.clone()))
+        .auto_configure_features()
+        .unwrap()
+        .hooks(Arc::new(FailPage(ReceiptScript(main.clone()))))
+        .tool_output_host(ai_agents_runtime::OutputHost::memory(
+            "default",
+            ["command"],
+        ))
+        .build()
+        .unwrap();
+    agent.set_command_runner(producer.clone());
+    let error = agent.chat("inspect").await.unwrap_err();
+    assert!(error.to_string().contains("output page request failed"));
+    let history = main.call_history();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("middle-diagnostic"))
+    );
+    assert_eq!(backup.call_count(), 0);
+    // An ordinary later request still has its own recovery policy, but cannot replay the consumed page.
+    assert_eq!(
+        agent.chat("ordinary").await.unwrap().content,
+        "backup reply"
+    );
+    assert_eq!(backup.call_count(), 1);
+    assert!(
+        backup
+            .last_call()
+            .unwrap()
+            .messages
+            .iter()
+            .all(|m| !m.content.contains("middle-diagnostic"))
+    );
+    assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+}
+
+// The host can request the missing section of a prior result without disclosing its data to the validator.
+struct MissingSection(AdapterDescriptor);
+
+impl AutonomyValidator for MissingSection {
+    fn descriptor(&self) -> &AdapterDescriptor {
+        &self.0
+    }
+    fn validate_config(&self, _: &Value) -> ai_agents_core::Result<()> {
+        Ok(())
+    }
+    fn evaluate(&self, input: &ValidationInput<'_>) -> ai_agents_core::Result<ValidationDecision> {
+        let observed = |tool: &str| {
+            input.evidence.tools.iter().find(|o| {
+                o.complete
+                    && o.identity.eligible(input.scope, false, false)
+                    && tool_record_eligible(&o.value)
+                    && o.value.success
+                    && o.value.canonical_id == tool
+            })
+        };
+        let origin = observed("command").unwrap();
+        let args = json!({"ref":origin.value.metadata["_retained_output"]["output_ref"],
+            "stream":"stderr","start_line":5001,"limit":2});
+        // An expired lookup also returns a successful tool result. Only a page can satisfy this request.
+        let read = observed("read_output").is_some_and(|o| {
+            serde_json::from_str::<Value>(&o.value.output)
+                .is_ok_and(|body| body["output_page"].as_str().is_some_and(|s| !s.is_empty()))
+        });
+        Ok(ValidationDecision::Complete {
+            outcome: if read {
+                GateOutcome::Pass
+            } else {
+                GateOutcome::Fail
+            },
+            reason: "An approved section is required".into(),
+            metrics: json!({"producer":origin.identity.sequence,"exact":ReworkCall::new("read_output",&args)?}),
+            evidence_refs: vec![],
+        })
+    }
+    fn rework(&self, result: &ValidationResult) -> Option<ValidationRework> {
+        Some(ValidationRework::Evidence(BTreeSet::from([
+            serde_json::from_value(result.metrics["exact"].clone()).unwrap(),
+        ])))
+    }
+    fn working_context(&self, _: &Value, result: &ValidationResult) -> Option<TaskWorkingContext> {
+        let sequence = result.metrics["producer"].as_u64()?;
+        Some(
+            TaskWorkingContext::default()
+                .with_output_lines(sequence, "stderr", 5001, 2)
+                .with_output_lines(sequence, "stderr", 1, 4),
+        )
+    }
+}
+
+struct SectionReader {
+    model: MockLLMProvider,
+    revoke: Option<ai_agents_runtime::OutputHost>,
+    expire: Option<ai_agents_runtime::OutputHost>,
+    pending_stage: bool,
+}
+
+#[async_trait]
+impl AgentHooks for SectionReader {
+    fn task_providers(&self) -> Option<Vec<Arc<dyn ai_agents_core::LLMProvider>>> {
+        Some(vec![])
+    }
+    async fn on_llm_start(&self, messages: &[ai_agents_core::ChatMessage]) {
+        let Some(next) = messages
+            .iter()
+            .find(|m| m.content.contains("\"working_context\""))
+        else {
+            return;
+        };
+        let controller: Value =
+            serde_json::from_str(next.content.split_once('\n').unwrap().1).unwrap();
+        let view = &controller["working_context"];
+        if self.pending_stage {
+            assert_eq!(view["unavailable_lookups"], 2, "{view}");
+            assert!(view["lookups"].as_array().unwrap().is_empty());
+            self.model.clone().set_response("missing section");
+            return;
+        }
+        assert_eq!(view["unavailable_lookups"], 1, "{view}");
+        let reads = view["lookups"].as_array().unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["start_line"], 5001);
+        if let Some(host) = &self.revoke {
+            host.revoke();
+        }
+        if let Some(host) = &self.expire {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while host.used_bytes() != 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("lookup should expire during preparation");
+        }
+        self.model.clone().set_responses(
+            vec![
+                json!({"id":"read","tool":"read_output","arguments":reads[0]}).to_string(),
+                "reviewed".into(),
+            ],
+            false,
+        );
+    }
+}
+
+#[tokio::test]
+async fn working_context_limits_a_lookup_to_the_original_evidence_slot() {
+    for case in ["ready", "revoked", "expired", "pending_stage"] {
+        let available = case == "ready";
+        let expire = case == "expired";
+        let pending_stage = case == "pending_stage";
+        let mut model = MockLLMProvider::new("lookup");
+        model.set_responses(
+            vec![
+                json!({"id":"produce","tool":"command","arguments":{"argv":["fixture"]}})
+                    .to_string(),
+                "missing section".into(),
+            ],
+            false,
+        );
+        let mut extensions = AutonomyExtensions::builtins();
+        extensions
+            .register_validator(Arc::new(MissingSection(AdapterDescriptor {
+                id: "host.section".into(),
+                contract_version: 1,
+                ..Default::default()
+            })))
+            .unwrap();
+        let producer = Arc::new(CatalogCommand(0.into()));
+        let host = ai_agents_runtime::OutputHost::memory("default", ["command"]);
+        let yaml = if expire {
+            LOOKUP_YAML.replace(
+                "tool_output: {enabled: true}",
+                "tool_output: {enabled: true, storage: {ttl_seconds: 2}}",
+            )
+        } else {
+            LOOKUP_YAML.to_owned()
+        };
+        let agent = Arc::new(
+            AgentBuilder::from_yaml(&yaml)
+                .unwrap()
+                .llm(Arc::new(model.clone()))
+                .auto_configure_features()
+                .unwrap()
+                .autonomy_extensions(extensions)
+                .hooks(Arc::new(SectionReader {
+                    model: model.clone(),
+                    revoke: (case == "revoked").then(|| host.clone()),
+                    pending_stage,
+                    expire: expire.then(|| host.clone()),
+                }))
+                .tool_output_host(host)
+                .build()
+                .unwrap(),
+        );
+        agent.set_command_runner(producer.clone());
+        let mut config: AutonomyConfig = serde_yaml::from_str(
+            r#"
+enabled: true
+max_turns: 2
+max_llm_calls: 5
+validation:
+  checks: [{id: section, adapter: host.section}]
+completion: {validator_passed: section}
+premature_finish: {action: fail, rework: {evidence: continue}}
+"#,
+        )
+        .unwrap();
+        if pending_stage {
+            config.defaults.lifecycle=Some(serde_yaml::from_str(
+                "- id: prepare\n  required_before_tools: [read_output]\n  completion: {response_contains: prepared}\n"
+            ).unwrap());
+        }
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "section.v1".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent,
+            config,
+            Default::default(),
+            store.clone(),
+            "section.v1".into(),
+        )
+        .unwrap();
+        let run = runner
+            .run("Show the recorded section.", None)
+            .await
+            .unwrap()
+            .run;
+        assert_eq!(
+            run.status == TaskRunStatus::Completed,
+            available,
+            "{:?}",
+            run.stop_reason
+        );
+        assert_eq!(producer.0.load(Ordering::SeqCst), 1);
+        let history = model.call_history();
+        let expected = match case {
+            "ready" => 4,
+            "pending_stage" => 3,
+            _ => 2,
+        };
+        assert_eq!(history.len(), expected, "{case}: {:?}", run.stop_reason);
+        if pending_stage {
+            assert!(
+                history[2]
+                    .messages
+                    .iter()
+                    .any(|m| m.content.contains("\"unavailable_lookups\":2"))
+            );
+        }
+        let exposed = history
+            .iter()
+            .filter(|req| {
+                req.messages.iter().any(|m| {
+                    m.content.contains("middle-diagnostic")
+                        && m.content.contains("answer-from-range")
+                })
+            })
+            .count();
+        assert_eq!(exposed, usize::from(available));
+        assert_eq!(run.evidence.tool_calls.len(), if available { 2 } else { 1 });
+        if available {
+            assert_eq!(
+                run.evidence.tool_calls[1].record.canonical_id,
+                "read_output"
+            );
+            assert!(run.evidence.tool_calls[1].record.executed);
+        }
+        let checkpoint = store
+            .load(&run.key.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .payload
+            .to_string();
+        assert!(!checkpoint.contains("middle-diagnostic"));
+        assert!(!checkpoint.contains("answer-from-range"));
+    }
+}

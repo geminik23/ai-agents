@@ -1,7 +1,9 @@
 //! Declarative host namespaces are resolved without constructing providers or executable restoration graphs.
 
 use super::{AutomaticTaskOptions, ScopedTaskRunStore};
-use crate::spec::{AgentSpec, PreparedAgentSpec, StorageConfig, TaskIterationPolicy};
+use crate::spec::{
+    AgentSpec, PreparedAgentSpec, PreparedPolicies, StorageConfig, TaskIterationPolicy,
+};
 use ai_agents_core::{AgentError, Result};
 use ai_agents_skills::{SkillDefinition, SkillLoader};
 use sha2::{Digest, Sha256};
@@ -19,37 +21,29 @@ pub struct TaskHostScope {
 }
 
 impl TaskHostScope {
-    /// Typed specifications have no source-presence witness, so their numeric task-loop limits remain configured.
+    /// A typed scope uses the same conservative policy defaults as a typed builder.
     pub fn from_spec(spec: &AgentSpec, base_dir: &Path, actor_id: Option<String>) -> Result<Self> {
         Self::from_parts(
             spec,
-            &TaskIterationPolicy::configured(),
-            None,
+            &PreparedPolicies::new(TaskIterationPolicy::configured()),
             base_dir,
             actor_id,
         )
     }
 
-    /// Resolves a source-aware declaration and loaded skills without constructing providers or granting task authority.
+    /// Resolve the complete prepared declaration and loaded skills without granting task authority.
     pub fn from_prepared_spec(
         prepared: &PreparedAgentSpec,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
-        Self::from_parts(
-            prepared.spec(),
-            prepared.task_iteration_policy(),
-            prepared.image_policy(),
-            base_dir,
-            actor_id,
-        )
+        Self::from_parts(prepared.spec(), prepared.policies(), base_dir, actor_id)
     }
 
-    // Source policy is part of the namespace because equal materialized defaults may have different task-loop semantics.
+    // Bind the whole policy set because identical numeric defaults can select different task-loop limits.
     fn from_parts(
         spec: &AgentSpec,
-        policy: &TaskIterationPolicy,
-        images: Option<crate::ImagePolicy>,
+        policies: &PreparedPolicies,
         base_dir: &Path,
         actor_id: Option<String>,
     ) -> Result<Self> {
@@ -64,20 +58,19 @@ impl TaskHostScope {
         Ok(Self {
             agent_id: spec.name.clone(),
             actor_id,
-            identity: declaration_identity(spec, &skills, policy, images)?,
+            identity: declaration_identity(spec, &skills, policies)?,
             storage: spec.storage.clone(),
         })
     }
 
-    // The execution builder compares its once-loaded definitions, not a second filesystem sample which could hide a preparation race.
+    // Compare the same policies and once-loaded definitions used by the execution builder.
     pub(crate) fn validate_prepared(
         &self,
         spec: &AgentSpec,
         skills: &[SkillDefinition],
-        policy: &TaskIterationPolicy,
-        images: Option<crate::ImagePolicy>,
+        policies: &PreparedPolicies,
     ) -> Result<String> {
-        let identity = declaration_identity(spec, skills, policy, images)?;
+        let identity = declaration_identity(spec, skills, policies)?;
         if identity != self.identity || spec.name != self.agent_id {
             return Err(AgentError::Config(
                 "task host declaration changed during preparation".into(),
@@ -129,14 +122,14 @@ impl TaskHostScope {
     }
 }
 
-// Value uses deterministic object ordering; raw YAML formatting and HashMap iteration do not change the declared namespace.
+// Retain the existing identity versions and serialized fields while sharing the builder policy set.
 fn declaration_identity(
     spec: &AgentSpec,
     skills: &[SkillDefinition],
-    policy: &TaskIterationPolicy,
-    images: Option<crate::ImagePolicy>,
+    policies: &PreparedPolicies,
 ) -> Result<String> {
-    let spec = spec.identity_with_images(images)?;
+    let spec = spec.identity_with_policies(policies)?;
+    let policy = &policies.iterations;
     if *policy == TaskIterationPolicy::configured() {
         let value = serde_json::json!({"contract":1,"spec":spec,"loaded_skills":skills});
         return Ok(format!(

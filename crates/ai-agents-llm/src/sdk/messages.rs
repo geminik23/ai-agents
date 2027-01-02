@@ -261,9 +261,10 @@ impl MessagesClient {
         let Value::Array(blocks) = response["content"].take() else {
             return Err(Error::Protocol("missing Messages content"));
         };
-        let usage = serde_json::from_value::<UsageUpdate>(response["usage"].take())
-            .ok()
-            .and_then(UsageUpdate::finish);
+        if let Some(model) = response["model"].as_str() {
+            ai_agents_core::usage::reported_model(model);
+        }
+        let usage = UsageUpdate::complete_value(response["usage"].take());
         finish(
             string(&response, "id")?.to_owned(),
             blocks,
@@ -315,6 +316,8 @@ impl MessagesUsage {
 
 #[derive(Default, Deserialize)]
 struct UsageUpdate {
+    #[serde(skip)]
+    invalid: std::collections::BTreeSet<ai_agents_core::usage::UsageField>,
     input_tokens: Option<u32>,
     cache_read_input_tokens: Option<u32>,
     cache_creation_input_tokens: Option<u32>,
@@ -322,7 +325,65 @@ struct UsageUpdate {
 }
 
 impl UsageUpdate {
+    // Parse a cumulative starting frame or a unary report before any missing component defaults to zero.
+    fn snapshot(value: &Value) -> Self {
+        use ai_agents_core::usage::UsageField::*;
+        let mut invalid = std::collections::BTreeSet::new();
+        if !value.is_null() && !value.is_object() {
+            invalid.extend([Input, Output]);
+        }
+        let mut get = |key: &str, field| super::wire::counter(value.get(key), field, &mut invalid);
+        Self {
+            input_tokens: get("input_tokens", Input),
+            output_tokens: get("output_tokens", Output),
+            cache_read_input_tokens: get("cache_read_input_tokens", CachedInput),
+            cache_creation_input_tokens: get("cache_creation_input_tokens", CacheCreationInput),
+            invalid,
+        }
+    }
+
+    fn complete_value(value: Value) -> Option<MessagesUsage> {
+        Self::snapshot(&value).finish()
+    }
+
+    fn fields(&self) -> ai_agents_core::usage::UsageFields {
+        use ai_agents_core::usage::{UsageCount, UsageField, UsageFields};
+        let total_input = self.input_tokens.and_then(|uncached| {
+            uncached
+                .checked_add(self.cache_read_input_tokens.unwrap_or(0))?
+                .checked_add(self.cache_creation_input_tokens.unwrap_or(0))
+        });
+        let mut fields = UsageFields::reported(total_input, self.output_tokens, None);
+        fields.uncached_input = self.input_tokens;
+        fields.invalid.extend(self.invalid.iter().copied());
+        // A corrupt cache class invalidates the combined input, never the ordinary input or output evidence.
+        if self.invalid.contains(&UsageField::CachedInput)
+            || self.invalid.contains(&UsageField::CacheCreationInput)
+        {
+            fields.input = None;
+            fields.total = None;
+            return fields;
+        }
+        if let Some(input) = total_input {
+            if self.cache_read_input_tokens.is_some() || self.cache_creation_input_tokens.is_some()
+            {
+                fields.input = Some(UsageCount::derived(input.into()));
+            }
+        } else if self.input_tokens.is_some() {
+            fields.invalid.insert(UsageField::Input);
+        }
+        fields
+    }
     fn finish(self) -> Option<MessagesUsage> {
+        ai_agents_core::usage::observe(
+            self.fields(),
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+            None,
+        );
+        if !self.invalid.is_empty() {
+            return None;
+        }
         let result = MessagesUsage {
             uncached_input_tokens: self.input_tokens?,
             cache_read_input_tokens: self.cache_read_input_tokens.unwrap_or(0),
@@ -330,9 +391,67 @@ impl UsageUpdate {
             output_tokens: self.output_tokens?,
         };
         result.totals()?;
-        ai_agents_core::usage::token_details(self.cache_read_input_tokens, None);
-        ai_agents_core::usage::cache_creation(self.cache_creation_input_tokens);
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use ai_agents_core::usage::{UsageCount, UsageDetails, UsageField};
+    #[test]
+    fn malformed_message_counts_preserve_independent_evidence_only() {
+        let mut details = UsageDetails::default();
+        assert!(
+            details
+                .during(|| UsageUpdate::complete_value(
+                    json!({"input_tokens":45,"cache_read_input_tokens":8,"output_tokens":-1})
+                ))
+                .is_none()
+        );
+        assert_eq!(details.fields.input, Some(UsageCount::derived(53)));
+        assert!(details.fields.invalid.contains(&UsageField::Output));
+        assert!(
+            details
+                .during(|| UsageUpdate::complete_value(
+                    json!({"input_tokens":45,"cache_read_input_tokens":-1,"output_tokens":15})
+                ))
+                .is_none()
+        );
+        assert_eq!(details.fields.output, Some(UsageCount::reported(15)));
+        assert!(details.fields.input.is_none() && details.fields.total.is_none());
+    }
+
+    #[test]
+    fn message_input_includes_each_cache_class_once_and_never_requires_an_output_estimate() {
+        let mut details = UsageDetails::default();
+        for output in [None, Some(0), Some(15)] {
+            let value = UsageUpdate {
+                input_tokens: Some(3000),
+                cache_read_input_tokens: Some(2000),
+                cache_creation_input_tokens: Some(1000),
+                output_tokens: output,
+                ..Default::default()
+            };
+            let receipt = details.during(|| value.finish());
+            assert_eq!(receipt.is_some(), output.is_some());
+            assert_eq!(details.fields.input, Some(UsageCount::derived(6000)));
+            assert_eq!(
+                details.fields.total,
+                output.map(|n| UsageCount::derived(u64::from(n) + 6000))
+            );
+            assert_eq!(details.cache_creation_input, Some(1000));
+        }
+        let value = UsageUpdate {
+            input_tokens: Some(u32::MAX),
+            cache_read_input_tokens: Some(1),
+            output_tokens: Some(10),
+            ..Default::default()
+        };
+        assert!(details.during(|| value.finish()).is_none());
+        assert!(details.fields.invalid.contains(&UsageField::Input));
+        assert_eq!(details.fields.output, Some(UsageCount::reported(10)));
+        assert_eq!(details.cache_creation_input, None);
     }
 }
 

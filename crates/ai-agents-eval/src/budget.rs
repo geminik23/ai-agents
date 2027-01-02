@@ -354,11 +354,8 @@ impl ScenarioBudgetTracker {
         self.estimator
             .as_ref()
             .and_then(|estimator| {
-                estimator.estimate(
-                    Some(&provider.provider),
-                    Some(&provider.model),
-                    Some(&usage),
-                )
+                // The scenario ledger has no verified cache split. Never reserve a discounted or partial quote.
+                estimator.estimate_unsplit(Some(&provider.provider), Some(&provider.model), &usage)
             })
             // A display placeholder is not a rate, including when its numeric value is zero.
             .filter(|cost| {
@@ -403,6 +400,10 @@ struct BudgetedLlmProvider {
 
 #[async_trait]
 impl LLMProvider for BudgetedLlmProvider {
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
+    }
+
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }
@@ -1086,6 +1087,41 @@ mod tests {
                 .contains("requires pricing for openai/test")
         );
         assert!(tracker.has_failed());
+    }
+
+    #[test]
+    fn provider_usage_cache_creation_premium_cannot_lower_scenario_reservations() {
+        let cfg = provider_config();
+        let make = |premium: f64| {
+            let price = |input| ModelPricing {
+                input_per_1k: input,
+                output_per_1k: 0.0,
+            };
+            let pricing = HashMap::from([
+                ("openai/test".into(), price(1.0)),
+                ("@cached-input/openai/test".into(), price(0.1)),
+                ("@cache-creation-input/openai/test".into(), price(premium)),
+            ]);
+            ScenarioBudgetTracker::new(
+                ScenarioBudget {
+                    max_cost_usd: Some(1.0),
+                    ..Default::default()
+                },
+                Some(CostEstimator::new(CostConfig {
+                    pricing,
+                    ..Default::default()
+                })),
+            )
+        };
+        let tracker = make(2.0);
+        assert_eq!(tracker.estimate_cost(&cfg, 1000, 0).unwrap(), 2.0);
+        assert_eq!(make(0.5).estimate_cost(&cfg, 1000, 0).unwrap(), 1.0);
+        assert!(
+            tracker
+                .reserve(&cfg, &[ChatMessage::user("x".repeat(1000))], None)
+                .is_err()
+        );
+        assert_eq!(tracker.lock_state().llm_calls, 0);
     }
 
     #[tokio::test]

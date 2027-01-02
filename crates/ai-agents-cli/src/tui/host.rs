@@ -45,9 +45,23 @@ pub(crate) async fn run_with_startup(
         }
     }
     while let Some(submission) = io.next_line().await? {
+        #[cfg(target_os = "linux")]
+        if let Some(control) = &io.permissions {
+            control.sync(&agent)?;
+        }
         let line = submission.text.trim();
         let literal = submission.literal || submission.input.is_some();
         if !literal && line.is_empty() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if !literal && crate::repository::investigations::reserved(line) && io.repository_host {
+            let message = io.explore_control(line).await;
+            io.send_ui(Output::Control {
+                generation: io.generation(),
+                message,
+            })
+            .await?;
             continue;
         }
         if !literal && matches!(line, "/quit" | "/exit") {

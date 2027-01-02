@@ -337,13 +337,23 @@ impl RelationshipManager {
         actor_id: &str,
         messages: &[ChatMessage],
     ) -> Result<RelationshipEvaluation> {
+        self.propose_target(actor_id, &[], messages).await
+    }
+
+    /// Reference messages disambiguate the target but must not produce additional deltas.
+    pub async fn propose_target(
+        &self,
+        actor_id: &str,
+        reference: &[ChatMessage],
+        messages: &[ChatMessage],
+    ) -> Result<RelationshipEvaluation> {
         let relationship = self.get(actor_id).unwrap_or_else(|| {
             Relationship::new(actor_id, None, &self.definitions, self.config.model)
         });
         match &self.evaluator {
             Some(evaluator) => {
                 evaluator
-                    .evaluate_turn(&relationship, messages, &self.definitions)
+                    .evaluate_target(&relationship, reference, messages, &self.definitions)
                     .await
             }
             None => Ok(RelationshipEvaluation::default()),
@@ -444,14 +454,18 @@ impl RelationshipManager {
 
     /// Replace all in-memory relationships with a snapshot restored from storage.
     pub fn restore_from_value(&self, value: Value) -> Result<()> {
-        let snapshot = RelationshipSnapshot::from_value(value)?;
+        self.restore(RelationshipSnapshot::from_value(value)?);
+        Ok(())
+    }
+
+    /// Install a previously decoded relationship snapshot using the live model and dimensions.
+    pub fn restore(&self, snapshot: RelationshipSnapshot) {
         let mut relationships = self.relationships.write();
         relationships.clear();
         for mut relationship in snapshot.relationships {
             ensure_relationship_model(&mut relationship, self.config.model, &self.definitions);
             relationships.insert(relationship.actor_id.clone(), relationship);
         }
-        Ok(())
     }
 }
 

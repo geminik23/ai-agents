@@ -1,3 +1,8 @@
+//! Run `cargo run --bin sqlite-persistence` from `examples/rust/storage` with OPENAI_API_KEY set.
+//! Chat and rolling summaries send messages to configured providers and may incur charges.
+//! Flow: /load unused-name -> chat -> /save demo -> /load demo
+//! An absent name keeps the current conversation. Use /info demo to inspect the saved message count and /delete demo to remove the record.
+//! Protect ./agent_sessions.db and remove the test database after closing the REPL.
 use ai_agents::{AgentBuilder, AgentStorage, Result, SessionQuery, SqliteStorage, StorageConfig};
 use ai_agents_cli::{CliRepl as Repl, CommandResult, init_tracing};
 use std::sync::Arc;
@@ -32,6 +37,8 @@ fn handle_command(
             if arg.is_empty() {
                 println!("Usage: /load <session_id>\n");
             } else {
+                // Only Ok(false) means no record. A rejected snapshot keeps the current session.
+                // Rebuild with isolated memory if a custom store cannot confirm recovery.
                 match block_on(agent.load_from(storage, arg)) {
                     Ok(true) => println!("Session loaded: {}\n", arg),
                     Ok(false) => println!("Session not found: {}\n", arg),

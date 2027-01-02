@@ -77,6 +77,9 @@ pub(crate) struct TaskLoopState {
     // A capacity pause retains the already prepared advisory projection; it is trusted checkpoint data, not authority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_instructions: Option<String>,
+    // Only this model position may resume an applied prefix, pending merge or completed no-progress decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_prefix: Option<Box<crate::runtime::PreparedCompaction>>,
 }
 
 // Omit the new marker from legacy cursor images unless it protects completed callback work.
@@ -167,10 +170,16 @@ pub(crate) struct TaskExecutorCursor {
     pub retry_index: u32,
     #[serde(default)]
     pub invoked: bool,
+    // A synchronous review can precede a capacity pause. Transfer its original binding only if this hop actually parks.
+    #[serde(skip)]
+    pub direct_reviews: Vec<(
+        BatchAuthorization,
+        std::sync::Arc<super::response::RetainedResponse>,
+    )>,
 }
 
 impl TaskExecutorCursor {
-    // Each logical hop owns its lifecycle and retry position independently of the model call ID.
+    // Each hop owns its retry position and live approvals independently of the model call ID.
     pub(crate) fn new(request: ToolExecutionRequest, ancestry: Vec<String>) -> Self {
         Self {
             request,
@@ -178,6 +187,7 @@ impl TaskExecutorCursor {
             started_at: None,
             retry_index: 0,
             invoked: false,
+            direct_reviews: Vec::new(),
         }
     }
 }
@@ -460,6 +470,7 @@ impl TaskBatchState {
             || self.results[..self.appended].iter().any(Option::is_none)
             || self.loop_state.as_ref().is_some_and(|state| {
                 state.feedback_hook_completed
+                    || state.prepared_prefix.is_some()
                     || state.prepared_instructions.is_some()
                     || state.validate_policy_shape().is_err()
             })

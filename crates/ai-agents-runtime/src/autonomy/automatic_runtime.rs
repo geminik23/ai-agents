@@ -304,12 +304,14 @@ impl RuntimeAgent {
 
     /// Resumes only the exact acknowledged revision on the retained runner; the trusted host authenticates the response caller.
     /// Turn-local actor context may have ended, so control must retain the admitted store scope rather than reconstruct it from session defaults.
+    /// Refuse a restore in progress or an unrecovered memory failure before handing off to a retained runner.
     pub async fn resume_task(
         &self,
         run_id: &str,
         revision: u64,
         input: crate::autonomy::TaskResumeInput,
     ) -> Result<TaskRunResult> {
+        drop(self.session_read()?);
         let runner = self
             .automatic_task_runner()
             .ok_or(crate::autonomy::TaskRunStorageError::NotResumable)?;
@@ -619,6 +621,18 @@ impl RuntimeAgent {
                 "image turns cannot be promoted to tasks".into(),
             ));
         }
+        // Promotion must not promise restart for an account that exists only in this process.
+        if !ai_agents_llm::BudgetScope::capture().is_empty()
+            && profile
+                .settings
+                .persistence
+                .as_ref()
+                .is_some_and(|p| p.enabled != Some(false))
+        {
+            return Err(AgentError::Config(
+                "shared budgets cannot be restored across processes".into(),
+            ));
+        }
         self.preflight_priced_autonomy(profile.max_cost_usd.is_some())?;
         self.autonomy_extensions.bind_for_agent(self, &profile)?;
         self.check_autonomy_access()?;
@@ -636,6 +650,7 @@ impl RuntimeAgent {
                 None
             };
         owner.telemetry.register(self.observability());
+        self.capture.promote(&owner);
         *self.autonomy_owner.write() = Some(owner.clone());
         *self.pending_automatic_input.write() = None;
         let outcome = Arc::new(automatic::AutomaticOutcome {

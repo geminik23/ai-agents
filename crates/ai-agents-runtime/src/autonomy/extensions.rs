@@ -35,6 +35,24 @@ pub trait AutonomyValidator: Send + Sync {
     fn rework(&self, _result: &super::ValidationResult) -> Option<super::ValidationRework> {
         None
     }
+    /// Return a measurement only for a fully verified comparison scope, independent of model disclosure.
+    /// The default leaves attempt progress unknown. Never infer progress from missing or shorter output.
+    fn verified_attempt(
+        &self,
+        _result: &super::ValidationResult,
+    ) -> Option<super::VerifiedAttempt> {
+        None
+    }
+    /// Select structural facts for the coordinator's next main request. The default discloses nothing.
+    /// Only return facts the host allows this recipient to see. Do not perform I/O or infer permission from a result.
+    /// The controller checks the run, target, configuration and live owner separately from execution authority.
+    fn working_context(
+        &self,
+        _config: &Value,
+        _result: &super::ValidationResult,
+    ) -> Option<super::TaskWorkingContext> {
+        None
+    }
     /// Validates the adapter's opaque configuration before binding or replacing it.
     fn validate_config(&self, config: &Value) -> Result<()>;
     /// Declares JSON pointers to filesystem operands in this adapter's configuration; other strings are opaque.
@@ -787,6 +805,18 @@ impl FrozenAutonomyExtensions {
             .and_then(|p| p.config.clone())
             .unwrap_or_else(|| serde_json::json!({}));
         progress.validate_config(&progress_config)?;
+        if progress.descriptor().id == "builtin.evidence"
+            && let Some(id) = progress_config.get("compare_attempts")
+            && !checks.iter().any(|c| {
+                c.available
+                    && c.check.required.unwrap_or(true)
+                    && Some(c.check.id.as_str()) == id.as_str()
+            })
+        {
+            return Err(AgentError::Config(
+                "attempt comparison requires an available required validator".into(),
+            ));
+        }
         if progress
             .descriptor()
             .conditions
@@ -868,6 +898,13 @@ impl FrozenAutonomyExtensions {
             }
         }
         Ok(bound)
+    }
+
+    // Fixed validators can use an operation outside the model grant. A backend pin never installs that permit.
+    pub(crate) fn validation_tool_ids(&self) -> impl Iterator<Item = &str> {
+        self.host_validation
+            .values()
+            .map(|binding| binding.tool.as_str())
     }
 
     /// Immutable binding lookup is revalidated when observation execution reconstructs its permit.

@@ -144,12 +144,12 @@ pub mod autonomy {
 pub mod agent {
     pub use ai_agents_runtime::{
         Agent, AgentBuilder, AgentInfo, AgentResponse, AgentStreamEvent, AwaitBeforeNextTurn,
-        BackgroundOverflowPolicy, MainResponseDraft, MaintenanceMode, MaintenanceTaskPolicy,
-        ParallelToolsConfig, PostTurnOptimizationConfig, RuntimeAgent, RuntimeBranch,
-        RuntimeBranchOutcome, RuntimeBranchResult, RuntimeBranchStatus, RuntimeCommitBehavior,
-        RuntimeConfig, RuntimeControlHandle, RuntimeOptimizationConfig, RuntimeOptimizationKind,
-        RuntimeTaskPriority, RuntimeTaskPurpose, ScheduledBranchSet, SkillCandidate,
-        StreamBranchBuffer, StreamChunk, StreamingConfig, StreamingDraftResult,
+        BackgroundOverflowPolicy, ConversationInfo, MainResponseDraft, MaintenanceMode,
+        MaintenanceTaskPolicy, ParallelToolsConfig, PostTurnOptimizationConfig, RuntimeAgent,
+        RuntimeBranch, RuntimeBranchOutcome, RuntimeBranchResult, RuntimeBranchStatus,
+        RuntimeCommitBehavior, RuntimeConfig, RuntimeControlHandle, RuntimeOptimizationConfig,
+        RuntimeOptimizationKind, RuntimeTaskPriority, RuntimeTaskPurpose, ScheduledBranchSet,
+        SkillCandidate, StreamBranchBuffer, StreamChunk, StreamingConfig, StreamingDraftResult,
         StreamingOptimizationPolicy, ToolCall, TurnActorContext, TurnBranchScheduler,
         TurnOptimizationContext,
     };
@@ -194,9 +194,9 @@ pub mod llm {
         NativeProviderState, NativeProviderTarget, Role, TaskContext, TokenUsage, ToolChoice,
         ToolSelection,
     };
-    pub use ai_agents_llm::LLMRegistry;
     pub use ai_agents_llm::multi::MultiLLMRouter;
     pub use ai_agents_llm::routing::*;
+    pub use ai_agents_llm::{BudgetSnapshot, LLMRegistry, SharedBudget, SharedBudgetLimits};
 
     pub mod providers {
         pub use ai_agents_llm::providers::{
@@ -218,7 +218,7 @@ pub mod memory {
         MemoryTokenBudget, NoopSummarizer, OverflowStrategy, Summarizer, TokenAllocation,
         estimate_message_tokens, estimate_tokens,
     };
-    pub use ai_agents_runtime::spec::MemoryConfig;
+    pub use ai_agents_runtime::spec::{CompactionPolicy, MemoryConfig};
 
     pub fn create_memory(memory_type: &str, max_messages: usize) -> Arc<dyn Memory> {
         match memory_type {
@@ -336,11 +336,11 @@ pub mod spec {
     pub use ai_agents_observability::ObservabilityConfig;
     pub use ai_agents_runtime::spec::{
         AgentSpec, AutoSpawnEntry, CliHitlMetadata, CliHitlStyle, CliMetadata, CliPromptStyle,
-        FileStorageConfig, LLMConfig, LLMConfigOrSelector, LLMSelector, ManagementToolsConfig,
-        MemoryConfig, OrchestrationToolsConfig, PreparedAgentSpec, RedisStorageConfig,
-        RuntimeConfig, SpawnerConfig, SpawnerToolGrantConfig, SqliteStorageConfig, StorageConfig,
-        StructuredToolEntry, TaskIterationPolicy, TemplateSource, ToolAliasesConfig, ToolConfig,
-        ToolEntry,
+        CompactionPolicy, FileStorageConfig, LLMConfig, LLMConfigOrSelector, LLMSelector,
+        ManagementToolsConfig, MemoryConfig, OrchestrationToolsConfig, PreparedAgentSpec,
+        RedisStorageConfig, RuntimeConfig, SpawnerConfig, SpawnerToolGrantConfig,
+        SqliteStorageConfig, StorageConfig, StructuredToolEntry, TaskIterationPolicy,
+        TemplateSource, ToolAliasesConfig, ToolConfig, ToolEntry,
     };
 }
 
@@ -415,11 +415,13 @@ pub mod template {
             self.inner.variables()
         }
 
+        /// Legacy projection after rendering. Omitted iteration limits become configured on typed rebuild.
+        /// Prefer `load_and_prepare` to retain source presence and policies outside the typed schema.
         pub fn load_and_parse(&self, template_name: &str) -> Result<AgentSpec> {
             self.load_and_prepare(template_name)?.try_into_spec()
         }
 
-        /// Renders inheritance while retaining source presence for task-only model-loop limits.
+        /// Render inheritance while retaining source-aware limits and optional policies through validated edits.
         pub fn load_and_prepare(&self, template_name: &str) -> Result<PreparedAgentSpec> {
             let renderer = TemplateRenderer::new();
             let variables = self.variables();
@@ -479,16 +481,18 @@ pub mod relationships {
 }
 
 pub mod observability {
+    pub use ai_agents_observability::manager::ObservabilityCursor;
     pub use ai_agents_observability::{
         AggregatedMetrics, AggregationConfig, AggregationDimension, BufferConfig, CostBreakdown,
-        CostConfig, CostEstimate, CostEstimator, CostSource, CostStats, EventStatus, EventType,
-        ExportConfig, ExportFormat, ExportResult, LanguageConfig, LatencyConfig, LatencyStats,
-        ModelPricing, ObservabilityConfig, ObservabilityHooks, ObservabilityManager,
-        ObservabilityReport, ObservationError, ObservationEvent, ObservationPurpose,
-        ObservationTokenUsage, ObservedLLMProvider, ObservedTool, PrivacyConfig, ProviderCall,
-        ProviderUsage, RawEventsFormat, Redactor, ReportSummary, SpanContext, SpanGuard,
-        TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource, UnknownPricePolicy,
-        UsageDetails, UsageOrigin, UsageTotals, current_observation_context,
+        CostConfig, CostEstimate, CostEstimator, CostSource, CostStats, CountSource, EventStatus,
+        EventType, ExportConfig, ExportFormat, ExportResult, KnownSubset, LanguageConfig,
+        LatencyConfig, LatencyStats, ModelPricing, ObservabilityConfig, ObservabilityHooks,
+        ObservabilityManager, ObservabilityReport, ObservationError, ObservationEvent,
+        ObservationPurpose, ObservationTokenUsage, ObservedLLMProvider, ObservedTool,
+        PrivacyConfig, ProviderCall, ProviderUsage, RawEventsFormat, Redactor, ReportSummary,
+        SpanContext, SpanGuard, TokenBreakdown, TokenConfig, TokenStats, TokenUsageSource,
+        UnknownPricePolicy, UsageCount, UsageDetails, UsageField, UsageFields, UsageOrigin,
+        UsagePricing, UsageTotals, UsageWarnings, current_observation_context,
         resolve_language_from_context, stable_hash, truncate_chars, with_observation_context,
         with_observation_purpose, with_updated_observation_context,
     };
@@ -531,27 +535,27 @@ pub mod tools {
         ToolPolicyBindings, ToolPolicyDecisionRecord, ToolResult, ToolSafetyMetadata,
         ToolSideEffectLevel,
     };
-    pub use ai_agents_tools::lsp;
     pub use ai_agents_tools::{
         AskUserTool, CalculatorTool, CommandExecutionState, CommandRequest, CommandResponse,
         CommandRunner, CommandRunnerSlot, CommandTool, ConditionEvaluator, CopyPathTool,
         DateTimeTool, DeletePathTool, DiagnosticItem, DiagnosticSeverity, DiagnosticsProvider,
         DiagnosticsProviderSlot, DiagnosticsRequest, DiagnosticsResponse, DiagnosticsTool,
         EchoTool, EvaluationContext, FileEditTool, FileInfoTool, FileListTool, FileReadTool,
-        FileTool, FileVersionEvidence, FileVersionStore, FileWriteTool, GitDiffTool, GitStatusTool,
-        GlobTool, GrepTool, JsonTool, LLMGetter, MathTool, MovePathTool, PatchTool,
-        ProcessCommandRunner, ProviderHealth, QuestionHandler, QuestionHandlerSlot,
-        QuestionRequest, QuestionResponse, RandomTool, ResolvedTool, SimpleLLMGetter, SleepTool,
-        StaticCommandRunner, StaticDiagnosticsProvider, TemplateTool, TextTool, TodoItem,
-        TodoStatus, TodoStore, TodoTool, ToolAliases, ToolCallRecord, ToolContext, ToolDescriptor,
-        ToolError, ToolIdentity, ToolMetadata, ToolProvider, ToolProviderError, ToolProviderType,
-        ToolRegistry, ToolSchemaPromptMode, TrustLevel, UnavailableCommandRunner,
-        UnavailableDiagnosticsProvider, WebFetchTool, WebSearchProvider, WebSearchProviderSlot,
-        WebSearchRequest, WebSearchResponse, WebSearchResultItem, WebSearchSafeSearch,
-        WebSearchTool, WorkspaceGuard, WorkspaceScope, create_builtin_registry,
-        file_version_evidence,
+        FileTool, FileVersionEvidence, FileVersionStore, FileWriteTool, GitDiffTool, GitFile,
+        GitFileVersions, GitStatusTool, GlobTool, GrepTool, JsonTool, LLMGetter, MathTool,
+        MovePathTool, PatchTool, ProcessCommandRunner, ProviderHealth, QuestionHandler,
+        QuestionHandlerSlot, QuestionRequest, QuestionResponse, RandomTool, ResolvedTool,
+        SimpleLLMGetter, SleepTool, StaticCommandRunner, StaticDiagnosticsProvider, TemplateTool,
+        TextTool, TodoItem, TodoStatus, TodoStore, TodoTool, ToolAliases, ToolCallRecord,
+        ToolContext, ToolDescriptor, ToolError, ToolIdentity, ToolMetadata, ToolProvider,
+        ToolProviderError, ToolProviderType, ToolRegistry, ToolSchemaPromptMode, TrustLevel,
+        UnavailableCommandRunner, UnavailableDiagnosticsProvider, WebFetchTool, WebSearchProvider,
+        WebSearchProviderSlot, WebSearchRequest, WebSearchResponse, WebSearchResultItem,
+        WebSearchSafeSearch, WebSearchTool, WorkspaceGuard, WorkspaceScope,
+        create_builtin_registry, file_version_evidence,
     };
     pub use ai_agents_tools::{HttpTool, generate_schema};
+    pub use ai_agents_tools::{lsp, output};
 }
 
 /// MCP (Model Context Protocol) integration types.
@@ -605,13 +609,13 @@ pub mod orchestration {
 // Top-level re-exports (legacy interface)
 pub use agent::{
     Agent, AgentBuilder, AgentInfo, AgentResponse, AgentStreamEvent, AwaitBeforeNextTurn,
-    BackgroundOverflowPolicy, MainResponseDraft, MaintenanceMode, MaintenanceTaskPolicy,
-    ParallelToolsConfig, PostTurnOptimizationConfig, RuntimeAgent, RuntimeBranch,
-    RuntimeBranchOutcome, RuntimeBranchResult, RuntimeBranchStatus, RuntimeCommitBehavior,
-    RuntimeConfig, RuntimeOptimizationConfig, RuntimeOptimizationKind, RuntimeTaskPriority,
-    RuntimeTaskPurpose, ScheduledBranchSet, SkillCandidate, StreamBranchBuffer, StreamChunk,
-    StreamingConfig, StreamingDraftResult, StreamingOptimizationPolicy, TurnActorContext,
-    TurnBranchScheduler, TurnOptimizationContext,
+    BackgroundOverflowPolicy, ConversationInfo, MainResponseDraft, MaintenanceMode,
+    MaintenanceTaskPolicy, ParallelToolsConfig, PostTurnOptimizationConfig, RuntimeAgent,
+    RuntimeBranch, RuntimeBranchOutcome, RuntimeBranchResult, RuntimeBranchStatus,
+    RuntimeCommitBehavior, RuntimeConfig, RuntimeOptimizationConfig, RuntimeOptimizationKind,
+    RuntimeTaskPriority, RuntimeTaskPurpose, ScheduledBranchSet, SkillCandidate,
+    StreamBranchBuffer, StreamChunk, StreamingConfig, StreamingDraftResult,
+    StreamingOptimizationPolicy, TurnActorContext, TurnBranchScheduler, TurnOptimizationContext,
 };
 pub use autonomy::{
     AutomaticTaskOptions, AutonomyConfig, AutonomyExtensions, AutonomyHostCeilings, AutonomyMode,
@@ -636,9 +640,9 @@ pub use memory::{
 };
 pub use skill::{SkillDefinition, SkillExecutor, SkillLoader, SkillRef, SkillRouter, SkillStep};
 pub use spec::{
-    AgentSpec, FileStorageConfig, LLMConfig, LLMSelector, MemoryConfig, PreparedAgentSpec,
-    RedisStorageConfig, RuntimeConfig as SpecRuntimeConfig, SqliteStorageConfig, StorageConfig,
-    TaskIterationPolicy, ToolAliasesConfig, ToolConfig,
+    AgentSpec, CompactionPolicy, FileStorageConfig, LLMConfig, LLMSelector, MemoryConfig,
+    PreparedAgentSpec, RedisStorageConfig, RuntimeConfig as SpecRuntimeConfig, SqliteStorageConfig,
+    StorageConfig, TaskIterationPolicy, ToolAliasesConfig, ToolConfig,
 };
 pub use template::TemplateLoader;
 pub use tools::HttpTool;
@@ -649,7 +653,9 @@ pub use tools::{
 
 pub use ai_agents_runtime::{
     ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
-    ImageSessionLimits, ImageStore, PersistentLimits, StoreName, TurnInput, ValidatedImage,
+    ImageSessionLimits, ImageStore, OutputHost, OutputMode, OutputPreview, OutputRetrieval,
+    OutputStorage, PersistentLimits, RequestPressure, StoreName, ToolOutputPolicy, TurnInput,
+    ValidatedImage,
 };
 pub use llm::providers::{
     DeclaredPricing, ProviderType, ProviderType as LLMProviderType, UnifiedLLMProvider,
@@ -739,6 +745,37 @@ mod tests {
         fn assert_type<T>() {}
         assert_type::<crate::llm::MultiLLMRouter>();
         assert_type::<crate::MultiLLMRouter>();
+    }
+
+    #[test]
+    fn prepared_edit_facade_template_retains_source_policies() {
+        let directory = std::env::temp_dir().join(format!(
+            "ai-agents-template-edit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("desk.yaml"), "name: '{{ title }}'\nsystem_prompt: Help\nmemory:\n  facts: {enabled: true, extraction: {interval_turns: 3}}\n").unwrap();
+        let mut loader = crate::TemplateLoader::new();
+        loader
+            .add_search_path(&directory)
+            .set_variable("title", "Desk");
+        let prepared = loader.load_and_prepare("desk.yaml").unwrap();
+        assert_eq!(prepared.spec().name, "Desk");
+        let mut spec = prepared.spec().clone();
+        spec.name = "Intake".into();
+        let edited = prepared.with_edited_spec(spec).unwrap();
+        assert_eq!(edited.spec().name, "Intake");
+        assert_eq!(edited.fact_interval(), 3);
+        assert_eq!(
+            edited.task_iteration_policy(),
+            prepared.task_iteration_policy()
+        );
+        assert!(loader.load_and_parse("desk.yaml").is_err());
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

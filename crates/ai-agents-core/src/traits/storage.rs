@@ -123,6 +123,48 @@ pub enum ChildSessionMutation<'a> {
 /// Implement this for custom persistence (e.g., PostgreSQL, DynamoDB).
 #[async_trait]
 pub trait AgentStorage: Send + Sync {
+    /// Implementations must bind deferred actor input to the same snapshot and deletion lifecycle.
+    fn supports_session_inputs(&self) -> bool {
+        false
+    }
+
+    /// Save eligible pending inputs atomically with the named session, never inside visible context or metadata.
+    async fn save_session_inputs(
+        &self,
+        _id: &str,
+        _snapshot: &AgentSnapshot,
+        _meta: &SessionMetadata,
+        _inputs: &[serde_json::Value],
+    ) -> Result<()> {
+        Err(crate::AgentError::Persistence(
+            "storage cannot save pending actor input".into(),
+        ))
+    }
+
+    /// Read private pending inputs only for the exact named session revision and owner.
+    async fn load_session_inputs(
+        &self,
+        _id: &str,
+        _snapshot: &AgentSnapshot,
+        _actor: &str,
+    ) -> Result<Vec<serde_json::Value>> {
+        Ok(Vec::new())
+    }
+
+    /// Fence pending inputs before publication or acknowledge the matching consumer across saved aliases.
+    async fn settle_memory_inputs(
+        &self,
+        _agent: &str,
+        _actor: &str,
+        _ids: &[String],
+        _facts: bool,
+        _done: bool,
+    ) -> Result<()> {
+        Err(crate::AgentError::Persistence(
+            "storage cannot settle pending actor input".into(),
+        ))
+    }
+
     /// Return a live versioned session binding, never inferred from snapshot support.
     fn image_sessions(&self) -> Option<std::sync::Arc<dyn crate::attachments::ImageSessions>> {
         None

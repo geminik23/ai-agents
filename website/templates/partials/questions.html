@@ -1,0 +1,8 @@
+{% set questions = get_section(path="explore/_index.md") %}
+<nav class="questions" aria-label="Explore the runtime">
+    {% for question in questions.pages %}
+    <a href="{{ question.permalink }}"{% if current_path == question.path %} aria-current="page"{% endif %}>
+        <strong>{{ question.title }}</strong><span>{{ question.description }}</span>
+    </a>
+    {% endfor %}
+</nav>

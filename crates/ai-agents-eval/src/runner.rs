@@ -79,6 +79,10 @@ struct RecordingProvider {
 }
 #[async_trait]
 impl ai_agents_core::LLMProvider for RecordingProvider {
+    fn input_token_limit(&self) -> Option<u32> {
+        self.inner.input_token_limit()
+    }
+
     fn configured_model(&self) -> Option<&str> {
         self.inner.configured_model()
     }
@@ -1200,8 +1204,7 @@ impl EvalRunner {
         } = params;
         let content = std::fs::read_to_string(agent_path)?;
         let prepared = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(&content)?;
-        let (parsed, task_policy, images) = prepared.into_complete_parts();
-        let mut spec = attempt_context.interpolate_agent_spec(&parsed)?;
+        let mut spec = attempt_context.interpolate_agent_spec(prepared.spec())?;
         apply_eval_llm_settings(&mut spec, &self.suite.settings)?;
         isolate_spec_storage(&mut spec, attempt_context);
         apply_workspace_policy(
@@ -1209,9 +1212,12 @@ impl EvalRunner {
             self.suite.fixtures.workspace_policy.as_ref(),
             attempt_context,
         )?;
-        spec.validate()
+        // Validate the actual per-attempt edits before constructing any fixture provider.
+        let prepared = prepared
+            .with_edited_spec(spec)
             .map_err(|error| EvalError::Config(error.to_string()))?;
-        self.suite.validate_agent(&spec)?;
+        let spec = prepared.spec();
+        self.suite.validate_agent(spec)?;
         // Tool fixture values are typed JSON; LLM content keeps its dedicated JSON-aware interpolation path.
         let mut tool_fixtures = self.suite.fixtures.clone();
         tool_fixtures.llm = Default::default();
@@ -1224,7 +1230,7 @@ impl EvalRunner {
         let templates =
             crate::fixtures::FixtureTemplates::new(attempt_context, &self.suite.fixtures.llm)?;
         let (llm_registry, _) = build_llm_registry_with(
-            &spec,
+            spec,
             &self.suite.fixtures.llm,
             base_dir,
             |text| templates.prepare(text),
@@ -1244,19 +1250,15 @@ impl EvalRunner {
 
         let agent_base_dir = agent_path.parent().unwrap_or_else(|| Path::new("."));
         if let Some(host) = &self.host {
-            host.validate(&spec)?;
+            host.validate(spec)?;
         }
-        let builder = AgentBuilder::from_prepared_spec_with_base_dir(
-            ai_agents_runtime::spec::PreparedAgentSpec::new(spec, task_policy)
-                .with_image_policy(images),
-            agent_base_dir,
-        )
-        .llm_registry(llm_registry)
-        .tools(tool_registry)
-        .hooks(Arc::new(EvalRecordHooks {
-            tool_log,
-            approval_log,
-        }));
+        let builder = AgentBuilder::from_prepared_spec_with_base_dir(prepared, agent_base_dir)
+            .llm_registry(llm_registry)
+            .tools(tool_registry)
+            .hooks(Arc::new(EvalRecordHooks {
+                tool_log,
+                approval_log,
+            }));
         let mut builder = if let Some(host) = &self.host {
             host.configure(builder, attempt_context)?
         } else {
@@ -3129,6 +3131,70 @@ llms:
         }
     }
 
+    // Fixture interpolation must preserve loop intent and load relative resources from the agent directory.
+    #[tokio::test]
+    async fn prepared_edit_keeps_policies_during_attempt_interpolation_and_isolation() {
+        let workspace = AttemptWorkspace::create(None).unwrap();
+        let sub = workspace.workspace.join("agent");
+        std::fs::create_dir(&sub).unwrap();
+        let path = sub.join("agent.yaml");
+        std::fs::write(
+            sub.join("review.yaml"),
+            "id: review\ndescription: Check\ntrigger: Review a case\nsteps: [{prompt: Check}]\n",
+        )
+        .unwrap();
+        let yaml = r#"
+name: Review
+description: "Located at {{ eval.workspace }}"
+system_prompt: Check
+skills: [{file: review.yaml}]
+memory:
+  type: compacting
+  max_summary_length: 4000
+  summarizer_llm: default
+  facts: {enabled: false, extraction: {interval_turns: 3}}
+storage: {type: file, path: ./unused}
+states:
+  initial: waiting
+  states:
+    waiting: {reasoning: {mode: cot}}
+"#;
+        std::fs::write(&path, yaml).unwrap();
+        let original = ai_agents_runtime::spec::PreparedAgentSpec::from_yaml_strict(yaml).unwrap();
+        let runner = EvalRunner {
+            suite_path: workspace.workspace.join("suite.yaml"),
+            host: None,
+            suite: parse_eval_suite_yaml("name: interpolation\nagent: agent/agent.yaml\nfixtures:\n  llm: {mode: mock, responses: [ok]}\nscenarios:\n  - id: check\n    turns: [{input: hello}]\n").unwrap(),
+            options: EvalRunnerOptions::default(),
+        };
+        let log = RecordingLlmLog::default();
+        let agent = runner
+            .build_agent(BuildAgentParams {
+                agent_path: &path,
+                base_dir: &workspace.workspace,
+                attempt_context: &workspace,
+                tool_log: RecordingToolLog::new(),
+                approval_log: RecordingApprovalLog::default(),
+                llm_log: log.clone(),
+                approval_handler: None,
+                budget: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            agent.info().description.unwrap(),
+            format!("Located at {}", workspace.workspace.display())
+        );
+        assert_eq!(
+            agent.task_iteration_policy(),
+            original.task_iteration_policy()
+        );
+        assert_eq!(agent.fact_interval(), 3);
+        assert_eq!(agent.compaction_policy(), original.compaction_policy());
+        assert!(!sub.join("unused").exists());
+        assert_eq!(log.len(), 0);
+    }
+
     // Creating the heap-owned construction future must defer parsing and retain fail-closed preflight.
     #[tokio::test]
     async fn construction_is_lazy_and_rejects_invalid_hierarchy_before_calls() {
@@ -3772,6 +3838,25 @@ scenarios:
                     assert_eq!(usage.total.known_http_attempts,0);
                     assert_eq!(success.observability.as_ref().unwrap().summary.total_llm_calls,1);
                     assert!(!success.summary_json().unwrap().contains("criteria_scores"));
+
+                    // An interaction can retain the same span as its turn. Conflicting redeliveries indicate loss.
+                    let mut repeated = success.clone();
+                    let mut duplicate = repeated.scenarios[0].attempts[0].turns[0].evidence
+                        .observability.as_ref().unwrap().events.iter()
+                        .find(|event| matches!(event.event_type, ai_agents_observability::EventType::LlmCall { .. }))
+                        .unwrap().clone();
+                    repeated.scenarios[0].attempts[0].turns[0].evidence.observability.as_mut()
+                        .unwrap().events.push(duplicate.clone());
+                    let same = repeated.provider_usage().unwrap();
+                    assert_eq!(same.total.calls, 2);
+                    assert_eq!(same.simulation.calls, 2);
+                    assert!(!same.observations_incomplete);
+                    duplicate.duration_ms += 1;
+                    repeated.scenarios[0].attempts[0].turns[0].evidence.observability.as_mut()
+                        .unwrap().events.push(duplicate);
+                    let conflicting = repeated.provider_usage().unwrap();
+                    assert_eq!(conflicting.total.calls, 2);
+                    assert!(conflicting.observations_incomplete && conflicting.total.partial);
 
                     let fenced_yaml = format!(
                         r#"

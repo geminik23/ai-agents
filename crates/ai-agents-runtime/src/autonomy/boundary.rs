@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// An internal capability is minted only while the runtime's root gate excludes competing admission.
 pub(crate) struct RunOwner {
+    // A paused task retains the original account, never a numeric balance from its snapshot.
+    pub(crate) budgets: ai_agents_llm::BudgetScope,
     pub(crate) previous_exchange: Option<Box<super::CompletedExchange>>,
     // Published only on successful release of this owner, after a verified terminal ACK.
     pub(crate) returned_exchange: parking_lot::Mutex<Option<Box<super::CompletedExchange>>>,
@@ -15,6 +17,9 @@ pub(crate) struct RunOwner {
     pub(crate) actor_id: Option<String>,
     pub(crate) gate: crate::runtime::RootTurnGate,
     pub(crate) targets: Arc<super::CompositionTargets>,
+    // Missing-evidence decisions retain live host bindings across pauses. The journal contains no backend permit.
+    pub(crate) evidence_backends:
+        parking_lot::RwLock<std::collections::BTreeMap<String, ai_agents_core::HostToolBinding>>,
     pub(crate) work: Arc<super::work::OwnedWork>,
     // Live collector cursors advance only with a task journal ACK; serialized telemetry is never admission authority.
     pub(crate) telemetry: super::telemetry::TaskTelemetry,
@@ -30,10 +35,14 @@ pub(crate) struct RunOwner {
     pub(crate) responses: parking_lot::Mutex<
         std::collections::BTreeMap<String, Arc<super::response::RetainedResponse>>,
     >,
+    // Private continuations have no serialized counterpart capable of authorizing execution after restart.
+    pub(crate) output_pauses: parking_lot::Mutex<crate::runtime::tool_output::PrivatePauses>,
     // Finishing reflection/output still belongs to the original script until deliberate state-transition evaluation begins.
     pub(crate) skill_finishing: parking_lot::Mutex<
         std::collections::BTreeMap<String, Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>,
     >,
+    // Monotone display fence only. A goal revision supplied by a terminal cannot revive an older output inventory.
+    pub(crate) observed_goal: std::sync::atomic::AtomicU64,
     pub(crate) interaction_delivery: AtomicBool,
     abandoned: AtomicBool,
     retained_effect_guards: parking_lot::Mutex<Vec<Box<dyn Send>>>,
@@ -49,7 +58,7 @@ impl RunOwner {
         Self::with_previous_exchange(run_id, gate, actor_id, None)
     }
 
-    /// Ordinary admission can carry one live contextual reference from this runtime and actor.
+    /// A new run never inherits pending lookups or approval bindings from its preceding exchange.
     pub(crate) fn with_previous_exchange(
         run_id: String,
         gate: crate::runtime::RootTurnGate,
@@ -60,6 +69,7 @@ impl RunOwner {
             return Err(AgentError::Config("empty autonomy run identity".into()));
         }
         let owner = Arc::new(Self {
+            budgets: ai_agents_llm::BudgetScope::capture(),
             previous_exchange,
             returned_exchange: Default::default(),
             events: parking_lot::RwLock::new(super::events::current_sink()),
@@ -67,6 +77,7 @@ impl RunOwner {
             actor_id,
             gate,
             targets: Arc::new(super::CompositionTargets::default()),
+            evidence_backends: Default::default(),
             work: Arc::new(super::work::OwnedWork::default()),
             telemetry: Default::default(),
             observed_branches: Default::default(),
@@ -74,7 +85,9 @@ impl RunOwner {
             state_scope: Default::default(),
             prepared: Default::default(),
             responses: Default::default(),
+            output_pauses: Default::default(),
             skill_finishing: Default::default(),
+            observed_goal: Default::default(),
             interaction_delivery: AtomicBool::new(true),
             abandoned: AtomicBool::new(false),
             retained_effect_guards: parking_lot::Mutex::new(Vec::new()),

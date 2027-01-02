@@ -1021,6 +1021,20 @@ impl LLMResponse {
         Ok(self)
     }
 
+    /// Semantic consumers must not commit partial text or a completed tool request as a final answer.
+    pub fn completed_text(&self) -> crate::Result<&str> {
+        if self.finish_reason != FinishReason::Stop
+            || self.content.trim().is_empty()
+            || self.tool_calls()?.is_some_and(|calls| !calls.is_empty())
+        {
+            return Err(crate::AgentError::LLM(format!(
+                "expected complete text (finish: {:?})",
+                self.finish_reason
+            )));
+        }
+        Ok(self.content.trim())
+    }
+
     /// Reads normalized native tool calls from framework metadata.
     pub fn tool_calls(&self) -> Result<Option<Vec<ToolCall>>, crate::traits::llm::LLMError> {
         let Some(value) = self.metadata.get(LLM_TOOL_CALLS_METADATA_KEY) else {

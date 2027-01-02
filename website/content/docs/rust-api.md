@@ -23,15 +23,15 @@ Use the `ai-agents` Rust crate to load YAML definitions with `AgentBuilder` or c
 
 **Host a task:** [First round trip](@/docs/task-autonomy.md#3-run-a-real-domain-round-trip-offline) → [Validation](#completion-validation-and-progress-development-only) → [Guarded execution](#guarded-standalone-execution-development-only) → [Prepared restart](#configured-restart-host-development-only). These are not prerequisites for chat.
 
-> [Upgrading from 1.2?](@/docs/migrating-from-1-2.md#rust-hosts) Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
+> [Upgrading from 1.3?](@/docs/migrating-from-1-3.md#rust-hosts) [Upgrading from 1.2?](@/docs/migrating-from-1-2.md#rust-hosts) Moving from 1.1.x? Check [Rust source changes and migration](@/docs/migrating-from-1-1-2.md#rust-applications) before updating your lockfile.
 
 ## Adding the Dependency
 
-Add `ai-agents` to your `Cargo.toml`:
+Before publication, use the [local path dependency](@/docs/getting-started.md#option-2-as-a-library) with the same features. For a published 1.4 package, add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ai-agents = "1.3"
+ai-agents = "1.4"
 tokio = { version = "1", features = ["full"] }
 anyhow = "1"
 ```
@@ -51,7 +51,7 @@ Enable features like this:
 
 ```toml
 [dependencies]
-ai-agents = { version = "1.3", features = ["full"] }
+ai-agents = { version = "1.4", features = ["full"] }
 ```
 
 ---
@@ -67,11 +67,11 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 use ai_agents::{AgentBuilder, context::{ContextManager, ScopedInstructionFiles}, spec::PreparedAgentSpec};
 
 fn bind_rules(prepared: PreparedAgentSpec, root: &Path, targets: &[PathBuf]) -> ai_agents::Result<AgentBuilder> {
-    let (spec, policy) = prepared.into_parts();
+    let spec = prepared.spec();
     let source = ScopedInstructionFiles::new(root, targets, &["AGENTS.md".to_owned()])?;
     let manager = Arc::new(ContextManager::new(spec.context.clone(), spec.name.clone(), spec.version.clone()));
     manager.register_provider("workspace_rules", Arc::new(source));
-    Ok(AgentBuilder::from_prepared_spec(PreparedAgentSpec::new(spec, policy)).context_manager(manager))
+    Ok(AgentBuilder::from_prepared_spec(prepared).context_manager(manager))
 }
 ```
 
@@ -118,7 +118,7 @@ Replace an old `router: Some("fast".into())` struct literal with `router: Some(R
 
 ## Send images with one Rust turn {#image-turns}
 
-Version 1.3 supports ordered text and in-memory images on the ordinary agent path. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
+Version 1.4 supports ordered text and in-memory images on the ordinary agent path. Configure an image-capable OpenAI model using Chat Completions or Responses. Review the endpoint and model before authorizing the registered alias. The following excerpt expects a trusted `agent.yaml`, configured credentials and two owned `Vec<u8>` values. It sends both originals, including embedded metadata, to the model and can incur charges.
 
 ```rust
 use ai_agents::{Agent, AgentBuilder, ImagePolicy, TurnInput};
@@ -237,6 +237,37 @@ The raw count/time fields of `AutonomyProfile` use `Option<AutonomyLimit<T>>`: `
 `AgentBuilder::from_yaml`, `from_yaml_file` and source-aware templates retain whether root/state reasoning iteration fields were actually supplied. Ordinary chat still uses numeric defaults; task loops apply explicit values without imposing the implicit `10` or reasoning `5`. The numeric iteration fields retain their types and materialize those values, so `AgentBuilder::from_spec` conservatively treats them as configured. Typed callers can explicitly select `TaskIterationPolicy`, or retain YAML source presence with `PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_prepared_spec`. When binding a declarative task namespace, use `TaskHostScope::from_prepared_spec` with the same prepared value; `from_spec` retains the legacy typed namespace. Late overrides that disagree with a bound namespace fail construction.
 
 New runtime task payloads use version 2; legacy version 1 numeric count/time values decode as finite and are never replaced by new defaults. An authenticated revision can intentionally change a saved limit only within current host authority and without resetting accounting. Prepared reconstruction captures `TaskRestoreNode.task_iteration_policy`; version 1 manifests lacking it remain conservative. A restore host must construct actual matching runtime policies and pass current binding/review checks; serialized policy is recovery data, not authority. Child session declarations retain a versioned policy header without changing the YAML agent body, while older headerless child snapshots retain legacy typed semantics. Restoring a headerless legacy session into an already-live child whose task-loop policy differs is rejected before changing the session; reconstruct a matching configured child rather than silently widening it. Parent invocation deadlines are separately retained through pauses, restoration and host limit revisions even when the task has no aggregate time budget. Before consuming an execution response, the actual runtime checks the retained model-loop policy, including parent message frames and state-review returns; cancellation-only reconstruction retains its separate binding and cleanup checks without granting model execution.
+
+### Editing a prepared declaration {#editing-a-prepared-declaration}
+
+To rename an agent or bind paths, keep the `PreparedAgentSpec` returned by `from_yaml_strict` or `TemplateLoader::load_and_prepare`. Edit a clone of `spec()` and call `with_edited_spec` on the original. The method validates the changed configuration against the retained policies and returns a new prepared declaration. The original stays available if validation fails.
+
+```rust
+use ai_agents::{AgentBuilder, PreparedAgentSpec, Result};
+use std::path::Path;
+
+fn rename(source: &PreparedAgentSpec, directory: &Path) -> Result<AgentBuilder> {
+    let mut spec = source.spec().clone();
+    spec.name = "Intake".into();
+    let edited = source.with_edited_spec(spec)?;
+    Ok(AgentBuilder::from_prepared_spec_with_base_dir(edited, directory))
+}
+```
+
+The caller selects the actual directory for relative skills and child files. To spawn a child, use `spawner.spawn_from_prepared_spec(edited, Some(directory)).await?`. Passing `None` uses inline YAML defaults. The spawner checks the shared model aliases, tool allowlist and available capacity as usual. When binding a Task namespace, compute `TaskHostScope::from_prepared_spec` using the edited declaration and that same directory. Changing the name or loading a different skill can change the namespace. Supply live providers, tools and grants through the host. Keeping an image or output policy does not authorize access.
+
+A numeric assignment of the same value preserves the previous source intent. Edits that change a loop limit, reasoning mode or the path of a state reasoning override require fresh source or an explicit typed policy. The edit method refuses to infer how a renamed, added or removed override should inherit its limit. The builder still applies its own checks for the selected resources, bindings and permissions.
+
+| Conversion | Information retained |
+|---|---|
+| `with_edited_spec(spec)` | The validated edits and the original iteration, image, compaction, fact interval and tool output policies. |
+| `into_parts()` | The typed schema and iteration policy only. |
+| `into_complete_parts()` | The same pair plus the image policy. This legacy triple omits compaction, the fact interval and tool output. |
+| `try_into_spec()` | The typed schema only. Image declarations, non-default compaction, a fact interval other than one and enabled output retention return errors. Even a successful projection loses iteration source presence. |
+
+Run `cargo run --bin prepared-edits` in `examples/rust/basic-api`. It needs no credentials. The first comparison materializes `10` for both ordinary chats. The omitted limit leaves the Task root uncapped by this field, while explicit `max_iterations: 10` limits it to ten. Both legacy typed rebuilds treat ten as configured. In the second comparison the edited agent keeps an interval of three turns. Rebuilding from the triple alone gives one, while `try_into_spec()` refuses the projection.
+
+The legacy template `load_and_parse` and CLI library `load_spec` functions also return the typed schema. The standard CLI reads the prepared declaration. The Linux repository host accepts a [restricted compaction policy](@/docs/cli.md#repository-compaction) with separate consent, not arbitrary storage or extra model bindings.
 
 ### Configured restart host {#configured-restart-host-development-only}
 
@@ -442,6 +473,10 @@ The coordinator needs one acknowledged, successful retained answer in the curren
 
 #### Approval freshness
 
+**Development hosts:** `RuntimeAgent::install_host_confirmation` installs a single live decision callback for routine foreground model-tool confirmation under `pause_run`. Return `None` for individual review. Only return a static audit reason when you own the actual tool and runner, have checked the current operator and session, and can recheck revocation at effect entry. The executor records the host reason separately from human consent and still checks final arguments and bindings. Retained decisions, selected proposals, mandatory validation, explicit action rules, configured HITL and independent work do not acquire a blanket grant. See [Linux repository permissions](@/docs/cli.md#session-permissions).
+
+`RuntimeControlHandle::replace_host_security` checks the expected control version before installing the supplied live engine. It does not switch runners, tool schemas or validators for you. Exclude concurrent work while replacing those bindings. A prepared turn must not run against another environment.
+
 Before publishing a tool approval pause, the executor checks that the originally selected implementation, backend and control/state generations are still current. If the tool was removed or replaced during preparation, the task stops without publishing a pending approval or invoking the tool. Retained tool responses recheck the same live binding on same-process resume. A changed binding cannot become fresh approval merely because the resumed executor's current gate disappeared. Original approval/question UTC and monotonic bounds restrict response-dependent preparation, including managed localization calls, and actual tool admission after acknowledgement waits. A detected invalid retained response stops further task work rather than permitting another model response to fabricate completion; its development stop reason is `retained_response_invalid`. Once an effect has actually been invoked, later request expiry does not retroactively cancel or refund it. Ordinary policy, run, check and composition bounds remain independent restrictions.
 
 An explicit expired approval timeout uses the actual pending leaf's policy, subject to the [mandatory confirmation exception](@/docs/yaml-reference.md#hitl-human-in-the-loop), including validator-child observations whose root has a different policy. Security, classification and fixed host requirements reject timeout consent even when a direct `ApprovalHandler` returns `ApprovalResult::Timeout` and the engine uses `TimeoutAction::Approve`. A legitimate timeout disposition remains privately bound to that original request across another pre-body approval or question gate on the same operation; it does not approve the newer request, a fallback hop or another tool call. Single-use response consumption and acknowledged cleanup remain required. Live review bindings are retained only while reachable from executable paused state and prior-gate receipts, and cleared on acknowledged owner release.
@@ -474,7 +509,7 @@ State-transition approval now retains both successful and rejected caller positi
 
 The authenticated Rust host can use `AutonomyRunner::stop_paused(run_id, expected_revision, reason)` to retire known-safe pending work without approving it. A bounded audit reason and conditional claim precede cleanup, and terminal acknowledgement precedes owner release. Stop reports `Incomplete` with `user_stopped`, not successful completion or fabricated cancellation. Stop is not parsed from model output, answers or external signals. `AutonomyRunner::revise_limits_paused(run_id, expected_revision, limits, reason)` now revises numeric limits on a retained safe pause without consuming its pending request, resetting usage or invoking work. It returns a new paused revision; answer the same pending ID explicitly at that revision. Host ceilings and consumed/reserved usage remain binding. An authorized wall-limit change is measured from original admission and leaves question, approval, check and composition deadlines unchanged. Original UTC and monotonic admission bounds are rechecked inside the backend control write so a delayed extension cannot revive an expired run. Proven no-write refusal leaves the pause usable, while ambiguous writes, lost/dropped acknowledgement and invalid receipts retain recovery protection. Capacity-pause production is available for the supported retained controller/skill/model/validation paths described below; the standalone controller also retains a selected planner attempt when its actual admission needs more capacity.
 
-Integrated runtime acceptance and automatic YAML state/skill entry are implemented for the documented managed paths; typed task evaluation and redacted reports support the documented paths, while the complete task product remains unfinished. Explicit persistence/recovery still requires the actual host bindings described above. Conforming actor maintenance, run-owned background tails and speculative alternatives use the managed participation boundary below; this is not continuation of arbitrary custom host futures. The model-call consumer closure is restricted to actual captured same-process execution, not arbitrary custom host call stacks. The implemented composition paths do not complete the overall task execution contract. Explicit Rust task lifecycle streaming is described below; typed task evaluation includes exact retained controls and shared domain host acceptance; the development CLI, plain REPL and TUI consume the existing controller. The in-memory and SQLite task stores can be supplied explicitly for the supported foreground path.
+Integrated runtime acceptance and automatic YAML state/skill entry are implemented for the documented managed paths; typed task evaluation and redacted reports support the documented paths, while the complete task product remains unfinished. Explicit persistence/recovery still requires the actual host bindings described above. Conforming actor maintenance, run-owned background tails and speculative alternatives use the managed participation boundary below; this is not continuation of arbitrary custom host futures. The model-call consumer closure is restricted to actual captured same-process execution, not arbitrary custom host call stacks. The implemented composition paths do not complete the overall task execution contract. Explicit Rust task lifecycle streaming is described below; typed task evaluation includes exact retained controls and shared domain host acceptance; the 1.4 CLI, plain REPL and TUI consume the existing controller. The in-memory and SQLite task stores can be supplied explicitly for the supported foreground path.
 
 Fixed host validation recovery remains bound to the installed tool and exact arguments through acknowledged journal progress. Its permit is not transferred to another fallback, even if that fallback is ordinarily granted. Unrelated nested operations receive no parent fixed grant. Required-child stops and uncertain effects take precedence over recovery; dropping or timing out a dispatched task tool does not authorize fresh fallback work.
 
@@ -559,13 +594,90 @@ Manual retained resume is the default controller delivery endpoint; no `Question
 
 Development Rust migration: exhaustive `PrematureFinishConfig` and `LimitConfig` literals add `on_unavailable: None`, and exhaustive `TaskPendingKind` matches handle `Limit`. `ValidationObservationExecutor::capacity_reason` has an additive default of no preflight wait. `ValidationDriverState::capacity_reason` distinguishes a capacity `Suspended` outcome from an external or executor interaction; preserve the live predecessor and original attempt when driving it again. JSON-only restore remains audit-only. No checkpoint-envelope version, package version, MSRV, new provider adapter or executable migration guarantee is introduced.
 
+### Share task evidence with the next request {#task-working-context}
+
+An installed `AutonomyValidator` can implement `working_context(&self, config: &Value, result: &ValidationResult) -> Option<TaskWorkingContext>`. The default returns `None`. The callback is a pure selection from the host's own acknowledged assessment. Use it to distinguish an existing artifact from a missing report, for example. Choose [rework restrictions](@/docs/rust-api.md#validation-rework) separately.
+
+This helper is for an adapter that has already verified one output and independently confirmed that the required explanation is missing.
+
+```rust
+use ai_agents::autonomy::{
+    RequirementFact, RequirementKind, RequirementStatus, TaskWorkingContext,
+};
+
+fn missing_report() -> TaskWorkingContext {
+    TaskWorkingContext::new(vec![
+        RequirementFact {
+            kind: RequirementKind::Artifact,
+            status: RequirementStatus::Satisfied,
+            required: Some(1),
+            verified: 1,
+        },
+        RequirementFact {
+            kind: RequirementKind::Response,
+            status: RequirementStatus::Missing,
+            required: Some(1),
+            verified: 0,
+        },
+    ])
+}
+```
+
+Only return `Some(missing_report())` for that assessment. Count distinct observations on the checked version. Leave `required` unset when the count is unknown. The controller sends the objective revision, check position, cycle, generation, freshness and selected facts in the first coordinating model request of the next cycle. Position is one-based in the bound checks. The generation is a task counter. When a host supplies a revision, `checked_version` and `current_version` use the position where that version first appeared among validations for this target and goal. A new version with no check yet has a null `current_version`. Private host revision tokens, validator diagnostics and arbitrary metrics stay out of this view.
+
+The runner selects required checks for the same run, objective, stage, binding and attempt. A changed target invalidates the old details. The next view can say `recheck_required`. A change during dispatch can stop the request. A capacity resume recomputes eligibility and preserves completed preparation. The selected view is protected from history compaction and goes only to the primary model. The runner makes one attempt without its usual retry or fallback. Provider-internal transport behavior remains the provider's responsibility. Hooks that observe requests must protect their inputs. Hosts own the evidence and must synchronize external writes and revocations with their revision source.
+
+Use these methods only with observations the host has verified and may disclose. The sequence comes from `observation.identity.sequence` in the task's tool evidence.
+
+- `with_read(sequence)` and `with_lines(sequence, first, last)` select a complete read under a bound target revision. The line range is one-based and inclusive. The final request marks `visible` only when the matching original result survives selection and compaction. A summary or a previous page receipt cannot stand in for the original. A new read still goes through the tool policy. Honor explicit refresh requests and read-before-write rules.
+- `with_output_lines(sequence, "stderr", 5001, 2)` selects a possible `read_output` request for two lines of an earlier producer. Use `stdout` or `stderr` for command streams and `text` for a text result. This needs [retained output](@/docs/yaml-reference.md#retained-tool-output), a live host grant and the matching destination. The lookup hint contains a reference and a range. The model must request the read and pass current admission before it receives any bytes. An unavailable reference leaves the range unverified.
+
+Across the request the runner accepts up to 32 required facts and eight optional read or output selections. Keep the serialized view within 8 KiB. Excess optional selections are counted as omitted. Invalid counts, an oversized required view or insufficient room for the protected input can stop the task before dispatch. No selection marks a requirement complete or increases a resource allowance.
+
 ### Rework restrictions {#validation-rework}
 
 `AutonomyValidator::rework(&ValidationResult)` defaults to `None`. An installed adapter can return `Some(ValidationRework::Stop)`, `Clarify`, `Response`, `Evidence` or `Repair` for its own failed required check. The callback is pure: classify the acknowledged result, do not run another observation, mutate state or parse a diagnostic string. A classified `Unknown` permits clarification, not automatic execution. Optional checks do not impose restrictions.
 
+In 1.4, a missing-evidence decision retains the actual host backend across an in-process pause. Replacing a command runner under the same tool name invalidates that operation even when all arguments match. If several implementations remain available, the selected one executes only while both its original guard and current host admission allow the operation. A validator-only operation still needs its own binding and stays outside the model's tool grant. A trusted reconstruction host must still verify any staged implementations.
+
 Build the evidence set with `ReworkCall::new(canonical_tool_id, &normalized_arguments)?`. Each fingerprint covers the whole argument value; it is not a grant. Use the same normalized shape as the installed tool, including the target. The executor checks before review and after argument changes. The ledger reserves one evidence attempt per decision and the executor checks again before dispatch. The host must still validate the actual service state and own its side effects. A response-only continuation is unsuitable when validation itself requires running another tool.
 
-The Runner combines current obligations before selecting the [YAML action](@/docs/yaml-reference.md#validation-rework). Evidence precedes response editing, and conflicting repair and evidence classifications require clarification. Several evidence sets share one attempt across their combined candidates. A deferred check that already imposed a restriction cannot silently release it: the runner needs a fresh eligible result or asks for clarification or stops. A check scheduled only for a later stage does not impose a restriction in advance. A goal revision does not inherit an old decision. Pending work keeps the original accounting. For development builds using exhaustive `PrematureFinishConfig` literals, add `rework: None` or use `..Default::default()`.
+The Runner combines current obligations before selecting the [YAML action](@/docs/yaml-reference.md#validation-rework). Evidence precedes response editing, and conflicting repair and evidence classifications require clarification. Several evidence sets share one attempt across their combined candidates. A deferred check that already imposed a restriction cannot silently release it: the runner needs a fresh eligible result or asks for clarification or stops. A check scheduled only for a later stage does not impose a restriction in advance. A goal revision does not inherit an old decision. Pending work keeps the original accounting. For hosts using exhaustive `PrematureFinishConfig` literals, add `rework: None` or use `..Default::default()`.
+
+### Compare attempts without exposing diagnostics {#verified-attempts}
+
+A validator can explain an unmet requirement to the primary model and measure progress independently. Both callbacks default to `None`. The host decides which structural facts may be disclosed. Neither callback may run another check or change the execution policy.
+
+- Return a [task working context](#task-working-context) with `with_reason(ValidationReason::MissingReport)` if the host verified the effect and separately established the missing report. The controller can show the combined `rework_ceiling` alongside the public reason. It does not copy arbitrary reason strings, command arguments or the set of allowed operation fingerprints.
+- Implement `AutonomyValidator::verified_attempt` for a [selected progress check](@/docs/yaml-reference.md#verified-attempts). Return `None` for incomplete or incomparable evidence. The validation callback can use `TaskValidationContext::compares_attempts()` to prepare bounded metrics only when requested. Account for those metrics when reserving observation checkpoints.
+
+This helper illustrates a document host that counts missing references after checking the **entire** requested set. Supply a stable description of the normalized operation, targets and coverage. Exclude timestamps and generated request IDs. Bind the live input version through the validator's host revision source.
+
+```rust
+use ai_agents::autonomy::VerifiedAttempt;
+use serde_json::json;
+
+fn document_attempt(
+    sections: &[u32],
+    missing: Option<u32>,
+) -> Option<VerifiedAttempt> {
+    if sections.is_empty() {
+        return None;
+    }
+    let coverage = json!(["check_references", sections]);
+    let remaining = missing?;
+    VerifiedAttempt::new(
+        &coverage,
+        0,
+        remaining,
+        &json!("missing_reference"),
+    ).ok()
+}
+```
+
+Use `needs_revalidation()` on a measurement whose source or artifact became stale. A higher verified milestone takes precedence over a smaller remaining count. Only compare remaining counts at the same milestone. Changing symptoms alone, shrinking the check or repeating an old best result cannot manufacture new progress. The controller tracks the latest comparable attempt and the best score within the current goal and stage. A new stage establishes its own baseline without earning progress for the transition. Returning to a stage retains its best score. The cursor tracks up to 64 stages within the progress checkpoint size limit. Further stages produce unknown comparisons and cannot evict earlier results. The optional cursor is omitted from legacy profiles. A goal revision discards comparison credit while keeping the run's consumed replan allowance.
+
+The runner calls `BoundAutonomyProfile::record_progress` once per completed observation. Hosts driving the lower-level controller should use this combined method for attempt comparison. `observe_progress` alone samples the raw signals. The comparison does not grant a tool, modify [rework restrictions](#validation-rework) or transfer private diagnostics to the planner.
 
 ### Standalone controller scheduling and profiles {#standalone-controller-scheduling-and-profiles-development-only}
 
@@ -602,6 +714,14 @@ Manual `resume(..., ExternalSignal(...))` is itself a delivery endpoint: silence
 Each guarded call still passes the configured tool policy, approvals and resource admission first. The guard then rejects targets outside the scope and paths with symlinked components. A declared new file can be read or edited only after this guard created it, and editing a created file requires a fresh `file_read` of the same identity. In root scope, a file that `file_write` reports as `created` is tracked the same way, and the guard refuses to overwrite it with `file_write` again. Concurrent guarded operations are rejected rather than queued.
 
 `guard.revision()` returns `None` while a mutation runs. A call that changed a file returns a new, never-reused token. A tool rejection that changed nothing, such as a missing `overwrite`, a failed read-before-write check or an exceeded limit, leaves the previous token in place and does not stop the session. The guard follows the same rule as the task executor: a plain tool error means no change remains, and a failure that may have left a change is reported as an uncertain effect. Uncertain effects, a successful call without a structured `mutation_performed` receipt, dropped or cancelled mutations, and a replaced created file poison the guard. A poisoned guard refuses further guarded work, and `requires_reconciliation()` reports this state. The host must reconcile the workspace outside the session. The guard implements `HostRevisionSource`, so it can be registered with `register_validation_target`. The token covers only mutations made through the guarded tools, so it is valid freshness evidence only while the host prevents every other writer to the workspace and checker inputs. The guard is not a file watcher, a lock, an OS sandbox or a checker-isolation mechanism. Protect checker inputs with `paths.deny`.
+
+### Inspect a selected workspace file {#selected-file-inspection}
+
+A host can use `GrepTool::execute_with_path_filter`, `GlobTool::execute_with_path_filter` and `FileListTool::execute_with_path_filter` to exclude entries before returning names or counts. Validate each root first and recheck your live workspace revision before publishing any result. A path filter cannot prevent concurrent untrusted path replacement. See [search page limits](@/docs/yaml-reference.md#discovery-pages).
+
+For a trusted Git checkout, `ai_agents::tools::GitStatusTool::read_file_versions(root, relative, max_bytes)` reads one literal relative path under an absolute root. The caller must authorize both historical versions. `GitFileVersions` contains the HEAD and index entries as optional `GitFile` values with raw bytes and an executable flag, plus an untracked flag. Pass a positive limit of at most 4 MiB per blob. The [repository CLI](@/docs/cli.md#repository-discovery) sets a smaller limit. The helper reads raw Git objects without applying worktree conversion filters and checks the index and tree entries again after reading. Treat a failed lookup as unavailable and check the working file separately. Ordinary Git status and diff tools also cap process output collection at 4 MiB per invocation.
+
+An embedding that already uses the CLI argument structs can pass a separate list to `ai_agents_cli::run::run_with_workspace_targets`. Omitting targets keeps the existing CLI entry points available. For independent instruction providers, see [scoped instructions](#host-bound-instructions-development-only).
 
 ### Retained objective changes and supervision {#retained-objective-changes-and-supervision-development-only}
 
@@ -770,7 +890,7 @@ Spawner restrictions apply equally to YAML, spec, template, auto-spawn, and rest
 
 ## Basic Chat
 
-The simplest interaction - send a message, get a response:
+Send a message and inspect the returned response.
 
 ```rust
 use ai_agents::{Agent, AgentBuilder};
@@ -785,19 +905,23 @@ let agent = AgentBuilder::from_yaml_file("agent.yaml")?
 let response = agent.chat("Explain ownership in Rust").await?;
 println!("{}", response.content);
 
-// Check if tools were used
-if let Some(ref calls) = response.tool_calls {
-    for call in calls {
-        println!("Tool used: {} -> {}", call.name, call.result);
-    }
+// These are reported calls. Read execution results from the host's audit hook.
+if let Some(calls) = &response.tool_calls {
+    println!("Reported tool calls: {}", calls.len());
 }
 ```
 
-The `AgentResponse` struct contains:
-- `content` - the final text response
-- `tool_calls` - optional list of tool calls made during the turn
+`AgentResponse` contains the final `content`, optional `metadata` and optional `tool_calls`. Each `ToolCall` carries an ID, name and arguments. Use `AgentHooks::on_tool_execution_record` to inspect the canonical tool ID, `executed` and `success`. Check the actual receipt or stored result separately for operations that change external state.
 
 A `RuntimeAgent` runs one independent root turn at a time. Blocking `Agent::chat()`, legacy `chat_stream()`, and `chat_stream_events()` share the same per-agent turn gate, so concurrent calls on the same runtime are serialized rather than interleaving memory, state, hooks, or finalization. Internal redispatch remains part of its owning root turn. Once a stream owns the turn, it retains ownership until terminal completion or until the stream is dropped; another independent turn on that same runtime waits. A directly nested call, response hook, or framework-owned spawned call such as concurrent orchestration or registry broadcast that targets a runtime already in its current ownership chain fails before waiting, including an `A -> B -> A` cycle. Non-cyclic calls to another runtime remain allowed, and separate runtime instances remain independently concurrent.
+
+### Receiving JSON as data {#json-as-data}
+
+When the model should propose a tool call for display, select `tool_choice: none` on the primary provider for that decision. This disables tool parsing. Output processing can still change the final text. A Rust provider reports this as `Some(ToolChoice::None)` from `configured_tool_choice()`. Returning Rust `None` leaves selection unset, just like omitting the YAML field. A custom provider supplied through the builder owns this setting.
+
+Run `cargo run --bin ordinary-turns` from `examples/rust/custom-llm` without credentials. After the two serialized turns, compare the [five JSON cases](@/docs/yaml-reference.md#json-proposals). With an empty grant and the prompt protocol enabled, a tool-shaped reply can reach the executor, produce a denial and trigger another model request. With explicit `none` the sample keeps the first body and has no tool record. See [provider limits and fallback](@/docs/providers.md#tool-choice-support).
+
+Validate a single complete final body against your application's size, shape and request-version constraints. The example rejects extra or duplicate fields, trailing JSON and mismatched operands. Treat incomplete output and refusals separately. A valid proposal grants no permission to execute it. If the application later requests an action, use the normal executor with current arguments, policy, approvals and resource limits.
 
 ---
 
@@ -882,7 +1006,7 @@ A configured literal objective is combined with accepted user input. An `objecti
 | `RuntimeAgent::automatic_task_operation(operation)` | Existing explicit resume/stop/cancel/objective/limit/delivery-control operations on that controller |
 | `AutonomyRunner::task_store()` | The actual scoped store for trusted inspection and reviewed recovery; namespace scoping does not authenticate an external caller |
 
-Calling `task_runner()` does not invoke a provider or start a task. Automatic state/skill entry uses that same configured runner, and acknowledged results remain bound to their exact run even if a later run is admitted before an earlier caller receives its result. After a settled actor change, a new scoped runner is selected instead of exposing the previous actor's task store. `resume_task` keeps the admitted runner and store even after a turn-local `chat_as_actor` context has ended; the trusted host must authenticate the responding caller. A production CLI reconstruction-clock binding remains unfinished. The development CLI, plain REPL and task-aware TUI consume these same convenience APIs and scopes.
+Calling `task_runner()` does not invoke a provider or start a task. Automatic state/skill entry uses that same configured runner, and acknowledged results remain bound to their exact run even if a later run is admitted before an earlier caller receives its result. After a settled actor change, a new scoped runner is selected instead of exposing the previous actor's task store. `resume_task` keeps the admitted runner and store even after a turn-local `chat_as_actor` context has ended; the trusted host must authenticate the responding caller. A production CLI reconstruction-clock binding remains unfinished. The 1.4 CLI, plain REPL and task-aware TUI consume these same convenience APIs and scopes.
 
 Default hosting retains volatile in-memory checkpoints for the lifetime of the runtime/retained runner. It does not require SQLite for normal completion or same-process pause/resume. Durable or restart-prepared policies require an explicit compatible store and `TaskRestoreHost` in `AutomaticTaskOptions`; the supplied configuration identity must match the store. Existing explicit startup selection remains explicit, including for `resume_on_start`. A reconstruction resumes the task's typed safe continuation, not an arbitrary ordinary composing call stack.
 
@@ -917,6 +1041,46 @@ Set `task_interaction_delivery(false)` only when no usable task-response endpoin
 SQLite task journals are not prepared restart acknowledgements. Persistence still requires an explicitly installed compatible `TaskRestoreHost`, actual implementation/native-history bindings, trusted time continuity, the existing capture/reconstruction acknowledgements and separate restoration review. Backend capability, a configuration digest or this builder method supplies none of those authorities. The configured host supplies YAML reconstruction and verifies the actual saved pause; native platform acceptance is tracked separately. Do not exit a one-shot host advertising a durable pause merely because preparation opened SQLite. The optional version-3 restoration manifest carries certified UTC intervals; existing explicit-host version-1/2 images keep their original contracts. Package versions and the declared MSRV are unchanged.
 
 The [end-to-end task walkthrough](@/docs/task-autonomy.md) connects the runtime-only domain installation in `task_domain.rs` to an embedded host and `EvalHost::configure`. It uses public APIs rather than a repository-specific task engine. Development eval report schema 3 adds scenario controls and per-control results; existing Rust `Scenario` and `TurnResult` literals initialize `interactions` with an empty vector. `ai_agents::eval::interactions` owns these evaluation DTOs. Exact acknowledged control results/events remain non-serializing; only bounded snapshots and redacted errors appear in reports. Explicit objective rendering accepts `input`, `user_input` and `objective` aliases for the same immutable accepted invocation value.
+
+### Independent work during chat {#independent-work}
+
+Use `ai_agents::autonomy::IndependentWorkHost` in a running Tokio application when chat must continue during a finite read-only investigation. A concurrent orchestration still waits for its participants. This opt-in host drives a separate worker and returns a receipt, not a claim of success. Try the offline example from the checkout root:
+
+```sh
+cargo run --manifest-path examples/Cargo.toml -p example-custom-llm --bin independent-work
+```
+
+The example holds a synthetic 19:00 lookup through two ordinary replies. Retrying the identical submission returns the same ID. A fresh 20:00 lookup finishes first: expect `20:00, 0 available`, then the same notice on a simulated reconnect after a lost receipt. The late four-seat result never becomes the current answer. There are two tool calls, two offline chat calls and no reservation, credentials or network service.
+
+1. Authenticate the caller and create one host with `new(chat, budget, parallel, capacity)`. Both counts must be positive and `parallel` cannot exceed `capacity`. The first bounds active jobs, not nested calls. The second bounds **all** accepted keys including queued, paused and finished records. The host rejects overflow and conflicting key reuse. It retains exact results in memory until dropped. Plan for that storage and never rotate hosts to replay an uncertain request.
+2. Use `host.worker_builder(builder)` before setting up any child agents to share the foreground resource lock table. Supply a fresh, exclusively controlled runtime for each job. Do not share mutable memory, context or callbacks that write conversation history. Install only the intended read tools and trusted providers. Implement `HostRevisionSource` with a non-reused generation that fails on revocation. Keep the target stable through execution; a revision sample cannot exclude external writers.
+3. Call `submit(key, operation, target)` from the trusted host, outside managed execution. `WorkOperation::Read` takes a dedicated agent, canonical tool and owned arguments. It calls the executor directly, not a model. The builder still requires a provider. `WorkOperation::Task` takes an actual runner and objective. Model requests may disclose input and incur charges. Use `host.chat()` for foreground replies and [the same live account](#shared-budgets) for other operations. The host does not import the foreground transcript or its approvals into workers.
+4. Use `status(id)` or `wait(id)` for that job alone. A timeout on the wait does not cancel the job. At `Paused`, read `interaction(status)` and return the exact question answer, approval decision or explicit Continue via `resume`. A stale status or prompt cannot redirect a reply. `correct(status, objective)` requests a managed goal change. Look for a new objective revision and a separate Continue. If completion wins, `correction_missed` marks the original result; it does not answer the new request. A different target version requires a fresh authorized binding.
+5. Inspect `outcome(id)` and `target_revision(status)` only on the authorized host. Check execution, task status and domain evidence separately. Never send the raw outcome to a UI. A replacement conversation invalidates ordinary access. `cancel(status)` is a request. Await `shutdown()` before dropping the host and keep it alive for unresolved IDs. A timeout, lost acknowledgement or dropped observer is not proof of cleanup. Only after independently reconciling a direct read may the trusted operator call `acknowledge_read_cleanup` on its exact recovery status. This releases locks, not money or success credit. For managed work retain the original runner and use its recovery contract.
+
+**Linux repository binding.** `ai_agents_cli::repository::Investigation::prepare(&host, yaml, workspace, targets, provider)` uses a separate [repository declaration](@/docs/cli.md#repository-discovery) and an explicitly supplied provider. Use only `file_read`, `file_list`, `grep`, `glob`, `workspace_changes`, `git_status` or `git_diff`. Omit instruction injection and output retention. Pass relative target files to restrict reads to those exact files; include `file_read` for a selection. An empty selection allows the visible workspace under the declaration's policies, not selected comparisons. Git comparisons require an ordinary checkout with a local `.git` directory. Preparation can read comparison baselines. Do not use an untrusted workspace.
+
+Use `lookup(key, tool, arguments)` with an absolute path or `investigate(key, objective)` with an enabled task profile. Check `evidence(status)` for successful reads, available line ranges, target generation and incomplete coverage. A model can satisfy a text gate without providing any read evidence. A changed or revoked binding cannot disclose its previous evidence. `revoke()` invalidates the binding; cancel and drain separately. Use `reporter()` in a trusted recipient to project observed read and line-range counts and partial coverage for that attempt without copying paths or excerpts. This is an embedded host API. The [opt-in repository CLI](@/docs/cli.md#repository-explore) uses a narrower single-file binding and projects observed line locations. Neither provides a restart protocol.
+
+### Idle result delivery {#idle-delivery}
+
+Opt in with one live `Arc<IndependentWorkHost>` per authenticated conversation. The application owns authentication, exclusion of external mutations and disclosure policy. Neither a worker ID nor a saved session authorizes delivery. Omitting the connection leaves ordinary chat, task prompts and snapshots unchanged.
+
+1. Confirm the intent with `delivery_goal(None, expires)` before submitting. Use a future `std::time::Instant`. Call `bind_delivery(goal, id)` with the fresh execution. To replace a direct read, pass `Some((goal, host.delivery_status(goal)?))` to `delivery_goal` before submitting its replacement. If the target has already changed, use `Some(host.status(id)?)` as the observed status. Failed admission leaves the new goal unbound. Do not reuse an old result. Managed corrections use the existing pause and Continue contract. Expiry stops disclosure, not work or accounting. The host capacity bounds logical slots as well as accepted keys; replacing a goal reuses its slot.
+2. Implement `DeliveryRecipient` on a trusted binding. `authorize` checks the authenticated endpoint, conversation and each selected operation. `disclosure_revision` must change before the allowed representation changes and must not repeat. Both checks must be bounded and non-reentrant. `report` runs outside the admission locks: return only permitted, independently checked facts, never raw tool output, a model claim or a prompt. Missing, empty, control-containing or over 1,024-byte reports yield status only. A completed execution is not verification. A missed correction or unresolved cleanup does not provide a new report.
+3. After authenticating, call `host.connect_delivery(recipient.clone(), max_attempts)` with a positive per-result limit including the first attempt. In the foreground input loop, select `session.wait()` alongside ordinary input only when no question or approval owns it. Drop the wait on input. It subscribes before rescanning current work, so a coalesced wakeup or a result arriving before subscription needs no execution retry. `pending()` is a non-consuming idle snapshot. Queue only the opaque notice.
+4. Once the output device is available, call `session.present(notice)` and immediately emit its approved text. It checks the live connection, usable conversation, goal, attempt, target, binding, expiry and authorization again. Serialize external permission changes with output admission. Bytes already released cannot be recalled. Call `displayed(attempt)` only after successful presentation and `acknowledge(attempt)` only on a separate authenticated receipt. Check `progress(goal)` and `attempt.includes_report()`; a status receipt cannot confirm a missing explanation. `visible(attempt)` rechecks a local rendering before repaint. Do not store the text in model history.
+5. Disconnect on endpoint loss. Reauthenticate before reconnecting with the **same live recipient binding and limit**. The old connection and its queued notices cannot acknowledge the replacement. Only unconfirmed current results may retry, once per connection within the limit. Conflicting text for the same result is withheld. No automatic retries of tools or approvals, exactly-once display, cross-process recovery or durable inbox are provided. Keep the owner until shutdown and cleanup are confirmed.
+
+The [embedded terminal hosts](@/docs/cli.md#embedded-delivery) handle idle presentation without an additional model call. The offline `independent-work` example above demonstrates a separate simulated receipt.
+
+### Inspecting work without consuming a notice {#work-inspection}
+
+`DeliverySession::observations()` lists only live selections for which the recipient authorizes that status and explicitly opts in with `DeliveryRecipient::allow_inspection`. The default is no listing. A separate `allow_budget_inspection()` grant enables `observed_budget()` only for operators authorized to see the entire account. Do not grant this to a viewer restricted to a subset of the account. Neither method issues an attempt or discloses report text.
+
+A `WorkObservation` is an immediate local sample, not a subscription or a receipt. Reinspect after queuing, compare `same_projection` and serialize revocation with final output admission. Discard stale rows and totals before writing. Never retain host locks while writing to a device. `WorkId::observation_id()` identifies the job; `usage_scope` changes with a new attempt. Neither grants authority. Do not retry an operation to refresh a view.
+
+Use `AutonomyRunner::task_panel(run_id, local_labels)` for a validated display and optional goal revision and details from one checkpoint. Only enable local labels on an authenticated private terminal. `RuntimeAgent::inspection_session()` rejects unconfirmed restore. `last_request_pressure()` reports the last successful main input preparation under request compaction. `output_inventory(None)` samples ordinary output; a retained task needs the exact local run and goal revision. The tuple counts available sources and retained expiry markers and flags incomplete capture. It does not authorize a reader. See the [terminal view](@/docs/cli.md#task-dashboard).
 
 ### Foreground host scopes and sessions {#foreground-host-scopes-and-sessions-development-only}
 
@@ -1041,9 +1205,13 @@ while let Some(chunk) = stream.next().await {
 
 Custom blocking providers keep their existing behavior by default. Implement `LLMProvider::validate_blocking_stream_fallback()` to reject a blocking substitution before admission. Transparent wrappers must delegate this check to the same provider that handles `complete`, alongside `supports` and `is_terminal_error`. Do not send requests or reserve costs in the check. A successful check never replaces authorization or request validation.
 
-When the selected LLM has explicit `tool_choice`, the runtime buffers that provider decision before emitting committed content or the existing `ToolCallStart`, `ToolCallEnd`, and `ToolResult` events. The same buffering applies when reflection is `enabled: true` or `auto`, or when `reasoning.mode` is `cot` or `react`: the committed response arrives as one content chunk, so provisional output cannot differ from `Final` in those modes, and the auto-reflection judge is consulted only once the response exists. v1 does not expose provider-native incremental tool-call deltas as a separate API; agents without those settings request token-level streaming from the selected backend. Tool events are delivered after the tool batch completes; `ToolCallStart` events are emitted in admission order before any `ToolResult`, so they mark when each call was admitted rather than when it finished. The configured LLM retry and `on_failure` fallback policy applies only while opening the main stream. After opening, even an error on the first poll is terminal for that stream. Rejected input finalizes the turn as an authoritative response rather than a stream error, and disambiguation clarification responses carry the same `options` and `detection` metadata in `Final` as `chat()` returns. The legacy `chat_stream()` contract remains available and still ends with `StreamChunk::Done {}`.
+An explicit `tool_choice` buffers the provider decision before content or tool events reach the consumer. Reflection with `enabled: true` or `auto`, and reasoning modes `cot` and `react`, also require buffering. The automatic reflection judge runs once the response exists. An eligible unbuffered provider can deliver token-level text. The framework exposes no separate incremental API for provider-native tool calls.
 
-Use the complete event stream when the caller needs the authoritative final content, metadata, or committed tool-call records:
+After the tool batch completes, the runtime emits `ToolCallStart` events in admission order before any `ToolResult`. Observe execution separately through the hook. Retry and fallback during ordinary stream opening stop once the provider stream has opened. Even an error on its first poll is terminal for that stream. See [provider fallback rules](@/docs/providers.md#streaming-and-fallback).
+
+An input processor can explicitly reject a request with a response. That result is a normal `Final`. A missing required runtime context key instead produces a terminal error. Clarification responses carry the same `options` and `detection` metadata in `Final` as in `chat()`. The legacy `chat_stream()` API still ends a successful turn with `StreamChunk::Done {}`.
+
+Use the event stream for the authoritative final content, metadata and reported tool calls. Check [execution records](#basic-chat) separately.
 
 ```rust
 use ai_agents::{AgentStreamEvent, StreamChunk};
@@ -1064,7 +1232,7 @@ while let Some(event) = events.next().await {
         }
         AgentStreamEvent::Final(response) => {
             terminal_seen = true;
-            // Authoritative content, metadata, and committed tool-call records.
+            // Use this response once. Do not append it to the preview as a second answer.
             println!("\nFinal: {}", response.content);
             break;
         }
@@ -1078,9 +1246,33 @@ if !terminal_seen {
 }
 ```
 
-`chat_stream_events()` emits no `Chunk(StreamChunk::Done {})`. A successful stream ends with exactly one `Final(AgentResponse)` after root-turn finalization. An explicit non-success provider text finish, provider failure, root-future or streaming-task abort, consumer drop, whole-turn timeout, and discarded speculative work do not produce a successful `Final`; consumers must treat EOF before `Final` or a terminal error as incomplete rather than promoting provisional chunks to a completed response. `RuntimeControlHandle::cancel_all()` is narrower: it stops or denies tool work, and the owning root turn may still recover and produce `Final`. Expected HITL rejection also finalizes an authoritative cancellation response such as `Operation cancelled: ...` because the turn completed normally with a rejected action.
+`chat_stream_events()` emits no `Chunk(StreamChunk::Done {})`. A successful stream ends with exactly one `Final(AgentResponse)` after root-turn finalization. An explicit non-success provider text finish, unrecovered provider failure, root-future or streaming-task abort, consumer drop, whole-turn timeout, and discarded speculative work do not produce a successful `Final`; consumers must treat EOF before `Final` or a terminal error as incomplete rather than promoting provisional chunks to a completed response. `RuntimeControlHandle::cancel_all()` is narrower: it stops or denies tool work, and the owning root turn may still recover and produce `Final`. Expected HITL rejection also finalizes an authoritative cancellation response such as `Operation cancelled: ...` because the turn completed normally with a rejected action.
 
 Content chunks are provisional. Output processing, reflection, or a committed transition can replace them before `Final.content` is built. Final processing does not retroactively sanitize content chunks that a host already displayed; hosts that must hide provisional content need an appropriate buffering policy.
+
+### When ordinary streams read context {#ordinary-stream-inputs}
+
+`chat_stream_events(input).await?` acquires the ordinary turn gate and prepares storage. The returned stream drives turn preparation when polled. The gate serializes independent turns on that runtime. A permitted `set_context` or `update_context` can still change session values after stream creation. There is no immutable snapshot of every input at that point.
+
+For a reproducible comparison, use `system_prompt: "Quote item {{ context.item }}"` with a required runtime key `item`, no tools and an ordinary recording provider. Set `item` to `first-321`, obtain the stream and make the optional change below before calling `next()`. Use a fresh runtime for each row.
+
+| Before the first poll | Provider entries so far | What the first request includes | Terminal event |
+|---|---:|---|---|
+| Leave the key alone | 0 | `first-321` | One `Final` |
+| Set it to `second-654` | 0 | `second-654` | One `Final` |
+| Remove the required key with no default | 0 | No provider request | `Chunk(Error)` without `Final` |
+
+The observation context can already exist when the stream is returned. Inspect the actual provider request to determine which value it saw. `chat_stream_events_with_actor_context` carries the supplied actor for that turn, while other host context fields can still change before polling. The example does not establish a universal read point for image inputs, later model calls or automatic Tasks.
+
+**Give one host owner the entire request.** Keep the runtime and all mutable handles private. Serialize input validation, context updates, stream creation and consumption under the same owner. Replace or clear fields that an earlier request may have left in the session. Never wait recursively on that owner from a hook. Independent users can use separate runtimes and storage scopes.
+
+Run `cargo run --bin ordinary-turns` in `examples/rust/custom-llm`. Its `Session::answer` holds an application mutex across the first poll and subsequent events. It deliberately yields after opening the stream. The offline provider checks each request against its rendered revision. Both requests finish with their own revision.
+
+| Consumer action | Effect on the ordinary turn |
+|---|---|
+| Keep an unfinished stream, even without polling it | The next independent turn on that runtime waits. Stopping display alone does not release it. |
+| Receive `Final` or a terminal `Chunk(Error)` | The runtime has released the ordinary gate, even if the stream wrapper is still held. Only `Final` supplies the dispatch response. Inspect Task status separately if automatic execution is enabled. |
+| Drop an unfinished stream | The ordinary gate is released. Host context can persist. Drop does not prove remote cancellation, cleanup, rollback or settlement. |
 
 ### StreamChunk variants
 
@@ -1268,6 +1460,18 @@ let control = agent.runtime_control();
 
 `ToolProvider` is a different contract from `LLMProvider`: it advertises a collection of tool descriptors and resolves executable `Tool` objects. Provider registration and refresh validate the complete raw descriptor snapshot before publishing anything. Duplicate descriptor IDs and IDs owned by another registration reject the entire update even when `get_tool()` returns `None`; a valid unique descriptor whose executable object is unavailable is omitted. Refreshes for one registration are serialized, and a refresh started before unregister/re-register cannot publish into the replacement registration. Tool, provider, display-name, alias, and registry-version changes become visible together. Exact canonical IDs take priority; normalized names and aliases resolve only when one tool owns the claim. `map_tools()` captures one registry snapshot and invokes the wrapper callback after releasing registry locks.
 
+### Output host {#output-host}
+
+Load the [declaration](@/docs/yaml-reference.md#retained-tool-output) through `AgentBuilder::from_yaml` or `PreparedAgentSpec`. Install the actual producer and model, then call `.tool_output_host(OutputHost::memory("default", ["catalog"]))` before building. Inside the catalog tool, call `ai_agents::tools::output::capture_text(&ctx, &complete_text)` before returning the ordinary bounded preview. Offer only material authorized for storage and disclosure. No participation means no reconstruction from a truncated result. The process runner taps both streams before lossy decoding. Existing custom runners do not need new trait methods. A participating custom runner can offer both complete UTF-8 streams with `ai_agents::tools::output::capture_command(&ctx, stdout, stderr)`. This does not create trusted process or test evidence.
+
+From the repository root run `cargo run --offline --locked --manifest-path examples/Cargo.toml --bin output-lookup` with cached dependencies. The scripted provider searches the original synthetic catalog and reads the following line. Check for line 5002, blue and exactly one production. No API key or command tool is used. Changing the example's output limit to 256 should report a capture limit, not another execution.
+
+The grant pins the selected provider and installed producer objects when building. Use `with_revision` for a nonblocking host-owned current-target witness that does not reuse old generations. `revoke()` blocks further access across host clones; `used_bytes()` includes outstanding reservations. Reset or replace the session to release entries; a reader already using the backing object may still hold its charge. A checkpoint never grants access to the old store. When transforming prepared specs, preserve `output_policy()` via `with_output_policy` alongside the other source policies.
+
+For a paused reader, use `AutonomyRunner::task_interaction` with the current run ID and revision to present the exact request to an authenticated local reviewer. Do not log that prompt. The saved batch carries a restricted view, not executable lookup arguments. The live owner retains the original approval clocks and rechecks modified arguments on resume. If the source has already expired, `task_interaction` refuses the private review. A resume rejected before claim with `TaskRunStorageError::NotResumable` leaves the pause intact. Check the current revision before calling `cancel_paused`; a concurrent host may have changed it. Local approval templates still work; reader inputs do not go to the approval-message model, and approval observation omits private operands and rejection notes even with argument capture enabled. See [same-process limits and native replay](@/docs/compatibility.md#output-limits).
+
+On Linux only, use `with_private_directory` before selecting disk storage. Supply a dedicated canonical, operator-owned directory without group or other permissions, outside all workspaces, watched trees and exports. The backing filesystem must support unnamed temporary files and `/proc/self/fd`. The host controls mount and directory trust. Disk capture stages a bounded output in memory before writing; this is not a memory-free streaming store or a restart archive. Closing the last handle releases an anonymous file, not a guarantee of physical erasure.
+
 ### Command execution state {#command-execution-state-development-only}
 
 `ai_agents::tools::CommandResponse` adds `execution_state: CommandExecutionState`, also exported by `ai-agents-tools`. Complete Rust struct literals must include it; `..Default::default()` and old serialized fixtures retain `Unspecified`, which is omitted when serialized again. Unknown enum strings reject rather than becoming cleanup proof. Existing normal `exited` observations remain compatible, including nonzero exits and partial logs. Interrupted/ambiguous legacy responses conservatively retain uncertain effects; a custom runner must provide an explicit report when its supported work is known to have settled.
@@ -1397,9 +1601,95 @@ let agent = AgentBuilder::new()
     .build()?;
 ```
 
+### Shared budgets across chat and tasks {#shared-budgets}
+
+**Same-process Rust hosts.** Create one `ai_agents::llm::SharedBudget` and use the same handle or a clone for every operation that should share capacity. The host chooses which conversations and tasks share an account. Sharing an actor, provider, session name or YAML definition does not connect balances. A budget grants no tool access and cannot override a task's own limits.
+
+This excerpt assumes an existing `RuntimeAgent` named `chat` and a separate `AutonomyRunner` named `runner`. Both use trusted, priced provider bindings. These calls can send input and incur charges. Inspect each result separately; a refused optional maintenance call need not invalidate a completed reply.
+
+```rust
+use ai_agents_runtime::{Agent, SharedBudget, SharedBudgetLimits};
+
+let account = SharedBudget::new(SharedBudgetLimits {
+    max_llm_calls: Some(12),
+    max_tool_calls: Some(4),
+    max_command_calls: Some(0),
+    max_micro_usd: Some(1_000_000),
+    max_active_seconds: Some(60),
+    max_wall_seconds: Some(300),
+})?;
+let (reply, work) = tokio::join!(
+    account.scope(chat.chat("Explain the current status")),
+    account.scope(runner.run("Review the document", None)),
+);
+let balance = account.snapshot();
+```
+
+- Omit the scope to preserve existing behavior. Each `None` is unbounded for this account; `Some(0)` permits no consumption of that resource. A command consumes both a command and a tool slot. Retries that actually enter a tool count again. Reading a retained result is a new tool invocation, not a repeat of the producer.
+- Scope the **whole future**, including stream polling and any explicit drains. Wrap independently spawned host futures individually. Nested scopes intersect and the same handle is counted once. Active time counts elapsed time with at least one active scope, not the sum across overlapping workers. End the scope while waiting for human input if the active clock should pause. Wall time starts at account creation and continues during waits. Limits are cooperative, not forced termination.
+- `max_micro_usd` is a hard limit on verified provider commitments, in millionths of a US dollar. It requires [request-specific pricing](@/docs/providers.md#declared-priced-task-capabilities-development-only). For a count-only limit, leave it `None`. Unpriced requests, including unsupported image and choice operations, cannot spend a strict budget. Tool service charges are not covered. Host code must supply trusted providers and rates; generated children cannot certify their own prices.
+- `snapshot()` reports admitted counts, including outstanding attempts. For a priced account, `remaining_micro_usd` excludes `reserved_micro_usd`, `settled_micro_usd` and `uncertain_micro_usd`. A denied pre-dispatch attempt releases its unused hold. A missing or mismatched receipt, dropped stream or lost settlement acknowledgement cannot free an uncertain amount. Do not add local task counters to the shared debit, or treat the maximum held as an invoice.
+
+**Check the boundary.** With a limit of 1,000,000 and two requests each bounded at 600,000, hold the first open. Only one provider should enter. If the first settles at 200,000, a new 600,000 request fits. Without a confirmed settlement it does not. Admission rejects rather than queues the competing request. A task-only limit increase cannot replenish this account.
+
+Same-process task pauses retain the live account. A new chat, reset or loss of telemetry does not refill it. Restart preparation cannot serialize this handle; see [compatibility](@/docs/compatibility.md#shared-budget-scope). Use managed providers for hooks, storage and memory work; ordinary scoped turns and explicit drains reject undeclared or unmanaged maintenance bindings. Custom providers that claim to manage admission must delegate each billable attempt to the managed boundary. Direct SDK calls and hidden host I/O are not intercepted.
+
+For **warnings only**, use `manager.provider_usage().warnings(Some(10_000), Some(500_000))` with an observability manager. The thresholds are visible tokens and estimated micro-USD respectively. Either can be disabled with `None`. The `tokens` and `cost` flags indicate thresholds reached in the retained provider window, excluding mocks and replay. Check `incomplete` even if neither flag is set. Visible partial fields can warn; estimates and missing events never change the account.
+
+### Host limits for ordinary calls {#host-call-limits}
+
+A Rust host can supply an `Arc<dyn ai_agents_core::autonomy::InvocationAdmission>` for an ordinary call tree. Keep the scope open through the work you want to authorize. For streaming, poll the stream inside the scope. The following example uses an idle, exclusively owned `RuntimeAgent` with automatic facts enabled and a host implementation that records each decision.
+
+```rust
+use ai_agents_llm::scope_invocation_admission;
+use ai_agents_runtime::Agent;
+
+let (reply, maintenance) = scope_invocation_admission(host.clone(), async {
+    let reply = agent.chat("I prefer evening service").await;
+    let maintenance = agent.flush_background_tasks().await;
+    (reply, maintenance)
+}).await;
+
+// Inspect both results even if the main turn succeeded.
+let response = reply?;
+maintenance?;
+```
+
+For a turn that needs one main request and one fact extraction, try a limit of one, then two on a fresh conversation. With one slot, only the main provider runs. With two, both can run and each needs its own receipt. Changing between inline, parallel and background scheduling preserves that limit. A successful ordinary reply can coexist with a rejected optional extraction. Check host decisions and the drain result separately. The drain waits for scheduled work, but it cannot prove there is no [pending input](#pending-actor-memory). A later `flush_pending_memory()` can send more text to a provider, so scope that retry explicitly for the correct actor.
+
+Framework workers preserve the initiating admission, deadline and checks through nested dispatch, including concurrent children, broadcasts and inline overflow. Sharing a provider between callers does not pool their budgets. New inherited calls are refused after the initiating scope returns or is dropped. Closing the scope alone leaves an already dispatched attempt with its original owner for settlement. Keep stopped and expired admissions current through `execution_stopped` and `remaining_duration`. Retain uncertain reservations on interruption or failed settlement. A cancellation request alone cannot prove a request was never sent.
+
+The builder, a directly constructed runtime and a spawner with shared providers install the managed layer for raw providers. A provider reporting `manages_invocation_admission()` must enforce or delegate the full contract itself. When pricing is required, the selected provider must quote the actual request. A missing bound prevents dispatch even if the host acknowledges the attempt. A known unused attempt can settle as `not_invoked`. Managed Tasks use their existing run ledger and ceilings. Configure those limits on the Task itself.
+
+For your own Tokio workers, capture `ai_agents_llm::CapturedInvocationAdmission::capture()` before spawning and use its `scope` method in the worker. It transfers host admission and its lifetime. Additional [request checks](@/docs/providers.md#request-checks), independent bounds and proof guards still belong to the caller. Arbitrary spawned code and direct SDK calls do not automatically inherit framework controls.
+
 ---
 
 ## Custom Memory
+
+### Request compaction in 1.4 {#request-compaction-in-development}
+
+Use `AgentBuilder::from_yaml` or `PreparedAgentSpec::from_yaml_strict` for the [new memory settings](@/docs/yaml-reference.md#request-compaction). A typed host can select the same policy without changing existing `MemoryConfig` literals. This excerpt expects a prepared declaration with `memory.type: compacting`; it does not install or authorize any providers.
+
+```rust
+use ai_agents::{AgentBuilder, CompactionPolicy, PreparedAgentSpec};
+
+fn with_compaction(source: PreparedAgentSpec) -> ai_agents::Result<AgentBuilder> {
+    let prepared = source.with_compaction_policy(CompactionPolicy {
+        max_summary_length: Some(25_000),
+        compress_at_context_percent: Some(80),
+    })?;
+    Ok(AgentBuilder::from_prepared_spec(prepared))
+}
+```
+
+Pass the prepared declaration through to the builder and `TaskHostScope::from_prepared_spec`. Use [validated edits](#editing-a-prepared-declaration) to retain compaction. Both legacy tuples omit it. `try_into_spec()` rejects non-default compaction. The old storage factories still take their original typed settings; `CompactionPolicy::storage_config` resolves the storage fields only. Request compaction requires runtime assembly and cannot be enabled by constructing a standalone memory store. Supplying a custom memory override together with either new declaration is rejected.
+
+A provider can implement `LLMProvider::input_token_limit()` to return the usable input allowance after reserving output space once for a shared window. The default is `None`. Forward this value through wrappers. The main request and each auxiliary binding can have different limits. Estimates are not token usage receipts.
+
+### Backend behavior
+
+In 1.4, `Memory::stored_tokens()` describes the managed store, not a filtered task projection. Implement `trim_to_budget` to select and remove a safe prefix atomically and report its actual size. Without this capability an over-budget custom store fails rather than guessing a deletion count. Pure eviction does not increase the summarized count.
 
 Implement the `Memory` trait to control how conversation history is stored:
 
@@ -1594,6 +1884,8 @@ let agent = AgentBuilder::from_yaml_file("agent.yaml")?
 
 `on_tool_start` and `on_tool_complete` are executor request-lifecycle notifications, not per-retry invocation notifications or proof that `Tool::execute` ran. A request can finalize without a start hook or after a start hook without invoking the implementation. Use `on_tool_execution_record` and treat `ToolExecutionRecord.executed` as the authoritative invocation flag.
 
+In 1.4, tool result metadata can add domain receipts. Matching keys cannot replace facts already recorded by the executor, including the final call classification and policy or state snapshots. Give custom fields distinct names. A tool that returns a read-only label after an admitted write still advances the task's mutation generation.
+
 ---
 
 ## Runtime Context
@@ -1627,13 +1919,41 @@ agent.refresh_context("pricing").await?;
 
 Context values are available to the agent's system prompt via template rendering and to tools during execution. For a YAML `context` source with `type: runtime` and `required: true`, call `set_context` or `update_context` before each turn that needs the value. A missing top-level key fails blocking chat before model work; streaming reports a terminal error chunk without a `Final` response. A YAML `default` satisfies this presence check, and previously supplied values persist across turns and restored sessions. The check does not validate nested fields, types, non-null values, or whether the host refreshed the value this turn; validate these at the host boundary if required.
 
-Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore; call `refresh_context()` for a specific source or construct a new runtime when the host needs an explicit session boundary.
+In 1.4, the [turn preparation checks](@/docs/compatibility.md#turn-preparation) run before timeout actions. Set required inputs before starting chat, including when a transition is due. An approval that resumes a prepared timeout continues the saved action without refreshing the same inputs again. The runtime still checks the live owner, required keys and state binding.
+
+Non-runtime context is initialized on the first turn. `per_turn` sources are resolved by initialization and again by that first turn's refresh, then once before every later turn. The current `reset()` clears conversation/state ownership but preserves context and the initialized flag. `restore_state()` restores snapshot context without changing that flag: a fresh runtime resolves its sources on the first post-restore turn and can overwrite restored non-runtime values. A runtime initialized before restore keeps restored `once` and `per_session` values, while its next turn replaces restored `per_turn` values. `per_session` is not automatically invoked by reset or restore. Use `refresh_context()` for a specific source.
+
+### Dotted context writes {#context-writes}
+
+Both `set_context` and `update_context` create missing objects along a dotted path. A string, number, boolean, array or null at any parent now returns an error and leaves the original data intact. For example, if `item` is null, `agent.update_context("item.total", json!(7))` fails. Replace `item` with an object only if you intend to discard its prior value. Check the returned result and read `agent.get_context()["item"]["total"]` after a successful retry.
+
+The empty path is invalid. Empty segments in a nonempty path still refer to empty field names. `remove_context("item.total")` removes a literal top-level key, leaving nested fields untouched. The underlying manager's `set` also takes a literal key. Its revision can advance on a failed update or a repeated value, so a revision change alone cannot prove that a value was stored.
+
+Apply dependent writes individually and check each result. A failed staged extraction can produce a warning after a state transition has committed. The transition and other successful writes remain in effect.
+
+### Start a new conversation {#new-conversation}
+
+`agent.session_info()` reads local identity, generation, storage binding and retained message count without contacting a model or storage. The opaque ID is not the builtin context UUID, actor ID, a storage name, or an access grant. A named save leaves this ID intact. Reset advances the generation without replacing the ID. Restoring a snapshot replaces the live identity. `storage_bound` records a named save or load, not whether the latest edits have been saved or the record still exists.
+
+```rust
+let old = agent.session_info();
+agent.start_new_session().await?;
+let new = agent.session_info();
+assert_ne!(old.id, new.id);
+assert_eq!(new.message_count, 0);
+```
+
+Use `start_new_session_with_context(values)` instead to supply a `HashMap<String, serde_json::Value>` of explicitly authorized `type: runtime` keys for the new conversation. Other keys are rejected. The runtime fills missing defaults and checks required keys before resolving session sources. It retains resolved `once` sources, not arbitrary same-key overrides or snapshot values. A cold start resolves `once` too. `per_session` is resolved during preparation; `per_turn` waits for the next turn. Instructions still require their live host binding.
+
+Save before switching to keep the previous transcript. On success the conversation starts with empty memory, initial state and configured persona, no previous image selections, session todos or file-read evidence. Explicit actor identity and host limits remain; context-derived identity is resolved again on the next turn. This does not grant access to another user or cancel a task.
+
+Switch only on an idle runtime with exclusively owned conversation resources. A busy turn, protected task, unanswered clarification, live maintenance or registered children can prevent replacement. Provider preparation can perform external I/O; dropping it or receiving an error does not undo external effects. The live conversation is not cleared until preparation succeeds. Built-in stores support the synchronous `Memory::try_clear_for_new_session` contract. Custom stores default to rejection: implement it only if failure leaves all old data intact, or use a separate runtime and store. The synchronous clear contract is separate from [snapshot restoration](#restoring-an-idle-session).
 
 ---
 
 ## Session Persistence
 
-Save and restore full agent state - conversation history, state machine position, and context:
+Use a configured store to save conversation history, state machine position and context under a name.
 
 ```rust
 // Save the current session
@@ -1651,6 +1971,24 @@ let sessions = agent.list_sessions().await?;
 // Delete a session
 agent.delete_session("session-abc-123").await?;
 ```
+
+### Restoring an idle session
+
+Finish the current turn, drop or finish any open stream, settle background work and resolve active tasks before replacing a conversation. Keep exclusive control of the backing stores and raw state, context and memory handles. A saved session cannot authorize a task continuation or a previously reviewed action.
+
+| Call | On success |
+|------|------------|
+| `restore_state(snapshot)` | Replaces the conversation without binding a storage name. |
+| `load_session(name)` or `load_from(store, name)` | Returns `Ok(true)` and binds the loaded name. Only an absent record returns `Ok(false)`. Read failures, incompatible data and busy runtimes return `Err`. |
+| `restore_session_full(name)` | Validates the parent, retained children and staged children before publishing their state and registry membership together. Returns the child count. A missing required record is an error. |
+
+For example, an unknown state path or an unreadable snapshot for an enabled persona or relationship manager leaves the current conversation, pending confirmation and unexpired output references intact. A nested state path must exist in the current machine. A missing or empty state leaves the current state unchanged. Successful replacement invalidates old output references, image selections and pending confirmations. A late registry conflict can also invalidate image selections. Select again from the current catalog. Expired or revoked access stays invalid.
+
+Built-in memory stores prepare a local replacement before committing. A custom `ai_agents_memory::Memory` can implement `prepare_session_restore` to return an infallible synchronous commit with no callbacks, I/O or deferred work. Preparation and dropping an unused commit must leave the store unchanged.
+
+The default custom path captures a snapshot before calling asynchronous `restore`. On failure the runtime attempts compensation and checks the restored snapshot against the original. A verified rollback allows continued use. If a write is interrupted or recovery cannot be verified, chat, saving, task resumption and further restoration fail. Rebuild the affected runtimes with isolated memory and a known good snapshot. During an unsettled restore `session_info()` shows the last committed status. It cannot prove the backing store is safe. Compensation does not undo external effects. Registry hooks run after publication, so cancellation during notification can leave a committed replacement.
+
+### Storage capabilities
 
 Storage methods advertise support through `AgentStorage::supports(StorageCapability)`. Unsupported extended operations return `AgentError::UnsupportedStorageCapability`.
 
@@ -1698,6 +2036,8 @@ For ordinary child sessions, `ai_agents_runtime::spawner::NamespacedStorage::new
 **Custom storage:** Implement `load_session_record` and `mutate_child_session` together for concurrent writers. Reject a stale snapshot or changed metadata before applying the requested `ai_agents_core::traits::storage::ChildSessionMutation`. A metadata-only update must not renew the save time. A new record must still be absent at insertion. These checks do not grant permission to import a legacy record.
 
 ## Actor Memory & Key Facts
+
+In 1.4, `chat_as_actor` and `chat_stream_events_with_actor_context` select the actor for one turn without changing the session default. `TurnActorContext` prefers the origin over the sender. Otherwise, ordinary chat with `from_context` resolves the ID after refresh and validation, before timeout exit, entry or reentry. A changed identity path is read again on the next ordinary turn. A running task retains its admitted identity. Serialize host changes to the session, actor and context while a turn runs.
 
 Automatic extraction and injection depend on the configured policies. Switching actors does not discard shared history. Manual and automatic extraction use the identifiable span for the effective actor, not all previous speakers. An ordinary restore does not establish authorship of old messages. If `delete_actor_data` reports pending maintenance, wait for `flush_background_tasks_for_actor` outside callbacks and retry after the active turn ends. Coordinate other runtimes and direct storage writers separately. Use separate runtimes for independent conversations. `memory_context().await` reads sensitive retained conversation state outside a running turn; its estimate is not the provider's reported usage. Custom memory implementations can return comparable before/after estimates through `compress_observed`; the default still calls `compress(None)` but does not fabricate a compression event.
 
@@ -1747,7 +2087,15 @@ let filter = ai_agents::facts::SessionFilter {
 let summaries = agent.list_sessions_filtered(&filter).await?;
 ```
 
-When `auto_extract: true` (the default), extraction runs after every turn - no manual calls needed. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
+When `auto_extract: true` (the default), automatic extraction normally runs after every eligible turn. Durable facts require `StorageCapability::ActorFacts`, and privacy deletion requires `StorageCapability::ActorDataDeletion`; SQLite is currently the only built-in backend providing both. Configure via `memory.facts` and `memory.actor_memory` in YAML. See [YAML Reference](@/docs/yaml-reference.md#facts-key-facts-extraction) for the full schema.
+
+### Pending actor memory in 1.4 {#pending-actor-memory}
+
+`PreparedAgentSpec::from_yaml_strict` and `AgentBuilder::from_yaml` understand [the facts interval](@/docs/yaml-reference.md#incremental-actor-memory). A typed host can call `prepared.with_fact_interval(5)?`. Use [validated edits](#editing-a-prepared-declaration) to retain the interval. Both legacy tuples omit it. `try_into_spec()` rejects a non-default interval. No additional field is required in `FactsConfig` or `AgentSnapshot` literals.
+
+For an idle ordinary runtime with an identified actor, await `agent.flush_background_tasks().await?` to settle scheduled work, then `agent.flush_pending_memory().await?` to process any remaining automatic batch. The second call can transmit eligible text to configured models and write storage. It does not re-run the main turn. `extract_facts(n)` is a separate manual request and does not change the automatic cursor. Do not invoke these host operations inside an active managed task. An unfinished write may require retrying publication, not another main request. Relationship changes can already be visible in memory during that retry; hooks follow successful settlement.
+
+A `FactExtractor` must return `Err` for failed or partial work and `Ok(Vec::new())` only for a completed no-op. An optional `accepts_input` check must be local and side-effect free. The default `RelationshipEvaluatorTrait::evaluate_target` delegates only the new target to `evaluate_turn`. An override may also receive reference messages. The optional `AgentStorage` pending-input methods require atomic session ownership, deletion and receipt handling; ordinary snapshot support is insufficient. See [storage and recovery limits](@/docs/memory-and-identity.md#pending-actor-input).
 
 Switching actors selects a different cache entry; it does not authorize a different cleanup scope. In 1.3, `save_parent_with_manifest()` preserves the child manifest, while `save_session()` saves only the parent. A metadata-capable backend must acknowledge the snapshot and metadata together before the runtime publishes a new ordinary session binding. Raw `AgentStorage::save` is a separate host operation.
 
@@ -1810,7 +2158,7 @@ Automatic updates run after successful turns when `memory.relationships.auto_upd
 Persistent relationship memory requires `StorageCapability::ActorRelationships`, currently provided only by SQLite among the built-in backends. Enable it with the `sqlite` feature:
 
 ```toml
-ai-agents = { version = "1.3", features = ["sqlite"] }
+ai-agents = { version = "1.4", features = ["sqlite"] }
 ```
 
 Configure storage in your YAML:
@@ -1830,7 +2178,9 @@ use ai_agents::persistence::create_storage;
 
 let storage = create_storage(&storage_config).await?;
 agent.save_to(storage.as_ref(), "my-session").await?;
-agent.load_from(storage.as_ref(), "my-session").await?;
+if !agent.load_from(storage.as_ref(), "my-session").await? {
+    println!("No saved session. The current conversation is unchanged.");
+}
 ```
 
 ---
@@ -1938,6 +2288,24 @@ for call in usage.calls {
     println!("{:?}: {:?} via {:?}", call.alias, call.requested_model, call.pricing_key);
 }
 ```
+
+In 1.4, `call.details.fields` contains optional `UsageCount` values for `input`, `output` and `total`. Each carries a `CountSource`. An adapter can expose a partial observation while returning `None` for the provider receipt. See [protocol normalization](@/docs/providers.md#reading-provider-usage-development) and [cost coverage](@/docs/yaml-reference.md#usage-fields).
+
+```rust
+use ai_agents::observability::{CountSource, ProviderUsage};
+
+fn reported_inputs(usage: &ProviderUsage) -> Vec<u64> {
+    usage.calls.iter()
+        .filter_map(|call| call.details.fields.input)
+        .filter(|count| count.source == CountSource::Reported)
+        .map(|count| count.value)
+        .collect()
+}
+```
+
+For a custom protocol, call `ai_agents_core::usage::observe` inside the observed provider future with one normalized `UsageFields` sample and optional read, creation and reasoning counts. Pass `None` for an absent field. Do not populate a complete `TokenUsage` from partial evidence. A streaming provider can use `ai_agents_core::usage::provisional` for cumulative samples. The capture belongs to the polled call. A detached task needs its own explicit ownership and observation context.
+
+The report includes `summarization`, `summary_merge`, `validation_interpretation` and `validation_judge` when those paths dispatch. A retained summary does not create another invocation. The initial and final observation scopes can differ when the rolling event window advances.
 
 Custom `LLMProvider` implementations can return `Some(model)` from `configured_model()` when the binding has a fixed request model. The default is `None`, not a guessed alias. Forward `configured_model()` and `usage_origin()` in transparent wrappers. The observer does not interpret a generic `LLMResponse.model` as proof of a server report. Existing `TokenUsage`, `LLMChunk` and `AgentResponse` literals do not need new fields.
 

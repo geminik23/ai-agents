@@ -115,6 +115,59 @@ fn generated_parent(
     )
 }
 
+// Keep public spawner setup and nested construction in the same host future on the default test stack.
+#[tokio::test]
+async fn co_completion_generated_public_spawner_preserves_existing_worker() {
+    let spawn = call(
+        "create",
+        "spawn_agent",
+        json!({"name":"Worker","description":"domain worker"}),
+    );
+    let definition = "name: Worker\nsystem_prompt: report worker\n";
+    let provider = Script::new(&[Some(&spawn), Some(definition), Some("done")], 0);
+    let root = Arc::new(
+        AgentBuilder::from_yaml(
+            "name: Parent\nsystem_prompt: report\nspawner: {shared_llms: true, management_tools: [spawn_agent], max_agents: 1}\n",
+        )
+        .unwrap()
+        .llm(provider.clone())
+        .auto_configure_features()
+        .unwrap()
+        .auto_configure_spawner()
+        .await
+        .unwrap()
+        .build()
+        .unwrap(),
+    );
+    let registry = root.spawner_registry().unwrap();
+    let existing = register(
+        registry,
+        "worker",
+        AgentBuilder::from_yaml(definition)
+            .unwrap()
+            .llm(Script::new(&[], 0))
+            .build()
+            .unwrap(),
+        definition,
+    )
+    .await;
+    let (runner, _) = runner(root.clone());
+    let run = runner
+        .run("create a report worker", None)
+        .await
+        .unwrap()
+        .run;
+    assert_eq!(run.counters.llm_attempts, 3);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(run.evidence.tool_calls.len(), 1);
+    let record = &run.evidence.tool_calls[0].record;
+    assert_eq!(record.canonical_id, "spawn_agent");
+    assert!(record.executed && !record.success);
+    assert!(record.output.contains("registry error"));
+    assert!(Arc::ptr_eq(&existing, &registry.get("worker").unwrap()));
+    assert_eq!(root.spawner().unwrap().spawned_count(), 0);
+}
+
 // Failed generation, repair, construction capacity and registration cannot refund already consumed provider attempts.
 #[tokio::test]
 async fn co_completion_generated_failures_preserve_charges_capacity_and_existing_instance() {

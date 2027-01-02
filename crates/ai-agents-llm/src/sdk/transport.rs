@@ -128,5 +128,21 @@ where
                 }
             }
         }
+        if !data.is_empty() || line.starts_with(b"data:") {
+            Err(Error::Protocol("incomplete SSE data at EOF"))?;
+        }
     })
+}
+
+// A marker cannot settle usage until the transport closes without a trailing error or another event.
+pub(super) async fn require_eof<S>(frames: &mut S) -> Result<(), Error>
+where
+    S: futures::Stream<Item = Result<String, Error>> + Unpin,
+{
+    use futures::StreamExt;
+    if let Some(extra) = frames.next().await {
+        extra?;
+        return Err(Error::Protocol("unexpected event after stream termination"));
+    }
+    Ok(())
 }

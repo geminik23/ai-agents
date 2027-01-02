@@ -26,22 +26,22 @@ The `ai-agents-cli` crate runs YAML-defined agents on the ai-agents Rust runtime
 
 ## Installation
 
-Building the CLI requires Rust 1.94 or newer.
+Building the CLI requires Rust 1.94 or newer. Before publication, [build from source](#from-source). If you already use 1.3, check the [upgrade guide](@/docs/migrating-from-1-3.md) before replacing your binary.
 
 ### From crates.io
 
-Install the latest 1.3.x patch from crates.io. To build exactly 1.3.0 with its examples, use the [tagged source](#from-source).
+Once available on [crates.io](https://crates.io/crates/ai-agents-cli), install the latest 1.4.x patch:
 
 ```sh
-cargo install ai-agents-cli --version '~1.3' --locked
+cargo install ai-agents-cli --version '~1.4' --locked
 ```
 
 ### From source
 
-Check out the release tag, record the commit and check for `ai-agents-cli 1.3.0` before running examples.
+Record the branch commit and check for `ai-agents-cli 1.4.0` before running examples. After the release tag exists, substitute `v1.4.0` for `release/v1.4.0` to reproduce the tagged build.
 
 ```sh
-git clone --branch v1.3.0 https://github.com/geminik23/ai-agents.git
+git clone --branch release/v1.4.0 https://github.com/geminik23/ai-agents.git
 cd ai-agents
 git rev-parse HEAD
 cargo build --release --locked -p ai-agents-cli
@@ -75,15 +75,124 @@ ai-agents-cli run <agent.yaml> [OPTIONS]
 
 #### Work in a repository
 
-On Linux, start the 1.3 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
+On Linux, start the 1.4 CLI in the trusted workspace with `ai-agents-cli run /path/to/repository.yaml`. The representative YAML selects `metadata.cli_host: repository`. The host binds the current directory, reviewed file operations, scoped test receipts and an isolated offline Cargo runner. The sharing prompt comes before model execution. Use `--share-workspace` to acknowledge it in advance and `--results DIR` to record sensitive evidence outside the workspace. Goal reviews include the proposal, original deadline when configured, operator reply and exact runtime outcome. The run revision identifies the prompt snapshot, while the objective revision identifies the accepted goal. Provider endpoint and credential rules follow the selected provider, including native Ollama daemon URLs. See the [walkthrough](@/examples/_index.md#work-in-a-repository).
 
 In either execution mode, asking for the same check to pass twice requires two distinct passing calls on the current source. A later failure is not covered by an earlier pass. If the request is to repair a failure instead, a new passing check on the edited source can establish the repair. The model is asked to distinguish a progress report about the first failure from an explicit request to report the final exit code. Check the recorded target kind if that interpretation looks wrong. The default runner still requires a named Cargo test; this completion rule does not authorize additional commands.
 
 The repository validator distinguishes the next safe step from the final outcome. A confirmed missing intermediate failure report stops the objective before another edit or command review. If the result is verified but the requested artifact or exit report is missing, continuation can revise only the answer. A missing repeat check can authorize no more than one matching attempt under the existing approval policy. A low relevance score alone does not prove that only wording is wrong. Configure [rework actions](@/docs/yaml-reference.md#validation-rework) to choose when to ask or stop.
 
+#### Search and compare selected files {#repository-discovery}
+
+On Linux, you can search a trusted workspace without enabling local commands. In a copy of `examples/yaml/code-agent/repository.yaml`, replace the top-level `tools` list with `[file_read, file_list, grep, glob]`. Keep the existing approval and validation settings. This grants no edit or command tool. Ask for the definition and callers of a symbol, then check the reported file and line numbers.
+
+The repository host requires absolute search paths. Both execution modes exclude hidden entries, `target`, links and nested repositories with their own `.git` entry. The restricted Cargo projection excludes those entries too. `file_list` lists one visible directory at a time. Additional blocked paths on file reads and listings also constrain discovery. If directory search is refused, use an allowed file as the `grep` path. See [page limits and incomplete searches](@/docs/yaml-reference.md#discovery-pages).
+
+**Editing after a change.** A file read exclusion also blocks edits to that path. If any editing state omits `file_read`, the shared edit policy omits nearby text and line hints. After a source change, request a fresh foreground `file_read`, narrow the exact match and propose a new edit. A new read does not renew prior approvals, check results or independent investigations. Comparisons do not count as reads for editing.
+
+**Optional file context.** To add applicable instructions, compare versions and search files up to 2 MiB, replace the same three top-level sections in your copy with the following. The rest of the recipe stays in place.
+
+```yaml
+tools: [file_read, file_list, grep, glob, workspace_changes, git_status, git_diff]
+context:
+  workspace_root: {type: runtime, required: true}
+  workspace_instructions: {type: instructions, name: workspace_instructions}
+tool_security:
+  enabled: true
+  fail_closed: true
+  tools:
+    grep: {max_file_size_bytes: 2097152, max_results: 50, max_output_chars: 6000}
+```
+
+From the root of a trusted Git checkout containing `src/lib.rs` and `docs/guide.md`, use your own paths in these commands.
+
+```sh
+ai-agents-cli validate /path/to/inspect.yaml --workspace-target src/lib.rs --workspace-target docs/guide.md
+ai-agents-cli run /path/to/inspect.yaml --workspace-target src/lib.rs --workspace-target docs/guide.md
+```
+
+`validate` checks declarations and target eligibility without sending files, loading instruction text or testing the Git installation. `run` can send instruction text, file contents and older Git versions to the configured model and can incur model charges. Review these files and their history before accepting sharing. Keep any `--results` directory private and outside the workspace.
+
+- Pass one to 32 relative filenames with `--workspace-target` when using instructions or any comparison tool. Include `file_read` in every active state. The list limits these extra features. Ordinary file and search grants still apply to the visible workspace.
+- The first target selects the starting instructions for each operator request. The host reads applicable `AGENTS.md` files from the root through the selected parent in order. Reading another selected file switches the scope. Reading outside the selection clears it. New work requests reload the files. A prepared request retained during a capacity wait keeps its original input. Instructions are advisory and cannot grant tools.
+- `workspace_changes` compares one selected absolute path with the task's starting copy and, when available, the last observed read. It reports an enclosing changed range, whether a fresh read is needed and whether earlier checks became stale. A comparison cannot satisfy a read-before-write requirement. Edits already present at the start are part of the baseline. The author of later changes remains unknown.
+- In this host, `git_status` and `git_diff` take a **single selected absolute file** as `path`. Status compares HEAD, the index and the working copy. Diff compares the index to the working file by default. Set `staged: true` for HEAD to index. Renames appear as separate additions and deletions. The host reads raw bytes and executable bits without invoking checkout filters or external diff tools. Results can differ from Git's converted worktree view.
+
+Comparisons keep bounded snapshots in memory for the task. Each version is limited to 256 KiB. Text previews show up to 1,000 characters per side of the enclosing range. Separate changes may include unchanged lines between them. Binary or non-UTF-8 text has no preview. An unavailable comparison cannot prove a clean file. Git inspection requires system Git and an ordinary checkout with a committed HEAD and a local `.git` directory. It rejects unresolved merges, links and submodules. For a workspace without Git, omit the two Git tools and keep `workspace_changes`.
+
+To verify the distinction, start with an unstaged edit and ask how it differs from the index and from the start of the task. The Git comparison should show the edit. The task comparison should show no new change.
+
+#### Check what remains to do {#repository-evidence}
+
+With [working context](@/docs/yaml-reference.md#repository-working-context) enabled, a task that needs another answer can show current verification counts, stale inputs, stale artifacts and missing reports to the primary model. The view works with or without `--results`. The flag still controls a separate, sensitive diagnostic record. It does not turn on model disclosure.
+
+The repository adapter can include a structured reason such as `check_failed`, `missing_evidence` or `missing_report` and the controller's combined restriction. A request for repair still requires review of each edit and command. A missing-evidence continuation can attempt only one matching operation. To compare verified results without showing those reasons to the model, configure [attempt comparison](@/docs/yaml-reference.md#verified-attempts) and leave `working_context` off.
+
+A process exit, a named check and a report are separate requirements. A complete exit may answer a question about the process even if the host lacks proof of a named check. A partial transcript without independent proof, an unreadable artifact or an artifact that already matched before the command cannot establish a failed build. A replaced artifact invalidates an earlier failure as well as a pass. The host may need clarification or a new review.
+
+For a file request with an explicit end line, the host checks that it received that line. A range can be complete even if the file continues. A lower line cap or an earlier end of file leaves the requested range incomplete. Reuse visible source only while the same version and permissions apply.
+
+#### Retain command output {#repository-output}
+
+The Linux repository host supports [memory retention](@/docs/yaml-reference.md#retained-tool-output) in both restricted and trusted modes. Add `tool_output: {enabled: true}` and explicitly grant `search_output` and `read_output` alongside the participating `command` in the repository declaration and applicable state. Validation does not open the store or run a command. At startup type `retain` only if authorized to retain output and send selected excerpts to the default model. `--share-workspace` does not grant this permission. Each command still requires its own review by default. Retention does not change [session permissions](#session-permissions). Lookup does not execute the command again.
+
+With retention enabled, an operator-registered local check can use an independently observed complete stdout line or a fresh artifact and current source despite a shortened display. An actual exit status is separate from both checks. A shortened restricted Cargo receipt alone still cannot certify a named test. Insufficient evidence is not proof of test failure or permission to edit. Output retrieval does not override a rework restriction. Protect `--results` separately; the ordinary command preview and approved arguments may be recorded.
+
+**Named Cargo checks:** With or without retention, the restricted host defaults to asking you to approve one Cargo invocation with a fixed libtest argument: `--logfile /libtest-results`. The host adds the harness separator when needed, preserves your target and filter (including `--exact`) and does not rerun the command. The recorded `argv` identifies the reviewed Cargo request. The host mounts a separate temporary FIFO outside the source copy and drains it alongside stdout and stderr. No test log file is kept in the workspace.
+
+A passing check needs the current source, a successful exit and one unambiguous `ok` record for the exact `expected_test` in that channel. A test printing a success line on stdout cannot supply it. A missing, ignored, ambiguous, malformed or oversized report (over 1 MiB) cannot prove success. An unsuccessful exit without a matching failure record does not establish that the case ran and failed. Inspect `unverified_execution` before deciding what to do next.
+
+An ignored test with a free-form reason can make the whole report ambiguous, even when a different test passed. If you need to verify just one case, review a target and an exact case filter before approving the command. The host does not narrow a previously approved command on its own.
+
+Use only trusted repositories with the standard Rust test harness. This channel separates normal output from results; it does not authenticate hostile code that writes directly to the result pipe. Custom harnesses are unsupported. The Rust harness marks `--logfile` deprecated; an incompatible toolchain may reject it. The host never falls back to grading stdout or running a second command.
+
+#### Investigate a file while chatting (Linux) {#repository-explore}
+
+From a trusted disposable project containing `README.md`, use the 1.4 CLI and the long-running example. Validation is provider-free. Running can send history, instructions, file contents and tool results to the configured model, incur charges and modify reviewed files. Set `OPENAI_API_KEY` for the example only when authorized. The restricted test runner requires rustup, bubblewrap and cached dependencies.
+
+```sh
+ai-agents-cli validate /absolute/path/to/repository-autonomous.yaml --workspace-target README.md
+ai-agents-cli run /absolute/path/to/repository-autonomous.yaml --workspace-target README.md --plain
+```
+
+Omit `--plain` for the TUI. Review each separate startup choice: output retention, workspace sharing, compaction and investigation. Declining stops startup. Number the distinct `--workspace-target` files from 1 in argument order. Each investigation gets one file, a separate read-only runtime and no command, write, instruction injection, retained output or standing approvals. The foreground still has its own grants. Use only on a private terminal and keep external writers under control.
+
+| Typed when idle | Result |
+|---|---|
+| `/explore find 1 installation` | Search target 1 locally with `grep`, without a model call. The lookup includes the configured search limits. Inspect the new job number and check the reported lines. |
+| `/explore ask 1 Locate the installation instructions` | Allow the primary model to select reads and searches of target 1. This sends the request and may send file text and incur charges. |
+| `/explore status 1` or `/explore wait 1` | Inspect job 1 and its current revision, or wait for up to two seconds. Waiting does not cancel it. |
+| `/explore correct 1 REV TEXT` | Replace `REV` with the observed revision. For a direct search this retires the old selection before a new search of the same file. For model work this requests a correction; check status for application or a missed correction. |
+| `/explore continue 1 REV` | Continue a managed investigation only at an acknowledged Continue pause. |
+| `/explore cancel 1 REV` or `/explore revoke 1 REV` | Request cancellation or revoke the result binding. Revocation is not cancellation. Check status; shutdown waits for worker cleanup and reports unresolved work. |
+| `/explore budget` | Show shared model, tool and command admission counts including outstanding calls. These are not prices. |
+
+Ask another question before the investigation finishes. When idle, the terminal can show the current job and target numbers, observed line ranges (up to eight) and coverage without another prompt. This is evidence of what was read, not a model answer or proof that a search was exhaustive. No source excerpts are printed in the notice. A changed target, replaced conversation, expired selection or revoked binding cannot deliver the old report. A display is not a receipt. Replacing the conversation invalidates the investigation connection; restart the CLI to enable a fresh one. Restarting does not resume investigations. If delivery fails after acceptance, use the reported job number to inspect status rather than resubmitting. If shutdown reports unresolved work, do not retry or remove the workspace. An embedding caller can retain the original owner and unresolved IDs by downcasting the error to `ai_agents_cli::repository::InvestigationRecovery`. An exited CLI process cannot provide in-process recovery.
+
+To opt in, use the example's `metadata.repository_explore` map with built-in commands, one direct model, selected files, and `file_read` and `grep` in every active state. All six fields are required: `parallel` is the maximum active jobs, `capacity` counts all accepted jobs including finished jobs (1 ≤ parallel ≤ capacity ≤ 64). `max_llm_calls`, `max_tool_calls`, `max_command_calls` are shared counts; zero prevents admission. Commands consume a tool call too. `max_wall_seconds` is a positive deadline measured from account creation including human waits. Task limits still apply. Each model investigation is limited to four turns and eight model calls. Omitting the map leaves the existing foreground behavior unchanged.
+
+#### Compact repository history {#repository-compaction}
+
+Use [request compaction](@/docs/yaml-reference.md#request-compaction) with one direct `llm` and no `llms` map. In this host, `memory` requires `type: compacting` and `compress_at_context_percent` (1–99). The only optional memory fields are `max_summary_length`, `max_recent_messages`, `summarize_batch_size` and `compress_threshold`. Leave `memory` out for the previous behavior. Actor memory, separate summary destinations, storage settings and investigation memory are not enabled by this option.
+
+`validate` does not construct a provider. At startup, check the primary destination and type `compact` only if the same model may also receive eligible history for summaries and merges. This can add calls and cost. Neither `--share-workspace` nor `retain` authorizes these calls. Declining ends startup. Retaining command output remains separate.
+
+#### Verify final changes {#repository-final-changes}
+
+A successful edit is history, not proof it remains. The Linux repository host compares guarded writes with the first confirmed state under a continuous watch, including pre-existing user edits. A new foreground input starts a new baseline. It tracks up to 1,024 paths per input; a missing baseline is not an empty file. After an external interruption, previously unseen files cannot establish the initial state. Reverting to an earlier external version earns no change credit. The host remembers up to 16 distinct prior reread versions per path in addition to the current one and withdraws proof on overflow. Use canonical operator policy paths without symlinks.
+
+To require every resolved target, set `final_changes: true` alongside `criteria` in the required `repository.receipts` configuration. This adds a model request to interpret the objective, not one per file. The model can misinterpret requirements. The existing workspace scan keeps local metadata fingerprints for up to 100,000 visible files to check identities first read after a guarded write. A missing fingerprint cannot prove an existing file was unchanged. Exact line requirements compare whole lines rather than substrings; this is not a document-format parser. For literal checks the host keeps changed UTF-8 text locally for the task (256 KiB per file, 4 MiB total); unavailable text cannot satisfy a required literal. Digests are independent of that limit. Model relevance still matters for semantic requirements. A check failure alone cannot authorize repair. Leave the setting out to avoid extra interpretation and local text retention.
+
+Command selection stays with the model within the host grants. A command can invalidate the workspace watch, even by changing metadata. A lost current proof does not mean the command never ran. Do not replay uncertain writes. File watches are not isolation: control external writers and dependencies. An exit alone cannot certify an external result.
+
 #### Why a passing check may not finish the task
 
+The repository host asks two different questions: what did you request, and does the answer meet that request? For example, asking for the heading of a named file does not by itself require an edit or a test. Asking for “the other one” may require earlier dialogue to identify the file. If the target remains unclear, the host cannot infer permission to proceed.
+
+A successful read does not certify the answer. The final relevance check receives the proposed reply and a receipt for the read, not a separate copy of the file contents. It can still reject a reply or lack enough evidence to confirm it. Compare the reported values with the current source before relying on them.
+
 With `--results DIR`, both repository modes write a `validation` entry to `DIR/events.jsonl` when the repository validator reaches a decision. Match `run` and `objective_revision` to the final `answer` task, then compare `cycle` and `check_id`. The task status tells you why the run stopped. The validation entry tells you which condition the adapter assessed at that point, not whether the runtime accepted a final result.
+
+For a file question, join each `current_ranges[].call` to its matching `tool` event to check the full path. `start` and `end` are inclusive line numbers from complete file reads or complete content matches on a single file under the current workspace watch. Directory scans and count-only searches supply no ranges. `ranges_omitted: true` means more than 256 ranges qualified; only the first 256 are shown, newest calls first. Missing locations do not prove that a file was never read. These diagnostics include no excerpts, do not establish what a model saw and do not authorize another read.
 
 | `reason_code` | What to inspect |
 |---|---|
@@ -92,7 +201,8 @@ With `--results DIR`, both repository modes write a `validation` entry to `DIR/e
 | `failure_report_missing` | The original reply was judged to have omitted a required intermediate report. Later work cannot repair the order of events. |
 | `failure_report_unavailable` | The original reporting obligation or reply could not be established. This is not a confirmed omission. |
 | `artifact_report_missing` | A `fresh_file` check passed, but the reply was judged to be missing requested results. Check which values the agent could actually see. |
-| `exit_report_mismatch` | The answer’s reported exits could not be matched to the observed process results. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_mismatch` | The interpretation identified a missing, ambiguous or conflicting exit claim. A verified `exit` target does not certify a test or artifact. |
+| `exit_report_unavailable` | The interpretation could not be bound to this reply or did not supply one valid slot per requested exit. This leaves the check unknown rather than requesting an automatic answer rewrite. |
 | `insufficient_relevance` | The answer scored below the configured threshold even though the preceding evidence checks passed. Compare `relevance.score` with `relevance.threshold` and review the answer against the objective. |
 | `missing_edit`, `missing_check`, `missing_edit_and_check` | A required effect still lacks eligible evidence. An approval or preview does not supply it. |
 | `unresolved`, `checkpoint_limit` | Inspect the stage and reason before deciding whether to clarify the request or reduce the evidence size. |
@@ -119,9 +229,9 @@ A local `command` receipt proves invocation and exit, **not** that the requested
 }
 ```
 
-`checks` is not a program allowlist. Other commands still get a separate review, but do not supply these checks. Choose a trustworthy test runner and a line specific to a passing case, not a generic success banner. For a build, `fresh_file` takes an absolute `path` in a canonical output directory outside the workspace and the exact expected UTF-8 `text` (up to 65,536 bytes). The file must not already match before the command and must still match at validation. Use a fresh output location for repeat builds. Both checks require a complete, untruncated successful exit and unchanged watched source. Put generated files, build targets and caches outside the workspace; in local mode changes inside it invalidate source evidence. Keep external tools, dependencies and outputs under operator control.
+`checks` is not a program allowlist. Other commands require separate review by default and do not supply these checks. Choose a trustworthy test runner and a line specific to a passing case, not a generic success banner. For a build, `fresh_file` takes an absolute `path` in a canonical output directory outside the workspace and the exact expected UTF-8 `text` (up to 65,536 bytes). The file must not already match before the command and must still match at validation. Use a fresh output location for repeat builds. Without opt-in output retention, both checks require a complete, untruncated successful receipt and unchanged watched source. See [independent evidence](@/docs/cli.md#repository-output) for the 1.4 host. Put generated files, build targets and caches outside the workspace; in local mode changes inside it invalidate source evidence. Keep external tools, dependencies and outputs under operator control.
 
-When the requested checks include a verified `fresh_file`, a separate managed interpretation checks whether the final reply supplies any results the operator requested. This can add a model call before relevance scoring. It does not forward the operator’s expected text or read the external file into the conversation. If the user needs a summary, have the reviewed program print only the values you intend to share. A missing report is not evidence that the build failed. The diagnostic does not restrict later turns: `continue` can still propose another command. Decline unnecessary writes.
+When the requested checks include a verified `fresh_file`, a separate managed interpretation checks whether the final reply supplies any results the operator requested. This can add a model call before relevance scoring. It does not forward the operator’s expected text or read the external file into the conversation. If the user needs a summary, have the reviewed program print only the values you intend to share. A missing report is not evidence that the build failed. When the missing report is the only remaining work, the controller permits answer correction and blocks additional work tools, including another command.
 
 The repository host declines further edits and commands while a failed check is waiting for the controller, before asking you to review a proposal it cannot run. It still checks the actual operands and workspace revision at execution. When a check fails, a managed interpretation request compares that turn’s actual reply with the reporting obligation and observed failures. This can cost an additional model call even without `--results`. Later relevance checks receive the same objective’s report decisions, execution cycles, observed exits and final command requirements. Reporting a failure before editing does not replace an explicit request to report the final exit. Earlier results do not prove that the current files pass.
 
@@ -129,7 +239,24 @@ The repository validator resolves which command outcomes the current objective r
 
 Both `validate` and `run` reject an unknown explicit validation judge alias. A required `builtin.command` validator supplies a command string and is incompatible with trusted argv execution; use an operator check instead. Validation checks preparation, not the availability or success of an external program.
 
-Local mode also supports explicit `grep`/`glob` grants, declared runtime context supplied with `--context`/`--context-file`, multiple retained task states and additional installed checks. States still require the repository receipt gate and retained approvals. Directory search with additional blocked paths is refused: search an explicitly allowed file instead. Workspace source, command arguments and output may reach the provider and reports. Do not place credentials in argv or policy examples. File tool path restrictions do not isolate an approved local process; do not use this mode for untrusted repositories or enable it just to retry a failed isolated command.
+In addition to [scoped discovery](#repository-discovery), local mode supports declared runtime context supplied with `--context`/`--context-file`, multiple retained task states and additional installed checks. States still require the repository receipt gate and retained approvals. If a directory search is blocked, use an explicitly allowed file. Workspace source, command arguments and output may reach the provider and reports. Do not place credentials in argv or policy examples. File tool path restrictions do not isolate an approved local process; do not use this mode for untrusted repositories or enable it just to retry a failed isolated command.
+
+#### Session permissions (Linux repository host) {#session-permissions}
+
+Use `/permissions` in the plain terminal or TUI to inspect the current workspace, execution environment, review mode and remembered command IDs. This requires built-in commands. Both restricted and `--trusted-workspace` sessions start in **Ask**. The flag selects where commands run, not whether to ask. `--share-workspace` does not grant execution permission.
+
+| Operator control | What changes |
+|---|---|
+| `/permissions ask` | Require a fresh decision for each reviewed command or edit and forget standing grants. Ordinary permitted reads still need no prompt. In the TUI, `Ctrl+G` also downgrades while a decision is open. |
+| `/permissions remember` | At an eligible command review, type `yes` for this request only, `remember CODE` with the displayed code to remember it, or `no` to reject. The limit is 64 commands. Edits still require review. |
+| `/permissions revoke ID` or `/permissions clear` | Remove one remembered command by its current ID or forget all entries. Clearing the list does **not** turn off Full Access; use `ask` for that. |
+| `/permissions full /absolute/path/to/operator.yaml` | From a restricted workspace with commands enabled, select a trusted policy **outside** the workspace. If started with `--trusted-workspace`, use `/permissions full` without a path. |
+
+**Full Access runs trusted code with your local OS privileges, not in an OS sandbox.** Within the current tool grants it removes routine prompts for new programs and file changes. A program can read or modify data outside the project. Commands, content and output may reach your provider or private results directory. Do not enable this for untrusted code. File guards, explicit denials, narrower task scopes, required individual decisions and budget limits still apply. A separate read-only investigation does not inherit these permissions.
+
+To increase permission, wait for an idle session, check the workspace and warning, then type `/permissions confirm CODE` with the new code or `/permissions cancel`. Do not paste replies. Both input and output must be interactive. Terminals that do not mark pasted text cannot distinguish it from typing; do not automate this channel. A pending approval cannot be upgraded. Downgrading invalidates unstarted decisions, not effects already in progress. After a temporary switch to local execution, the restricted runner returns at idle; until then further local effects are blocked. A session started with a local policy stays local when you return to Ask. Restart to replace the pinned policy file.
+
+For example, remember a test requested as an exact `argv` vector with a canonical working directory, then change the source and request it again. **The same command can run changed code.** The second call must supply fresh evidence; a previous pass does not satisfy it. Changing the arguments or directory requires new review or results in denial. Shell strings and model-supplied environments are not remembered. Use `/permissions` to find the ID, revoke it, then request the same command and check for a fresh prompt. Grants are held in memory only. A new conversation, reset, restored session, different actor or replacement workspace cannot inherit them.
 
 ### `eval`
 
@@ -149,13 +276,15 @@ Parses and validates the YAML spec. Fixed framework-owned configuration objects 
 
 ---
 
+With observability enabled, the 1.4 CLI also resolves the pricing file relative to the YAML file and checks the combined rates after applying inline overrides. An orphaned [cache rate](@/docs/yaml-reference.md#usage-fields) fails validation before a provider is constructed.
+
 ### Explain model selection {#explain-llms}
 
 ```sh
 ai-agents-cli validate examples/yaml/reasoning/hierarchical_routing.yaml --explain-llms
 ```
 
-From the 1.3 checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. For standalone agents, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
+From the 1.4 checkout, inspect the default response binding, declared router aliases and conditional call sites without loading credentials, constructing providers or contacting model services. For standalone agents, both forms check orchestration references and declared `auto_spawn` children relative to the parent YAML. The Linux repository host uses its own configuration check. They read child YAML without spawning agents. A custom Rust host can supply its own registry; `AgentSpec::validate()` alone does not read child files. A missing standalone binding in the hierarchy or a required local reference is an error; a legacy subsystem can have its own missing-alias behavior.
 
 Look for `process.input[0] [process.detect] -> structured (from process.input[0].config.llm)`. Remove just that local `llm` in a copy: the alias becomes `fast` from `llm.router.process.detect`, even though both names use the same model. This is [selection before the call](@/docs/yaml-reference.md#model-selection-diagnostics), not a retry sequence. Selecting an alias does not activate a feature.
 
@@ -163,7 +292,7 @@ The report describes the file as a standalone configuration. It does not load ex
 
 ## Task CLI {#development-task-cli}
 
-These commands describe version 1.3, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
+These commands describe version 1.4, not the 1.1.2 CLI. They run the existing general-purpose task controller; they do not install a coding-specific loop, scheduler or daemon. Configured restart is described below. A selected profile must be enabled, and ordinary chat remains unchanged when autonomy is omitted or disabled.
 
 ```sh
 cargo run -p ai-agents-cli -- task run agent.yaml "Research the requested topic"
@@ -216,6 +345,7 @@ The TUI also services these workflows through the same foreground driver; use `-
 | `/task run --profile ID OBJECTIVE` | Explicit selection of an enabled profile |
 | `/task list` | Current scoped task metadata; during work, only actual foreground participants |
 | `/task show RUN` | Bounded default-redacted snapshot |
+| `/task dashboard [RUN or #JOB]` | Inspect the current conversation, a run or an authorized investigation |
 | `/task resume RUN REV REQUEST ANSWER` | Explicit answer to the exact advertised interaction |
 | `/task cancel RUN REV` | Exact-revision cancellation request or retained-pause cleanup |
 | `/task stop RUN REV [REASON]` | Stop a safe pause without executing pending work |
@@ -225,6 +355,27 @@ The TUI also services these workflows through the same foreground driver; use `-
 Controls apply while the foreground session retains the run. A plain reply uses the identity of the displayed prompt; explicit `/task resume` never refreshes a stale revision or substitutes a different request. Syntax errors are rejected without invoking a task control. Ordinary callback approval/question input and task typed responses share one stdin reader but not authority. Task control remains available while work is retained even when ordinary convenience commands are disabled.
 
 Ordinary composing parents can wait for independently hosted child tasks. Their questions are serviced before the parent returns; independent child decisions do not overwrite one another. Children already inside a task instead retain the controller's coordinating request, sibling state and single completion owner. Answering a child does not restart the parent or replay completed siblings.
+
+### Task dashboard {#task-dashboard}
+
+Type `/task dashboard` in the interactive CLI, including ordinary chat without an autonomy profile. In the TUI, `F10` toggles the panel. Use `Ctrl+Up/Down` to select a row and `Ctrl+PageUp/PageDown` to scroll. Type `/task dashboard RUN` with a displayed run ID or `/task dashboard #1` for an authorized [repository investigation](#repository-explore). The panel lists observed runs in the current conversation, not the entire stored journal. Keep using `/task show RUN` for its redacted JSON.
+
+**Try two tasks.** Start a selected-file investigation and ask a foreground question. If a task decision opens, hide it with `Esc` before inspecting the investigation in the TUI. `Ctrl+P` restores the original decision and its draft. In plain mode type the inspection command at a task prompt, then answer the original request. Ordinary callback questions still accept literal text; do not use their answer line for commands. Inspection neither approves nor cancels work. A late result waits for idle presentation. Display does not confirm receipt. A superseded, expired or revoked result can disappear entirely; use the existing job controls to check cleanup.
+
+Read these measurements separately:
+
+- **Progress:** the acknowledged revision, pending kind, time and limits describe a run. Historical checks and repair decisions are not proof of the current external state. A cancellation request is not cleanup. A storage binding is not proof that the latest messages were saved.
+- **Context:** the last idle history estimate is not provider usage. With request compaction, the last prepared main input includes the actual selected limit and estimated overhead. It is not a prediction for a future prompt. Output counts require a current owner and source; expiry markers are bounded. Inspection does not fetch excerpts or rerun a producer.
+- **Usage:** enable [in-memory observations and optional warnings](@/docs/yaml-reference.md#dashboard-usage) to compare the retained conversation window with the selected run or current investigation attempt. An unobserved call is not free. HTTP retries, simulated calls, reported and estimated tokens, cache and reasoning subsets, incomplete coverage and unpriced calls are separate. Do not add the component subtotal to the estimate.
+- **Limits:** an authorized shared account includes outstanding admissions. A confirmed correction can change which observations are visible without resetting the account. Reserved, settled and uncertain amounts are not an invoice. Check [permissions](#session-permissions) for the actual environment, remembered command IDs and revocation. Independent reads never inherit foreground write authority.
+
+Protect terminal scrollback. The trusted local TUI can show task labels and historical references that are not part of the plain numeric summary. Neither panel is a durable inbox or a way to reopen another conversation.
+
+### Embedded idle notifications {#embedded-delivery}
+
+A Rust application can supply the original `Arc<RuntimeAgent>` and a [live delivery session](@/docs/rust-api.md#idle-delivery) to `ai_agents_cli::CliRepl::with_delivery(agent, session)?.run()` or `ai_agents_cli::tui::run_tui_with_delivery(agent, config, theme, session)`. The application must install appropriate approval handling, authenticate the terminal operator and keep the independent work host alive through shutdown. Ordinary `run` does not create that host. The [Linux repository option](#repository-explore) additionally requires operator-selected targets and consent.
+
+A plain `[Work]` notice can arrive without another line of input. The TUI shows a temporary overlay outside the conversation transcript; resize if it cannot fit. A pending prompt retains its reply, and the overlay does not select a task or clear the editor. A successful write or complete draw records presentation, **not** an authenticated receipt. Protect terminal scrollback and redirects. Reconnecting the same live host may show an unconfirmed result again; starting another CLI process does not reconnect it.
 
 ### Output, cancellation and exit
 
@@ -293,7 +444,7 @@ cargo run -p ai-agents-cli -- eval \
 
 Exit codes: `0` all non-skipped scenarios passed, `1` one or more scenario assertions failed or errored, `2` suite parsing, fixture setup, or runtime setup failed before a useful result was produced.
 
-**Provider usage:** with observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`, or the Agent, Judge and Total rows in `summary.md`. `run` uses the configured JSON report for both blocking and streaming turns; no extra terminal output is required. See [pricing coverage](@/docs/yaml-reference.md#pricing-coverage-and-cached-input-development) before treating a partial estimate as a total.
+With observability enabled, inspect `provider_usage` in `eval --json` or `summary.json`. The configured `run` JSON report covers blocking and streaming turns. In 1.4, `summary.md` groups the same observed calls by Agent and Judge, and separately by Provider and Simulation. Compare `priced` with `calls` before reading an estimate. The [known component subtotal](@/docs/yaml-reference.md#usage-fields) can overlap the estimate. Do not add the two amounts.
 
 ### Eval suite shape
 
@@ -349,7 +500,7 @@ Implementation notes:
 | `--hint <text>`           | Add a startup hint (can be repeated)                         |
 | `--context <KEY=VALUE>`   | Inject a runtime context value (repeatable, supports dotted paths) |
 | `--context-file <PATH>`   | Load runtime context from a JSON file                        |
-| `--actor <ID>`            | Set actor ID at startup for cross-session memory; does not authorize cleanup |
+| `--actor <ID>`            | Set the startup actor for cross-session memory. With `from_context`, [ordinary chat resolves the current ID](@/docs/compatibility.md#turn-preparation) from context. This flag grants no cleanup permission. |
 | `--attachment-store NAME=DIR` | CLI binary: bind a matching external image policy to an existing private directory for interactive use. Cannot be combined with `--allow-session-cleanup`. |
 | `--allow-session-cleanup` | CLI binary: explicitly authorize `/cleanup` for this trusted local SQLite agent and startup `--actor` only. Requires builtins and excludes repository hosts, task restoration and persistent image sessions. |
 | `--plain`                 | Force plain line REPL even on interactive TTY                |
@@ -432,14 +583,16 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 | Command              | Description                                                          |
 | -------------------- | -------------------------------------------------------------------- |
 | `/help`, `?`         | Show available commands                                              |
-| `/reset`             | Clear memory and reset state                                         |
+| `/reset`             | Clear memory and reset state, keeping the existing context |
+| `/new` | Start a [new conversation](#new-conversation) and discard unsaved history |
+| `/session info` | Show the current conversation ID, generation, storage binding and retained message count |
 | `/state`             | Show current state machine state                                     |
 | `/history`           | Show state transition history                                        |
 | `/info`              | Show agent name, version, skills, spawned agents                     |
 | `/memory`, `/mem`    | Show retained conversation estimates and the optional memory budget, not provider usage. Actor facts and relationships are separate estimates. |
 | `/context`           | Show all current context values                                      |
-| `/context set <key> <value>` | Set a runtime context value                                  |
-| `/context unset <key>` | Remove a context value                                             |
+| `/context set <key> <value>` | [Set a dotted path](#context-writes) in the plain REPL |
+| `/context unset <key>` | Remove a literal top-level key in the plain REPL |
 | `/save [name]`       | Save session (parent + all spawned agents). Default name: `default`  |
 | `/save self [name]`  | Save parent session only                                             |
 | `/save agent <id>`   | Save one spawned agent's session                                     |
@@ -466,11 +619,45 @@ Once inside the REPL, these slash commands are available (unless `--no-builtins`
 
 `/quit` and `/exit` always work, even when builtins are disabled.
 
+### Set and remove context values {#context-writes}
+
+In a disposable plain session with builtins enabled, try these commands. Use synthetic values because `/context` prints the current context.
+
+```text
+/context set preferences null
+/context set preferences.color 7
+/context
+/context set preferences {}
+/context set preferences.color 9
+/context unset preferences.color
+/context
+```
+
+The first nested write reports an error and leaves `preferences` null. Replacing the parent with `{}` explicitly discards its old value. The next write prints `Set: preferences.color`. The unset command looks for the literal top-level key `preferences.color`, so the nested color remains 9. To remove the whole object, use `/context unset preferences`.
+
+At startup, the CLI applies `--context-file` entries before `--context` arguments. If the file sets `item` to a string, `--context item.total=42` fails before chat. Supply an object or omit the parent to let the runtime create it. See [Rust context writes](@/docs/rust-api.md#context-writes).
+
+### Start a new conversation {#new-conversation}
+
+**New in 1.4.** In plain mode or the TUI, finish pending work and decisions first. Use `/save` before switching if you want to keep unsaved history. Then type these commands separately:
+
+```text
+/session info
+/new
+/session info
+```
+
+The ID and generation change, storage binding reads `no`, and the message count starts at zero. A binding means a named save or load was acknowledged, not that every change is saved or the record still exists. `/sessions` lists stored conversations. `/new` does not save, overwrite or delete them. It clears the TUI's previous conversation view, not your terminal's scrollback.
+
+Unlike `/reset`, `/new` reloads `per_session` sources. This can run configured callbacks or file and HTTP requests. The command does not submit a chat turn. It discards temporary image choices and injected context, including `--context` overrides. If a required runtime key has no default, use a [Rust host that supplies the new values](@/docs/rust-api.md#new-conversation) or restart with the required input. A failed switch leaves the old conversation available.
+
+A new conversation is not a logout. The explicit actor, authorized long-term memory and host limits remain. Use a separate runtime for independent users or registered child agents. Finish or cancel an image draft or pending save before switching.
+
 ---
 
 ## Attach images during a conversation {#image-drafts}
 
-Use the 1.3 CLI, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
+Use the 1.4 CLI, an interactive input **and** output terminal, enabled builtins and an image-capable OpenAI Chat Completions or Responses model. Add [image limits](@/docs/yaml-reference.md#image-policy) to a trusted agent definition. Start `ai-agents-cli run agent.yaml` as usual, or add `--plain` for a line terminal. The standard interactive host offers the configured default binding only. Repository and task restoration hosts do not automatically receive an image grant. Task controls, questions, approval responses and pipes are not image input.
 
 For a [save and restart walkthrough](@/examples/_index.md#yaml-session), copy `examples/yaml/session/pictures.yaml` and two non-sensitive PNGs into a fresh private directory.
 
@@ -530,7 +717,7 @@ Use `--plain` to skip the TUI and use the traditional line REPL instead.
 
 ### Task TUI {#development-task-tui}
 
-This section describes version 1.3, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
+This section describes version 1.4, not the 1.1.2 CLI. The TUI uses the same checked YAML/base-directory, actor scope, configured runtime/runner/store and controller as the plain REPL. `/task run [--profile ID] OBJECTIVE` starts explicit work; ordinary input can enter enabled state/selected-skill tasks without enabling provider token streaming. Omitted or disabled autonomy preserves ordinary chat.
 
 `F10` toggles the task view: run/revision/status, readable objective/profile/stage, optional canonical todos, historical tri-state validation, domain progress/stagnation/replan observations, file or non-file artifact references, cumulative turn/LLM/tool/command usage with finite or unlimited allowances, and stored active-time/wall-expiry facts. An inherited wall expiry remains visible even without a task wall budget. `Ctrl+Up/Down` selects an observed run, and `Ctrl+PageUp/PageDown` scrolls its details. These are observations, not fresh completion proofs or UI-enforced clocks. Missing measurements remain unavailable, not zero or Pass. Authoritative final answers return to chat; hiding the task view does not cancel execution.
 
@@ -635,6 +822,8 @@ All other themes use exact RGB colors for consistent appearance across modern te
 When you type `/` in the input area, a floating completion popup appears above the input showing all available slash commands with descriptions. Type more characters to filter the list. Use `Up`/`Down` to navigate, `Tab` to fill the selected command, `Enter` to fill and execute, or `Esc` to dismiss.
 
 ### Streaming
+
+For a [JSON proposal](@/docs/yaml-reference.md#json-proposals), configure `tool_choice: none` on the primary model. An empty tool grant can still produce a denied request and a follow-up model call on prompt-compatible providers. An explicit choice can delay the first visible text while the runtime checks the decision. See the [ordinary event stream contract](@/docs/rust-api.md#ordinary-stream-inputs).
 
 `--stream` requests streaming; it cannot add streaming to a backend. The `deepseek` and `phind` presets reject direct token streaming and [fallback from a failed stream](@/docs/providers.md#streaming-and-fallback). For blocking chat, omit the flag and make sure `metadata.cli.streaming` is not enabled.
 

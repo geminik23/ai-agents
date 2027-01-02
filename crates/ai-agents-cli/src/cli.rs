@@ -28,7 +28,8 @@ pub enum Command {
 
 #[derive(Debug, Clone, Parser)]
 pub struct RunArgs {
-    /// Execute individually reviewed argv with your OS privileges using an operator policy outside the repository.
+    /// Start in trusted local mode with an external operator policy (Linux repository host).
+    /// Commands run with your OS privileges. Individual review is the default; use /permissions in an interactive session.
     #[arg(long, value_name = "POLICY")]
     pub trusted_workspace: Option<PathBuf>,
     /// Confirm sharing repository input with the configured provider.

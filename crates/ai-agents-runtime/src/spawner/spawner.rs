@@ -73,11 +73,10 @@ impl Drop for CapacityReservation {
     }
 }
 
+// Keep the declaration validated for this child intact until construction.
 struct AdmittedChild {
     id: String,
-    spec: AgentSpec,
-    task_iteration_policy: crate::spec::TaskIterationPolicy,
-    image_policy: Option<crate::ImagePolicy>,
+    prepared: crate::spec::PreparedAgentSpec,
     base_dir: Option<PathBuf>,
 }
 
@@ -314,18 +313,18 @@ impl AgentSpawner {
         Ok(reservations)
     }
 
-    /// Share LLM connections across all spawned agents.
+    /// Install admission once so all children inherit the same provider handles and routing.
     pub fn with_shared_llms(mut self, registry: LLMRegistry) -> Self {
-        self.llm_registry = Some(registry);
+        self.llm_registry = Some(crate::builder::managed_registry(&registry));
         self.llm_registry_observed = false;
         self
     }
 
-    /// Share an LLM registry that is already wrapped by observed providers.
-    pub fn with_shared_observed_llms(mut self, registry: LLMRegistry) -> Self {
-        self.llm_registry = Some(registry);
-        self.llm_registry_observed = true;
-        self
+    /// An observation wrapper alone cannot certify that a shared provider enforces invocation limits.
+    pub fn with_shared_observed_llms(self, registry: LLMRegistry) -> Self {
+        let mut spawner = self.with_shared_llms(registry);
+        spawner.llm_registry_observed = true;
+        spawner
     }
 
     /// Share a storage backend (e.g. one SQLite DB for all NPCs).
@@ -395,10 +394,23 @@ impl AgentSpawner {
         self
     }
 
-    /// Spawn an agent from a YAML string.
+    /// Parse YAML once and admit the complete declaration through the normal child lifecycle.
+    /// Inline YAML has no base directory, so avoid a forwarding frame holding the prepared spec during nested construction.
     pub async fn spawn_from_yaml(&self, yaml: &str) -> Result<SpawnedAgent> {
         let prepared = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml)?;
         self.spawn_admitted(None, prepared, None).await
+    }
+
+    /// Spawn a rendered or edited declaration without losing its source-aware policies.
+    /// Supply the agent directory for relative resources. None uses the same defaults as inline YAML.
+    /// Normal tool, shared provider, storage and capacity checks still apply.
+    pub async fn spawn_from_prepared_spec(
+        &self,
+        prepared: crate::spec::PreparedAgentSpec,
+        base_dir: Option<&Path>,
+    ) -> Result<SpawnedAgent> {
+        self.spawn_admitted(None, prepared, base_dir.map(Path::to_path_buf))
+            .await
     }
 
     /// Spawn an agent from a pre-built AgentSpec.
@@ -465,21 +477,18 @@ impl AgentSpawner {
         self.spawn_inner(admitted, reservation).await
     }
 
-    // Preserve the parsed restrictions through admission without granting a child its parent's originals.
+    // Retain the whole prepared input without copying the parent host grants.
     fn admit_spec(
         &self,
         explicit_id: Option<String>,
         prepared: crate::spec::PreparedAgentSpec,
         base_dir: Option<PathBuf>,
     ) -> Result<AdmittedChild> {
-        let (spec, task_iteration_policy, image_policy) = prepared.into_complete_parts();
-        let id = explicit_id.unwrap_or_else(|| self.generate_id(&spec.name));
-        self.validate_admission(&id, &spec)?;
+        let id = explicit_id.unwrap_or_else(|| self.generate_id(&prepared.spec().name));
+        self.validate_admission(&id, prepared.spec())?;
         Ok(AdmittedChild {
             id,
-            spec,
-            task_iteration_policy,
-            image_policy,
+            prepared,
             base_dir,
         })
     }
@@ -488,10 +497,7 @@ impl AgentSpawner {
     // Model-generated child declarations cannot install their own prices or server limits inside a hard-priced run.
     // Only the spawner's host-installed authoritative registry may supply provider capabilities in that scope.
     fn validate_admission(&self, id: &str, spec: &AgentSpec) -> Result<()> {
-        if self.llm_registry.is_none()
-            && ai_agents_llm::current_invocation_admission()
-                .is_some_and(|admission| admission.requires_priced_llm())
-        {
+        if self.llm_registry.is_none() && ai_agents_llm::pricing_required() {
             return Err(AgentError::Config(
                 "priced task children require host-installed authoritative provider bindings"
                     .into(),
@@ -503,7 +509,7 @@ impl AgentSpawner {
         self.validate_shared_llm_aliases(spec)
     }
 
-    /// Internal spawn after all child admission checks have passed.
+    /// Retain the introspection schema and pass the complete admitted declaration to the builder.
     async fn spawn_inner(
         &self,
         admitted: AdmittedChild,
@@ -511,14 +517,10 @@ impl AgentSpawner {
     ) -> Result<SpawnedAgent> {
         let AdmittedChild {
             id,
-            spec,
-            task_iteration_policy,
-            image_policy,
+            prepared,
             base_dir,
         } = admitted;
-
-        let prepared = crate::spec::PreparedAgentSpec::new(spec.clone(), task_iteration_policy)
-            .with_image_policy(image_policy);
+        let spec = prepared.spec().clone();
         let agent = self.construct_child(&id, prepared, base_dir, None).await?;
         info!(agent_id = %id, name = %spec.name, "Agent spawned");
         Ok(SpawnedAgent::tracked(id, agent, spec, reservation))
@@ -607,6 +609,10 @@ impl AgentSpawner {
             builder = builder.configured_task_source(source);
         }
         let agent = builder.build()?;
+        // A later caller can impose strict pricing even when construction itself was unpriced.
+        if self.llm_registry.is_none() {
+            let _ = agent.child_local_pricing.set(());
+        }
         // A child is not ready for registration until required injected or configured storage capabilities and fact initialization have completed.
         agent.init_storage().await?;
 
@@ -1178,6 +1184,7 @@ llms:
         assert!(error.contains("specialist"), "{error}");
     }
 
+    // A local declaration remains usable outside pricing enforcement, but cannot authorize its own rates later.
     #[tokio::test]
     async fn test_local_mode_configures_single_and_multi_declarations() {
         let single = r#"
@@ -1208,6 +1215,21 @@ llms:
                 .provider_name(),
             "ollama"
         );
+        let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_micro_usd: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        let error = budget
+            .scope(crate::Agent::chat(single.agent.as_ref(), "check"))
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("host-installed authoritative provider bindings")
+        );
+        assert_eq!(budget.snapshot().llm_calls, 0);
         drop(single);
 
         let multi = spawner.spawn_from_yaml(multi).await.unwrap();

@@ -112,6 +112,10 @@ impl InvocationAdmission for BranchLedger {
     fn reject_priced_request(&self) {
         self.parent.reject_priced_request();
     }
+    // A speculative branch cannot turn a shared refusal into permission for unbounded fallback.
+    fn reject_shared_budget(&self) {
+        self.parent.reject_shared_budget();
+    }
     // The parent selects whether this run requires request-matched price proof.
     fn requires_priced_llm(&self) -> bool {
         self.parent.requires_priced_llm()

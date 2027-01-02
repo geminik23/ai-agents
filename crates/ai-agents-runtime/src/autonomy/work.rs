@@ -115,6 +115,7 @@ impl Drop for WorkLease {
 }
 
 /// Captures the existing ledger and restriction tree before spawning without creating another owner or invocation allowance.
+/// Ordinary maintenance carries the host admission across the queue without enrolling a managed task.
 /// The logical maintenance marker covers persistence and hooks; its inner provider calls retain their own counted attempts.
 /// Erasing this optional tail keeps construction and polling frames bounded in recursive state and composed runtime paths.
 pub(crate) fn owned_maintenance<'a, F, T>(
@@ -134,7 +135,7 @@ where
         .map(|execution| execution.owner.work.enroll());
     Box::pin(async move {
         let Some(execution) = execution else {
-            return future.await;
+            return invocation.scope(future).await;
         };
         scope_inherited_execution(Some(execution.clone()), invocation, async move {
         let mut lease = lease.ok_or(TaskRunStorageError::InvalidCheckpoint)??;

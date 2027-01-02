@@ -192,6 +192,7 @@
         tab.classList.toggle("is-active", item === index);
         panels[item].hidden = item !== index;
       });
+      group.dispatchEvent(new Event("wires", { bubbles: true }));
       if (focus) {
         group.dataset.interacted = "true";
         tabs[index].focus();
@@ -215,8 +216,18 @@
         select(next, true);
       });
     });
+    function revealPanel() {
+      const target = document.getElementById(location.hash.slice(1));
+      const index = panels.findIndex((panel, i) => panel.contains(target) || tabs[i] === target);
+      if (index < 0) return;
+      select(index, false);
+      target.scrollIntoView({ block: "nearest" });
+    }
+    window.addEventListener("hashchange", revealPanel);
     const initial = tabs.findIndex(function (tab) { return tab.getAttribute("aria-selected") === "true"; });
     select(initial < 0 ? 0 : initial, false);
+
+    revealPanel();
 
     // Legacy bookmarks can name a preset inside the chat panel, not just the outer tab.
     const picker = group.querySelector("#chat-preset");
@@ -248,20 +259,25 @@
     const controls = comparison.querySelector(".policy-controls");
     const summary = comparison.querySelector(".comparison-summary");
     const original = summary.textContent;
-    controls.hidden = false;
-    controls.addEventListener("click", function (event) {
-      const button = event.target.closest("button[data-highlight]");
+    function compare(button) {
       if (!button) return;
       controls.querySelectorAll("button").forEach(function (choice) {
         choice.setAttribute("aria-pressed", String(choice === button));
       });
+      comparison.querySelectorAll("[data-setting], [data-policy]").forEach(item => {
+        const key = button.dataset.highlight;
+        item.hidden = key !== "both" && (item.dataset.setting || item.dataset.policy) !== key;
+      });
+      comparison.dispatchEvent(new Event("wires", { bubbles: true }));
       summary.textContent = original;
       comparison.querySelectorAll("[data-policy]").forEach(function (record) {
         const selected = record.dataset.policy === button.dataset.highlight;
-        record.classList.toggle("is-highlighted", selected);
-        if (selected) summary.textContent = "Recorded for " + record.dataset.policy + ": " + record.querySelector("strong").textContent + ". " + original;
+        if (selected) summary.textContent = "Recorded for " + record.dataset.policy + ": " + record.querySelector("strong").textContent + ".";
       });
-    });
+    }
+    controls.addEventListener("click", event => compare(event.target.closest("button[data-highlight]")));
+    compare(controls.querySelector('[aria-pressed="true"]'));
+    controls.hidden = false;
   });
 
   window.AIAgentsSite = Object.freeze({ openDialog: openDialog });

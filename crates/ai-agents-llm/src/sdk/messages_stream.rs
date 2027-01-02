@@ -168,7 +168,9 @@ pub(super) fn decode(
                         Err(Error::Protocol("invalid Messages message_start"))?;
                     }
                     id = Some(string(&message, "id")?.to_owned());
-                    usage = serde_json::from_value(message["usage"].clone()).unwrap_or_default();
+                    if let Some(model)=message["model"].as_str(){ai_agents_core::usage::reported_model(model);}
+                    usage = UsageUpdate::snapshot(&message["usage"]);
+                    ai_agents_core::usage::provisional(usage.fields());
                 }
                 Frame::ContentBlockStart { index, content_block } => {
                     if stop_reason.is_some() || blocks.contains_key(&index) {
@@ -196,6 +198,7 @@ pub(super) fn decode(
                     if let Some(update) = update {
                         reported_output |= update.output_tokens.is_some();
                         usage.update(update)?;
+                        ai_agents_core::usage::provisional(usage.fields());
                     }
                 }
                 Frame::MessageStop => {
@@ -203,7 +206,9 @@ pub(super) fn decode(
                         Err(Error::Protocol("incomplete Messages content blocks"))?;
                     }
                     let content = std::mem::take(&mut blocks).into_values().map(|block| block.value).collect();
-                    let usage = reported_output.then(|| std::mem::take(&mut usage).finish()).flatten();
+                    // The starting output counter was provisional. Only an actual delta can confirm it.
+                    if !reported_output {usage.output_tokens=None;}
+                    let usage = std::mem::take(&mut usage).finish();
                     terminal = Some(finish(
                         id.take().ok_or(Error::Protocol("missing Messages message_start"))?,
                         content,
@@ -278,6 +283,23 @@ mod tests {
         assert_eq!(output.tool_calls[0].arguments, json!({"a":7}));
         assert_eq!(output.tool_calls[1].id, "id_b");
         assert_eq!(output.usage.unwrap().totals(), Some((15, 7, 22)));
+    }
+
+    #[tokio::test]
+    async fn malformed_initial_cache_preserves_independent_counts_without_a_receipt() {
+        let mut frames = fixture();
+        frames[0]["message"]["usage"]["cache_read_input_tokens"] = json!(-1);
+        let mut capture = ai_agents_core::usage::UsageDetails::default();
+        let mut output = stream(frames);
+        let MessageEvent::Finished(result) = capture.capture(output.next()).await.unwrap().unwrap()
+        else {
+            panic!("expected terminal output");
+        };
+        assert!(result.usage.is_none());
+        assert_eq!(capture.fields.uncached_input, Some(10));
+        assert!(capture.fields.input.is_none());
+        assert_eq!(capture.fields.output.unwrap().value, 7);
+        assert!(capture.fields.total.is_none());
     }
 
     #[tokio::test]

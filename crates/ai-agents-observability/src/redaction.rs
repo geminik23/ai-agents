@@ -52,8 +52,46 @@ impl Redactor {
             *value = self.redact_text_to_string(value);
         }
         for (key, value) in event.dimensions.iter_mut() {
-            if !is_safe_dimension(key) {
+            // Only canonical random correlation IDs survive. A custom label with the
+            // same name must not turn text, a prefix or a length marker into an identity.
+            let correlation = matches!(key.as_str(), "runtime.usage_scope" | "independent_work")
+                && uuid::Uuid::parse_str(value)
+                    .is_ok_and(|id| id.get_version_num() == 4 && id.to_string() == *value);
+            if !correlation && !is_safe_dimension(key) {
                 *value = self.redact_text_to_string(value);
+            }
+        }
+        // Model selection was already priced. Expose the same bounded identifiers on every event surface.
+        if let EventType::LlmCall {
+            provider,
+            model,
+            alias,
+            ..
+        } = &mut event.event_type
+        {
+            use ai_agents_core::usage::is_model_id;
+            if !is_model_id(provider) {
+                *provider = "unknown".into();
+            }
+            if !is_model_id(model) {
+                model.clear();
+            }
+            if alias.as_deref().is_some_and(|s| !is_model_id(s)) {
+                *alias = None;
+            }
+            event.dimensions.insert("provider".into(), provider.clone());
+            event.dimensions.insert(
+                "model".into(),
+                if model.is_empty() {
+                    "unknown".into()
+                } else {
+                    model.clone()
+                },
+            );
+            if let Some(name) = alias {
+                event.dimensions.insert("alias".into(), name.clone());
+            } else {
+                event.dimensions.remove("alias");
             }
         }
         if let EventType::HitlApproval { trigger } = &mut event.event_type {
@@ -293,7 +331,10 @@ mod tests {
             tokens: None,
             cost: None,
             error: Some(ObservationError::new("tool", "비밀 응답 secret")),
-            dimensions: HashMap::new(),
+            dimensions: HashMap::from([
+                ("runtime.usage_scope".into(), "private input".into()),
+                ("independent_work".into(), uuid::Uuid::new_v4().to_string()),
+            ]),
             tags,
             payload: Some(
                 serde_json::json!({"authorization": "Bearer secret", "text": "こんにちはsecret"}),
@@ -303,6 +344,8 @@ mod tests {
         let redacted = redactor.redact_event(event);
         assert!(!redacted.error.unwrap().message.contains("비밀"));
         assert!(!redacted.tags["reason"].contains("사용자"));
+        assert!(!redacted.dimensions["runtime.usage_scope"].contains("private"));
+        assert!(uuid::Uuid::parse_str(&redacted.dimensions["independent_work"]).is_ok());
         assert_eq!(
             redacted.payload.unwrap()["authorization"],
             serde_json::json!({"redacted": true})

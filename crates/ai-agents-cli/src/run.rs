@@ -85,7 +85,7 @@ pub async fn run(cli: Cli) -> Result<()> {
 }
 
 pub async fn run_agent(options: RunOptions) -> Result<()> {
-    run_with_host_options(options, false, None, None, None, false).await
+    run_with_host_options(options, false, None, None, None, false, Vec::new()).await
 }
 
 /// The operator explicitly trusts this local configuration and startup actor, not subsequent REPL input.
@@ -96,6 +96,33 @@ pub async fn run_with_session_cleanup(args: RunArgs) -> Result<()> {
 /// Bind NAME=DIR for interactive use only when the agent declares the same external image store.
 pub async fn run_with_attachment_store(args: RunArgs, binding: String) -> Result<()> {
     run_with_binding(args, Some(binding), false).await
+}
+
+/// Select repository files independently of command execution and preserve the public argument structs.
+pub async fn run_with_workspace_targets(
+    cli: Cli,
+    targets: Vec<PathBuf>,
+    explain: bool,
+) -> Result<()> {
+    match cli.command {
+        CliCommand::Run(args) => {
+            run_with_host_options(
+                RunOptions::from_run_args(&args),
+                args.share_workspace,
+                args.trusted_workspace,
+                args.results,
+                None,
+                false,
+                targets,
+            )
+            .await
+        }
+        CliCommand::Validate(args) => {
+            crate::init_tracing();
+            validate_spec(&args.agent, args.trusted_workspace, explain, targets).await
+        }
+        _ => anyhow::bail!("workspace targets require run or validate"),
+    }
 }
 
 fn run_with_binding(
@@ -110,6 +137,7 @@ fn run_with_binding(
         args.results,
         binding,
         cleanup,
+        Vec::new(),
     )
 }
 
@@ -120,9 +148,12 @@ async fn run_with_host_options(
     results: Option<PathBuf>,
     attachment_store: Option<String>,
     allow_session_cleanup: bool,
+    targets: Vec<PathBuf>,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(&options.agent_path)?;
+    let loaded = read_prepared(&options.agent_path)?;
+    let prepared = loaded.prepared;
     let spec = prepared.spec().clone();
+    let usage_warning = crate::dashboard::Warnings::read(&spec)?;
     let metadata = ResolvedCliMetadata::from_metadata_value(spec.metadata.as_ref())
         .merge_overrides(options.to_overrides());
 
@@ -186,8 +217,8 @@ async fn run_with_host_options(
                     && options.actor.is_none(),
                 "repository host owns its workspace context and actor"
             );
-            return crate::repository::run(
-                &yaml,
+            return crate::repository::run_selected(
+                &loaded.source,
                 &std::env::current_dir()?,
                 crate::repository::RepositoryOptions {
                     context: context_values(&options)?,
@@ -199,15 +230,21 @@ async fn run_with_host_options(
                     config: resolve_cli_config(&spec, &metadata),
                     theme: metadata.theme,
                 },
+                targets,
             )
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"));
+            .map_err(|e| {
+                match e.downcast::<crate::repository::InvestigationRecovery>() {
+                    Ok(owner) => anyhow::Error::new(*owner),
+                    Err(other) => anyhow::anyhow!("{other}"),
+                }
+            });
         }
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("repository host requires Linux");
     }
     anyhow::ensure!(
-        results.is_none() && !share_workspace && trusted_workspace.is_none(),
+        results.is_none() && !share_workspace && trusted_workspace.is_none() && targets.is_empty(),
         "repository options require a repository host"
     );
     if !is_tui {
@@ -219,7 +256,8 @@ async fn run_with_host_options(
     // The TUI installs a channel-based subscriber inside run_tui().
 
     if !is_tui {
-        let io = crate::session::FrontendSession::terminal(false, true);
+        let mut io = crate::session::FrontendSession::terminal(false, true);
+        io.usage_warning = usage_warning;
         let namespace = ai_agents::TaskHostScope::from_prepared_spec(
             &prepared,
             options.agent_path.parent().unwrap_or(Path::new(".")),
@@ -258,7 +296,8 @@ async fn run_with_host_options(
             .await;
     }
 
-    let (io, input, output) = crate::session::FrontendSession::embedded();
+    let (mut io, input, output) = crate::session::FrontendSession::embedded();
+    io.usage_warning = usage_warning;
     let namespace = ai_agents::TaskHostScope::from_prepared_spec(
         &prepared,
         options.agent_path.parent().unwrap_or(Path::new(".")),
@@ -413,7 +452,7 @@ pub async fn validate_agent(path: &Path) -> Result<()> {
 }
 
 async fn validate_with_host(path: &Path, trusted_workspace: Option<PathBuf>) -> Result<()> {
-    validate_spec(path, trusted_workspace, false).await
+    validate_spec(path, trusted_workspace, false, Vec::new()).await
 }
 
 /// Explain the file's declared selections without constructing providers or probing accounts.
@@ -421,31 +460,34 @@ pub async fn validate_and_explain_llms(
     path: &Path,
     trusted_workspace: Option<PathBuf>,
 ) -> Result<()> {
-    validate_spec(path, trusted_workspace, true).await
+    validate_spec(path, trusted_workspace, true, Vec::new()).await
 }
 
 async fn validate_spec(
     path: &Path,
     trusted_workspace: Option<PathBuf>,
     explain: bool,
+    targets: Vec<PathBuf>,
 ) -> Result<()> {
-    let (yaml, prepared) = read_prepared(path)?;
-    let spec = prepared.spec();
+    let loaded = read_prepared(path)?;
+    let spec = loaded.prepared.spec();
+    crate::dashboard::Warnings::read(spec)?;
     let repository = repository_host(spec)?;
     anyhow::ensure!(
-        repository || trusted_workspace.is_none(),
+        repository || (trusted_workspace.is_none() && targets.is_empty()),
         "workspace policy requires repository host"
     );
     if repository {
         #[cfg(target_os = "linux")]
-        crate::repository::run(
-            &yaml,
+        crate::repository::run_selected(
+            &loaded.source,
             &std::env::current_dir()?,
             crate::repository::RepositoryOptions {
                 check_only: true,
                 trusted_workspace,
                 ..Default::default()
             },
+            targets,
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -454,6 +496,14 @@ async fn validate_spec(
     }
     if !repository {
         let base = path.parent().unwrap_or_else(|| Path::new("."));
+        // Resolve the same inline overrides and relative price file as the runtime, without constructing a provider.
+        if spec.observability.enabled {
+            spec.observability
+                .clone()
+                .with_pricing_file_loaded(Some(base))
+                .context("cannot load or validate the observability price table")?
+                .validate()?;
+        }
         spec.validate_standalone_spawner(|child| {
             ai_agents::spec::PreparedAgentSpec::read_child_yaml(base, child).map(Some)
         })?;
@@ -470,16 +520,25 @@ async fn validate_spec(
     Ok(())
 }
 
+/// Legacy typed projection. A typed rebuild loses omitted iteration limits.
+/// Keep the prepared file input and its parent directory when constructing a runtime.
 pub fn load_spec(path: &Path) -> Result<AgentSpec> {
     Ok(load_prepared_spec(path)?.try_into_spec()?)
 }
 
 // Keep source presence beside the typed spec across CLI namespace construction and runtime preparation.
 pub(crate) fn load_prepared_spec(path: &Path) -> Result<ai_agents::spec::PreparedAgentSpec> {
-    Ok(read_prepared(path)?.1)
+    Ok(read_prepared(path)?.prepared)
 }
 
-fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentSpec)> {
+// Linux repository admission must check the original keys from the same read as the prepared declaration.
+struct LoadedDeclaration {
+    prepared: ai_agents::spec::PreparedAgentSpec,
+    #[cfg(target_os = "linux")]
+    source: String,
+}
+
+fn read_prepared(path: &Path) -> Result<LoadedDeclaration> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read agent file: {}", path.display()))?;
 
@@ -501,7 +560,11 @@ fn read_prepared(path: &Path) -> Result<(String, ai_agents::spec::PreparedAgentS
         anyhow::Error::new(error).context(context)
     })?;
 
-    Ok((content, prepared))
+    Ok(LoadedDeclaration {
+        prepared,
+        #[cfg(target_os = "linux")]
+        source: content,
+    })
 }
 
 pub async fn build_agent(path: &Path) -> Result<RuntimeAgent> {
@@ -705,6 +768,59 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn dashboard_warning_validation_is_provider_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.yaml");
+        for (opt, enabled, ok) in [
+            ("tokens: 10", true, true),
+            ("micro_usd: 0", true, true),
+            ("tokens: 10", false, false),
+            ("tokens: -1", true, false),
+            ("usd: 10", true, false),
+        ] {
+            fs::write(&path,format!("name: Test\nsystem_prompt: test\nmetadata: {{cli: {{usage_warning: {{{opt}}}}}}}\nobservability: {{enabled: {enabled}}}\n")).unwrap();
+            assert_eq!(validate_agent(&path).await.is_ok(), ok, "{opt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_resolves_price_companions_without_a_provider() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("agent.yaml");
+        let prefix = "name: Test\nsystem_prompt: test\nobservability:\n  enabled: true\n  cost:\n";
+        let companion = "    pricing:\n      '@cache-creation-input/test/model': {input_per_1k: 2, output_per_1k: 0}\n";
+        fs::write(&path, format!("{prefix}{companion}")).unwrap();
+        assert!(
+            validate_agent(&path)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("cache creation")
+        );
+        fs::write(
+            &path,
+            format!("{prefix}    pricing_file: rates.yaml\n{companion}"),
+        )
+        .unwrap();
+        assert!(validate_agent(&path).await.is_err());
+        fs::write(
+            directory.path().join("rates.yaml"),
+            "test/model: {input_per_1k: 1, output_per_1k: 3}\n",
+        )
+        .unwrap();
+        validate_agent(&path).await.unwrap();
+        fs::write(
+            &path,
+            format!(
+                "{prefix}    pricing_file: rates.yaml\n{}",
+                companion.replace("output_per_1k: 0", "output_per_1k: 1")
+            ),
+        )
+        .unwrap();
+        assert!(validate_agent(&path).await.is_err());
+    }
+
+    #[tokio::test]
     async fn validate_rejects_zero_parallel_tools_limit_without_a_provider() {
         let path = std::env::temp_dir().join(format!(
             "ai-agents-cli-parallel-tools-{}.yaml",
@@ -753,6 +869,23 @@ mod tests {
             error.contains("attachments.images") && error.contains("max_iamges"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn prepared_edit_cli_source_retains_the_full_policy_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.yaml");
+        fs::write(&path, "name: Source\nsystem_prompt: Test\nmax_iterations: 10\nattachments: {images: {max_images: 2}}\nmemory: {type: compacting, max_summary_length: 3000, facts: {enabled: true, extraction: {interval_turns: 3}}}\ntool_output: {enabled: true}\n").unwrap();
+        let prepared = load_prepared_spec(&path).unwrap();
+        assert_eq!(prepared.fact_interval(), 3);
+        assert_eq!(prepared.image_policy().unwrap().max_images, 2);
+        assert_eq!(prepared.compaction_policy().max_summary_length, Some(3000));
+        assert!(prepared.output_policy().enabled);
+        assert_eq!(
+            serde_json::to_value(prepared.task_iteration_policy()).unwrap()["root_configured"],
+            true
+        );
+        assert!(load_spec(&path).is_err());
     }
 
     #[test]

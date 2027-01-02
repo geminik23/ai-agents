@@ -1299,7 +1299,7 @@ impl AutonomyRunner {
 
     // The retained gate is released before optional restart preparation reacquires it; pending work remains owner-protected throughout.
     // Only controller reentry after an acknowledged response uses entry's terminal settlement; interrupted interactions retain their exact live cursor for recovery.
-    // Use the human-response clock before and after the claim; aggregate run limits retain their own clock.
+    // A pending sibling page can expire during another review. Check it and the original review before claim.
     async fn resume_inner(
         &self,
         run_id: &str,
@@ -1418,6 +1418,11 @@ impl AutonomyRunner {
                     "retained task batch differs from acknowledged checkpoint".into(),
                 ));
             }
+            retained
+                .owner
+                .output_pauses
+                .lock()
+                .check_host(&request_id, payload.objective_revision)?;
         }
         let (whole_expiry, approval_deadline) = {
             let retained = self.paused.lock();
@@ -1501,6 +1506,8 @@ impl AutonomyRunner {
                 AgentError::Config("this checkpoint needs compatible live-owner restoration".into())
             })?;
         owner.check()?;
+        self.agent
+            .check_output_wait(&owner, payload.objective_revision)?;
         let mut cleanup = OwnedTurnCleanup::new(owner.clone());
         let claimed = self.claim_retained(&snapshot, &mut cleanup).await?;
         let mut paused = self
@@ -2017,6 +2024,7 @@ impl AutonomyRunner {
     /// Settle acknowledged invalid observations here so controller reentry never treats them as an interrupted interaction.
     /// Resolve terminal validation policy before capacity or progress can schedule a different continuation.
     /// Persist the next execution ceiling with its decision before any continuation or guidance can dispatch work.
+    /// An independent correction may park only after the completed turn and its owned children have settled.
     #[allow(clippy::too_many_arguments)]
     fn execute<'a>(
         &'a self,
@@ -2259,6 +2267,24 @@ impl AutonomyRunner {
 
                     bound.capture_targets(&mut scope)?;
                     execution.set_scope(&scope);
+                    // Rebuild only for the first work request.
+                    // A resumed tool batch or a later model iteration has already consumed its preceding validation.
+                    let working = if resumed_response.is_none()
+                        && pending_skill.is_none()
+                        && pending_model
+                            .as_ref()
+                            .is_none_or(|model| model.iterations == 0)
+                    {
+                        bound.working_context(
+                            &scope,
+                            &evidence,
+                            &payload,
+                            self.agent.task_observation_mutation_epoch(),
+                        )?
+                    } else {
+                        None
+                    };
+                    *execution.working_context.lock() = working.map(Box::new);
                     let starting_stage =
                         payload.stage != scope.stage || payload.counters.turns == 0;
                     // This is an advisory view; live admission remains authoritative if time passes before dispatch.
@@ -2272,7 +2298,10 @@ impl AutonomyRunner {
                 "remaining_wall_seconds":remaining_wall(payload.clocks.expires_at, chrono::Utc::now()),
                 "remaining_micro_usd":payload.limits.max_micro_usd.map(|limit| limit.saturating_sub(payload.counters.charged_micro_usd).saturating_sub(payload.reservations.iter().filter(|reservation| matches!(reservation.state, TaskEffectState::Reserved | TaskEffectState::Dispatched | TaskEffectState::Suspended | TaskEffectState::Uncertain)).map(|reservation| reservation.reserved_micro_usd.saturating_sub(reservation.charged_micro_usd)).sum::<u64>())),
                 "remaining_declared_write_paths":payload.limits.max_declared_write_paths.map(|limit| (limit as usize).saturating_sub(payload.declared_write_targets.len())),
-                                "failed_gates":payload.evidence.records.last().and_then(|record| record.data.get("completion")).cloned(),
+                                "failed_gates":payload.evidence.records.last().filter(|record| {
+                                    record.origin == "controller" && record.stage == scope.stage
+                                    && record.data["scope"]["objective_revision"] == scope.objective_revision
+                                }).and_then(|record| record.data.get("completion")).cloned(),
                                 "untrusted_validation_feedback":payload.controller_state.get("untrusted_validation_feedback").cloned(),
                 "skill_results":super::automatic::skill_results(&payload),
                 "progress_instruction":profile.settings.progress.as_ref().and_then(|progress| progress.auto_create_todo_prompt.clone()).unwrap_or_else(|| "Before progress-gated work, maintain the run todo list and select exactly one active item when required.".into()),
@@ -2449,6 +2478,25 @@ impl AutonomyRunner {
                     Self::collect_tools(execution, &mut evidence).await?;
                     self.checkpoint_persistence_step(execution, &profile.settings, scope.cycle)
                         .await?;
+                    if super::independent::correcting(self) {
+                        let state = ControllerContinuation::decision(
+                            &scope,
+                            &lifecycle,
+                            &progress,
+                            &evidence,
+                            last_response.as_ref(),
+                            &instruction,
+                            source,
+                            forced_continuation,
+                        );
+                        return Box::pin(self.park_review(
+                            execution,
+                            todo,
+                            state,
+                            super::controller::ControllerProposal::Continue,
+                        ))
+                        .await;
+                    }
                 }
                 // Each schedule has its own saved prefix; stage/task eligibility is evaluated after earlier observations.
                 use super::controller::ControllerPhase;
@@ -2600,8 +2648,7 @@ impl AutonomyRunner {
                 )?;
                 bound.extensions.ensure_targets_current(&scope)?;
                 if reviewed_stage.is_none() {
-                    let observation = bound.observe_progress(&scope, &evidence)?;
-                    progress.observe(&scope, &observation)?;
+                    let observation = bound.record_progress(&scope, &evidence, &mut progress)?;
                     evidence.progress = Some(observation.scoped(Self::identity(
                         &scope,
                         scope.cycle,
@@ -2725,6 +2772,12 @@ impl AutonomyRunner {
                 let current = execution.load_owned().await?;
                 let payload: TaskCheckpointPayload = serde_json::from_value(current.payload)?;
                 let (rework, rework_checks) = bound.rework(&scope, &evidence, &payload);
+                // Waiting or resuming cannot select a replacement backend for an earlier validation.
+                let backends = if matches!(&rework, Some(ValidationRework::Evidence(_))) {
+                    self.agent.evidence_backends()
+                } else {
+                    BTreeMap::new()
+                };
                 let transition = source == AutonomyTurnSource::ValidationFix
                     || (lifecycle.current_stage != previous_stage
                         && lifecycle.current_stage
@@ -2815,7 +2868,9 @@ impl AutonomyRunner {
                     data: record });
                 Ok(())
             }).await?;
-                // Only the acknowledged controller decision is exported; delivery never selects another intervention.
+                // Publish the matching live bindings only after the controller decision is acknowledged.
+                *owner.evidence_backends.write() = backends;
+                // Delivery never selects another intervention.
                 super::events::emit(
                     execution,
                     super::events::TaskRunEventKind::ProgressObserved,
@@ -3244,6 +3299,7 @@ impl AutonomyRunner {
                 | "priced_capacity"
                 | "write_capacity"
                 | "time_violation"
+                | "shared_budget"
                 | "maintenance_capacity",
             ) => {
                 if execution

@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 import tomllib
 from urllib.parse import unquote, urljoin, urlsplit
+from xml.etree import ElementTree
+
+from home_story import definitions
 
 SITE = Path(__file__).resolve().parents[1]
 PUBLIC = SITE / "public"
@@ -36,10 +39,22 @@ class Page(HTMLParser):
         self.tabs = {}
         self.presets = []
         self.files = []
+        self.steps = []
+        self._file_copy = False
+        self.lines = []
+        self.results = []
+        self.tutorial = []
+        self.fields = []
+        self.targets = []
+        self.choices = 0
+        self.policy = []
+        self.actions = []
+        self._row_number = None
         self._code = None
         self.cards = 0
         self.canonical = None
         self._nav = self._heading = self._row = self._cell = None
+        self._field = False
         self._template = False
         self.file = file
         self.feed(file.read_text(encoding="utf-8"))
@@ -54,10 +69,30 @@ class Page(HTMLParser):
             self.ids.add(key)
         if props.get("role") == "tab" or "data-tab" in props:
             self.tabs[key] = (props["aria-controls"], props.get("aria-selected"))
+        if "data-policy" in props:
+            self.policy.append(props["data-policy"])
+        if "data-setting" in props:
+            self.actions.append(props["data-setting"])
         if "data-preset" in props:
             self.presets.append(props["data-preset"])
         if tag == "pre" and props.get("data-copy-label") == "Copy YAML":
             self._code = []
+        if tag == "pre" and props.get("data-copy-label") == "Copy file":
+            self._file_copy = True
+            self._code = []
+        if tag == "span" and "data-row" in props:
+            self.fields.append(props["data-row"])
+            self._field = True
+        if tag == "dt" and "data-result" in props:
+            self.targets.append(props["data-result"])
+        if props.get("data-row") == "choice":
+            self.choices += 1
+        if "data-row" in props and "story-line" in classes:
+            self._row_number = int(props["data-row"])
+        if tag == "code" and self._row_number is not None:
+            self._code = []
+        if tag == "h2" and props.get("data-result", "").isdigit():
+            self.results.append(int(props["data-result"]))
         if tag == "link" and props.get("rel") == "canonical":
             self.canonical = props["href"]
         if tag == "h1":
@@ -94,14 +129,26 @@ class Page(HTMLParser):
             self._cell = []
 
     def handle_data(self, data):
+        if self._field:
+            self.tutorial.append(data)
         if self._code is not None:
             self._code.append(data)
         if self._cell is not None:
             self._cell.append(data)
 
     def handle_endtag(self, tag):
+        if tag == "span":
+            self._field = False
+        if tag == "code" and self._row_number is not None:
+            self.lines.append((self._row_number, "".join(self._code)))
+            self._row_number = self._code = None
         if tag == "pre" and self._code is not None:
-            self.files.append("".join(self._code))
+            text = "".join(self._code)
+            if self._file_copy:
+                self.steps.append(text)
+                self._file_copy = False
+            else:
+                self.files.append(text)
             self._code = None
         if tag == "nav":
             self._nav = None
@@ -133,7 +180,11 @@ def check_navigation(pages, base):
     hub = pages[base + "docs/"]
     docs = docs_order()
     urls = [base + f"docs/{name}/" for _, name, _ in docs]
-    require(hub.navs == [urls], "Docs hub order differs from frontmatter")
+    require(hub.navs == [urls, urls], "Docs hub order differs from frontmatter")
+    getting_started = (SITE / "content/docs/getting-started.md").read_text(encoding="utf-8")
+    yaml = getting_started.split("**agent.yaml · complete file**", 1)[1].split("```yaml\n", 1)[1].split("```", 1)[0]
+    require("\n".join(hub.tutorial) + "\n" == yaml, "Docs walkthrough differs from Getting Started")
+    require(hub.fields == hub.targets and hub.fields, "Wrong order or missing field in the first-run guide")
     headings = []
     for i, (_, name, extra) in enumerate(docs):
         page = pages[urls[i]]
@@ -162,6 +213,7 @@ def check_comparisons(pages, base):
         url = base + f"explore/{name}/"
         page = pages[url]
         require(url in pages[base].links and url in pages[base + "docs/"].links, f"Unlinked comparison: {name}")
+        require(page.choices == len(views), f"Missing YAML focus: {name}")
         require(len(page.tabs) == len(views) > 1, f"Missing choices: {name}")
         for i, view in enumerate(views, 1):
             panel = f"view-{i}"
@@ -206,10 +258,13 @@ def check_tables(pages, base):
 
 def main():
     home = Page(PUBLIC / "index.html")
+    require(home.canonical, "Missing home canonical")
     base = home.canonical.rstrip("/") + "/"
     pages = {base: home}
     for file in PUBLIC.glob("*/**/index.html"):
         page = Page(file)
+        if not page.canonical:
+            require('http-equiv="refresh"' in file.read_text().lower(), f"Missing canonical: {file}")
         if page.canonical:
             url = base + file.parent.relative_to(PUBLIC).as_posix() + "/"
             require(page.canonical == url, f"Wrong canonical URL: {url}")
@@ -230,19 +285,37 @@ def main():
     check_tables(pages, base)
     agents = tomllib.loads((SITE / "catalog/home-agents.toml").read_text(encoding="utf-8"))["agents"]
     expected = [(a["id"] + ".yaml", base + a["download_path"]) for a in agents]
-    for action in ("chat", "tools", "approval", "tasks"):
+    require(home.canonical == base, "Home canonical must include the trailing slash")
+    sitemap = ElementTree.parse(PUBLIC / "sitemap.xml")
+    entries = [item.text for item in sitemap.findall(".//{*}loc")]
+    require(set(entries) == set(pages) and len(entries) == len(pages), "Sitemap and canonical pages differ")
+    require("full-catalog" in pages[base + "examples/"].ids, "Missing full example catalog")
+    for anchor in ("coding-and-order", "quickstart", "demo-approval", "growth-heading", "install-options"):
+        require(anchor in home.ids, f"Missing home bookmark: {anchor}")
+    require(home.policy == home.actions == ["ask_user", "continue"], "Missing policy comparison")
+    steps = definitions()
+    lines = list(enumerate(steps[-1]["yaml"].splitlines(), 1))
+    require(home.lines == lines * 2, "Desktop or inline YAML lines differ from their source")
+    require(home.results == [step["line"] for step in steps], "Wrong YAML target on a result")
+    require(home.steps == [step["yaml"] for step in steps], "Incomplete cumulative file")
+    for step in steps:
+        name = step["file"]
+        require((PUBLIC / "agents" / name).read_bytes() == step["yaml"].encode(), f"Wrong download: {name}")
+        expected.append((name, base + "agents/" + name))
+    expected.append(expected[-1])  # Summary offers the final definition again.
+    for action in ("chat", "approval"):
         panel = f"demo-{action}"
-        selected = "true" if action == "tools" else "false"
+        selected = "true" if action == "chat" else "false"
         require(panel in home.ids and home.tabs.get(f"behavior-{action}") == (panel, selected),
                 f"Invalid homepage tab: {action}")
     require(home.presets == [a["id"] for a in agents], "Missing or reordered chat presets")
     require(home.files == [(SITE / a["yaml_path"]).read_text(encoding="utf-8") for a in agents],
             "Rendered chat definitions differ from public YAML")
-    require(home.downloads == expected, "Download names do not match the preset list")
+    require(Counter(home.downloads) == Counter(expected), "Download names do not match the preset list")
     for agent in agents:
         require((SITE / agent["yaml_path"]).read_bytes() == (PUBLIC / agent["download_path"]).read_bytes(),
                 f"Changed YAML download: {agent['id']}")
-    print(f"Checked links on {len(pages)} pages and {len(agents)} downloads")
+    print(f"Checked links on {len(pages)} pages and {len(set(expected))} downloads")
 
 
 if __name__ == "__main__":

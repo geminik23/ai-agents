@@ -8,6 +8,23 @@ use ai_agents_core::{ChatMessage, LLMProvider, Result, Role};
 
 use super::native::readable_projection;
 
+/// Only a final text response may replace actual history, even when transport succeeded.
+/// A complete tool call is not a complete summary.
+pub fn completed_summary(response: ai_agents_core::LLMResponse) -> Result<String> {
+    if response.finish_reason != ai_agents_core::FinishReason::Stop
+        || response.content.trim().is_empty()
+        || response
+            .tool_calls()?
+            .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err(ai_agents_core::AgentError::MemoryError(format!(
+            "expected a complete nonempty text summary (finish: {:?})",
+            response.finish_reason
+        )));
+    }
+    Ok(response.content.trim().to_owned())
+}
+
 /// Summarizes conversation messages for memory compression.
 ///
 /// Built-in implementations: `LLMSummarizer` (uses an LLM to generate summaries)
@@ -40,6 +57,7 @@ pub struct LLMSummarizer {
     prompt_template: String,
     merge_prompt_template: String,
     max_batch_size: usize,
+    input_limit: Option<u32>,
 }
 
 impl LLMSummarizer {
@@ -50,6 +68,7 @@ impl LLMSummarizer {
             prompt_template: DEFAULT_SUMMARY_PROMPT.to_string(),
             merge_prompt_template: DEFAULT_MERGE_PROMPT.to_string(),
             max_batch_size: 20,
+            input_limit: None,
         }
     }
 
@@ -57,6 +76,34 @@ impl LLMSummarizer {
     pub fn with_merge_llm(mut self, llm: Arc<dyn LLMProvider>) -> Self {
         self.merge_llm = llm;
         self
+    }
+
+    /// Bound auxiliary inputs independently of the main provider's own window.
+    pub fn with_input_limit(mut self, limit: u32) -> Self {
+        self.input_limit = Some(limit);
+        self
+    }
+
+    fn fits(&self, provider: &dyn LLMProvider, message: &ChatMessage) -> bool {
+        let limit = self
+            .input_limit
+            .into_iter()
+            .chain(provider.input_token_limit())
+            .min();
+        limit.is_none_or(|limit| super::estimate_message_tokens(message) <= limit)
+    }
+
+    fn summary_message(&self, messages: &[ChatMessage]) -> Result<ChatMessage> {
+        let conversation = self.format_messages(messages)?;
+        Ok(ChatMessage::user(
+            self.prompt_template
+                .replace("{conversation}", &conversation),
+        ))
+    }
+
+    /// Check the actual readable prompt, including instructions, without admitting a model call.
+    pub fn batch_fits(&self, messages: &[ChatMessage]) -> Result<bool> {
+        Ok(self.fits(self.llm.as_ref(), &self.summary_message(messages)?))
     }
 
     pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
@@ -106,15 +153,16 @@ impl Summarizer for LLMSummarizer {
             return Ok(String::new());
         }
 
-        let conversation = self.format_messages(messages)?;
-        let prompt = self
-            .prompt_template
-            .replace("{conversation}", &conversation);
+        let llm_messages = [self.summary_message(messages)?];
+        if !self.fits(self.llm.as_ref(), &llm_messages[0]) {
+            return Err(ai_agents_core::AgentError::MemoryError(
+                "summary input exceeds context limit".into(),
+            ));
+        }
 
-        let llm_messages = vec![ChatMessage::user(&prompt)];
-
-        let response = self.llm.complete(&llm_messages, None).await?;
-        Ok(response.content.trim().to_string())
+        completed_summary(
+            ai_agents_llm::managed_completion(self.llm.as_ref(), &llm_messages, None).await?,
+        )
     }
 
     fn max_batch_size(&self) -> usize {
@@ -133,10 +181,16 @@ impl Summarizer for LLMSummarizer {
         let combined = summaries.join("\n---\n");
         let prompt = self.merge_prompt_template.replace("{summaries}", &combined);
 
-        let llm_messages = vec![ChatMessage::user(&prompt)];
+        let llm_messages = [ChatMessage::user(&prompt)];
+        if !self.fits(self.merge_llm.as_ref(), &llm_messages[0]) {
+            return Err(ai_agents_core::AgentError::MemoryError(
+                "merge input exceeds context limit".into(),
+            ));
+        }
 
-        let response = self.merge_llm.complete(&llm_messages, None).await?;
-        Ok(response.content.trim().to_string())
+        completed_summary(
+            ai_agents_llm::managed_completion(self.merge_llm.as_ref(), &llm_messages, None).await?,
+        )
     }
 }
 
@@ -271,6 +325,35 @@ mod tests {
         ChatMessage::assistant(
             encode_native_tool_call_markers(std::slice::from_ref(&call), Some(&state)).unwrap(),
         )
+    }
+
+    #[tokio::test]
+    async fn shared_budget_limits_raw_summary_and_merge_handles() {
+        let provider = Arc::new(MockLLMProvider::new(vec!["first".into()]));
+        let summarizer = LLMSummarizer::new(provider.clone());
+        let budget = ai_agents_llm::SharedBudget::new(ai_agents_llm::SharedBudgetLimits {
+            max_llm_calls: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+        budget
+            .scope(async {
+                assert_eq!(
+                    summarizer
+                        .summarize(&[make_message(Role::User, "document")])
+                        .await
+                        .unwrap(),
+                    "first"
+                );
+                assert!(
+                    summarizer
+                        .merge_summaries(&["a".into(), "b".into()])
+                        .await
+                        .is_err()
+                );
+            })
+            .await;
+        assert_eq!(provider.requests().len(), 1);
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ pub mod orchestration;
 pub mod spawner;
 pub mod spec;
 
+pub use ai_agents_llm::{BudgetSnapshot, SharedBudget, SharedBudgetLimits};
 pub use builder::AgentBuilder;
 pub use optimization::{
     AwaitBeforeNextTurn, BackgroundOverflowPolicy, MainResponseDraft, MaintenanceMode,
@@ -24,10 +25,14 @@ pub use optimization::{
     ScheduledBranchSet, SkillCandidate, StreamBranchBuffer, StreamingDraftResult,
     StreamingOptimizationPolicy, TurnBranchScheduler, TurnOptimizationContext,
 };
+pub use runtime::tool_output::{
+    Mode as OutputMode, OutputHost, Preview as OutputPreview, Retrieval as OutputRetrieval,
+    Storage as OutputStorage, ToolOutputPolicy,
+};
 pub use runtime::{
-    ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice, ImageSaveReview,
-    ImageSessionLimits, ImageStore, PersistentLimits, RuntimeAgent, RuntimeControlHandle,
-    StoreName, TurnInput, ValidatedImage,
+    ConversationInfo, ImagePolicy, ImageReference, ImageRetention, ImageSaveChoice,
+    ImageSaveReview, ImageSessionLimits, ImageStore, PersistentLimits, RequestPressure,
+    RuntimeAgent, RuntimeControlHandle, StoreName, TurnInput, ValidatedImage,
 };
 pub use streaming::{AgentStreamEvent, StreamChunk, StreamingConfig};
 pub use turn_context::TurnActorContext;

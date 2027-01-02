@@ -144,6 +144,62 @@ async fn host_completion_unavailable_automatic_child_returns_to_ordinary_parent(
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 }
 
+// Lose the actual batch acknowledgement after the tool has run. Neither the old approval nor a new root can repeat that effect.
+#[tokio::test]
+async fn host_completion_lost_batch_ack_preserves_consumption_and_custody() {
+    use ai_agents_hitl::ApprovalResult;
+    use serde_json::json;
+    for &sqlite in support::backends() {
+        let inner = support::store("HostingExit".into(), "hosting-exit.v1", sqlite).await;
+        let fault = ReceiptStore::checkpoint(inner.clone(), "lost", json!({"consume":"not-armed"}));
+        let provider = RecordingProvider::new(&[
+            r#"{"id":"reviewed","tool":"echo","arguments":{"message":"approved"}}"#,
+            "done",
+        ]);
+        let yaml = "name: HostingExit\nsystem_prompt: test\ntools: [echo]\nhitl:\n  tools:\n    echo: {require_approval: true}\nautonomy:\n  enabled: true\n  hitl: {on_approval_required: pause_run}\n  completion: {response_contains: done}\n";
+        let agent = AgentBuilder::from_yaml(yaml)
+            .unwrap()
+            .llm(provider.clone())
+            .auto_configure_features()
+            .unwrap()
+            .automatic_task_options(AutomaticTaskOptions {
+                store: Some(fault.clone()),
+                config_identity: Some("hosting-exit.v1".into()),
+                ..Default::default()
+            })
+            .build_task_host()
+            .await
+            .unwrap();
+        let paused = agent.run_task("review", None).await.unwrap().run;
+        let id = &paused.key.run_id;
+        let request = paused.pending.unwrap().id;
+        *fault.checkpoint.lock() = Some(json!({"consume":request}));
+        fault.armed.store(true, Ordering::SeqCst);
+        let reply = || TaskResumeInput::Approval {
+            request_id: request.clone(),
+            result: ApprovalResult::Approved,
+        };
+        let runner = agent.task_runner().unwrap();
+        assert!(runner.resume(id, paused.revision, reply()).await.is_err());
+        fault.assert_hit();
+        let saved = inner.load(id).await.unwrap().unwrap();
+        assert_eq!(saved.status, TaskRunStatus::Running);
+        let payload: TaskCheckpointPayload = serde_json::from_value(saved.payload).unwrap();
+        assert!(payload.pending.is_none());
+        assert_eq!(payload.consumed_request_ids, std::slice::from_ref(&request));
+        assert_eq!(payload.evidence.tool_calls.len(), 1);
+        let record = &payload.evidence.tool_calls[0].record;
+        assert!(record.executed && record.success && record.canonical_id == "echo");
+        assert!(runner.resume(id, paused.revision, reply()).await.is_err());
+        assert!(agent.chat("unrelated").await.is_err());
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            inner.load(id).await.unwrap().unwrap().revision,
+            saved.revision
+        );
+    }
+}
+
 // A lost cleanup claim is not a no-write witness and must not be retried as cancellation or reported as successful retirement.
 #[tokio::test]
 async fn host_completion_unavailable_claim_ack_faults_keep_protection() {

@@ -198,6 +198,44 @@ async fn read_failure_keeps_wait_and_exit_settlement_separate() {
     assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
+// Keep one stream's read failure separate from exit, storage and the independently observed stdout line.
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_pipe_never_becomes_a_complete_capture() {
+    use crate::output::{Capture, Pipes, capture_attempt, observe_process};
+    use std::os::unix::process::ExitStatusExt;
+    use std::sync::atomic::AtomicUsize;
+    let ctx = crate::ToolExecutionContext::test("command");
+    for bad_stream in [0, 1] {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (((), proof), capture) = capture_attempt(
+            &ctx,
+            Some(1024),
+            observe_process(&ctx, Some("check"), async {
+                let tap = parking_lot::Mutex::new(Pipes::new(&ctx));
+                let endpoint = |i| pipe(&drops, &polls, if i == bad_stream { 1 } else { 2 });
+                let (exit, out, err) = collect_observed_output(
+                    async { Ok(std::process::ExitStatus::from_raw(0)) },
+                    Some(endpoint(0)),
+                    Some(endpoint(1)),
+                    32,
+                    Some(&tap),
+                )
+                .await
+                .unwrap();
+                tap.into_inner()
+                    .finish(exit.code(), !out.read_failed, !err.read_failed);
+            }),
+        )
+        .await;
+        assert!(matches!(capture, Capture::Incomplete));
+        let proof = proof.unwrap();
+        assert_eq!(proof.exit, 0);
+        assert_eq!(proof.stdout_line, (bad_stream != 0).then_some(false));
+    }
+}
+
 #[tokio::test]
 async fn pre_spawn_failures_and_legacy_response_shapes_preserve_state() {
     for argv in [vec![], vec!["/no-such-fixture-executable/command".into()]] {

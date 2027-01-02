@@ -36,16 +36,22 @@ struct PricedProvider {
     quote: u64,
     charge: Option<u64>,
     mismatch: bool,
+    block: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Semaphore>)>,
 }
 
 #[async_trait]
 impl LLMProvider for PricedProvider {
+    // A barrier holds a real provider poll open while a different owner competes for the balance.
     async fn complete(
         &self,
         _: &[ChatMessage],
         _: Option<&LLMConfig>,
     ) -> std::result::Result<LLMResponse, LLMError> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some((entered, gate)) = &self.block {
+            entered.notify_one();
+            gate.acquire().await.unwrap().forget();
+        }
         Ok(LLMResponse::new(
             if call == 0 { "working" } else { "done" },
             FinishReason::Stop,
@@ -124,6 +130,7 @@ fn priced_fixture_storage(
         quote: 600_000,
         charge,
         mismatch,
+        block: None,
     });
     let agent = Arc::new(
         crate::AgentBuilder::new()
@@ -425,6 +432,129 @@ async fn priced_parallel_admission_cannot_share_the_last_slot() {
     let payload: TaskCheckpointPayload = serde_json::from_value(snapshot.payload).unwrap();
     assert_eq!(payload.reservations.len(), 1);
     assert_eq!(payload.counters.llm_attempts, 1);
+}
+
+// Exercise the independent driver rather than installing a second budget scope around a manually polled runner.
+#[tokio::test]
+async fn independent_priced_dispatch_competes_with_foreground() {
+    struct Stable;
+    impl HostRevisionSource for Stable {
+        // This synthetic target remains current throughout the admission race.
+        fn revision(&self) -> ai_agents_core::Result<String> {
+            Ok("current".into())
+        }
+    }
+    for charge in [Some(200_000), None] {
+        tokio::time::timeout(std::time::Duration::from_secs(10),async {
+            let gate=Arc::new(tokio::sync::Semaphore::new(0));
+            let entered=Arc::new(tokio::sync::Notify::new());
+            let chat=Arc::new(crate::AgentBuilder::new().system_prompt("test").llm(Arc::new(PricedProvider{calls:AtomicUsize::new(0),quote:600_000,charge,mismatch:false,block:Some((entered.clone(),gate.clone()))})).build().unwrap());
+            let shared=crate::SharedBudget::new(crate::SharedBudgetLimits{max_micro_usd:Some(1_000_000),..Default::default()}).unwrap();
+            let host=IndependentWorkHost::new(chat,shared.clone(),2,2).unwrap();
+            let mut foreground=Box::pin(host.chat("hold"));
+            tokio::select!{_=entered.notified()=>(),result=&mut foreground=>panic!("no held call: {result:?}")}
+            let submit=|key:&str|{let (provider,runner,_)=priced_fixture(Some(200_000),false);let id=host.submit(key,WorkOperation::Task{runner:Arc::new(runner),objective:"investigate".into()},Arc::new(Stable)).unwrap();(id,provider)};
+            let (id,provider)=submit("first");
+            assert_eq!(host.wait(id).await.unwrap().phase,WorkPhase::Finished(TaskRunStatus::LimitReached));
+            assert_eq!(provider.calls.load(Ordering::SeqCst),0);
+            gate.add_permits(1);
+            let _reply=foreground.await;
+            assert_eq!(shared.snapshot().remaining_micro_usd,Some(if charge.is_some(){800_000}else{400_000}));
+            let (next,provider)=submit("second");
+            let status=host.wait(next).await.unwrap();
+            assert_eq!(status.phase,WorkPhase::Finished(if charge.is_some(){TaskRunStatus::Completed}else{TaskRunStatus::LimitReached}));
+            assert_eq!(provider.calls.load(Ordering::SeqCst),if charge.is_some(){2}else{0});
+            assert!(host.shutdown().await.is_empty());
+        }).await.unwrap();
+    }
+}
+
+// A pending ordinary request must exclude a different task, even with an independent journal.
+#[tokio::test]
+async fn shared_budget_holds_the_last_slot_across_chat_and_tasks() {
+    use crate::{Agent, SharedBudget, SharedBudgetLimits};
+    let shared = SharedBudget::new(SharedBudgetLimits {
+        max_micro_usd: Some(1_000_000),
+        ..Default::default()
+    })
+    .unwrap();
+    let (provider, runner, _) = priced_fixture(Some(200_000), false);
+    let (chat, ordinary, _) = priced_fixture(Some(200_000), false);
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let source = crate::AgentBuilder::new()
+        .system_prompt("test")
+        .llm(Arc::new(PricedProvider {
+            calls: AtomicUsize::new(0),
+            quote: 600_000,
+            charge: Some(200_000),
+            mismatch: false,
+            block: Some((entered.clone(), gate.clone())),
+        }))
+        .build()
+        .unwrap();
+    let request = shared.scope(source.chat("hold"));
+    tokio::pin!(request);
+    tokio::select! {
+        result = &mut request => panic!("expected a pending provider: {result:?}"),
+        _ = entered.notified() => (),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no provider entry"),
+    }
+    let denied = shared.scope(runner.run("objective", None)).await.unwrap();
+    assert_eq!(denied.run.stop_reason.as_deref(), Some("shared_budget"));
+    assert_eq!(denied.run.status, TaskRunStatus::LimitReached);
+    assert_eq!(denied.run.counters.llm_attempts, 0);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(shared.snapshot().reserved_micro_usd, 600_000);
+    gate.add_permits(1);
+    request.await.unwrap();
+    assert_eq!(shared.snapshot().remaining_micro_usd, Some(800_000));
+    let done = shared.scope(ordinary.run("objective", None)).await.unwrap();
+    assert_eq!(done.run.status, TaskRunStatus::Completed);
+    assert_eq!(chat.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(done.run.counters.charged_micro_usd, 400_000);
+    assert_eq!(shared.snapshot().settled_micro_usd, 600_000);
+    assert_eq!(shared.snapshot().llm_calls, 3);
+}
+
+// A shared-only price must not change an unpriced journal or turn an uncertain request into a refund.
+#[tokio::test]
+async fn shared_budget_prices_independent_unpriced_runs_without_refunding_unknown_usage() {
+    use crate::{SharedBudget, SharedBudgetLimits};
+    for charge in [None, Some(200_000)] {
+        let shared = SharedBudget::new(SharedBudgetLimits {
+            max_micro_usd: Some(1_000_000),
+            ..Default::default()
+        })
+        .unwrap();
+        let (provider, base, _) = priced_fixture(charge, false);
+        let agent = base.runtime().clone();
+        let store = Arc::new(
+            ScopedTaskRunStore::in_memory(agent.info().id, None, "shared".into()).unwrap(),
+        );
+        let runner = AutonomyRunner::try_new(
+            agent,
+            super::runner_tests::config(4),
+            Default::default(),
+            store,
+            "shared".into(),
+        )
+        .unwrap();
+        let result = shared.scope(runner.run("objective", None)).await.unwrap();
+        let totals = shared.snapshot();
+        assert_eq!(result.run.counters.charged_micro_usd, 0);
+        assert_eq!(totals.reserved_micro_usd, 0);
+        if charge.is_some() {
+            assert_eq!(result.run.status, TaskRunStatus::Completed);
+            assert_eq!(totals.settled_micro_usd, 400_000);
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+        } else {
+            assert_ne!(result.run.status, TaskRunStatus::Completed);
+            assert_eq!(totals.uncertain_micro_usd, 600_000);
+            assert_eq!(totals.remaining_micro_usd, Some(400_000));
+            assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 #[tokio::test]

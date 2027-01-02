@@ -156,6 +156,43 @@ pub(crate) fn function_call(item: &Value) -> Result<ToolCall, Error> {
     })
 }
 
+// Observation is deliberately more granular than the protocol's settlement receipt.
+// Malformed values never enter the numeric view or supply a replacement total.
+fn observe_usage(value: &Value) {
+    use ai_agents_core::usage::{self, UsageField::*, UsageFields};
+    if value.is_null() {
+        return;
+    }
+    if !value.is_object() {
+        usage::invalid_usage();
+        return;
+    }
+    let mut invalid = std::collections::BTreeSet::new();
+    let mut count = |value: &Value, field| super::wire::counter(Some(value), field, &mut invalid);
+    let input = count(&value["input_tokens"], Input);
+    let output = count(&value["output_tokens"], Output);
+    let total = count(&value["total_tokens"], Total);
+    let cached = count(&value["input_tokens_details"]["cached_tokens"], CachedInput);
+    let reasoning = count(
+        &value["output_tokens_details"]["reasoning_tokens"],
+        ReasoningOutput,
+    );
+    for (key, field) in [
+        ("input_tokens_details", CachedInput),
+        ("output_tokens_details", ReasoningOutput),
+    ] {
+        if !value[key].is_null() && !value[key].is_object() {
+            invalid.insert(field);
+        }
+    }
+    let mut fields = UsageFields::reported(input, output, total);
+    if invalid.contains(&Total) {
+        fields.total = None;
+    }
+    fields.invalid.extend(invalid);
+    usage::observe(fields, cached, None, reasoning);
+}
+
 fn completed(mut value: Value, expected: &ExpectedCalls) -> Result<ResponseOutput, Error> {
     match string(&value, "status")? {
         "completed" if value["error"].is_null() => {}
@@ -212,13 +249,10 @@ fn completed(mut value: Value, expected: &ExpectedCalls) -> Result<ResponseOutpu
     if let Some(model) = value["model"].as_str() {
         ai_agents_core::usage::reported_model(model);
     }
-    let supplied = !value["usage"].is_null();
+    observe_usage(&value["usage"]);
     let usage = serde_json::from_value::<ResponseUsage>(value["usage"].take())
         .ok()
         .filter(|u| u.input_tokens.checked_add(u.output_tokens) == Some(u.total_tokens));
-    if supplied && usage.is_none() {
-        ai_agents_core::usage::invalid_usage();
-    }
     Ok(ResponseOutput {
         id,
         text,
@@ -508,6 +542,27 @@ mod tests {
                 choice: None,
             },
         )
+    }
+
+    #[test]
+    fn responses_fields_reject_overflow_and_invalid_details_separately() {
+        use ai_agents_core::usage::{UsageCount, UsageDetails, UsageField};
+        let mut details = UsageDetails::default();
+        details.during(|| {
+            observe_usage(&json!({
+                "input_tokens":1000,"output_tokens":-1,"total_tokens":4294967296u64,
+                "input_tokens_details":{"cached_tokens":"bad"}
+            }))
+        });
+        assert_eq!(details.fields.input, Some(UsageCount::reported(1000)));
+        assert!(details.fields.total.is_none() && details.fields.output.is_none());
+        for rejected in [
+            UsageField::Output,
+            UsageField::Total,
+            UsageField::CachedInput,
+        ] {
+            assert!(details.fields.invalid.contains(&rejected));
+        }
     }
 
     #[tokio::test]

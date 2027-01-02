@@ -1,4 +1,5 @@
 use crate::autonomy::{approval_clock, suspension::ToolGate};
+use ai_agents_core::autonomy::TaskFinalAdmission;
 use async_trait::async_trait;
 use futures::stream::{Stream, StreamExt};
 use parking_lot::RwLock;
@@ -37,9 +38,28 @@ impl BatchGate {
 }
 
 tokio::task_local! {
-    static MODEL_CALL_TOOLS: Arc<ToolRegistry>;
+    static MODEL_CALL_TOOLS: (Arc<ToolRegistry>, Option<WeakRuntimeAgent>);
     static TOOL_FALLBACK_REQUEST: std::cell::RefCell<Option<(ToolExecutionRequest, ToolFallbackState)>>;
 }
+
+#[path = "request_compaction.rs"]
+mod request_compaction;
+#[path = "tool_output.rs"]
+pub(crate) mod tool_output;
+use request_compaction::MainPrompt;
+pub use request_compaction::RequestPressure;
+pub(crate) use request_compaction::{PreparedCompaction, RequestCompaction};
+
+#[path = "incremental_memory.rs"]
+pub(crate) mod incremental_memory;
+
+#[path = "session_restore.rs"]
+mod session_restore;
+
+#[path = "session_lifecycle.rs"]
+mod session_lifecycle;
+use session_lifecycle::Conversation;
+pub use session_lifecycle::ConversationInfo;
 
 #[path = "image_input.rs"]
 mod image_input;
@@ -122,6 +142,7 @@ struct ToolResourceGuards {
     guards: Vec<tokio::sync::OwnedMutexGuard<()>>,
     locks: ToolResourceLocks,
     task_owner: Option<Arc<crate::autonomy::RunOwner>>,
+    independent: Option<crate::autonomy::independent::ReadCustody>,
     retain_on_drop: bool,
     effect_custody: Arc<AtomicBool>,
 }
@@ -138,34 +159,31 @@ struct RootTurnAdmission {
 
 #[derive(Clone)]
 struct StoredSessionRestore {
+    pending: Arc<RwLock<incremental_memory::Pending>>,
     images: Option<(Generation, Manifest)>,
     snapshot: AgentSnapshot,
     metadata: Option<ai_agents_core::SessionMetadata>,
 }
 
-struct RuntimeSessionRestorePoint {
-    actor_window: ActorWindow,
-    images: Option<image_input::ImageSession>,
-    snapshot: AgentSnapshot,
-    metadata: ai_agents_core::SessionMetadata,
-    actor_id: Option<String>,
-    session_id: Option<String>,
-}
-
 impl Drop for ToolResourceGuards {
-    // Once a task invocation may have started, drop/error cannot assert that its host effects stopped.
+    // Transfer uncertain guards to the actual task owner or the independent direct reader before releasing anything.
     fn drop(&mut self) {
         if (self.retain_on_drop || self.effect_custody.load(Ordering::SeqCst))
-            && let Some(owner) = self.task_owner.take()
+            && (self.task_owner.is_some() || self.independent.is_some())
         {
             let retained = Self {
                 guards: std::mem::take(&mut self.guards),
                 locks: self.locks.clone(),
                 task_owner: None,
+                independent: None,
                 retain_on_drop: false,
                 effect_custody: Arc::new(AtomicBool::new(false)),
             };
-            owner.retain_effect_guard(retained);
+            if let Some(owner) = self.task_owner.take() {
+                owner.retain_effect_guard(retained);
+            } else if let Some(owner) = self.independent.take() {
+                owner.lock().push(Box::new(retained));
+            }
             return;
         }
         self.guards.clear();
@@ -262,6 +280,7 @@ impl ToolFallbackState {
 // A batch permit borrows the exact gate that must close before release on an unsettled effect.
 // Resource guards stay with the admitted request through attempt settlement, including cancellation by drop.
 struct AdmittedTool<'a> {
+    first_hold: ai_agents_llm::ToolReservation,
     request: ToolExecutionRequest,
     tool: Arc<dyn ai_agents_core::Tool>,
     backend: Option<ai_agents_core::HostToolBinding>,
@@ -343,6 +362,35 @@ impl ToolApprovalBinding {
             || self.runtime_control_version != versions.runtime_control
             || self.state_generation != versions.state
             || !Arc::ptr_eq(&self.reviewed_tool, resolved_tool)
+    }
+}
+
+// The earlier executable and the host's current admission must both be valid.
+// A second live slot cannot replace the selected one or bypass a subsequently closed turn.
+#[derive(Debug)]
+struct EvidenceAdmission {
+    selected: Arc<dyn TaskFinalAdmission>,
+    current: Option<Arc<dyn TaskFinalAdmission>>,
+}
+impl EvidenceAdmission {
+    // A missing binding or changed operation cannot stand in for the selected host implementation.
+    fn current(&self) -> Result<&dyn TaskFinalAdmission> {
+        self.current
+            .as_deref()
+            .ok_or_else(|| AgentError::Config("Evidence operation unavailable".into()))
+    }
+}
+impl TaskFinalAdmission for EvidenceAdmission {
+    // Recheck both at the final invocation boundary, including after a wait for human approval.
+    fn validate(&self) -> Result<()> {
+        self.current()?.validate()?;
+        self.selected.validate()
+    }
+
+    // Respect admission-only closure for an already dispatched operation on both guards.
+    fn validate_dispatched(&self) -> Result<()> {
+        self.current()?.validate_dispatched()?;
+        self.selected.validate_dispatched()
     }
 }
 
@@ -574,10 +622,11 @@ fn require_complete_stream_text(reason: &FinishReason) -> Result<()> {
     )))
 }
 
-// Only a contiguous span of one actor can be used for automatic personal memory.
-// A new span gets its own counter so a delayed completion cannot advance another actor or a reset session.
+// Recent-history queries stay within the actor span. Automatic work carries its own exact inbox IDs.
+// The count is retained only to read and roll back older checkpoints; it never authorizes a message.
 #[derive(Clone, Default)]
 struct ActorWindow {
+    span: uuid::Uuid,
     owner: Option<String>,
     bounded: bool,
     first: Option<chrono::DateTime<chrono::Utc>>,
@@ -707,6 +756,42 @@ struct AppliedPostLoop {
     regenerated: bool,
 }
 
+// A timeout can lose its state, confirmation or session binding during a host callback.
+// The guarded phase travels to final dispatch, but it never grants a tool or provider permission.
+#[derive(Clone)]
+struct TimeoutPhase {
+    runtime: WeakRuntimeAgent,
+    generation: u64,
+    epoch: u64,
+    session_actor: Option<String>,
+}
+
+impl std::fmt::Debug for TimeoutPhase {
+    // Keep actor IDs and host context out of diagnostics.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TimeoutPhase")
+    }
+}
+
+impl TaskFinalAdmission for TimeoutPhase {
+    // Compare the owning runtime rather than a nested child's ambient turn context.
+    fn validate(&self) -> Result<()> {
+        let runtime = self
+            .runtime
+            .0
+            .upgrade()
+            .ok_or_else(|| AgentError::Other("timeout owner dropped".into()))?;
+        runtime.context_manager.validate()?;
+        if runtime.state_machine.as_ref().map(|m| m.generation()) != Some(self.generation)
+            || runtime.disambiguation_epoch.load(Ordering::SeqCst) != self.epoch
+            || *runtime.actor_id.read() != self.session_actor
+        {
+            return Err(AgentError::Other("timeout action binding changed".into()));
+        }
+        Ok(())
+    }
+}
+
 struct StateTransitionReservation<'a> {
     reserved: &'a AtomicBool,
 }
@@ -770,10 +855,16 @@ impl Drop for TaskBranchObservations {
     }
 }
 
+// A raw failed command uses its original proof. A structural view can span multiple validators.
+enum ValidationSource {
+    Command(Box<crate::autonomy::EvidenceIdentity>),
+    Working(Arc<crate::autonomy::WorkingSet>, WeakRuntimeAgent),
+}
+
 // The owner, mutation clock and actual host target must all remain current while feedback reaches the provider.
 struct ValidationFeedbackAdmission {
     execution: std::sync::Weak<crate::autonomy::RunExecution>,
-    identity: crate::autonomy::EvidenceIdentity,
+    source: ValidationSource,
     mutation_clock: Arc<AtomicU64>,
     expected_epoch: u64,
     target_admission: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>,
@@ -792,8 +883,17 @@ impl ai_agents_core::autonomy::TaskFinalAdmission for ValidationFeedbackAdmissio
             .execution
             .upgrade()
             .ok_or_else(|| AgentError::Config("validation feedback owner disappeared".into()))?;
+        let current = match &self.source {
+            ValidationSource::Command(identity) => execution.validation_feedback_current(identity),
+            ValidationSource::Working(context, agent) => {
+                execution.working_context_current(&context.scope)
+                    && agent
+                        .upgrade()
+                        .is_some_and(|agent| agent.working_reads_current(context))
+            }
+        };
         if self.expected_epoch == u64::MAX
-            || !execution.validation_feedback_current(&self.identity)
+            || !current
             || self.mutation_clock.load(Ordering::Acquire) != self.expected_epoch
         {
             return Err(AgentError::Config(
@@ -906,6 +1006,22 @@ impl RuntimeControlHandle {
         Ok(generation)
     }
 
+    /// Install a trusted host's live policy for later calls, preserving non-serialized runner opt-ins.
+    /// The caller must exclude concurrent work while switching the associated runner and tool definitions.
+    /// A stale owner cannot replace a newer policy or reset its admission counters.
+    pub fn replace_host_security(&self, expected: u64, engine: ToolSecurityEngine) -> Result<u64> {
+        engine.validate()?;
+        let _guard = self.state.snapshot_guard.write();
+        if self.version() != expected {
+            return Err(AgentError::Config(
+                "Host policy changed during preparation".into(),
+            ));
+        }
+        let generation = self.bump();
+        *self.state.tool_security_override.write() = Some(engine.with_policy_version(generation));
+        Ok(generation)
+    }
+
     /// Clears the live tool security override.
     pub fn clear_tool_security_override(&self) -> u64 {
         let _guard = self.state.snapshot_guard.write();
@@ -940,6 +1056,10 @@ impl RuntimeControlHandle {
     }
 }
 
+type HostConfirmation = dyn Fn(&RuntimeAgent, &Arc<dyn ai_agents_core::Tool>, &str, &Value) -> Option<&'static str>
+    + Send
+    + Sync;
+
 /// One runtime identity; internal controller handles share its state rather than cloning an agent or its history.
 /// Complete fluent construction before obtaining a task handle; published task state is never copied for reconfiguration.
 pub struct RuntimeAgent {
@@ -969,6 +1089,8 @@ pub struct RuntimeAgentState {
     automatic_host: RwLock<std::sync::Weak<crate::autonomy::automatic::AutomaticTaskHost>>,
     info: AgentInfo,
     llm_registry: Arc<LLMRegistry>,
+    // A child constructed from its own declaration cannot certify host prices in a later invocation.
+    pub(crate) child_local_pricing: std::sync::OnceLock<()>,
     memory: Arc<dyn Memory>,
     tools: Arc<ToolRegistry>,
     skills: Vec<SkillDefinition>,
@@ -984,6 +1106,8 @@ pub struct RuntimeAgentState {
     iteration_count: RwLock<u32>,
     max_context_tokens: u32,
     memory_token_budget: Option<MemoryTokenBudget>,
+    compaction: crate::spec::CompactionPolicy,
+    request_compaction: Option<Box<RequestCompaction>>,
     recovery_manager: RecoveryManager,
     tool_security: ToolSecurityEngine,
     process_processor: Option<ProcessProcessor>,
@@ -1010,8 +1134,11 @@ pub struct RuntimeAgentState {
     disambiguation_admission: tokio::sync::RwLock<()>,
     /// Reserves one runtime-owned transition before its exit actions can produce side effects.
     state_transition_reserved: AtomicBool,
+    // An ordinary timeout has no resumable action cursor. A dropped exit must not replay on the next root.
+    unfinished_timeout_exit: RwLock<Option<u64>>,
     /// Structured persona manager for identity, evolution, and secrets.
     persona_manager: Option<Arc<ai_agents_persona::PersonaManager>>,
+    initial_persona: Option<Box<ai_agents_persona::PersonaSnapshot>>,
     /// Skill ID that triggered the current pending disambiguation.
     /// Set by try_skill_route() when skill-level disambiguation triggers clarification.
     /// Read by run_loop() when clarification resolves to route directly to the skill.
@@ -1049,14 +1176,20 @@ pub struct RuntimeAgentState {
     actor_facts_cache: Arc<RwLock<HashMap<String, Vec<ai_agents_core::KeyFact>>>>,
     // Actor maintenance never owns the shared chat transcript.
     actor_window: RwLock<ActorWindow>,
+    pending: RwLock<Arc<RwLock<incremental_memory::Pending>>>,
+    capture: Arc<incremental_memory::Capture>,
+    fact_interval: usize,
+    output_store: Option<Arc<tool_output::Store>>,
     /// Actor memory configuration.
     actor_memory_config: Option<ai_agents_facts::ActorMemoryConfig>,
     /// Facts configuration.
     facts_config: Option<ai_agents_facts::FactsConfig>,
     /// Session-scoped metadata (tags, ttl, actor roster).
     session_metadata: RwLock<ai_agents_core::SessionMetadata>,
-    /// Session id currently bound to this runtime instance.
+    // A named save and an unsaved trace can both set current_session_id. Neither is a live generation.
     current_session_id: RwLock<Option<String>>,
+    conversation: RwLock<Conversation>,
+    session_defaults: ai_agents_facts::SessionConfig,
     // Neither a restored Actor nor a YAML value can manufacture a cleanup grant.
     cleanup_grant: std::sync::OnceLock<(Arc<dyn AgentStorage>, String)>,
     metadata_override: RwLock<Option<(Vec<String>, Option<u64>)>>,
@@ -1070,8 +1203,12 @@ pub struct RuntimeAgentState {
     background_maintenance: Arc<BackgroundMaintenanceQueue>,
     /// Cross-tool locks for side-effecting calls that target the same resource.
     resource_locks: ToolResourceLocks,
+    // Losing the independent host is not a cleanup receipt. Keep orphaned exclusions while this foreground lives.
+    abandoned_reads: parking_lot::Mutex<Vec<Box<dyn Send>>>,
     /// Live mutation clock for independent production observations, including ordinary calls on this runtime.
     observation_mutations: Arc<AtomicU64>,
+    /// Live only. Serialized profiles and retained controller responses cannot install this policy.
+    host_confirmation: std::sync::OnceLock<Box<HostConfirmation>>,
     /// Host-only runtime control state.
     runtime_control: Arc<RuntimeControlState>,
     /// Serializes independent externally initiated root turns across blocking and streaming APIs.
@@ -1082,6 +1219,10 @@ pub struct RuntimeAgentState {
     completed_exchange: RwLock<Option<Box<crate::autonomy::CompletedExchange>>>,
     /// Session mutations and direct host operations exclude run reservation without changing ordinary root reentry.
     autonomy_mutations: tokio::sync::RwLock<()>,
+    // Snapshots may run inside a turn, while ordinary session replacement requires exclusive access.
+    session_access: tokio::sync::RwLock<()>,
+    // While a custom replacement is unsettled, report only the last committed conversation.
+    restoring: RwLock<Option<ConversationInfo>>,
     autonomy_extensions: Arc<crate::autonomy::FrozenAutonomyExtensions>,
     configured_task_recipe: Option<Box<crate::autonomy::ConfiguredTaskRecipe>>,
 }
@@ -1261,10 +1402,42 @@ impl RuntimeAgent {
         .expect("Invalid hierarchical runtime routing; use RuntimeAgent::try_new")
     }
 
-    /// Constructs auxiliary consumers fallibly while preserving legacy optional selection.
+    /// Install admission for direct raw registries before constructing auxiliary consumers.
     /// One shared live state owns execution identity; internal controller handles reuse its history, locks and generations rather than copying them.
     #[allow(clippy::too_many_arguments)]
     pub fn try_new(
+        info: AgentInfo,
+        llm_registry: Arc<LLMRegistry>,
+        memory: Arc<dyn Memory>,
+        tools: Arc<ToolRegistry>,
+        skills: Vec<SkillDefinition>,
+        system_prompt: String,
+        max_iterations: u32,
+    ) -> Result<Self> {
+        let llm_registry = if llm_registry.aliases().iter().any(|alias| {
+            llm_registry
+                .get(alias)
+                .is_ok_and(|provider| !provider.manages_invocation_admission())
+        }) {
+            Arc::new(crate::builder::managed_registry(&llm_registry))
+        } else {
+            llm_registry
+        };
+        Self::from_prepared_registry(
+            info,
+            llm_registry,
+            memory,
+            tools,
+            skills,
+            system_prompt,
+            max_iterations,
+        )
+    }
+
+    /// Construct a runtime from the exact bindings already captured by the builder and its auxiliary consumers.
+    /// Rewrapping here could split an authoritative registry from its live router, storage, or tool bindings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_prepared_registry(
         info: AgentInfo,
         llm_registry: Arc<LLMRegistry>,
         memory: Arc<dyn Memory>,
@@ -1277,7 +1450,9 @@ impl RuntimeAgent {
             .validate_router_roles()
             .map_err(|error| AgentError::Config(error.to_string()))?;
         let root_turn_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let capture = Arc::new(incremental_memory::Capture::default());
         let memory: Arc<dyn Memory> = Arc::new(crate::autonomy::TaskMemory::new(
+            capture.clone(),
             memory,
             root_turn_gate.clone(),
         ));
@@ -1302,6 +1477,7 @@ impl RuntimeAgent {
         Ok(Self {
             automatic_host: None,
             inner: Arc::new(RuntimeAgentState {
+                child_local_pricing: Default::default(),
                 automatic_host: RwLock::new(std::sync::Weak::new()),
                 info,
                 llm_registry,
@@ -1320,6 +1496,8 @@ impl RuntimeAgent {
                 iteration_count: RwLock::new(0),
                 max_context_tokens: 128000,
                 memory_token_budget: None,
+                compaction: Default::default(),
+                request_compaction: None,
                 recovery_manager: RecoveryManager::default(),
                 tool_security: ToolSecurityEngine::default(),
                 process_processor: None,
@@ -1343,7 +1521,9 @@ impl RuntimeAgent {
                 disambiguation_epoch: AtomicU64::new(0),
                 disambiguation_admission: tokio::sync::RwLock::new(()),
                 state_transition_reserved: AtomicBool::new(false),
+                unfinished_timeout_exit: RwLock::new(None),
                 persona_manager: None,
+                initial_persona: None,
                 pending_skill_id: RwLock::new(None),
                 pending_automatic_input: Default::default(),
                 current_plan: RwLock::new(None),
@@ -1361,10 +1541,16 @@ impl RuntimeAgent {
                 fact_extractor: RwLock::new(None),
                 actor_facts_cache: Arc::new(RwLock::new(HashMap::new())),
                 actor_window: RwLock::new(ActorWindow::default()),
+                pending: Default::default(),
+                capture,
+                fact_interval: 1,
+                output_store: None,
                 actor_memory_config: None,
                 facts_config: None,
                 session_metadata: RwLock::new(ai_agents_core::SessionMetadata::default()),
                 current_session_id: RwLock::new(None),
+                conversation: RwLock::new(Conversation::new(0)),
+                session_defaults: Default::default(),
                 cleanup_grant: std::sync::OnceLock::new(),
                 metadata_override: RwLock::new(None),
                 relationship_manager: None,
@@ -1372,12 +1558,16 @@ impl RuntimeAgent {
                 runtime_config: RuntimeConfig::default(),
                 background_maintenance: Arc::new(BackgroundMaintenanceQueue::default()),
                 resource_locks: new_tool_resource_locks(),
+                abandoned_reads: Default::default(),
                 observation_mutations: Arc::new(AtomicU64::new(0)),
+                host_confirmation: Default::default(),
                 runtime_control: Arc::new(RuntimeControlState::default()),
                 root_turn_gate,
                 autonomy_owner: Arc::new(RwLock::new(None)),
                 completed_exchange: Default::default(),
                 autonomy_mutations: tokio::sync::RwLock::new(()),
+                session_access: tokio::sync::RwLock::new(()),
+                restoring: RwLock::new(None),
                 autonomy_extensions: crate::autonomy::AutonomyExtensions::builtins().freeze(),
                 configured_task_recipe: None,
             }),
@@ -1387,6 +1577,21 @@ impl RuntimeAgent {
     /// Compares the actual shared runtime identity, not the address of an internal controller handle.
     pub(crate) fn same_runtime(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    // Unreconciled direct operations must not unlock the foreground when the last host handle is lost.
+    pub(crate) fn retain_abandoned_reads(&self, guards: &mut Vec<Box<dyn Send>>) {
+        self.abandoned_reads.lock().append(guards);
+    }
+
+    // Share only the resource table, never the foreground's tools, grants or mutable session.
+    pub(crate) fn independent_builder(&self, builder: crate::AgentBuilder) -> crate::AgentBuilder {
+        builder.with_shared_resource_locks(self.resource_locks.clone())
+    }
+
+    // Independent admissions must reject registry or policy replacement during a queue wait.
+    pub(crate) fn independent_binding(&self) -> (u64, u64) {
+        (self.tools.version(), self.runtime_control().version())
     }
 
     // Factory bookkeeping must not keep a runtime alive after its actual execution and registry owners release it.
@@ -1423,7 +1628,7 @@ impl RuntimeAgent {
         name: &str,
     ) -> Option<ai_agents_core::ToolPolicyBindings> {
         MODEL_CALL_TOOLS
-            .try_with(|tools| tools.get(name).map(|tool| tool.policy_bindings()))
+            .try_with(|(tools, _)| tools.get(name).map(|tool| tool.policy_bindings()))
             .ok()
             .flatten()
     }
@@ -1458,6 +1663,46 @@ impl RuntimeAgent {
             let binding = resolved.tool.bind_host_operation();
             Self::host_tool_unavailability(binding.as_ref(), required).is_none()
         })
+    }
+
+    // An exact operation fingerprint deliberately omits raw operands and cannot identify a live host slot.
+    // Capture model and validation backends before publication and consult only the selected one.
+    // A validator-only binding still requires its own exact host permit before execution.
+    pub(crate) fn evidence_backends(
+        &self,
+    ) -> std::collections::BTreeMap<String, ai_agents_core::HostToolBinding> {
+        let mut ids: std::collections::BTreeSet<_> = self
+            .get_top_level_tool_ids_for_scope(None)
+            .into_iter()
+            .collect();
+        ids.extend(
+            self.autonomy_extensions
+                .validation_tool_ids()
+                .map(str::to_owned),
+        );
+        ids.into_iter()
+            .filter_map(|id| {
+                let binding = self.tools.get(&id)?.bind_host_operation()?;
+                Some((id, binding))
+            })
+            .collect()
+    }
+
+    // Independent tools are already fixed in the runtime registry. A newly installed host slot is not that tool.
+    pub(crate) fn evidence_backend_current(
+        &self,
+        owner: &crate::autonomy::RunOwner,
+        id: &str,
+    ) -> bool {
+        let selected = owner.evidence_backends.read().get(id).cloned();
+        match selected {
+            Some(binding) => binding.guard.validate().is_ok(),
+            None => self
+                .tools
+                .get(id)
+                .and_then(|t| t.bind_host_operation())
+                .is_none(),
+        }
     }
 
     /// Retains mutation freshness across independent SDK driver round trips without constructing a task ledger.
@@ -1618,29 +1863,22 @@ impl RuntimeAgent {
             .or_else(|| self.actor_id.read().clone())
     }
 
-    fn effective_origin_actor_id(&self) -> Option<String> {
-        self.current_turn_actor_context()
-            .and_then(|ctx| ctx.origin_actor_id.clone())
-            .or_else(|| self.actor_id.read().clone())
-    }
-
+    // A turn override adds a participant but must not replace the default restored by a later session load.
     fn record_session_actor_if_needed(&self) {
-        if let Some(actor_id) = self.effective_origin_actor_id() {
+        if let Some(actor_id) = self.effective_actor_id() {
             let mut meta = self.session_metadata.write();
-            meta.actor_id = Some(actor_id.clone());
-            if !meta.actors.iter().any(|a| a == &actor_id) {
+            if !meta.actors.contains(&actor_id) {
                 meta.actors.push(actor_id);
             }
         }
     }
 
+    // Carry the actual initiating actor across a hop, even for sender-only turns and admitted tasks.
     fn outbound_actor_context(&self) -> crate::TurnActorContext {
-        let mut context = self.current_turn_actor_context().unwrap_or_default();
-        if context.origin_actor_id.is_none() {
-            context.origin_actor_id = self.effective_origin_actor_id();
+        crate::TurnActorContext {
+            origin_actor_id: self.effective_actor_id(),
+            sender_agent_id: Some(self.info.id.clone()),
         }
-        context.sender_agent_id = Some(self.info.id.clone());
-        context
     }
 
     /// Returns the current session ID or creates one for unsaved observed turns.
@@ -1652,7 +1890,8 @@ impl RuntimeAgent {
         current.clone()
     }
 
-    /// Builds the root or child observation context for a chat entry point.
+    /// Root observation starts before input refresh, so an implicit context actor is still unknown.
+    /// Operation spans obtain the validated actor at dispatch, including the first timeout action.
     fn build_observation_context(&self, actor_id: Option<String>) -> Option<SpanContext> {
         let manager = self.observability_manager.as_ref()?;
         let context = self.build_context_with_overlays();
@@ -1662,7 +1901,17 @@ impl RuntimeAgent {
             .unwrap_or_else(|| SpanContext::new_root(self.info.id.clone()));
         Some(
             context
-                .with_actor(actor_id.or_else(|| self.effective_actor_id()))
+                .with_actor(actor_id.or_else(|| {
+                    if self.actor_memory_config.as_ref().is_some_and(|config| {
+                        config.identification.method
+                            == ai_agents_facts::IdentificationMethod::FromContext
+                    }) && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+                    {
+                        None
+                    } else {
+                        self.effective_actor_id()
+                    }
+                }))
                 .with_session(self.observation_session_id())
                 .with_state(self.current_state())
                 .with_language(Some(language)),
@@ -1688,8 +1937,8 @@ impl RuntimeAgent {
         Some(observation)
     }
 
-    /// Runs a future under a purpose while preserving current trace context.
-    async fn observe_purpose<F, T>(&self, purpose: ObservationPurpose, future: F) -> T
+    /// Scope one actual model consumer without adding an invocation or replacing its task ownership.
+    pub(crate) async fn observe_purpose<F, T>(&self, purpose: ObservationPurpose, future: F) -> T
     where
         F: Future<Output = T>,
     {
@@ -1700,20 +1949,20 @@ impl RuntimeAgent {
         }
     }
 
-    /// Runs one actor-scoped external root turn with gate ownership visible through finalization, hooks, orchestration, and export.
-    ///
-    /// Internal redispatch calls `run_loop` directly and therefore keeps the original guard and identity stack instead of acquiring this non-reentrant gate again.
+    /// Select the participant or external root future when the public actor turn is polled.
+    /// A nested participant must not carry the unrelated root setup frame through every child dispatch.
+    /// Internal redispatch calls `run_loop` directly and keeps the original guard and identity stack.
     fn chat_with_actor_context_boxed<'a>(
         &'a self,
         input: &'a str,
         actor_context: crate::TurnActorContext,
     ) -> Pin<Box<dyn Future<Output = Result<AgentResponse>> + Send + 'a>> {
-        Box::pin(async move {
-            if let Some(execution) = crate::autonomy::current_execution()
-                && !current_runtime_gate_identity_stack()
-                    .iter()
-                    .any(|gate| Arc::ptr_eq(gate, &self.root_turn_gate))
-            {
+        if let Some(execution) = crate::autonomy::current_execution()
+            && !current_runtime_gate_identity_stack()
+                .iter()
+                .any(|gate| Arc::ptr_eq(gate, &self.root_turn_gate))
+        {
+            return Box::pin(async move {
                 let result = self
                     .run_task_participant(input, Some(actor_context), execution.clone())
                     .await;
@@ -1723,8 +1972,10 @@ impl RuntimeAgent {
                 {
                     execution.stop("required_child_failure");
                 }
-                return result;
-            }
+                result
+            });
+        }
+        Box::pin(async move {
             if self.automatic_host().is_some() {
                 return Box::pin(self.automatic_chat(input, Some(actor_context))).await;
             }
@@ -1762,6 +2013,7 @@ impl RuntimeAgent {
     /// Direct configuration must fail before ordinary or automatic turns can commit input or start model work.
     async fn acquire_root_turn(&self) -> Result<RootTurnAdmission> {
         self.check_autonomy_access()?;
+        self.check_child_pricing(ai_agents_llm::BudgetScope::capture().priced())?;
         if let Some(execution) = crate::autonomy::current_execution() {
             execution.stop("unsupported_child_participation");
             return Err(AgentError::Config(
@@ -1795,7 +2047,9 @@ impl RuntimeAgent {
     }
 
     // Direct operations must carry the private runtime-qualified owner, not a request source label.
+    // A partially restored history cannot be used for direct operations, even without a task owner.
     fn check_autonomy_operation(&self) -> Result<()> {
+        drop(self.session_read()?);
         if let Some(owner) = self.autonomy_owner.read().as_ref() {
             let permitted = crate::autonomy::current_turn_input(&self.root_turn_gate)
                 .is_some_and(|input| Arc::ptr_eq(&input.owner, owner))
@@ -1822,7 +2076,9 @@ impl RuntimeAgent {
     }
 
     // External entry cannot use a run ID or task label to enter a reserved runtime.
+    // Reject a concurrent restore or unconfirmed compensation before waiting on a root gate.
     fn check_autonomy_access(&self) -> Result<()> {
+        drop(self.session_read()?);
         if let Some(owner) = self.autonomy_owner.read().as_ref() {
             return Err(AgentError::Other(format!(
                 "RuntimeAgent '{}' is busy with autonomy run '{}'",
@@ -1834,8 +2090,9 @@ impl RuntimeAgent {
 
     /// Checks actual prepared provider, memory and maintenance bindings before standalone or inherited child work begins.
     /// Managed participation is explicit; registration and optimization flags do not certify hidden custom work.
-    /// Inherited participants bypass ordinary root admission and must check their own batch limit here.
+    /// Inherited participants bypass ordinary root admission and must check session availability and their own batch limit here.
     pub(crate) fn preflight_standalone_autonomy(&self) -> Result<()> {
+        drop(self.session_read()?);
         self.parallel_tools.validate()?;
         if self.autonomy_owner.read().is_none()
             && self
@@ -2201,8 +2458,30 @@ impl RuntimeAgent {
         Ok(providers)
     }
 
+    // Ordinary callers can inject raw extractors after builder preparation, including for explicit drains.
+    // Refuse unknown maintenance bindings under a shared limit rather than silently running outside it.
+    fn check_shared_maintenance(&self) -> Result<()> {
+        if !ai_agents_llm::BudgetScope::capture().is_empty()
+            && crate::autonomy::current_execution().is_none()
+        {
+            self.task_maintenance_providers()?;
+        }
+        Ok(())
+    }
+
+    // Recheck provenance at use, including children registered before a priced scope existed.
+    fn check_child_pricing(&self, priced: bool) -> Result<()> {
+        if priced && self.child_local_pricing.get().is_some() {
+            return Err(AgentError::Config(
+                "priced children require host-installed authoritative provider bindings".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Checks frozen registry and maintenance participants before a hard-priced run; each actual request still needs its own bound.
     pub(crate) fn preflight_priced_autonomy(&self, priced: bool) -> Result<()> {
+        self.check_child_pricing(priced || ai_agents_llm::BudgetScope::capture().priced())?;
         if priced
             && (self.llm_registry.aliases().iter().any(|alias| {
                 self.llm_registry
@@ -2282,6 +2561,7 @@ impl RuntimeAgent {
 
     /// Releases only the exact owner after acknowledged settlement and maintenance quiescence, then retires private response and skill bindings.
     /// Close work admission before waiting for the gate so a captured producer cannot race cleanup.
+    /// Retire only this run's transient pages and local reviews, without refunding outstanding readers.
     pub(crate) async fn release_autonomy_run(
         &self,
         owner: &Arc<crate::autonomy::RunOwner>,
@@ -2300,6 +2580,8 @@ impl RuntimeAgent {
         {
             return Err(AgentError::Other("autonomy runtime owner mismatch".into()));
         }
+        self.retire_personal_run(owner);
+        self.retire_private_output(owner);
         // A dropped or failed release cannot make an undelivered result the next task's context.
         *self.completed_exchange.write() = owner
             .returned_exchange
@@ -2441,6 +2723,13 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        if let Some(actor) = self.effective_actor_id()
+            && self.background_maintenance.has_pending_scope(&actor)
+        {
+            return Err(AgentError::MemoryError(
+                "settle actor maintenance before a manual relationship change".into(),
+            ));
+        }
         crate::autonomy::owned_maintenance(
             "relationship_update",
             self.update_relationship_owned(perspective, dimension, delta, reason),
@@ -2659,13 +2948,12 @@ impl RuntimeAgent {
         }
     }
 
-    /// Rotate personal maintenance at the effective turn boundary, including temporary actor overrides.
-    /// Keep the shared transcript intact and load owned facts before the main request.
+    /// Start personal accounting and load owned facts only when the prepared turn reaches the main pipeline.
+    /// Timeout actions may change the identity source for the next turn, so never resolve it again here.
     async fn pre_turn_session_lifecycle(&self) -> Result<()> {
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
-        self.resolve_actor_id_from_context();
         if self.facts_config.is_some()
             || self.fact_extractor.read().is_some()
             || self.relationship_manager.is_some()
@@ -2674,12 +2962,14 @@ impl RuntimeAgent {
             let mut window = self.actor_window.write();
             if !window.bounded || window.owner != actor {
                 *window = ActorWindow {
+                    span: uuid::Uuid::new_v4(),
                     owner: actor,
                     bounded: true,
                     ..Default::default()
                 };
             }
         }
+        self.begin_personal_turn();
         self.await_background_before_next_turn().await;
         self.record_session_actor_if_needed();
         if self.actor_memory_config.is_some()
@@ -2692,26 +2982,25 @@ impl RuntimeAgent {
             })
             .await?;
         }
-        if !crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
-        {
-            *self.actor_window.read().count.write() += 1;
-        }
         Ok(())
     }
 
     /// Post-turn lifecycle shared by streaming and non-streaming paths.
     /// Task maintenance owns its full persistence and hook tail, not only the nested model requests.
     async fn post_turn_session_lifecycle(&self) -> Result<()> {
+        // A resumed root may finish its original objective, never a new interaction for the approval itself.
         if crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
+            .is_some_and(|input| input.controller_only() && !self.capture.owned_by(&input.owner))
         {
             return Ok(());
         }
         if *self.redispatch_depth.read() > 0 {
             return Ok(());
         }
-        *self.actor_window.read().count.write() += 1;
+        if let Err(error) = self.seal_personal_turn() {
+            warn!(%error, "actor input not admitted for maintenance");
+            return self.maintenance_failure(error);
+        }
         if !self
             .facts_config
             .as_ref()
@@ -2822,11 +3111,15 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Releases the ordinary input anchor on terminal completion, error or stream drop, never on nested redispatch.
+    /// Release the root's ephemeral material, except for an exact parked task continuation, never on nested redispatch.
     fn end_root_turn(&self) {
         if *self.redispatch_depth.read() == 0 {
             self.root_user_message_committed
                 .store(false, Ordering::SeqCst);
+            self.capture.end_dispatch();
+            if let Some(store) = &self.output_store {
+                store.discard_pages(&self.info.id);
+            }
             self.ordinary_input.write().take();
             *self.active_turn_context.write() = None;
             self.active_native_exchanges.write().clear();
@@ -2906,13 +3199,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Runs post-turn facts and relationships only for conversational input, never controller-only turns.
+    /// Schedule consumers only after the root lifecycle has admitted and sealed its exact input.
     async fn run_post_turn_maintenance(&self) -> Result<()> {
-        if crate::autonomy::current_turn_input(&self.root_turn_gate)
-            .is_some_and(|input| input.controller_only())
-        {
-            return Ok(());
-        }
         let optimization = &self.runtime_config.optimization;
         if !optimization.enabled {
             self.auto_extract_facts().await?;
@@ -2963,213 +3251,14 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Capture the actor window and its counter before scheduling; only this span can consume its inputs.
-    // A queued extraction must recheck age when it starts, not only when it captures the actor.
+    // Defer selection until same-actor predecessors settle without waiting on the foreground turn.
     async fn schedule_facts_background(&self) -> Result<()> {
-        let policy = self.runtime_config.optimization.post_turn.facts.clone();
-        let should_extract = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.enabled && c.auto_extract)
-            .unwrap_or(false);
-        if !should_extract {
-            return Ok(());
-        }
-        if crate::autonomy::current_execution().is_some()
-            && let Some(actor_id) = self.effective_actor_id()
-        {
-            self.flush_background_tasks_for_actor_purpose(
-                &actor_id,
-                RuntimeTaskPurpose::PostTurnFacts,
-            )
-            .await?;
-        }
-        let msgs_since = *self.actor_window.read().count.read();
-        if msgs_since < 2 {
-            return Ok(());
-        }
-        let Some(actor_id) = self.effective_actor_id() else {
-            self.record_skipped_maintenance(
-                "facts",
-                ObservationPurpose::FactsExtraction,
-                "missing_actor",
-                Some(&policy),
-            );
-            return Ok(());
-        };
-        let Some(extractor) = self.fact_extractor.read().clone() else {
-            return Ok(());
-        };
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(error = %error, "failed to snapshot messages for fact extraction");
-                return self.maintenance_failure(error);
-            }
-        };
-        let messages = self.scoped_actor_messages(messages)?;
-        let limit = self.extraction_span(&messages, msgs_since);
-        let recent: Vec<_> = messages.iter().rev().take(limit).rev().cloned().collect();
-        if recent.is_empty() {
-            return Ok(());
-        }
-        let mut existing = self.current_actor_facts(&actor_id);
-        let retention = self.fact_retention_days();
-        let categories = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.custom_categories.clone())
-            .unwrap_or_default();
-        let store = self.fact_store.read().clone();
-        let cache = Arc::clone(&self.actor_facts_cache);
-        let counter = Arc::clone(&self.actor_window.read().count);
-        let hooks = Arc::clone(&self.hooks);
-        let agent_id = self.info.id.clone();
-        let observation = current_observation_context();
-        let key = MaintenanceSequenceKey::actor(
-            agent_id,
-            actor_id.clone(),
-            RuntimeTaskPurpose::PostTurnFacts,
-        );
-        let actor_for_task = actor_id.clone();
-        let task = async move {
-            let run = async move {
-                Self::filter_facts(&mut existing, retention);
-                let mut facts = extractor
-                    .extract(&recent, &existing, Some(&actor_for_task), &categories)
-                    .await?;
-                facts.retain(|fact| {
-                    fact.actor_id
-                        .as_deref()
-                        .is_none_or(|id| id == actor_for_task)
-                });
-                Self::filter_facts(&mut facts, retention);
-                if !facts.is_empty() {
-                    crate::autonomy::work::maintenance_effect();
-                    if let Some(store) = store {
-                        let authoritative = store.add_facts(&actor_for_task, facts.clone()).await?;
-                        cache.write().insert(actor_for_task.clone(), authoritative);
-                    } else {
-                        cache
-                            .write()
-                            .entry(actor_for_task.clone())
-                            .or_default()
-                            .extend(facts.clone());
-                    }
-                    {
-                        let mut count = counter.write();
-                        if *count <= msgs_since {
-                            *count = 0;
-                        } else {
-                            *count -= msgs_since;
-                        }
-                    }
-                    hooks.on_facts_extracted(&actor_for_task, &facts).await;
-                }
-                Ok(())
-            };
-            if let Some(context) = observation {
-                with_observation_context(
-                    context.with_purpose(ObservationPurpose::FactsExtraction),
-                    run,
-                )
-                .await
-            } else {
-                run.await
-            }
-        };
-        self.spawn_or_handle_background(Some(key), task, "facts", &policy)
-            .await
+        Box::pin(self.process_facts(true, false)).await
     }
 
-    // Bound history to the captured actor before applying the relationship message limit.
+    // Relationship work uses a separate sequence key and never advances the facts range.
     async fn schedule_relationship_background(&self) -> Result<()> {
-        let policy = self
-            .runtime_config
-            .optimization
-            .post_turn
-            .relationships
-            .clone();
-        let Some(manager) = self.relationship_manager.as_ref().cloned() else {
-            return Ok(());
-        };
-        let Some(actor_id) = self.effective_actor_id() else {
-            self.record_skipped_maintenance(
-                "relationships",
-                ObservationPurpose::RelationshipUpdate,
-                "missing_actor",
-                Some(&policy),
-            );
-            return Ok(());
-        };
-        if crate::autonomy::current_execution().is_some() {
-            self.flush_background_tasks_for_actor_purpose(
-                &actor_id,
-                RuntimeTaskPurpose::PostTurnRelationship,
-            )
-            .await?;
-        }
-        let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(actor = %actor_id, error = %error, "failed to snapshot messages for relationship update");
-                return self.maintenance_failure(error);
-            }
-        };
-        let mut messages = self.scoped_actor_messages(messages)?;
-        messages.drain(..messages.len().saturating_sub(recent_messages));
-        if messages.is_empty() {
-            return Ok(());
-        }
-        let storage = self.storage.read().clone();
-        let hooks = Arc::clone(&self.hooks);
-        let agent_id = self.info.id.clone();
-        let observation = current_observation_context();
-        let key = MaintenanceSequenceKey::actor(
-            agent_id.clone(),
-            actor_id.clone(),
-            RuntimeTaskPurpose::PostTurnRelationship,
-        );
-        let actor_for_task = actor_id.clone();
-        let task = async move {
-            let run = async move {
-                if manager.config().auto_update.enabled {
-                    let proposal = manager.propose_update(&actor_for_task, &messages).await?;
-                    crate::autonomy::work::maintenance_effect();
-                    let update = manager.apply_evaluation(&actor_for_task, proposal)?;
-                    if !update.changes.is_empty() {
-                        hooks
-                            .on_relationship_change(&actor_for_task, &update.changes)
-                            .await;
-                    }
-                    if let Some(ref event) = update.event {
-                        hooks.on_notable_event(&actor_for_task, event).await;
-                    }
-                }
-                if manager.config().persistence.enabled
-                    && let (Some(storage), Some(value)) =
-                        (storage, manager.relationship_as_value(&actor_for_task)?)
-                {
-                    crate::autonomy::work::maintenance_effect();
-                    storage
-                        .save_relationship(&agent_id, &actor_for_task, &value)
-                        .await?;
-                }
-                Ok(())
-            };
-            if let Some(context) = observation {
-                with_observation_context(
-                    context.with_purpose(ObservationPurpose::RelationshipUpdate),
-                    run,
-                )
-                .await
-            } else {
-                run.await
-            }
-        };
-        self.spawn_or_handle_background(Some(key), task, "relationships", &policy)
-            .await
+        Box::pin(self.process_relationships(true)).await
     }
 
     /// Queues maintenance with its live run lease and restrictions captured before spawning or inline overflow.
@@ -3377,7 +3466,7 @@ impl RuntimeAgent {
         self.format_relationship_for_context().map(|(_, text)| text)
     }
 
-    /// Manually extracts facts under the actual runtime owner; raw host component handles remain a separate trusted boundary.
+    /// Manually extract recent history without bypassing shared admission, moving the automatic receipt or overtaking a pending write.
     pub async fn extract_facts(
         &self,
         last_n: usize,
@@ -3387,6 +3476,14 @@ impl RuntimeAgent {
             .try_read()
             .map_err(|_| AgentError::Other("runtime is admitting an autonomy run".into()))?;
         self.check_autonomy_operation()?;
+        self.check_shared_maintenance()?;
+        if let Some(actor) = self.effective_actor_id()
+            && self.background_maintenance.has_pending_scope(&actor)
+        {
+            return Err(AgentError::MemoryError(
+                "settle pending actor maintenance before manual extraction".into(),
+            ));
+        }
         crate::autonomy::owned_maintenance(
             "manual_facts",
             self.extract_facts_with_source(last_n, "manual"),
@@ -3407,16 +3504,6 @@ impl RuntimeAgent {
         matches.next().is_none().then_some(position)
     }
 
-    // The turn counter does not count tool exchanges. Include the entire live turn in automatic extraction.
-    fn extraction_span(&self, messages: &[ChatMessage], requested: usize) -> usize {
-        let anchor = self.ordinary_input.read();
-        let Some(input) = anchor.as_ref() else {
-            return requested;
-        };
-        Self::unique_input_position(messages, input)
-            .map_or(requested, |i| requested.max(messages.len() - i))
-    }
-
     // Filter both deduplication input and extracted results without rewriting task or native history.
     async fn extract_facts_with_source(
         &self,
@@ -3435,11 +3522,6 @@ impl RuntimeAgent {
                 "actor changed during extraction".into(),
             ));
         }
-        let last_n = if source == "auto" {
-            self.extraction_span(&messages, last_n)
-        } else {
-            last_n
-        };
         let recent: Vec<_> = messages.iter().rev().take(last_n).rev().cloned().collect();
 
         if recent.is_empty() {
@@ -3509,8 +3591,8 @@ impl RuntimeAgent {
         Ok(facts)
     }
 
-    // A missing or unusable context identity must not reuse a previous user's private memory.
-    // Turn-local and admitted task identities remain authoritative independently of session defaults.
+    // Resolve an ordinary turn once before its first state action, without starting personal maintenance.
+    // Missing or unusable identities clear the previous binding, while explicit turns and admitted tasks keep their own scope.
     fn resolve_actor_id_from_context(&self) {
         if self
             .current_turn_actor_context()
@@ -3523,6 +3605,8 @@ impl RuntimeAgent {
         if let Some(ref am_config) = self.actor_memory_config
             && am_config.identification.method == ai_agents_facts::IdentificationMethod::FromContext
             && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+            && !crate::autonomy::current_execution()
+                .is_some_and(|run| Arc::ptr_eq(&run.owner.gate, &self.root_turn_gate))
         {
             let value = am_config
                 .identification
@@ -3629,71 +3713,72 @@ impl RuntimeAgent {
         }
     }
 
+    // Apply staged writes to the preview before attaching the current turn's structural identity.
     fn build_context_with_staged(&self, staged: &HashMap<String, Value>) -> HashMap<String, Value> {
-        let context = self.build_context_with_overlays();
-        let mut root = Value::Object(context.into_iter().collect());
+        let mut root = Value::Object(self.build_context_with_overlays().into_iter().collect());
         for (path, value) in staged {
             if let Ok(updated) = ai_agents_core::set_dot_path(root.clone(), path, value.clone()) {
                 root = updated;
             }
         }
         match root {
-            Value::Object(obj) => obj.into_iter().collect(),
+            Value::Object(obj) => {
+                let mut context = obj.into_iter().collect();
+                self.overlay_turn_identity(&mut context);
+                context
+            }
             _ => HashMap::new(),
         }
     }
 
+    // Reserved interaction fields come from the live turn, including absence after an invalid context ID.
+    // Preserve unrelated host fields without letting a supplied value impersonate a previous actor.
+    fn overlay_turn_identity(&self, context: &mut HashMap<String, Value>) {
+        let turn = self.current_turn_actor_context().unwrap_or_default();
+        let actor = self.effective_actor_id();
+        if actor.is_none() && turn.is_empty() && !context.contains_key("interaction") {
+            return;
+        }
+        let interaction = context.entry("interaction".into()).or_default();
+        if !interaction.is_object() {
+            if actor.is_none() && turn.is_empty() {
+                return;
+            }
+            *interaction = Value::Object(Default::default());
+        }
+        if let Some(fields) = interaction.as_object_mut() {
+            for (key, value) in [
+                ("origin_actor_id", turn.origin_actor_id),
+                ("sender_agent_id", turn.sender_agent_id),
+                ("actor_id", actor),
+            ] {
+                match value {
+                    Some(id) => {
+                        fields.insert(key.into(), Value::String(id));
+                    }
+                    None => {
+                        fields.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Look up only the current actor's relationship before adding authoritative identity fields.
     fn build_context_with_overlays(&self) -> HashMap<String, Value> {
         let mut context = self.context_manager.get_all();
-        let mut root = Value::Object(context.clone().into_iter().collect());
-
-        if let Some(turn_ctx) = self.current_turn_actor_context() {
-            if let Some(ref origin_actor_id) = turn_ctx.origin_actor_id
-                && let Ok(updated) = ai_agents_core::set_dot_path(
-                    root.clone(),
-                    "interaction.origin_actor_id",
-                    serde_json::json!(origin_actor_id),
-                )
-            {
-                root = updated;
-            }
-            if let Some(ref sender_agent_id) = turn_ctx.sender_agent_id
-                && let Ok(updated) = ai_agents_core::set_dot_path(
-                    root.clone(),
-                    "interaction.sender_agent_id",
-                    serde_json::json!(sender_agent_id),
-                )
-            {
-                root = updated;
-            }
-        }
-
-        if let Some(ref actor_id) = self.effective_actor_id()
-            && let Ok(updated) = ai_agents_core::set_dot_path(
-                root.clone(),
-                "interaction.actor_id",
-                serde_json::json!(actor_id),
-            )
-        {
-            root = updated;
-        }
-
         if let Some(manager) = self.relationship_manager.as_ref()
             && let Some(actor_id) = self.effective_actor_id()
             && let Some(value) = manager.to_context_value(&actor_id)
-            && let Ok(updated) = ai_agents_core::set_dot_path(
-                root.clone(),
+            && let Ok(Value::Object(obj)) = ai_agents_core::set_dot_path(
+                Value::Object(context.clone().into_iter().collect()),
                 &manager.config().injection.context_path,
                 value,
             )
         {
-            root = updated;
-        }
-
-        if let Value::Object(obj) = root {
             context = obj.into_iter().collect();
         }
-
+        self.overlay_turn_identity(&mut context);
         context
     }
 
@@ -3824,92 +3909,11 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Relationship updates use the same actor span as background maintenance while retaining task failure semantics.
+    // Ordinary chat may continue after a failed evaluation; managed runs must account for it.
     async fn auto_update_relationship(&self) -> Result<()> {
-        let Some(manager) = self.relationship_manager.as_ref() else {
-            return Ok(());
-        };
-        let Some(actor_id) = self.effective_actor_id() else {
-            return Ok(());
-        };
-        if !manager.config().auto_update.enabled {
-            if let Err(error) = self.persist_actor_relationship(&actor_id).await {
-                return self.maintenance_failure(error);
-            }
-            return Ok(());
-        }
-
-        let recent_messages = manager.config().auto_update.recent_messages;
-        let messages = match self.memory.get_messages(None).await {
-            Ok(messages) => messages,
-            Err(e) => {
-                warn!(actor = %actor_id, error = %e, "failed to read messages for relationship update");
-                return self.maintenance_failure(e);
-            }
-        };
-        let mut messages = match self.scoped_actor_messages(messages) {
-            Ok(messages) => messages,
-            Err(error) => {
-                warn!(actor = %actor_id, error = %error, "failed to project native history for relationship update");
-                return self.maintenance_failure(error);
-            }
-        };
-
-        messages.drain(..messages.len().saturating_sub(recent_messages));
-        if messages.is_empty() {
-            return Ok(());
-        }
-        match self
-            .observe_purpose(
-                ObservationPurpose::RelationshipUpdate,
-                manager.propose_update(&actor_id, &messages),
-            )
-            .await
-        {
-            Ok(proposal) => {
-                crate::autonomy::work::maintenance_effect();
-                let update = match manager.apply_evaluation(&actor_id, proposal) {
-                    Ok(update) => update,
-                    Err(error) => return self.maintenance_failure(error),
-                };
-                if !update.changes.is_empty() {
-                    self.hooks
-                        .on_relationship_change(&actor_id, &update.changes)
-                        .await;
-                }
-                if let Some(ref event) = update.event {
-                    self.hooks.on_notable_event(&actor_id, event).await;
-                }
-                let persisted = match self.persist_actor_relationship(&actor_id).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        warn!(actor = %actor_id, error = %e, "failed to persist relationship");
-                        self.maintenance_failure(e)?;
-                        false
-                    }
-                };
-                if !update.changes.is_empty() || update.event.is_some() {
-                    let changed_dimensions: Vec<String> = update
-                        .changes
-                        .iter()
-                        .map(|change| format!("{}:{}", change.perspective, change.dimension))
-                        .collect();
-                    info!(
-                        actor_id = %actor_id,
-                        change_count = update.changes.len(),
-                        changed_dimensions = ?changed_dimensions,
-                        event_present = update.event.is_some(),
-                        persisted = persisted,
-                        "relationship updated"
-                    );
-                } else {
-                    debug!(actor_id = %actor_id, persisted = persisted, "relationship evaluation ran but found no changes");
-                }
-            }
-            Err(e) => {
-                warn!(actor = %actor_id, error = %e, "relationship update failed");
-                self.maintenance_failure(e)?;
-            }
+        if let Err(error) = Box::pin(self.process_relationships(false)).await {
+            warn!(%error, "relationship maintenance failed");
+            return self.maintenance_failure(error);
         }
         Ok(())
     }
@@ -3924,45 +3928,18 @@ impl RuntimeAgent {
         }
     }
 
-    /// Runs conversational fact extraction once; managed failures propagate without changing ordinary best-effort chat.
+    // No-op and failed extraction have distinct receipts even when chat itself succeeds.
     async fn auto_extract_facts(&self) -> Result<()> {
-        let should_extract = self
-            .facts_config
-            .as_ref()
-            .map(|c| c.enabled && c.auto_extract)
-            .unwrap_or(false);
-
-        if !should_extract {
-            debug!("fact extraction skipped because auto extraction is disabled");
-            return Ok(());
-        }
-
-        let msgs_since = *self.actor_window.read().count.read();
-        if msgs_since < 2 {
-            debug!(
-                messages_since_extraction = msgs_since,
-                "fact extraction skipped until threshold is reached"
-            );
-            return Ok(());
-        }
-
-        match self.extract_facts_with_source(msgs_since, "auto").await {
-            Ok(facts) => {
-                if !facts.is_empty() {
-                    *self.actor_window.read().count.write() = 0;
-                } else {
-                    debug!("fact extraction ran but found no new facts");
-                }
-            }
-            Err(e) => {
-                warn!("fact extraction failed: {}", e);
-                self.maintenance_failure(e)?;
-            }
+        if let Err(error) = Box::pin(self.process_facts(false, false)).await {
+            warn!(%error, "fact maintenance failed");
+            return self.maintenance_failure(error);
         }
         Ok(())
     }
 
+    /// Keep the configured baseline separate from later evolution and snapshot contents.
     pub fn with_persona(mut self, manager: Arc<ai_agents_persona::PersonaManager>) -> Self {
+        self.initial_persona = Some(Box::new(manager.snapshot()));
         self.persona_manager = Some(manager);
         self
     }
@@ -4210,6 +4187,22 @@ impl RuntimeAgent {
         self
     }
 
+    /// Install once before hosting to let a trusted operator satisfy a tool's default confirmation.
+    /// The callback must match the actual implementation, bind the current call and enforce revocation at effect entry.
+    /// Return only a static audit reason, never arguments or secrets. None keeps individual review.
+    /// Explicit action rules, retained responses, configured HITL, validation and reviewed choices are not delegated.
+    pub fn install_host_confirmation<F>(&self, decide: F) -> Result<()>
+    where
+        F: Fn(&RuntimeAgent, &Arc<dyn ai_agents_core::Tool>, &str, &Value) -> Option<&'static str>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.host_confirmation
+            .set(Box::new(decide))
+            .map_err(|_| AgentError::Config("Host confirmation already installed".into()))
+    }
+
     /// Returns the host-only runtime control handle.
     pub fn runtime_control(&self) -> RuntimeControlHandle {
         RuntimeControlHandle {
@@ -4346,7 +4339,9 @@ impl RuntimeAgent {
         self.message_filters.write().insert(name.into(), filter);
     }
 
-    /// Updates host context only under compatible run ownership; raw host handles remain trusted integrations.
+    /// Update session context under compatible run ownership.
+    /// The ordinary turn gate does not exclude host writes.
+    /// Coordinate all writers, including raw manager handles, through stream consumption.
     pub fn set_context(&self, key: &str, value: Value) -> Result<()> {
         let _mutations = self
             .autonomy_mutations
@@ -4480,7 +4475,7 @@ impl RuntimeAgent {
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(&from_state).await?;
+        self.execute_state_exit_actions(&from_state, None).await?;
 
         let admission = self.disambiguation_admission.write().await;
         if sm.current() != from_state
@@ -4498,7 +4493,7 @@ impl RuntimeAgent {
         let is_reentry = Self::state_was_previously_entered(&entered, &from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
+        self.execute_state_enter_actions(&entered, is_reentry, None)
             .await?;
         drop(reservation);
         info!(to = %entered, "Manual state transition");
@@ -4574,6 +4569,7 @@ impl RuntimeAgent {
             manager.remove(actor_id);
         }
         self.actor_facts_cache.write().remove(actor_id);
+        self.pending.read().write().forget(actor_id);
         // A later extraction must not repopulate erased facts from this actor's pre-deletion span.
         let mut window = self.actor_window.write();
         if window.owner.as_deref() == Some(actor_id) {
@@ -4589,8 +4585,9 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Install defaults only at construction. Legacy restores must not silently acquire an expiry.
-    pub(crate) fn initialize_session_metadata(&self, config: ai_agents_facts::SessionConfig) {
+    // New conversations use construction defaults, never a previous snapshot's tags or expiry.
+    pub(crate) fn initialize_session_metadata(&mut self, config: ai_agents_facts::SessionConfig) {
+        self.session_defaults = config.clone();
         let mut meta = self.session_metadata.write();
         meta.tags = config.tags;
         meta.ttl_seconds = config.ttl_seconds;
@@ -4729,7 +4726,9 @@ impl RuntimeAgent {
         }
     }
 
+    /// Capture a usable session, including from an owning turn, while excluding concurrent restore.
     pub async fn save_state(&self) -> Result<AgentSnapshot> {
+        let _session = self.session_read()?;
         let memory_snapshot = self.memory.snapshot().await?;
         let state_machine_snapshot = self.state_machine.as_ref().map(|sm| sm.snapshot());
         let context_snapshot = self.context_manager.snapshot();
@@ -4806,8 +4805,9 @@ impl RuntimeAgent {
         Ok(prepared)
     }
 
-    /// Save state including spawned agents manifest, failing before storage on incomplete hierarchy declarations.
+    /// Cover both the snapshot and its registry manifest with one session read lease.
     pub async fn save_state_full(&self) -> Result<AgentSnapshot> {
+        let _session = self.session_read()?;
         let mut snapshot = self.save_state().await?;
         if let Some(ref registry) = self.spawner_registry {
             let entries = registry.persistence_entries()?;
@@ -4834,54 +4834,30 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    /// Restore ordinary session state outside foreground ownership; transcript bytes cannot recreate a live completion receipt.
-    pub async fn restore_state(&self, snapshot: AgentSnapshot) -> Result<()> {
-        self.check_autonomy_access()?;
-        self.validate_incomplete_memory_restore(&snapshot.memory)?;
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        let _admission = self.disambiguation_admission.write().await;
-        if self.state_transition_reserved.load(Ordering::SeqCst) {
-            return Err(AgentError::Other(
-                "Cannot restore state while a state transition is in progress".to_string(),
+    // Raw snapshots and versioned image commits cannot silently discard private pending work.
+    pub(super) fn require_settled_inputs(&self) -> Result<()> {
+        if self.background_maintenance.unfinished_count() != 0
+            || !self.pending.read().read().is_empty()
+        {
+            return Err(AgentError::Persistence(
+                "flush pending actor memory before saving".into(),
             ));
         }
-        self.invalidate_pending_confirmation("state_restore").await;
-        *self.pending_skill_id.write() = None;
-        if let Some(disambiguator) = self.disambiguation_manager.as_ref() {
-            disambiguator.clear_pending().await;
-        }
-        self.completed_exchange.write().take();
-        self.clear_session_images();
-        self.memory.restore(snapshot.memory).await?;
-        *self.actor_window.write() = ActorWindow {
-            bounded: true,
-            ..Default::default()
-        };
-        self.active_native_exchanges.write().clear();
-
-        if let (Some(sm), Some(sm_snapshot)) = (&self.state_machine, snapshot.state_machine)
-            && !sm_snapshot.current_state.is_empty()
-        {
-            sm.restore(sm_snapshot)?;
-        }
-
-        self.context_manager.restore(snapshot.context);
-
-        if let (Some(persona_value), Some(persona_manager)) =
-            (snapshot.persona, &self.persona_manager)
-        {
-            persona_manager.restore_from_value(persona_value)?;
-        }
-
-        if let (Some(relationship_value), Some(relationship_manager)) =
-            (snapshot.relationships, &self.relationship_manager)
-        {
-            relationship_manager.restore_from_value(relationship_value)?;
-        }
-
-        info!(agent_id = %snapshot.agent_id, "State restored");
         Ok(())
+    }
+
+    /// Replace an idle session after validating its enabled components, without binding a storage name.
+    /// A rejected candidate preserves the live session. Rebuild after interrupted or unverified custom memory recovery.
+    pub async fn restore_state(&self, snapshot: AgentSnapshot) -> Result<()> {
+        let reservation = self.reserve_session_restore()?;
+        let stored = StoredSessionRestore {
+            pending: Default::default(),
+            images: None,
+            snapshot,
+            metadata: None,
+        };
+        let prepared = reservation.prepare(None, stored)?;
+        Box::pin(session_restore::Prepared::apply(vec![prepared], None)).await
     }
 
     /// Export without rebinding. Durable originals require the installed host handle.
@@ -4894,6 +4870,7 @@ impl RuntimeAgent {
                 .await
                 .map(|_| ());
         }
+        self.require_settled_inputs()?;
         let snapshot = self.save_state().await?;
         storage.save(session_id, &snapshot).await
     }
@@ -4909,6 +4886,7 @@ impl RuntimeAgent {
             self.check_image_storage(storage)?;
             if let Some(record) = self.image_record(session_id).await? {
                 return Ok(Some(StoredSessionRestore {
+                    pending: Default::default(),
                     snapshot: record.snapshot,
                     metadata: Some(record.metadata),
                     images: Some((record.generation, record.manifest)),
@@ -4922,151 +4900,46 @@ impl RuntimeAgent {
         let Some((snapshot, metadata)) = storage.load_session_record(session_id).await? else {
             return Ok(None);
         };
+        let actor = metadata.as_ref().and_then(|m| m.actor_id.as_deref());
+        let inputs = if let Some(actor) = actor {
+            storage
+                .load_session_inputs(session_id, &snapshot, actor)
+                .await?
+        } else {
+            Vec::new()
+        };
+        if !inputs.is_empty()
+            && (snapshot.agent_id != self.info.id
+                || !self
+                    .storage()
+                    .is_some_and(|s| std::ptr::addr_eq(s.as_ref(), storage))
+                || self.background_maintenance.unfinished_count() != 0)
+        {
+            return Err(AgentError::Persistence(
+                "pending input requires the original, idle actor store".into(),
+            ));
+        }
+        let pending = self.decode_session_inputs(inputs, actor)?;
         Ok(Some(StoredSessionRestore {
+            pending,
             snapshot,
             metadata,
             images: None,
         }))
     }
 
-    // Retain the live span and its actual counter for rollback, not for export to another runtime.
-    async fn capture_session_restore_point(&self) -> Result<RuntimeSessionRestorePoint> {
-        let actor_window = self.actor_window.read().clone();
-        Ok(RuntimeSessionRestorePoint {
-            actor_window,
-            images: self.image_session.as_ref().map(|s| s.read().clone()),
-            snapshot: self.save_state().await?,
-            metadata: self.session_metadata(),
-            actor_id: self.actor_id(),
-            session_id: self.current_session_id.read().clone(),
-        })
-    }
-
-    // Restore identity from the snapshot but preserve host retention overrides, including an explicit no-expiry.
-    async fn apply_session_restore_unchecked(
-        &self,
-        session_id: &str,
-        stored: StoredSessionRestore,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        self.restore_state(stored.snapshot).await?;
-        let metadata = stored.metadata.unwrap_or_default();
-        if let Some(actor_id) = metadata.actor_id.as_deref() {
-            self.set_actor_id(actor_id)?;
-        } else {
-            self.clear_actor_id()?;
-        }
-        let mut metadata = metadata;
-        if let Some((tags, ttl)) = self.metadata_override.read().as_ref() {
-            metadata.tags.clone_from(tags);
-            metadata.ttl_seconds = *ttl;
-        }
-        *self.session_metadata.write() = metadata;
-        *self.current_session_id.write() = Some(session_id.to_string());
-        self.apply_image_record(session_id, stored.images);
-        Ok(())
-    }
-
-    // Reattach the original counter, including any settled maintenance, only after restoring its owner.
-    async fn restore_session_restore_point(
-        &self,
-        restore_point: &RuntimeSessionRestorePoint,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        self.restore_state(restore_point.snapshot.clone()).await?;
-        if let Some(actor_id) = restore_point.actor_id.as_deref() {
-            self.set_actor_id(actor_id)?;
-        } else {
-            self.clear_actor_id()?;
-        }
-        *self.actor_window.write() = restore_point.actor_window.clone();
-        *self.session_metadata.write() = restore_point.metadata.clone();
-        *self.current_session_id.write() = restore_point.session_id.clone();
-        self.rollback_images(restore_point.images.clone());
-        Ok(())
-    }
-
-    // A foreground task cannot reserve a partially applied session or prevent its rollback.
-    async fn apply_session_restore(
-        &self,
-        session_id: &str,
-        stored: StoredSessionRestore,
-    ) -> Result<()> {
-        let _mutations = self.autonomy_mutations.read().await;
-        self.check_autonomy_access()?;
-        let before = self.capture_session_restore_point().await?;
-        if let Err(error) = self
-            .apply_session_restore_unchecked(session_id, stored)
-            .await
-        {
-            return match self.restore_session_restore_point(&before).await {
-                Ok(()) => Err(error),
-                Err(rollback_error) => {
-                    self.clear_session_images();
-                    Err(AgentError::Other(format!(
-                        "Session restore failed: {error}; rollback failed: {rollback_error}"
-                    )))
-                }
-            };
-        }
-        Ok(())
-    }
-
-    // Revoke selections on every component whose rollback cannot be confirmed.
-    async fn rollback_session_restore_set(
-        parent: Option<(&RuntimeAgent, &RuntimeSessionRestorePoint)>,
-        children: &[(String, Arc<RuntimeAgent>, RuntimeSessionRestorePoint)],
-    ) -> Vec<String> {
-        let mut errors = Vec::new();
-        if let Some((agent, restore_point)) = parent
-            && let Err(error) = agent.restore_session_restore_point(restore_point).await
-        {
-            agent.clear_session_images();
-            errors.push(format!("parent: {error}"));
-        }
-        for (id, agent, restore_point) in children {
-            if let Err(error) = agent.restore_session_restore_point(restore_point).await {
-                agent.clear_session_images();
-                errors.push(format!("child '{id}': {error}"));
-            }
-        }
-        errors
-    }
-
-    fn restore_failure(error: impl std::fmt::Display, rollback_errors: Vec<String>) -> AgentError {
-        if rollback_errors.is_empty() {
-            AgentError::Other(format!(
-                "Session restore failed: {error}; runtime state was rolled back"
-            ))
-        } else {
-            AgentError::Other(format!(
-                "Session restore failed: {error}; rollback also failed for {}",
-                rollback_errors.join(", ")
-            ))
-        }
-    }
-
-    /// Restore into a fresh epoch, never retaining a borrowed storage reference.
+    /// Read one named session into an idle runtime. Only a missing record returns false.
+    /// The load, validation and publication share one reservation and never reenter direct restore.
     pub async fn load_from(&self, storage: &dyn AgentStorage, session_id: &str) -> Result<bool> {
-        let _root = if self.persistent_images() {
-            Some(
-                self.root_turn_gate
-                    .try_lock()
-                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
-            )
-        } else {
-            None
-        };
+        let reservation = self.reserve_session_restore()?;
         let Some(stored) = self.load_session_restore(storage, session_id).await? else {
             return Ok(false);
         };
-        self.apply_session_restore(session_id, stored).await?;
+        let prepared = reservation.prepare(Some(session_id), stored)?;
+        Box::pin(session_restore::Prepared::apply(vec![prepared], None)).await?;
         Ok(true)
     }
 
-    /// Persist just this agent; versioned images still require their own review and commit.
     pub async fn save_session(&self, session_id: &str) -> Result<()> {
         if self.persistent_images() {
             let review = self.review_image_save(session_id).await?;
@@ -5130,7 +5003,12 @@ impl RuntimeAgent {
         };
         metadata.last_active = snapshot.timestamp;
         metadata.message_count = snapshot.memory.messages.len();
-        if storage.supports(StorageCapability::SessionMetadata) {
+        let inputs = self.pending_session_inputs(metadata.actor_id.as_deref())?;
+        if !inputs.is_empty() {
+            storage
+                .save_session_inputs(session_id, &snapshot, &metadata, &inputs)
+                .await?;
+        } else if storage.supports(StorageCapability::SessionMetadata) {
             storage
                 .save_snapshot_with_metadata(session_id, &snapshot, &metadata)
                 .await?;
@@ -5146,6 +5024,7 @@ impl RuntimeAgent {
             live.last_active = metadata.last_active;
             live.message_count = metadata.message_count;
         }
+        self.conversation.write().storage_bound = true;
         drop(lease);
         drop(root);
         if previous.as_deref() != Some(session_id) {
@@ -5164,7 +5043,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Restore this runtime and its complete saved child topology from one named session.
+    /// Validate every retained and staged participant before publishing a named session and its topology.
+    /// Conflicting root turns, live tasks and changed registry bindings prevent publication.
     pub async fn restore_session_full(&self, session_id: &str) -> Result<usize> {
         self.init_storage().await?;
         let storage = self.storage.read().clone().ok_or_else(|| {
@@ -5172,15 +5052,12 @@ impl RuntimeAgent {
                 "No storage configured. Use with_storage_config() or with_storage() first".into(),
             )
         })?;
-        let _root = if self.persistent_images() {
-            Some(
-                self.root_turn_gate
-                    .try_lock()
-                    .map_err(|_| AgentError::Persistence("session busy".into()))?,
-            )
-        } else {
-            None
-        };
+        let parent = self.reserve_session_restore()?;
+        let original_entries = self
+            .spawner_registry
+            .as_ref()
+            .map(|registry| registry.reconstruction_entries())
+            .unwrap_or_default();
         let target_parent = self
             .load_session_restore(storage.as_ref(), session_id)
             .await?
@@ -5242,6 +5119,14 @@ impl RuntimeAgent {
                 .as_ref()
                 .and_then(|registry| registry.get_spawned(&entry.id))
             {
+                if prepared_spec.output_policy() != live.agent.tool_output_policy()
+                    || prepared_spec.fact_interval() != live.agent.fact_interval()
+                    || prepared_spec.compaction_policy() != live.agent.compaction_policy()
+                {
+                    return Err(AgentError::Config(
+                        "saved memory policy differs from the live child".into(),
+                    ));
+                }
                 if prepared_spec.image_policy() != live.agent.image_policy() {
                     return Err(AgentError::Config(
                         "saved child image policy differs from the live child".into(),
@@ -5268,154 +5153,69 @@ impl RuntimeAgent {
             prepared.push((entry.id, prepared_spec));
         }
 
-        let current_ids = registry
-            .as_ref()
-            .map(|registry| {
-                registry
-                    .list()
-                    .into_iter()
-                    .map(|info| info.id)
-                    .collect::<HashSet<_>>()
-            })
-            .unwrap_or_default();
-        let removal_count = current_ids.difference(&target_ids).count();
-        let additions = prepared
+        let current_ids: HashSet<_> = original_entries
             .iter()
+            .map(|entry| entry.id.clone())
+            .collect();
+        let removal_count = current_ids.difference(&target_ids).count();
+        let additions: Vec<_> = prepared
+            .into_iter()
             .filter(|(id, _)| !current_ids.contains(id))
-            .cloned()
-            .collect::<Vec<_>>();
-
-        let mut existing = Vec::new();
-        if let Some(registry) = registry.as_ref() {
-            for (id, _) in prepared.iter().filter(|(id, _)| current_ids.contains(id)) {
-                let agent = registry.get(id).ok_or_else(|| {
-                    AgentError::Config(format!("Retained child disappeared during restore: {id}"))
-                })?;
-                let child_storage = agent.storage().ok_or_else(|| {
-                    AgentError::Config(format!("Child '{id}' has no storage for session restore"))
-                })?;
-                if target_parent.images.is_some() {
-                    self.check_image_child(id, &agent)?;
-                }
-                let stored = agent
-                    .load_session_restore(child_storage.as_ref(), session_id)
-                    .await?
-                    .ok_or_else(|| {
-                        AgentError::Persistence(format!(
-                            "Child '{id}' has no saved session '{session_id}'"
-                        ))
-                    })?;
-                Self::check_child_generation(&target_parent, id, &stored)?;
-                existing.push((id.clone(), agent, stored));
-            }
-        }
-
+            .collect();
         let mut staged = Vec::with_capacity(additions.len());
-        if !additions.is_empty() {
-            let spawner = spawner
-                .as_ref()
-                .expect("restored additions require a spawner");
-            let reservations = spawner.reserve_restore_capacity(additions.len(), removal_count)?;
-            for ((id, spec), reservation) in additions.into_iter().zip(reservations) {
-                let spawned = spawner
-                    .spawn_with_reserved_capacity(id.clone(), spec, reservation)
-                    .await?;
-                let child_storage = spawned.agent.storage().ok_or_else(|| {
-                    AgentError::Config(format!("Child '{id}' has no storage for session restore"))
-                })?;
-                if target_parent.images.is_some() {
-                    self.check_image_child(&id, &spawned.agent)?;
-                }
-                let stored = spawned
-                    .agent
-                    .load_session_restore(child_storage.as_ref(), session_id)
-                    .await?
-                    .ok_or_else(|| {
-                        AgentError::Persistence(format!(
-                            "Child '{id}' has no saved session '{session_id}'"
-                        ))
-                    })?;
-                Self::check_child_generation(&target_parent, &id, &stored)?;
-                staged.push((spawned, stored));
-            }
-        } else if let Some(spawner) = spawner.as_ref() {
-            spawner.reserve_restore_capacity(0, removal_count)?;
-        }
-
-        // Retained children must not cross a root write while the restore set is applied.
-        let mut _child_gates = Vec::new();
-        if target_parent.images.is_some() {
-            for (_, child, _) in &existing {
-                _child_gates.push(
-                    child
-                        .root_turn_gate
-                        .clone()
-                        .try_lock_owned()
-                        .map_err(|_| AgentError::Persistence("child session busy".into()))?,
+        if let Some(spawner) = spawner.as_ref() {
+            let capacity = spawner.reserve_restore_capacity(additions.len(), removal_count)?;
+            for ((id, spec), reservation) in additions.into_iter().zip(capacity) {
+                staged.push(
+                    spawner
+                        .spawn_with_reserved_capacity(id, spec, reservation)
+                        .await?,
                 );
             }
         }
-        let parent_before = self.capture_session_restore_point().await?;
-        let mut existing_before = Vec::with_capacity(existing.len());
-        for (id, agent, _) in &existing {
-            existing_before.push((
-                id.clone(),
-                Arc::clone(agent),
-                agent.capture_session_restore_point().await?,
-            ));
-        }
 
-        //
-        // Every record is loaded before runtime state changes. Registry replacement is the final topology commit point.
-        //
-        for (_, agent, stored) in &existing {
-            if let Err(error) = agent
-                .apply_session_restore_unchecked(session_id, stored.clone())
-                .await
-            {
-                drop(staged);
-                let rollback_errors =
-                    Self::rollback_session_restore_set(None, &existing_before).await;
-                return Err(Self::restore_failure(error, rollback_errors));
+        // Own the actual runtime handles independently of the staged registry entries.
+        let children: Vec<_> = original_entries
+            .iter()
+            .filter(|e| target_ids.contains(&e.id))
+            .map(|e| (e.id.clone(), e.agent.clone()))
+            .chain(staged.iter().map(|e| (e.id.clone(), e.agent.clone())))
+            .collect();
+        let mut records = Vec::with_capacity(children.len() + 1);
+        for (id, child) in &children {
+            let reservation = child.reserve_session_restore()?;
+            let child_storage = child.storage().ok_or_else(|| {
+                AgentError::Config(format!("Child '{id}' has no storage for session restore"))
+            })?;
+            if target_parent.images.is_some() {
+                self.check_image_child(id, child)?;
             }
+            let stored = child
+                .load_session_restore(child_storage.as_ref(), session_id)
+                .await?
+                .ok_or_else(|| {
+                    AgentError::Persistence(format!(
+                        "Child '{id}' has no saved session '{session_id}'"
+                    ))
+                })?;
+            Self::check_child_generation(&target_parent, id, &stored)?;
+            records.push((reservation, stored));
         }
-        for (spawned, stored) in &staged {
-            if let Err(error) = spawned
-                .agent
-                .apply_session_restore_unchecked(session_id, stored.clone())
-                .await
-            {
-                drop(staged);
-                let rollback_errors =
-                    Self::rollback_session_restore_set(None, &existing_before).await;
-                return Err(Self::restore_failure(error, rollback_errors));
-            }
-        }
-        if let Err(error) = self
-            .apply_session_restore_unchecked(session_id, target_parent)
-            .await
-        {
-            drop(staged);
-            let rollback_errors =
-                Self::rollback_session_restore_set(Some((self, &parent_before)), &existing_before)
-                    .await;
-            return Err(Self::restore_failure(error, rollback_errors));
-        }
-
-        if let Some(registry) = registry.as_ref()
-            && let Err(error) = registry
-                .reconcile(
-                    &target_ids,
-                    staged.into_iter().map(|(spawned, _)| spawned).collect(),
-                )
-                .await
-        {
-            let rollback_errors =
-                Self::rollback_session_restore_set(Some((self, &parent_before)), &existing_before)
-                    .await;
-            return Err(Self::restore_failure(error, rollback_errors));
-        }
-
+        // Finish storage callbacks before a prepared memory commit can hold a backing store lock.
+        records.push((parent, target_parent));
+        let group = records
+            .into_iter()
+            .map(|(reservation, stored)| reservation.prepare(Some(session_id), stored))
+            .collect::<Result<Vec<_>>>()?;
+        let topology = registry
+            .as_deref()
+            .map(|registry| session_restore::Topology {
+                registry,
+                expected: &original_entries,
+                target: &target_ids,
+                additions: staged,
+            });
+        Box::pin(session_restore::Prepared::apply(group, topology)).await?;
         Ok(target_ids.len())
     }
 
@@ -5709,6 +5509,7 @@ impl RuntimeAgent {
     }
 
     // Selects overflow summarization independently of compacting memory and keeps native-safe boundaries.
+    // A partial provider reply must not replace history, even in this temporary projection.
     async fn summarize_context(
         &self,
         messages: &mut Vec<ChatMessage>,
@@ -5775,6 +5576,22 @@ impl RuntimeAgent {
         )?;
 
         let summary_msgs = vec![ChatMessage::user(&summary_prompt)];
+        let summary_limit = summarizer
+            .input_token_limit()
+            .into_iter()
+            .chain(
+                self.request_compaction
+                    .as_ref()
+                    .map(|_| self.max_context_tokens),
+            )
+            .min();
+        if summary_limit.is_some_and(|limit| {
+            ai_agents_memory::estimate_message_tokens(&summary_msgs[0]) > limit
+        }) {
+            return Err(AgentError::MemoryError(
+                "context summary exceeds auxiliary input limit".into(),
+            ));
+        }
         let response = self
             .observe_purpose(
                 ObservationPurpose::Summarization,
@@ -5784,7 +5601,7 @@ impl RuntimeAgent {
 
         let summary_message = ChatMessage::system(format!(
             "[Previous conversation summary]\n{}",
-            response.content
+            ai_agents_memory::completed_summary(response)?
         ));
 
         *messages = vec![system_msg, summary_message];
@@ -6245,10 +6062,49 @@ impl RuntimeAgent {
         self.observation_mutations.load(Ordering::Acquire)
     }
 
+    // A read hint is advisory but still depends on the original policy, registry and state generation.
+    // Rechecking after start hooks also catches a scope narrowed and restored before the provider poll.
+    fn working_reads_current(&self, context: &crate::autonomy::WorkingSet) -> bool {
+        if context
+            .lookups
+            .iter()
+            .any(|args| !self.working_output_current(args))
+        {
+            return false;
+        }
+        if context.reads.is_empty() {
+            return true;
+        }
+        let safety = self.runtime_safety_snapshot();
+        let state = self.state_machine.as_ref().map(|s| s.generation());
+        !safety.emergency_deny
+            && context.reads.iter().all(|r| {
+                r.policy == safety.tool_security.policy_version()
+                    && r.registry == self.tools.version()
+                    && r.control == safety.version
+                    && r.state == state
+            })
+    }
+
     // Rebinds feedback to the live owner, mutation clock and actual selected host source before provider dispatch.
     fn task_validation_feedback_guard(
         &self,
+        working: Option<&Arc<crate::autonomy::WorkingSet>>,
     ) -> Result<Option<Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission>>> {
+        if let Some(context) = working {
+            let execution = crate::autonomy::current_execution()
+                .ok_or_else(|| AgentError::Config("task context has no live owner".into()))?;
+            let guard: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission> =
+                Arc::new(ValidationFeedbackAdmission {
+                    execution: Arc::downgrade(&execution),
+                    source: ValidationSource::Working(context.clone(), self.weak_task_handle()),
+                    mutation_clock: self.observation_mutations.clone(),
+                    expected_epoch: context.epoch,
+                    target_admission: context.targets.clone(),
+                });
+            guard.validate()?;
+            return Ok(Some(guard));
+        }
         let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate) else {
             return Ok(None);
         };
@@ -6288,7 +6144,7 @@ impl RuntimeAgent {
         let guard: Arc<dyn ai_agents_core::autonomy::TaskFinalAdmission> =
             Arc::new(ValidationFeedbackAdmission {
                 execution: Arc::downgrade(&execution),
-                identity,
+                source: ValidationSource::Command(Box::new(identity)),
                 mutation_clock: self.observation_mutations.clone(),
                 expected_epoch: epoch,
                 target_admission,
@@ -6304,7 +6160,7 @@ impl RuntimeAgent {
         ephemeral_user_message: Option<&str>,
         include_tool_prompt: bool,
         include_validation_feedback: bool,
-    ) -> Result<Vec<ChatMessage>> {
+    ) -> Result<MainPrompt> {
         let instructions = self.load_work_instructions().await?;
         self.build_messages_with_instructions(
             fire_persona_hooks,
@@ -6312,6 +6168,7 @@ impl RuntimeAgent {
             include_tool_prompt,
             include_validation_feedback,
             instructions.as_deref(),
+            None,
         )
         .await
     }
@@ -6328,7 +6185,8 @@ impl RuntimeAgent {
         include_tool_prompt: bool,
         include_validation_feedback: bool,
         instructions: Option<&str>,
-    ) -> Result<Vec<ChatMessage>> {
+        recipient: Option<(&Arc<dyn LLMProvider>, &MainToolProtocol)>,
+    ) -> Result<MainPrompt> {
         let mut system_prompt = self
             .get_effective_system_prompt_with_persona_hooks(fire_persona_hooks, include_tool_prompt)
             .await?;
@@ -6345,7 +6203,15 @@ impl RuntimeAgent {
         let mut context = self.memory.get_context().await?;
         let incomplete_native = context.incomplete_native_message();
         context.incomplete_native_exchanges.clear();
-        let live_count = if ephemeral_user_message.is_none()
+        // Select history before computing input anchors and compaction offsets. A retired page cannot recreate its private call.
+        self.omit_retired_lookups(&mut context.messages)?;
+        let live_count = if self.request_compaction.is_some()
+            && ephemeral_user_message.is_none()
+            && (ImageTurn::current(self).is_some()
+                || crate::autonomy::current_turn_input(&self.root_turn_gate).is_some())
+        {
+            self.protected_input_count(&context.messages)?
+        } else if ephemeral_user_message.is_none()
             && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
         {
             let anchor = self.ordinary_input.read();
@@ -6365,7 +6231,9 @@ impl RuntimeAgent {
         };
         let history = if let Some(ref budget) = self.memory_token_budget {
             let mut allocation = budget.allocation.clone();
-            let required = context.messages[context.messages.len() - live_count..]
+            let protect =
+                live_count.saturating_add(self.request_compaction.as_ref().map_or(0, |p| p.recent));
+            let required = context.messages[context.messages.len().saturating_sub(protect)..]
                 .iter()
                 .map(ai_agents_memory::estimate_message_tokens)
                 .fold(0u32, u32::saturating_add);
@@ -6374,11 +6242,38 @@ impl RuntimeAgent {
         } else {
             context.to_llm_messages()
         };
+        // Preserve the actual selected indices; never infer controller or feedback boundaries from model text.
+        let start = 1 + usize::from(incomplete_native.is_some());
+        let mut history_range = start..start + history.len().saturating_sub(live_count);
+        // A controller-only continuation must never submit its own operator objective as past material.
+        // Keep the entire signed turn intact if its native start depends on that message.
+        if self.request_compaction.is_some()
+            && let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate)
+            && input.controller_only()
+            && let Some(operator) = history.iter().rposition(|m| {
+                m.role == ai_agents_core::Role::User
+                    && m.provenance
+                        .as_ref()
+                        .is_none_or(|p| p.run_id == input.owner.run_id && p.operator_input)
+            })
+        {
+            if operator > 0
+                || !inspect_native_history(&history)
+                    .map_err(|e| AgentError::MemoryError(e.to_string()))?
+                    .exchanges()
+                    .is_empty()
+            {
+                history_range.end = history_range.end.min(start + operator);
+            } else {
+                history_range.start = (start + 1).min(history_range.end);
+            }
+        }
         messages.extend(history);
         if let Some(user_message) = ephemeral_user_message {
             messages.push(ChatMessage::user(user_message));
         }
         let mut untrusted_feedback = None;
+        let mut working = None;
         let mut has_controller = false;
         if let Some(input) = crate::autonomy::current_turn_input(&self.root_turn_gate)
             && !input.controller_message.is_empty()
@@ -6391,6 +6286,20 @@ impl RuntimeAgent {
                 feedback = fields
                     .remove("untrusted_validation_feedback")
                     .filter(|value| !value.is_null());
+                // Only the root's first primary request receives a selected view.
+                // Both overflow paths keep it in the protected controller, outside history and judge input.
+                if include_validation_feedback
+                    && feedback.is_none()
+                    && let Some(execution) = crate::autonomy::current_execution()
+                    && Arc::ptr_eq(&execution.owner, &input.owner)
+                    && execution.is_coordinator(&self.info.id)
+                    && crate::autonomy::current_child_operation().is_none()
+                    && let Some(mut view) = { execution.working_context.lock().take() }
+                {
+                    self.bind_working_outputs(&mut view, recipient, &execution);
+                    fields.insert("working_context".into(), view.view.clone());
+                    working = Some(Arc::from(view));
+                }
                 controller = serde_json::to_string(&value)?;
             }
             messages.push(ChatMessage::system(format!(
@@ -6431,7 +6340,8 @@ impl RuntimeAgent {
                 .map_or(0, |message| self.estimate_tokens(&message.content)),
         );
 
-        if total_tokens > self.max_context_tokens {
+        // Opt-in requests defer lossy recovery until reasoning, tools and the real target are known.
+        if self.request_compaction.is_none() && total_tokens > self.max_context_tokens {
             debug!(
                 total = total_tokens,
                 limit = self.max_context_tokens,
@@ -6497,14 +6407,25 @@ impl RuntimeAgent {
             )));
         }
         let final_tokens = self.estimate_total_tokens(&messages);
-        if final_tokens > self.max_context_tokens {
+        if self.request_compaction.is_none() && final_tokens > self.max_context_tokens {
             return Err(AgentError::LLM(format!(
                 "Context overflow after recovery: {final_tokens} tokens > {} limit",
                 self.max_context_tokens
             )));
         }
         self.validate_active_native_history(&messages, true)?;
-        Ok(messages)
+        Ok(MainPrompt {
+            messages,
+            working,
+            history: history_range,
+            live: live_count + usize::from(ephemeral_user_message.is_some()),
+            committed_chat: self.request_compaction.is_some()
+                && ephemeral_user_message.is_none()
+                && crate::autonomy::current_execution().is_none()
+                && crate::autonomy::current_turn_input(&self.root_turn_gate).is_none()
+                && self.ordinary_input.read().is_some(),
+            prepared: Default::default(),
+        })
     }
 
     // Freeze the provider's tool protocol and effective grants for the current turn.
@@ -6701,10 +6622,21 @@ impl RuntimeAgent {
     // Bind the calling tool registry only while the generation future is polled, including stream opening and fallback.
     // Shared provider handles keep their original identity and cannot retain this lookup across turns.
     fn main_response<F: Future>(&self, future: F) -> impl Future<Output = F::Output> {
-        MODEL_CALL_TOOLS.scope(
-            self.tools.clone(),
+        let request = MODEL_CALL_TOOLS.scope(
+            (
+                self.tools.clone(),
+                self.output_store.as_ref().map(|_| self.weak_task_handle()),
+            ),
             self.observe_purpose(ObservationPurpose::MainResponse, future),
-        )
+        );
+        // The next response may itself be a private query before normalization identifies the operation.
+        if self.output_store.is_some() {
+            futures::future::Either::Left(ai_agents_observability::wrappers::private_payload(
+                request,
+            ))
+        } else {
+            futures::future::Either::Right(request)
+        }
     }
 
     // Freeze the effective representation for this decision. A corrective request must prepare its own payload.
@@ -6716,8 +6648,8 @@ impl RuntimeAgent {
         corrective: bool,
     ) -> Result<(std::borrow::Cow<'a, [ChatMessage]>, Option<LLMToolRequest>)> {
         if protocol.use_native {
-            self.validate_work_request_budget(messages)?;
-            if self.needs_work_request_budget_check() {
+            if self.request_compaction.is_none() && self.needs_work_request_budget_check() {
+                self.validate_work_request_budget(messages)?;
                 let definitions = serde_json::to_string(&protocol.definitions)?;
                 let total = self
                     .estimate_total_tokens(messages)
@@ -6743,7 +6675,9 @@ impl RuntimeAgent {
                 ));
             }
             let prompt = self.prompt_messages_for_tool_protocol(messages, protocol, corrective);
-            self.validate_work_request_budget(&prompt)?;
+            if self.request_compaction.is_none() {
+                self.validate_work_request_budget(&prompt)?;
+            }
             Ok((std::borrow::Cow::Owned(prompt), None))
         }
     }
@@ -6774,17 +6708,31 @@ impl RuntimeAgent {
         }
     }
 
+    // Ephemeral pages and live provider replay are authorized for one destination, outside ordinary retry or fallback.
     // Retry eligible failures without changing the active tool contract on fallback.
     async fn complete_main_attempt_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &mut MainToolProtocol,
         corrective: bool,
     ) -> Result<LLMResponse> {
         // Provider-owned protocol/history failures must remain terminal before generic retry classification or configured fallback can hide corruption.
-        let (messages, tools) =
-            self.prepare_main_generation(llm.as_ref(), messages, protocol, corrective)?;
+        let (rendered, tools) =
+            self.prepare_main_generation(llm.as_ref(), prompt, protocol, corrective)?;
+        // Only the disposable rendered copy gets pages, outside the summarizable history range.
+        let mut rendered = rendered;
+        let disclosure = self.disclose_pages(&llm, &mut rendered, tools.as_ref())?;
+        let messages = Box::pin(self.fit_main_request(
+            llm.as_ref(),
+            prompt,
+            std::borrow::Cow::Borrowed(&rendered),
+            tools.as_ref(),
+        ))
+        .await?;
+        if let Some(proof) = &disclosure {
+            proof.validate()?;
+        }
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
         let turn = ImageTurn::current(self);
@@ -6794,6 +6742,17 @@ impl RuntimeAgent {
             .transpose()?;
         if images.is_none() {
             Self::check_generation(llm.as_ref(), &request)?;
+        }
+        if let Some(guard) = disclosure {
+            if images.is_some() {
+                return Err(AgentError::Config(
+                    "cannot combine transient output and images".into(),
+                ));
+            }
+            return Box::pin(
+                self.send_page(guard, self.invoke_main_provider(llm.as_ref(), &request)),
+            )
+            .await;
         }
         let primary_result = self
             .recovery_manager
@@ -6811,7 +6770,7 @@ impl RuntimeAgent {
             .await;
 
         match primary_result {
-            Ok(response) => Ok(response),
+            Ok(response) => self.check_output_origin(&llm, response),
             Err(ai_agents_recovery::RetryFailure::Terminal { error, .. }) => {
                 Err(AgentError::LLM(error.to_string()))
             }
@@ -6829,10 +6788,22 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
+                        // The original protocol stays frozen, but the fallback can have a smaller input window.
+                        let fitted = Box::pin(self.fit_main_request(
+                            fallback.as_ref(),
+                            prompt,
+                            std::borrow::Cow::Borrowed(&rendered),
+                            tools.as_ref(),
+                        ))
+                        .await?;
+                        let mut request = ai_agents_core::GenerationRequest::new(&fitted);
+                        request.tools = tools.as_ref();
                         Self::check_generation(fallback.as_ref(), &request)?;
-                        self.invoke_main_provider(fallback.as_ref(), &request)
+                        let reply = self
+                            .invoke_main_provider(fallback.as_ref(), &request)
                             .await
-                            .map_err(|error| AgentError::LLM(error.to_string()))
+                            .map_err(|error| AgentError::LLM(error.to_string()))?;
+                        self.check_output_origin(&fallback, reply)
                     }
                     LLMFailureAction::FallbackResponse { message } => {
                         if matches!(
@@ -6916,22 +6887,74 @@ impl RuntimeAgent {
         Ok((response, compliant))
     }
 
-    // Feedback is disclosed to one explicitly selected provider attempt; retries, corrective calls and fallbacks require a fresh decision.
+    // Resolve visibility only in the final request after compaction.
+    // A match replaces false with true, so it cannot exceed the reserved controller size.
+    fn finish_working_context(
+        prompt: &MainPrompt,
+        messages: &mut std::borrow::Cow<'_, [ChatMessage]>,
+        protocol: &MainToolProtocol,
+        appended_pages: usize,
+    ) -> Result<()> {
+        let Some(view) = prompt.working.as_ref().filter(|v| !v.reads.is_empty()) else {
+            return Ok(());
+        };
+        let invalid = || AgentError::Config("task context lost its protected controller".into());
+        let position = messages
+            .len()
+            .checked_sub(appended_pages + 1)
+            .ok_or_else(invalid)?;
+        let controller = messages
+            .get(position)
+            .filter(|m| {
+                m.role == ai_agents_core::Role::System
+                    && prompt.last().is_some_and(|p| p.content == m.content)
+            })
+            .ok_or_else(invalid)?;
+        let (header, data) = controller.content.split_once('\n').ok_or_else(invalid)?;
+        let mut fields: Value = serde_json::from_str(data)?;
+        for (i, read) in view.reads.iter().enumerate() {
+            if protocol.tool_ids.contains(&read.canonical)
+                && read.visible(messages, &view.scope.key.run_id)
+            {
+                fields["working_context"]["reads"][i]["visible"] = Value::Bool(true);
+            }
+        }
+        let content = format!("{header}\n{fields}");
+        if content.len() > controller.content.len() {
+            return Err(invalid());
+        }
+        messages.to_mut()[position].content = content;
+        Ok(())
+    }
+
+    // Disclose the selected validation once to the primary provider, with no automatic retry or fallback.
     async fn complete_main_llm_once(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &MainToolProtocol,
     ) -> Result<LLMResponse> {
-        let (messages, tools) =
-            self.prepare_main_generation(llm.as_ref(), messages, protocol, false)?;
+        let (mut rendered, tools) =
+            self.prepare_main_generation(llm.as_ref(), prompt, protocol, false)?;
+        // An earlier native read can require signed replay in the next turn.
+        // Use the same disposable disclosure and live source guards as ordinary primary calls.
+        let initial = rendered.len();
+        let disclosure = self.disclose_pages(&llm, &mut rendered, tools.as_ref())?;
+        let appended_pages = rendered.len() - initial;
+        let mut messages =
+            Box::pin(self.fit_main_request(llm.as_ref(), prompt, rendered, tools.as_ref())).await?;
+        Self::finish_working_context(prompt, &mut messages, protocol, appended_pages)?;
         let mut request = ai_agents_core::GenerationRequest::new(&messages);
         request.tools = tools.as_ref();
         Self::check_generation(llm.as_ref(), &request)?;
-        let response = self
-            .invoke_main_provider(llm.as_ref(), &request)
-            .await
-            .map_err(|error| AgentError::LLM(error.to_string()))?;
+        let send = self.invoke_main_provider(llm.as_ref(), &request);
+        let response = if let Some(guard) = disclosure {
+            Box::pin(self.send_page(guard, send)).await?
+        } else {
+            send.await
+                .map_err(|error| AgentError::LLM(error.to_string()))?
+        };
+        let response = self.check_output_origin(&llm, response)?;
         let (response, compliant) = self.normalize_main_provider_response(response, protocol)?;
         if !compliant {
             return Err(AgentError::LLM(
@@ -6945,7 +6968,7 @@ impl RuntimeAgent {
     async fn complete_main_llm_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        messages: &MainPrompt,
         protocol: &mut MainToolProtocol,
     ) -> Result<LLMResponse> {
         let primary_allows_prompt = protocol.allow_prompt_tools;
@@ -6985,13 +7008,21 @@ impl RuntimeAgent {
     async fn open_main_stream_with_recovery(
         &self,
         llm: Arc<dyn LLMProvider>,
-        messages: &[ChatMessage],
+        prompt: &MainPrompt,
         protocol: &mut MainToolProtocol,
     ) -> Result<MainStreamSource> {
         debug_assert!(
             protocol.choice.is_none(),
             "streaming raw path must not run with explicit tool choice"
         );
+        let fitted = Box::pin(self.fit_main_request(
+            llm.as_ref(),
+            prompt,
+            std::borrow::Cow::Borrowed(prompt),
+            None,
+        ))
+        .await?;
+        let messages = fitted.as_ref();
         self.validate_work_request_budget(messages)?;
         let mut request = ai_agents_core::GenerationRequest::new(messages);
         request.streaming = true;
@@ -7042,6 +7073,16 @@ impl RuntimeAgent {
                             ))
                         })?;
                         protocol.select_fallback(fallback.as_ref())?;
+                        let fitted = Box::pin(self.fit_main_request(
+                            fallback.as_ref(),
+                            prompt,
+                            std::borrow::Cow::Borrowed(prompt),
+                            None,
+                        ))
+                        .await?;
+                        let messages = fitted.as_ref();
+                        let mut request = ai_agents_core::GenerationRequest::new(messages);
+                        request.streaming = true;
                         if fallback.supports(LLMFeature::Streaming) {
                             Self::check_generation(fallback.as_ref(), &request)?;
                             let stream = self
@@ -7086,12 +7127,14 @@ impl RuntimeAgent {
     /// response to decide), and CoT/ReAct reasoning (thinking must be formatted per `reasoning.output`).
     /// Asking the reflection judge about an empty response before generation cannot answer either question, so the
     /// decision is configuration-based and the judge runs once, after the response exists.
+    // Optional page disclosure uses the guarded one-shot path even with prompt tools.
     fn main_stream_must_buffer(
         &self,
         reasoning_mode: &ReasoningMode,
         protocol: &MainToolProtocol,
     ) -> bool {
-        protocol.choice.is_some()
+        self.output_store.is_some()
+            || protocol.choice.is_some()
             || self.get_effective_reflection_config().requires_evaluation()
             || matches!(reasoning_mode, ReasoningMode::CoT | ReasoningMode::React)
     }
@@ -7187,11 +7230,12 @@ impl RuntimeAgent {
         Ok(())
     }
 
-    // Confirms a custom memory retained the committed assistant marker before any tool side effect is admitted.
+    // Check ordinary signatures and live-only replay projections before any tool side effect is admitted.
     async fn remember_committed_native_exchange(&self, content: &str) -> Result<()> {
         self.remember_active_native_exchange(content)?;
-        if !self.active_native_exchanges.read().is_empty() {
+        if !self.active_native_exchanges.read().is_empty() || self.needs_live_output() {
             let messages = self.memory.get_messages(None).await?;
+            self.check_output_replay(&messages)?;
             self.validate_active_native_history(&messages, false)?;
         }
         Ok(())
@@ -7473,6 +7517,7 @@ impl RuntimeAgent {
 
     /// Builds evidence with the exact generations and logical executor-hop identity used by the corresponding decision.
     /// Retained task timing starts at the original lifecycle, not the most recent host resume.
+    /// Output lookup operands and approval notes stay out of both the persisted policy and the error channel.
     #[allow(clippy::too_many_arguments)]
     fn record_from_parts_at(
         &self,
@@ -7499,13 +7544,35 @@ impl RuntimeAgent {
                 serde_json::json!(cursor.ancestry.len()),
             );
         }
+        // A lookup receipt is not a replayable request. Policy, approval and execution already saw the real operands.
+        let lookup =
+            self.output_store.is_some() && tool_output::READERS.contains(&canonical_id.as_str());
+        let mut approval = approval;
+        let mut policy = policy;
+        let mut output = output;
+        if lookup && let Some(review) = &mut approval {
+            review.modified_arguments = None;
+            review.reason = None;
+            if matches!(policy.outcome, PermissionOutcome::RequiresApproval) {
+                output = "Private output review did not authorize execution".into();
+                policy.reason = Some(output.clone());
+            }
+        }
         ToolExecutionRecord {
             call_id: request.call_id.clone(),
             requested_name: request.requested_name.clone(),
             canonical_id,
             source: request.source.clone(),
-            arguments: request.arguments.clone(),
-            executed_arguments,
+            arguments: if lookup {
+                Value::Null
+            } else {
+                request.arguments.clone()
+            },
+            executed_arguments: if lookup {
+                Value::Null
+            } else {
+                executed_arguments
+            },
             policy_version: versions.policy,
             registry_version: versions.registry,
             runtime_config_version: versions.runtime_control,
@@ -7639,6 +7706,7 @@ impl RuntimeAgent {
     /// Deadline creation, waits and post-ACK checks share one invocation clock without renewing the admitted bound.
     /// Direct consent is an independent pre-dispatch bound; expiry must not trigger a retry or fallback.
     /// Recheck the selection and acknowledged rework ceiling after lock and ledger waits, including every retry.
+    /// A shared tool hold is consumed only at actual dispatch, after rechecking independent read restrictions on the final arguments.
     async fn execute_resolved_tool_once(
         &self,
         tool: Arc<dyn ai_agents_core::Tool>,
@@ -7646,6 +7714,7 @@ impl RuntimeAgent {
         mut ctx: ToolExecutionContext,
         timeout: ValidatedToolTimeout,
         approval_deadline: Option<Instant>,
+        shared: ai_agents_llm::ToolReservation,
     ) -> Result<(ToolResult, bool, bool, bool, bool)> {
         if ai_agents_llm::current_invocation_bounds()
             .is_some_and(|bounds| bounds.remaining().is_zero())
@@ -7703,6 +7772,8 @@ impl RuntimeAgent {
                 ));
             }
         }
+        let budgets = ai_agents_llm::BudgetScope::capture();
+
         // Retain the real host implementation through admission and execution so a slot swap cannot reuse a dead pointer's receipt.
         let mut footprint_binding = None;
         let mut admitted_footprint = None;
@@ -7739,6 +7810,9 @@ impl RuntimeAgent {
         let timer_duration = bounds.map_or(timer_duration, |bounds| {
             timer_duration.min(bounds.remaining())
         });
+        let timer_duration = budgets
+            .remaining()
+            .map_or(timer_duration, |time| time.min(timer_duration));
         let invocation_deadline = crate::autonomy::invocation_clock::now()
             .checked_add(timer_duration)
             .ok_or_else(|| AgentError::Config("tool deadline overflow".into()))?;
@@ -7829,6 +7903,8 @@ impl RuntimeAgent {
                     .as_ref()
                     .is_some_and(|run| !run.rework_allows(self, &ctx.canonical_id, &args, true))
                     || !self.choice_allows(&ctx.canonical_id, &args)
+                    // Independent reads must remain reads after review, fallback and retry.
+                    || !crate::autonomy::independent::allows(&ctx, &args)
                     || crate::autonomy::response::check_response_admission().is_err()
                     || approval_deadline.is_some_and(|at| approval_clock::now() >= at)
                     || ai_agents_llm::validate_invocation_evidence().is_err()
@@ -7840,6 +7916,7 @@ impl RuntimeAgent {
                         )
                     })
                     || bounds.is_some_and(|bounds| bounds.remaining().is_zero())
+                    || budgets.remaining().is_some_and(|time| time.is_zero())
                     || (managed && crate::autonomy::invocation_clock::now() >= invocation_deadline)
                 {
                     return Ok(ToolResult::error(
@@ -7851,6 +7928,7 @@ impl RuntimeAgent {
                 if let Some(custody) = &custody_for_future {
                     custody.store(true, Ordering::SeqCst);
                 }
+                shared.dispatch();
                 invoked_by_future.store(true, Ordering::SeqCst);
                 if !ctx.classification.read_only {
                     crate::autonomy::invocation::start_observation_mutation(
@@ -7965,7 +8043,8 @@ impl RuntimeAgent {
         }
     }
 
-    /// Acquires declared locks in stable order; run cancellation and deadline stops also bound waits on retained uncertain-effect protection.
+    /// Acquires declared locks in stable order, retaining the direct reader's custody before the first body poll.
+    /// Cancellation and deadline stops bound waits on retained uncertain-effect protection.
     async fn acquire_tool_resource_locks(&self, keys: &[String]) -> Option<ToolResourceGuards> {
         let locks = {
             let mut table = self.resource_locks.write();
@@ -7987,6 +8066,7 @@ impl RuntimeAgent {
             locks: Arc::clone(&self.resource_locks),
             task_owner: crate::autonomy::current_execution()
                 .map(|execution| execution.owner.clone()),
+            independent: crate::autonomy::independent::read_custody(),
             retain_on_drop: false,
             effect_custody: Arc::new(AtomicBool::new(false)),
         };
@@ -8019,9 +8099,13 @@ impl RuntimeAgent {
     /// Known returned but ineligible effects stay factual and cannot trigger a retry or fallback.
     /// Tool failure details can contain authorized file text and are not copied into retry logs.
     ///
+    /// Every new attempt gets a fresh producer slot. A settled continuation never recreates its output.
     /// Hooks and `ToolExecutionRecord` finalization remain request-level and occur once after this retry loop returns.
     /// Direct approval is checked before each new effect, never against an already returned result.
     /// A spent evidence slot ends retries with the actual failed receipt, not an admission error that hides it.
+    /// Only the first attempt owns the pre-rate hold; each retry must acquire a fresh shared slot.
+    /// Pin the dispatch itself so nested output scopes carry a pointer, not the full child execution future, on the Debug stack.
+    #[allow(clippy::too_many_arguments)]
     async fn run_tool_with_retries(
         &self,
         approval_deadline: Option<Instant>,
@@ -8030,6 +8114,7 @@ impl RuntimeAgent {
         ctx: ToolExecutionContext,
         timeout: ValidatedToolTimeout,
         max_retries: u32,
+        mut first_hold: Option<ai_agents_llm::ToolReservation>,
     ) -> Result<(ToolResult, bool, bool, bool, bool)> {
         let max_retries = if ctx.classification.safely_retryable {
             max_retries
@@ -8051,14 +8136,18 @@ impl RuntimeAgent {
                     && !self.runtime_control.emergency_deny.load(Ordering::SeqCst);
                 (result, false, false, true, eligible)
             } else {
-                Box::pin(self.execute_resolved_tool_once(
+                let shared = first_hold
+                    .take()
+                    .ok_or(crate::autonomy::TaskRunStorageError::InvalidCheckpoint)?;
+                let dispatch = Box::pin(self.execute_resolved_tool_once(
                     tool.clone(),
                     args.clone(),
                     ctx.clone(),
                     timeout,
                     approval_deadline,
-                ))
-                .await?
+                    shared,
+                ));
+                self.output_attempt(&ctx, dispatch).await?
             };
             invoked |= attempt_invoked;
             if !eligible
@@ -8071,9 +8160,36 @@ impl RuntimeAgent {
             {
                 return Ok((result, timed_out, cancelled, invoked, eligible));
             }
+            // A denied retry must not hide the previous attempt's actual failure or enable fallback.
+            let Ok(next) = Self::reserve_shared_tool(&ctx.canonical_id) else {
+                return Ok((result, timed_out, cancelled, invoked, false));
+            };
+            first_hold = Some(next);
             attempts += 1;
             warn!(tool = %ctx.canonical_id, attempt = attempts, "Retrying failed tool call");
         }
+    }
+
+    // Evidence rework preserves the executable captured at the controller decision, including through approval.
+    // The ordinary tool registry and all current admission checks still govern whether that tool may run.
+    fn tool_backend(
+        &self,
+        id: &str,
+        tool: &dyn ai_agents_core::Tool,
+    ) -> Option<ai_agents_core::HostToolBinding> {
+        let current = tool.bind_host_operation();
+        let Some(mut selected) =
+            crate::autonomy::current_execution().and_then(|run| run.evidence_backend(self, id))
+        else {
+            return current;
+        };
+        selected.guard = Arc::new(EvidenceAdmission {
+            selected: selected.guard,
+            current: current
+                .filter(|b| b.operation == selected.operation)
+                .map(|b| b.guard),
+        });
+        Some(selected)
     }
 
     // Ordinary execution depends only on the installed implementation. Fixed observations additionally need an explicit executable operation binding.
@@ -8256,8 +8372,22 @@ impl RuntimeAgent {
             && (rule.check)(&prompt, &choice, args)
     }
 
+    // Denying a new tool attempt must stop task fallback without consuming the local rate slot.
+    fn reserve_shared_tool(canonical_id: &str) -> Result<ai_agents_llm::ToolReservation> {
+        ai_agents_llm::BudgetScope::capture()
+            .tool(canonical_id == "command")
+            .map_err(|error| {
+                if let Some(run) = crate::autonomy::current_execution() {
+                    run.stop("shared_budget");
+                }
+                AgentError::Tool(error.to_string())
+            })
+    }
+
     // Finish policy, review and lock admission before polling a potentially nested tool.
     // Denials publish their record here; only the live, locked binding can continue to attempt admission.
+    // Reader review templates may render locally but cannot carry private inputs into a localization model.
+    // Delegation binds the same final action as a human review without manufacturing a resumed response.
     async fn prepare_tool_execution<'a>(
         &self,
         request: ToolExecutionRequest,
@@ -8424,7 +8554,7 @@ impl RuntimeAgent {
             self.finish_tool_record(&record).await;
             return Ok(ControlFlow::Break(record));
         }
-        let reviewed_backend = resolved.tool.bind_host_operation();
+        let reviewed_backend = self.tool_backend(&canonical_id, resolved.tool.as_ref());
         // Capture before hooks or approval localization can yield. Runtime control version also covers live policy replacement.
         let tool_review = || RetainedToolReview {
             backend: reviewed_backend
@@ -8469,9 +8599,14 @@ impl RuntimeAgent {
                 // This is a logical request, not invocation evidence or approval authority.
                 crate::autonomy::events::emit(&execution, crate::autonomy::TaskRunEventKind::ToolStarted, || serde_json::json!({"tool":crate::autonomy::events::safe_text(&canonical_id),"call":crate::autonomy::events::safe_text(&request.call_id),"source":crate::autonomy::events::safe_source(&request.source)})).await;
             }
-            self.hooks
-                .on_tool_start(&canonical_id, &executed_arguments)
-                .await;
+            if self.output_store.is_some() && tool_output::READERS.contains(&canonical_id.as_str())
+            {
+                self.hooks.on_tool_start(&canonical_id, &Value::Null).await;
+            } else {
+                self.hooks
+                    .on_tool_start(&canonical_id, &executed_arguments)
+                    .await;
+            }
             crate::autonomy::suspension::update_executor_progress(|cursor| {
                 cursor.started_at = Some(started_at)
             });
@@ -8500,9 +8635,8 @@ impl RuntimeAgent {
             modified_arguments: None,
         });
 
-        let mut security_result = security_engine
-            .validate_tool_execution_with_bindings(&canonical_id, &executed_arguments, &bindings)
-            .await?;
+        let (mut security_result, routine) =
+            security_engine.validation_origin(&canonical_id, &executed_arguments, &bindings);
         //
         // Terminal policy denials remain authoritative, while allowed or confirmation-requiring calls must fail host availability before any HITL request.
         // The same capability is checked again after HITL because the host can change while approval waits.
@@ -8574,7 +8708,43 @@ impl RuntimeAgent {
                 },
             };
         }
+        // Consult the live host only for a new model action on its own foreground coordinator.
+        // A tool name, a display prompt or a configured approval style cannot identify this path.
+        let delegated = if routine
+            && !reviewed_choice
+            && matches!(
+                security_result,
+                SecurityCheckResult::RequireConfirmation { .. }
+            )
+            && matches!(request.source, ToolCallSource::Model)
+            && !crate::autonomy::validation_requires_approval(&request)
+            && self.host_confirmation.get().is_some()
+            && !crate::autonomy::response::has_retained_response()
+            && crate::autonomy::IndependentWorkHost::current_work().is_none()
+            && crate::autonomy::current_child_operation().is_none()
+            && crate::autonomy::current_execution().is_some_and(|run| {
+                run.is_coordinator(&self.info.id)
+                    && run.task_interaction_policy()
+                        == Some(crate::autonomy::InteractionAction::PauseRun)
+                    && run.pauses_approval(&self.info.id)
+                    && run.allows_tool(&canonical_id)
+                    && self
+                        .captured_task_owner()
+                        .is_some_and(|o| Arc::ptr_eq(&o, &run.owner))
+            }) {
+            self.host_confirmation.get().and_then(|decide| {
+                decide(self, &resolved.tool, &request.call_id, &executed_arguments)
+            })
+        } else {
+            None
+        };
         match &security_result {
+            SecurityCheckResult::RequireConfirmation { .. } if delegated.is_some() => {
+                if let Some(record) = approval_record.as_mut() {
+                    record.reason = delegated.map(str::to_owned);
+                }
+                metadata.insert("host_confirmation".into(), serde_json::json!(delegated));
+            }
             SecurityCheckResult::Allow => {}
             SecurityCheckResult::Warn { message } => {
                 warn!(tool = %canonical_id, message = %message, "Tool security warning");
@@ -8765,9 +8935,10 @@ impl RuntimeAgent {
             }
         }
 
-        if approval_record
-            .as_ref()
-            .is_some_and(|record| matches!(record.status, ToolApprovalStatus::NotRequired))
+        if delegated.is_none()
+            && approval_record
+                .as_ref()
+                .is_some_and(|record| matches!(record.status, ToolApprovalStatus::NotRequired))
             && let Some(message) =
                 security_engine.classification_approval_message(&canonical_id, &classification)
         {
@@ -8913,6 +9084,10 @@ impl RuntimeAgent {
         }
 
         let hitl_lang_ctx = self.build_hitl_language_context();
+        // Local templates and condition checks still see exact values. A translation model is not a reader destination.
+        let localization = (!(self.output_store.is_some()
+            && tool_output::READERS.contains(&canonical_id.as_str())))
+        .then_some(self.llm_registry.as_ref());
         if let Some(ref hitl_engine) = self.hitl_engine {
             let check_result = self
                 .observe_purpose(
@@ -8922,7 +9097,7 @@ impl RuntimeAgent {
                         &executed_arguments,
                         &hitl_lang_ctx,
                         self.approval_handler.as_ref(),
-                        Some(&self.llm_registry),
+                        localization,
                     ),
                 )
                 .await?;
@@ -9045,7 +9220,7 @@ impl RuntimeAgent {
                         &executed_arguments,
                         &hitl_lang_ctx,
                         self.approval_handler.as_ref(),
-                        Some(&self.llm_registry),
+                        localization,
                     ),
                 )
                 .await?;
@@ -9188,10 +9363,11 @@ impl RuntimeAgent {
                 )
                 .is_some();
         let approval_binding = approval_record.as_ref().and_then(|record| {
-            matches!(
-                record.status,
-                ToolApprovalStatus::Approved | ToolApprovalStatus::Modified
-            )
+            (delegated.is_some()
+                || matches!(
+                    record.status,
+                    ToolApprovalStatus::Approved | ToolApprovalStatus::Modified
+                ))
             .then(|| ToolApprovalBinding {
                 canonical_id: canonical_id.clone(),
                 arguments: executed_arguments.clone(),
@@ -9401,7 +9577,7 @@ impl RuntimeAgent {
         let backend = if approval_binding.is_some() {
             reviewed_backend
         } else {
-            resolved.tool.bind_host_operation()
+            self.tool_backend(&canonical_id, resolved.tool.as_ref())
         };
         // Final arguments and the bound implementation may no longer match the proposal.
         // Queue before scope evaluation and resource locks so a waiting writer neither holds a sibling's lock nor spends admission twice.
@@ -9721,6 +9897,24 @@ impl RuntimeAgent {
                 .await;
             return Ok(ControlFlow::Break(record));
         }
+        // Reserve before rate admission. A settled message resumes directly in the retry loop instead.
+        let first_hold = match Self::reserve_shared_tool(&canonical_id) {
+            Ok(hold) => hold,
+            Err(error) => {
+                let reason = error.to_string();
+                let record = final_denial(
+                    canonical_id,
+                    reason.clone(),
+                    ToolPolicyDecisionRecord::deny(reason),
+                    metadata,
+                    versions,
+                );
+                drop(batch_permit);
+                self.finish_tool_record_after_resource_guards(resource_guards, &record)
+                    .await;
+                return Ok(ControlFlow::Break(record));
+            }
+        };
         let admission = self.admit_tool_execution(
             versions.runtime_control,
             versions.policy,
@@ -9728,6 +9922,7 @@ impl RuntimeAgent {
             &canonical_id,
         );
         if !matches!(admission, SecurityCheckResult::Allow) {
+            drop(first_hold);
             let latest_control = self.runtime_safety_snapshot();
             let reason = admission
                 .reason()
@@ -9771,10 +9966,7 @@ impl RuntimeAgent {
 
         let turn_actor = current_turn_actor_context();
         let actor = ToolActorContext {
-            actor_id: turn_actor
-                .as_ref()
-                .and_then(|context| context.effective_actor_id().map(str::to_string))
-                .or_else(|| self.effective_actor_id()),
+            actor_id: self.effective_actor_id(),
             origin_actor_id: turn_actor
                 .as_ref()
                 .and_then(|context| context.origin_actor_id.clone()),
@@ -9809,6 +10001,7 @@ impl RuntimeAgent {
             admitted_write_footprint: None,
         };
         Ok(ControlFlow::Continue(Box::new(AdmittedTool {
+            first_hold,
             request,
             tool: resolved.tool,
             backend,
@@ -9832,6 +10025,7 @@ impl RuntimeAgent {
     // Original retained response bindings restrict preparation even if current approval gates disappear; known non-invocation still publishes ordinary denial records.
     // Task question rejection is recorded before invocation and never manufactures an answer or consumes a tool slot.
     // Tool arguments can contain source text and remain private when passed through aliases or fallback requests.
+    // A dispatched independent read with an uncertain timeout cannot trigger a fallback under retained locks.
     async fn execute_tool_record_scoped(
         &self,
         request: ToolExecutionRequest,
@@ -9841,6 +10035,7 @@ impl RuntimeAgent {
         self.check_autonomy_operation()?;
         // Keep the mutation barrier across both phases, but not the preparation poll frame during child dispatch.
         let AdmittedTool {
+            first_hold,
             request,
             tool,
             backend,
@@ -9877,6 +10072,7 @@ impl RuntimeAgent {
                         tool_context,
                         timeout,
                         tool_config.max_retries,
+                        Some(first_hold),
                     )),
                 )),
             )
@@ -9896,9 +10092,14 @@ impl RuntimeAgent {
         // Runtime cancellation is terminal for the logical request. Recovery fallback must not mask the cancelled record or start new work after the host asked active execution to stop.
         //
         let fallback_tool = if !result.success
+            && !(self.output_store.is_some()
+                && tool_output::READERS.contains(&canonical_id.as_str()))
             && eligible
             && !cancelled
-            && !(timed_out && invoked && crate::autonomy::current_execution().is_some())
+            && !(timed_out
+                && invoked
+                && (crate::autonomy::current_execution().is_some()
+                    || crate::autonomy::independent::read_custody().is_some()))
         {
             match &tool_config.on_failure {
                 ToolFailureAction::Skip => {
@@ -9917,8 +10118,12 @@ impl RuntimeAgent {
 
         let (output, output_truncated) =
             Self::truncate_tool_output(result.output.clone(), output_cap);
+        // The executor owns the final classification and the policy, lock and state snapshots.
+        // Let tools add domain receipts without replacing the facts used for freshness and mutation accounting.
         if let Some(result_metadata) = result.metadata {
-            metadata.extend(result_metadata);
+            for (key, value) in result_metadata {
+                metadata.entry(key).or_insert(value);
+            }
         }
         let mut record = self.record_from_parts_at(
             &request,
@@ -10004,7 +10209,7 @@ impl RuntimeAgent {
         self.execute_model_tool(tool_call, None).await
     }
 
-    // Keep the same model-facing error mapping regardless of scheduling.
+    // Only the model view carries a retained reference. Evidence and recovery use the original receipt.
     #[instrument(skip(self, tool_call, batch), fields(tool = %tool_call.name))]
     async fn execute_model_tool(
         &self,
@@ -10023,7 +10228,7 @@ impl RuntimeAgent {
             )
             .await?;
         if record.success {
-            Ok(record.model_output_string())
+            self.output_view(&record)
         } else if matches!(record.policy.outcome, PermissionOutcome::RequiresApproval) {
             Err(AgentError::HITLRejected(record.model_output_string()))
         } else {
@@ -10708,7 +10913,8 @@ OVERALL: PASS/FAIL"#,
         Some(processor)
     }
 
-    // Timeout transitions reserve exit actions before committing ownership changes under the short write lock.
+    // Timeout actions run outside the commit lock and may await host code.
+    // Recheck the live phase before committing or issuing another effect without replaying completed exit actions.
     async fn check_turn_timeout(&self) -> Result<()> {
         let Some(ref sm) = self.state_machine else {
             return Ok(());
@@ -10716,6 +10922,12 @@ OVERALL: PASS/FAIL"#,
         let Some(timeout_state) = sm.check_timeout() else {
             return Ok(());
         };
+        if *self.unfinished_timeout_exit.read() == Some(sm.generation()) {
+            return Err(AgentError::Other(
+                "timeout exit interrupted; reconcile effects and reset or restore before retrying"
+                    .into(),
+            ));
+        }
         if crate::autonomy::current_turn_input(&self.root_turn_gate).is_some()
             && crate::autonomy::location::current_state_return().is_some()
         {
@@ -10736,32 +10948,62 @@ OVERALL: PASS/FAIL"#,
             return Ok(());
         };
         let from_state = sm.current();
-        let expected_state_generation = sm.generation();
-        let expected_disambiguation_epoch = self.disambiguation_epoch.load(Ordering::SeqCst);
+        let mut phase = self.timeout_phase(
+            sm.generation(),
+            self.disambiguation_epoch.load(Ordering::SeqCst),
+        );
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(&from_state).await?;
+        phase.validate()?;
+        // Arm before the first possible exit effect, so dropping a future cannot silently restart the list.
+        if sm
+            .get_definition(&from_state)
+            .is_some_and(|def| !def.on_exit.is_empty())
+        {
+            *self.unfinished_timeout_exit.write() = Some(phase.generation);
+        }
+        Box::pin(ai_agents_llm::scope_invocation_evidence(
+            vec![Arc::new(phase.clone())],
+            self.execute_state_exit_actions(&from_state, Some(&phase)),
+        ))
+        .await?;
 
         let admission = self.disambiguation_admission.write().await;
+        phase.validate()?;
         if sm.current() != from_state
-            || sm.generation() != expected_state_generation
-            || self.disambiguation_epoch.load(Ordering::SeqCst) != expected_disambiguation_epoch
             || sm.check_timeout().as_deref() != Some(timeout_state.as_str())
         {
             return Ok(());
         }
         sm.transition_to(&timeout_state, "max_turns exceeded")?;
+        self.unfinished_timeout_exit.write().take();
         self.invalidate_pending_confirmation("state_timeout").await;
+        phase.generation = sm.generation();
+        phase.epoch = self.disambiguation_epoch.load(Ordering::SeqCst);
         let entered = sm.current();
         let is_reentry = Self::state_was_previously_entered(&entered, &from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
-            .await?;
+        Box::pin(ai_agents_llm::scope_invocation_evidence(
+            vec![Arc::new(phase.clone())],
+            self.execute_state_enter_actions(&entered, is_reentry, Some(&phase)),
+        ))
+        .await?;
+        phase.validate()?;
         drop(reservation);
         info!(to = %entered, "Timeout transition");
         Ok(())
+    }
+
+    // Create a restriction for the exact phase and current session default without changing turn ownership.
+    fn timeout_phase(&self, generation: u64, epoch: u64) -> TimeoutPhase {
+        TimeoutPhase {
+            runtime: self.weak_task_handle(),
+            generation,
+            epoch,
+            session_actor: self.actor_id(),
+        }
     }
 
     fn increment_turn(&self) {
@@ -10986,7 +11228,7 @@ OVERALL: PASS/FAIL"#,
         let history_before = sm.history();
         drop(claim_admission);
 
-        self.execute_state_exit_actions(from_state).await?;
+        self.execute_state_exit_actions(from_state, None).await?;
 
         let admission = self.disambiguation_admission.write().await;
         if sm.current() != from_state
@@ -11006,7 +11248,7 @@ OVERALL: PASS/FAIL"#,
         let is_reentry = Self::state_was_previously_entered(&entered, from_state, &history_before);
         drop(admission);
 
-        self.execute_state_enter_actions(&entered, is_reentry)
+        self.execute_state_enter_actions(&entered, is_reentry, None)
             .await?;
         drop(reservation);
         if let Some(execution) = crate::autonomy::current_execution() {
@@ -12448,14 +12690,18 @@ OVERALL: PASS/FAIL"#,
         Ok(())
     }
 
-    /// Runs exit actions and propagates unavailable required instructions before state commitment.
-    async fn execute_state_exit_actions(&self, state_path: &str) -> Result<()> {
+    /// Run exit actions before commitment and preserve the prepared timeout binding across callbacks.
+    async fn execute_state_exit_actions(
+        &self,
+        state_path: &str,
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         if let Some(ref sm) = self.state_machine
             && let Some(def) = sm.get_definition(state_path)
             && !def.on_exit.is_empty()
         {
             debug!(state = %state_path, count = def.on_exit.len(), "Executing on_exit actions");
-            self.execute_state_actions(&def.on_exit).await?;
+            self.execute_state_actions(&def.on_exit, timeout).await?;
         }
         Ok(())
     }
@@ -12472,17 +12718,22 @@ OVERALL: PASS/FAIL"#,
                 .any(|event| event.from == state_path || event.to == state_path)
     }
 
-    /// Runs entry actions and reports unavailable instructions without rolling back an already committed transition.
-    async fn execute_state_enter_actions(&self, state_path: &str, is_reentry: bool) -> Result<()> {
+    /// Entry and reentry use the committed timeout generation and never roll back earlier actions on failure.
+    async fn execute_state_enter_actions(
+        &self,
+        state_path: &str,
+        is_reentry: bool,
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         if let Some(ref sm) = self.state_machine
             && let Some(def) = sm.get_definition(state_path)
         {
             if is_reentry && !def.on_reenter.is_empty() {
                 debug!(state = %state_path, count = def.on_reenter.len(), "Executing on_reenter actions");
-                self.execute_state_actions(&def.on_reenter).await?;
+                self.execute_state_actions(&def.on_reenter, timeout).await?;
             } else if !def.on_enter.is_empty() {
                 debug!(state = %state_path, count = def.on_enter.len(), "Executing on_enter actions");
-                self.execute_state_actions(&def.on_enter).await?;
+                self.execute_state_actions(&def.on_enter, timeout).await?;
             }
         }
         Ok(())
@@ -12491,8 +12742,16 @@ OVERALL: PASS/FAIL"#,
     /// Execute a list of state actions (tool calls, skill invocations, context updates, LLM prompts).
     /// Tool and skill failures may carry authorized file text and must not expose it in action logs.
     /// Required instruction failures stop further actions while ordinary action failures retain their existing policy.
-    async fn execute_state_actions(&self, actions: &[StateAction]) -> Result<()> {
+    /// Only a turn timeout carries a prepared input contract; manual transitions can still initialize context.
+    async fn execute_state_actions(
+        &self,
+        actions: &[StateAction],
+        timeout: Option<&TimeoutPhase>,
+    ) -> Result<()> {
         for (action_index, action) in actions.iter().enumerate() {
+            if let Some(phase) = timeout {
+                phase.validate()?;
+            }
             match action {
                 StateAction::Tool { tool, args } => {
                     let raw_args = args.clone().unwrap_or(Value::Object(Default::default()));
@@ -12507,7 +12766,11 @@ OVERALL: PASS/FAIL"#,
                             action_index,
                         },
                     );
-                    match self.execute_tool_record(request).await {
+                    let result = self.execute_tool_record(request).await;
+                    if let Some(phase) = timeout {
+                        phase.validate()?;
+                    }
+                    match result {
                         Ok(record) if record.success => {
                             debug!(tool = %record.canonical_id, "State action: tool executed");
                             let _ = self.context_manager.set(
@@ -12581,6 +12844,9 @@ OVERALL: PASS/FAIL"#,
                             let mut messages: Vec<ChatMessage> = recent;
                             messages.push(ChatMessage::user(&rendered_prompt));
                             let messages = self.prepare_instruction_messages(messages).await?;
+                            if let Some(phase) = timeout {
+                                phase.validate()?;
+                            }
                             match self
                                 .observe_purpose(
                                     ObservationPurpose::StateAction,
@@ -12589,6 +12855,9 @@ OVERALL: PASS/FAIL"#,
                                 .await
                             {
                                 Ok(response) => {
+                                    if let Some(phase) = timeout {
+                                        phase.validate()?;
+                                    }
                                     if let Some(key) = store_as {
                                         let _ = self
                                             .context_manager
@@ -12719,7 +12988,8 @@ OVERALL: PASS/FAIL"#,
 
     // Threshold and overflow compression share event accounting and propagate mandatory failures.
     async fn check_memory_compression(&self) -> Result<()> {
-        if self.memory.needs_compression() {
+        // In percentage mode both triggers share the same pre-dispatch projection, never an unscoped post-turn summary.
+        if self.request_compaction.is_none() && self.memory.needs_compression() {
             self.compress_memory_once().await?;
         }
 
@@ -12730,6 +13000,7 @@ OVERALL: PASS/FAIL"#,
         Ok(())
     }
 
+    // Warnings describe the authorized view; actual eviction works only against the backing store.
     async fn check_memory_budget(&self) {
         let Some(ref budget) = self.memory_token_budget else {
             return;
@@ -12772,7 +13043,7 @@ OVERALL: PASS/FAIL"#,
             .messages
             .iter()
             .map(ai_agents_memory::estimate_message_tokens)
-            .sum();
+            .fold(0u32, u32::saturating_add);
         let recent_budget = budget.allocation.recent_messages;
         if recent_budget > 0 {
             let warn_threshold =
@@ -12802,14 +13073,14 @@ OVERALL: PASS/FAIL"#,
         }
     }
 
-    // Additional compactions must each report their own measurements and make progress.
+    // Compare storage with storage, even when a task sees only a subset of the retained history.
+    // Additional compactions must make progress and cannot consume the same prefix twice.
     async fn handle_memory_overflow(&self) -> Result<()> {
         let Some(ref budget) = self.memory_token_budget else {
             return Ok(());
         };
 
-        let context = self.memory.get_context().await?;
-        let used_tokens = context.estimated_tokens();
+        let used_tokens = self.memory.stored_tokens().await?;
 
         if used_tokens <= budget.total {
             return Ok(());
@@ -12817,31 +13088,56 @@ OVERALL: PASS/FAIL"#,
 
         match budget.overflow_strategy {
             OverflowStrategy::TruncateOldest => {
-                let tokens_to_free = used_tokens - budget.total;
-                let messages_to_evict = self.calculate_eviction_count(tokens_to_free);
-                if messages_to_evict > 0 {
-                    self.evict_messages(messages_to_evict, EvictionReason::TokenBudgetExceeded)
-                        .await?;
+                let removed = self.memory.trim_to_budget(budget.total).await?;
+                let used = self.memory.stored_tokens().await?;
+                if removed > 0 {
+                    self.clear_chat_prefix();
+                    self.hooks
+                        .on_memory_evict(&MemoryEvictEvent {
+                            reason: EvictionReason::TokenBudgetExceeded,
+                            messages_evicted: removed,
+                            importance_scores: vec![],
+                        })
+                        .await;
+                }
+                if removed == 0 || used > budget.total {
+                    return Err(AgentError::MemoryBudgetExceeded {
+                        used,
+                        budget: budget.total,
+                    });
                 }
             }
             OverflowStrategy::SummarizeMore => {
-                let max_attempts = context.total_messages.max(1);
+                // A scoped request cannot authorize an auxiliary model to inspect the unfiltered backing store.
+                if self.request_compaction.is_some()
+                    && crate::autonomy::current_turn_input(&self.root_turn_gate).is_some()
+                {
+                    return Err(AgentError::MemoryBudgetExceeded {
+                        used: used_tokens,
+                        budget: budget.total,
+                    });
+                }
+                let max_attempts = self.memory.len().max(1);
+                let mut previous = used_tokens;
                 for _ in 0..max_attempts {
                     match self.compress_memory_once().await? {
                         CompressResult::Compressed {
                             messages_summarized,
                             ..
                         } if messages_summarized > 0 => {
-                            let context = self.memory.get_context().await?;
-                            if context.estimated_tokens() <= budget.total {
+                            let used = self.memory.stored_tokens().await?;
+                            if used <= budget.total {
                                 return Ok(());
                             }
+                            if used >= previous {
+                                break;
+                            }
+                            previous = used;
                         }
                         _ => break,
                     }
                 }
-                let context = self.memory.get_context().await?;
-                let used_tokens = context.estimated_tokens();
+                let used_tokens = self.memory.stored_tokens().await?;
                 if used_tokens > budget.total {
                     return Err(AgentError::MemoryBudgetExceeded {
                         used: used_tokens,
@@ -12855,25 +13151,6 @@ OVERALL: PASS/FAIL"#,
                     budget: budget.total,
                 });
             }
-        }
-        Ok(())
-    }
-
-    fn calculate_eviction_count(&self, tokens_to_free: u32) -> usize {
-        // Estimate ~50 tokens per message on average
-        ((tokens_to_free as f64 / 50.0).ceil() as usize).max(1)
-    }
-
-    async fn evict_messages(&self, count: usize, reason: EvictionReason) -> Result<()> {
-        let evicted = self.memory.evict_oldest(count).await?;
-        if !evicted.is_empty() {
-            let event = MemoryEvictEvent {
-                reason,
-                messages_evicted: evicted.len(),
-                importance_scores: vec![],
-            };
-            self.hooks.on_memory_evict(&event).await;
-            debug!(count = evicted.len(), "Messages evicted from memory");
         }
         Ok(())
     }
@@ -13804,28 +14081,30 @@ Respond in JSON format:
         }
     }
 
-    //
-    // Initializes context once, then checks required runtime keys after each turn's refresh and before model work.
-    // The root-turn gate serializes this sequence; a failed initialization must be retried rather than marked complete.
+    // Initialize once under the root gate and retry failed initialization on the next turn.
+    // A rejected refresh or missing key must leave the prior actor, confirmation and timeout actions untouched.
     async fn prepare_turn_context(&self) -> Result<()> {
+        // A stream may be first polled under stricter limits than when its gate was acquired.
+        self.check_child_pricing(ai_agents_llm::BudgetScope::capture().priced())?;
         if !self.context_initialized.load(Ordering::SeqCst) {
             self.context_manager.initialize().await?;
             self.context_initialized.store(true, Ordering::SeqCst);
             debug!("Context manager initialized (defaults, env, builtins)");
         }
 
-        self.check_turn_timeout().await?;
         self.context_manager.refresh_per_turn().await?;
-        self.context_manager.validate()
+        self.context_manager.validate()?;
+        self.resolve_actor_id_from_context();
+        self.check_turn_timeout().await
     }
 
-    // Blocking root turn: readiness, lifecycle hooks, the shared disambiguation gate, then the internal loop.
-    //
+    // Validate scoped maintenance after storage initialization and before any ordinary receive hook.
     async fn run_loop(&self, input: &str) -> Result<AgentResponse> {
         //
         // Blocking execution must fail before a turn starts when required persistence is unavailable.
         //
         self.init_storage().await?;
+        self.check_shared_maintenance()?;
         self.begin_root_turn();
         let _root_cleanup = RootTurnCleanup::new(self);
         info!(input_len = input.len(), "Starting chat");
@@ -13837,7 +14116,7 @@ Respond in JSON format:
         }
 
         crate::autonomy::location::scope_state_return(
-            crate::autonomy::location::TaskStateReturn::ReadyContext {
+            crate::autonomy::location::TaskStateReturn::ContextRefreshed {
                 input: input.into(),
             },
             self.prepare_turn_context(),
@@ -14597,6 +14876,7 @@ Respond in JSON format:
                         deferred_final: None,
                         feedback_hook_completed: false,
                         prepared_instructions: None,
+                        prepared_prefix: None,
                     };
                     let position = crate::autonomy::location::TaskStateReturn::BeforeCalls {
                         saved: Box::new(crate::autonomy::interaction::TaskModelCalls {
@@ -14795,6 +15075,7 @@ Respond in JSON format:
                 deferred_final: None,
                 feedback_hook_completed: false,
                 prepared_instructions: None,
+                prepared_prefix: None,
             }),
         )
         .await
@@ -14807,6 +15088,7 @@ Respond in JSON format:
     /// is a stream; the blocking loop passes `None`. Tool start events are pushed before execution so the collected order
     /// reflects when each call was admitted, not when it finished.
     /// Batch configuration errors terminate the turn rather than becoming resumable or model-visible tool results.
+    /// Only the live execution retains unresolved lookup operands; saved cursors and history agree on their projection.
     async fn handle_tool_calls(
         &self,
         processed_input: &str,
@@ -14820,6 +15102,9 @@ Respond in JSON format:
         // Check if a transition should fire before executing the LLM's tool call.
         // If a transition fires, on_enter actions handle the tool call correctly
         // (with proper URLs from YAML), so skip the LLM's tool call.
+        let original_content = content;
+        let retained = self.retained_calls(content, &tool_calls)?;
+        let content = retained.as_ref().map_or(content, |(body, _)| body.as_str());
         let transition_content = native_readable_projection(content)
             .map_err(|error| AgentError::LLM(error.to_string()))?;
         let transition_fired = if crate::autonomy::interaction::skip_tool_transition()
@@ -14845,7 +15130,8 @@ Respond in JSON format:
             return Ok(ToolCallOutcome::TransitionFired);
         }
 
-        // Store the assistant's tool-call message so the LLM sees its own decision in conversation history. Without this, the model only sees the tool result and may repeat the same call.
+        // Keep replay state only for the selected tool branch, never a discarded transition proposal.
+        self.pin_output_replay(original_content, content)?;
         self.memory
             .add_message(ChatMessage::assistant(content))
             .await?;
@@ -14861,13 +15147,15 @@ Respond in JSON format:
         }
         let results =
             crate::autonomy::scope_task_batch(self.execute_tools_parallel(&tool_calls)).await?;
+        let original = tool_calls;
+        let tool_calls = retained.as_ref().map_or(&original, |(_, calls)| calls);
         if let Some(execution) = crate::autonomy::current_execution() {
             let approvals = execution.take_parked_approvals(&self.info.id);
             if !approvals.is_empty() {
                 let mut state = crate::autonomy::TaskBatchState {
                     version: 1,
                     content: content.into(),
-                    calls: tool_calls,
+                    calls: tool_calls.clone(),
                     results: results
                         .into_iter()
                         .map(|(_, result)| match result {
@@ -14894,6 +15182,11 @@ Respond in JSON format:
                             .collect()
                     },
                 };
+                for (index, call) in original.iter().enumerate() {
+                    if state.results[index].is_none() {
+                        self.park_output_slot(&mut state, call)?;
+                    }
+                }
                 self.append_task_batch_prefix(&mut state, all_tool_calls)
                     .await?;
                 let id = state.approvals[0].request_id.clone();
@@ -15052,10 +15345,17 @@ Respond in JSON format:
             let retry_messages = self
                 .build_messages_internal(true, None, false, false)
                 .await?;
+            let fitted = Box::pin(self.fit_main_request(
+                llm,
+                &retry_messages,
+                std::borrow::Cow::Borrowed(&retry_messages),
+                None,
+            ))
+            .await?;
             let retry_response = self
                 .observe_purpose(
                     ObservationPurpose::ReflectionEvaluation,
-                    llm.complete(&retry_messages, None),
+                    llm.complete(&fitted, None),
                 )
                 .await
                 .map_err(|e| AgentError::LLM(e.to_string()))?;
@@ -15087,7 +15387,7 @@ Respond in JSON format:
 
     /// Post-transition regeneration starts after the selected transition and actions, never by repeating extractors or incrementing the root twice.
     /// A batch configuration error must also stop the regenerated loop without feeding the error to the model.
-    /// Ordinary regeneration still needs the live input; defer destructive compression until its replacement is recorded.
+    /// Ordinary regeneration still needs the live input and any committed private replay; defer destructive compression.
     async fn post_transition_processing(
         &self,
         processed_input: &str,
@@ -15171,6 +15471,7 @@ Respond in JSON format:
                     deferred_final: Some(state),
                     feedback_hook_completed: false,
                     prepared_instructions: None,
+                    prepared_prefix: None,
                 }),
             )
             .await?;
@@ -15210,13 +15511,18 @@ Respond in JSON format:
                     "Post-transition tool call detected, executing"
                 );
 
+                let retained = self.retained_calls(&final_content, &tool_calls)?;
+                let history = retained
+                    .as_ref()
+                    .map_or(final_content.as_str(), |(body, _)| body.as_str());
+                self.pin_output_replay(&final_content, history)?;
                 self.memory
-                    .add_message(ChatMessage::assistant(&final_content))
+                    .add_message(ChatMessage::assistant(history))
                     .await?;
-                self.remember_committed_native_exchange(&final_content)
-                    .await?;
+                self.remember_committed_native_exchange(history).await?;
 
                 let results = self.execute_tools_parallel(&tool_calls).await?;
+                let tool_calls = retained.map_or(tool_calls, |(_, calls)| calls);
                 let mut rejection = None;
                 for ((_id, result), tool_call) in results.into_iter().zip(tool_calls.iter()) {
                     match result {
@@ -17249,7 +17555,7 @@ Respond in JSON format:
                         }
                     };
                     let llm_duration_ms = llm_start.elapsed().as_millis() as u64;
-                    self.hooks.on_llm_complete(&response, llm_duration_ms).await;
+                    self.publish_model_completion(&response,llm_duration_ms,&protocol).await;
                     response.content.trim().to_string()
                 } else {
                     // Streaming LLM call. Retry and fallback apply to opening the stream only (see open_main_stream_with_recovery).
@@ -17454,6 +17760,11 @@ Respond in JSON format:
         terminal: RuntimeStreamTerminalSlot,
     ) -> Pin<Box<dyn Stream<Item = StreamChunk> + Send + 'a>> {
         Box::pin(async_stream::stream! {
+            // The host may first poll the stream inside a shared account after creating it outside.
+            if let Err(error) = self.check_shared_maintenance() {
+                yield StreamChunk::error(error.to_string());
+                return;
+            }
             self.begin_root_turn();
             let _root_cleanup = RootTurnCleanup::new(self);
             self.hooks.on_message_received(input).await;
@@ -17557,7 +17868,9 @@ Respond in JSON format:
         }
         self.completed_exchange.write().take();
         self.clear_session_images();
+        self.clear_chat_prefix();
         self.memory.clear().await?;
+        self.detach_pending();
         *self.actor_window.write() = ActorWindow::default();
         self.active_native_exchanges.write().clear();
         *self.iteration_count.write() = 0;
@@ -17565,6 +17878,12 @@ Respond in JSON format:
         if let Some(ref sm) = self.state_machine {
             sm.reset();
         }
+        // Reset invalidates prior work without creating a new context session or changing the binding.
+        if let Some(store) = &self.output_store {
+            store.clear();
+        }
+        let mut conversation = self.conversation.write();
+        conversation.generation = conversation.generation.wrapping_add(1);
         Ok(())
     }
 
@@ -17655,6 +17974,7 @@ Respond in JSON format:
     // Do not solicit consent for a tool still blocked by a prerequisite. Admission rechecks the live stage after review.
     // Only configured reviews may approve by timeout. Real human consent expires even after handler return.
     // Parked requests retain their original clocks through the owner instead of starting a new direct wait.
+    // Private reviews have an exact local recipient; audit hooks receive status without operands or free-form notes.
     async fn request_bound_approval(
         &self,
         check_result: HITLCheckResult,
@@ -17717,7 +18037,20 @@ Respond in JSON format:
         } else {
             None
         };
-        self.hooks.on_approval_requested(&request).await;
+        let private = tool_review.filter(|review| {
+            self.output_store.is_some() && tool_output::READERS.contains(&review.tool.id())
+        });
+        let projected = private.map(|_| {
+            let mut safe = request.clone();
+            safe.context.clear();
+            safe.message.clear();
+            if let ApprovalTrigger::Tool { args, .. } = &mut safe.trigger {
+                *args = Value::Null;
+            }
+            safe
+        });
+        let observed = projected.as_ref().unwrap_or(&request);
+        self.hooks.on_approval_requested(observed).await;
         let timeout = deadline
             .map(|at| at.saturating_duration_since(approval_clock::now()))
             .or(request.timeout);
@@ -17770,8 +18103,16 @@ Respond in JSON format:
                 .await
         };
 
+        let mut observed_result = raw_result.clone();
+        if private.is_some() {
+            match &mut observed_result {
+                ApprovalResult::Modified { changes } => changes.clear(),
+                ApprovalResult::Rejected { reason } => *reason = None,
+                _ => (),
+            }
+        }
         self.hooks
-            .on_approval_result(&request.id, &raw_result)
+            .on_approval_result(&request.id, &observed_result)
             .await;
 
         // A blocking handler can outlive Tokio's timer. A late yes is not an explicit timeout disposition.
@@ -17818,10 +18159,14 @@ Respond in JSON format:
                 ApprovalResult::Timeout => {
                     if let Some(ref engine) = self.hitl_engine {
                         match engine.config().on_timeout {
-                            TimeoutAction::Approve if gate == ToolGate::Configured => (
-                                ApprovalResolvedOutcome::Approved,
-                                Ok(ApprovalResult::Approved),
-                            ),
+                            TimeoutAction::Approve
+                                if gate == ToolGate::Configured && private.is_none() =>
+                            {
+                                (
+                                    ApprovalResolvedOutcome::Approved,
+                                    Ok(ApprovalResult::Approved),
+                                )
+                            }
                             TimeoutAction::Reject | TimeoutAction::Approve => {
                                 let reason = Some("Timeout".to_string());
                                 (
@@ -17853,8 +18198,19 @@ Respond in JSON format:
                 }
             };
 
+        let mut outcome = outcome;
+        if let Some(review) = private {
+            match &mut outcome {
+                ApprovalResolvedOutcome::Modified { changes } => changes.clear(),
+                ApprovalResolvedOutcome::Rejected { reason } => *reason = None,
+                _ => (),
+            }
+            if let Ok(result) = &effective_result {
+                self.remember_reader_review(&request, result, gate, review, deadline)?;
+            }
+        }
         self.hooks
-            .on_approval_resolved(&request, &raw_result, &outcome)
+            .on_approval_resolved(observed, &observed_result, &outcome)
             .await;
 
         if let Some(at) = deadline
@@ -17948,9 +18304,34 @@ Respond in JSON format:
         })
     }
 
-    // Poll bounded siblings in the parent task. Completion order frees capacity, never determines result ownership.
-    // Drain even on per-call error before either consumer commits the ordered results.
+    // Allocate a fixed result slot before any sibling is parked, then check final error framing as well.
     async fn execute_tools_parallel(
+        &self,
+        tool_calls: &[ToolCall],
+    ) -> Result<Vec<(String, Result<String>)>> {
+        let mut results = Box::pin(self.collect_tool_batch(tool_calls)).await?;
+        if self.output_store.is_some() {
+            for ((_, result), call) in results.iter_mut().zip(tool_calls) {
+                match result {
+                    Ok(text) => *text = self.bound_slot(tool_calls.len(), call, text)?,
+                    Err(AgentError::TaskSuspended(_)) => (),
+                    Err(error) => {
+                        let text = format!("Error: {error}");
+                        if self.bound_slot(tool_calls.len(), call, &text)? != text {
+                            return Err(AgentError::Config(
+                                "tool error exceeds output slot".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    // Poll bounded siblings in the parent task. Completion order frees capacity, never determines result ownership.
+    // Bind each slot before polling and drain even on per-call error before committing ordered results.
+    async fn collect_tool_batch(
         &self,
         tool_calls: &[ToolCall],
     ) -> Result<Vec<(String, Result<String>)>> {
@@ -17981,13 +18362,18 @@ Respond in JSON format:
 
         if !self.parallel_tools.enabled || tool_calls.len() <= 1 || !can_run_parallel {
             let mut results = Vec::new();
-            for tc in tool_calls {
+            for (index, tc) in tool_calls.iter().enumerate() {
                 let result = self
                     .observe_purpose(
                         current_observation_context()
                             .map(|context| context.purpose)
                             .unwrap_or_default(),
-                        self.execute_tool_smart(tc),
+                        self.in_output_slot(
+                            tool_calls.len(),
+                            index,
+                            tc,
+                            self.execute_tool_smart(tc),
+                        ),
                     )
                     .await;
                 results.push((tc.id.clone(), result));
@@ -18010,7 +18396,14 @@ Respond in JSON format:
                     let call = &tool_calls[index];
                     let gate = batch.clone();
                     pending.push(async move {
-                        let result = self.execute_model_tool(call, Some(gate)).await;
+                        let result = self
+                            .in_output_slot(
+                                tool_calls.len(),
+                                index,
+                                call,
+                                self.execute_model_tool(call, Some(gate)),
+                            )
+                            .await;
                         (index, call.id.clone(), result)
                     });
                     next += 1;
@@ -18127,8 +18520,14 @@ Respond in JSON format:
 
     /// Streams one serialized root dispatch under ordinary ownership or a promoted controller's acknowledged operation custody.
     ///
-    /// Ordinary event delivery shares and drains the legacy execution stream before gate release, preserving cleanup and nested-call detection.
-    /// Automatic delivery additionally projects bounded task events; dispatch Final carries truthful task status and does not imply completion of a paused objective.
+    /// Ordinary setup acquires the root gate and initializes storage.
+    /// Turn preparation runs as the consumer polls the stream.
+    /// A context update before the first poll can therefore change the provider input.
+    /// The ordinary stream drains its inner work and releases the gate before yielding Final or a terminal error.
+    /// Holding an unfinished stream can block the next turn.
+    /// Dropping it releases the gate without proving external cleanup.
+    /// Automatic delivery can include task events.
+    /// Inspect task status separately from dispatch Final.
     pub async fn chat_stream_events<'a>(
         &'a self,
         input: &'a str,
@@ -19071,6 +19470,80 @@ mod tests {
         }
     }
 
+    // Missing required input must not consume a pending confirmation through a due timeout.
+    #[tokio::test]
+    async fn timeout_rejection_preserves_live_confirmation_and_history() {
+        let (agent, observed) = state_disambiguation_agent(
+            vec![
+                r#"{"is_ambiguous":true,"confidence":0.2,"ambiguity_type":"missing_target","reasoning":"target missing","what_is_unclear":["target"],"detected_language":"en"}"#,
+                r#"{"question":"What should I send?","options":null}"#,
+                r#"{"status":"answered","selected_option":null,"enriched_input":"Send the report to Ada","resolved":{"intent":"send_report"}}"#,
+                r#"{"question":"Should I send the report to Ada?"}"#,
+                r#"{"status":"confirmed"}"#,
+                "Request executed.",
+            ],
+            true,
+            None,
+            true,
+        );
+
+        let mut states = agent.state_machine().unwrap().config().clone();
+        let active = states.states.get_mut("active").unwrap();
+        active.max_turns = Some(10);
+        active.timeout_to = Some("review".into());
+        let evaluator = agent.transition_evaluator.clone().unwrap();
+        let manager = ContextManager::new(
+            HashMap::from([(
+                "destination".into(),
+                ai_agents_context::ContextSource::Runtime {
+                    required: true,
+                    schema: None,
+                    default: Some(serde_json::json!("queue")),
+                },
+            )]),
+            "sender".into(),
+            "1".into(),
+        );
+        let agent = agent
+            .with_state_machine(Arc::new(StateMachine::new(states).unwrap()), evaluator)
+            .with_context_manager(Arc::new(manager));
+        let clarification = agent.chat("Send it").await.unwrap();
+        assert_eq!(clarification.content, "What should I send?");
+        assert_eq!(observed.call_count(), 2);
+
+        let confirmation = agent.chat("The report to Ada").await.unwrap();
+        assert_eq!(confirmation.content, "Should I send the report to Ada?");
+        assert_eq!(
+            confirmation
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("disambiguation"))
+                .and_then(|metadata| metadata.get("status"))
+                .and_then(Value::as_str),
+            Some("awaiting_confirmation")
+        );
+        assert_eq!(observed.call_count(), 4);
+
+        let sm = agent.state_machine().unwrap();
+        for _ in 0..10 {
+            sm.increment_turn();
+        }
+        assert_eq!(sm.check_timeout().as_deref(), Some("review"));
+        let manager = agent.disambiguation_manager().unwrap();
+        let pending = manager.pending_checkpoint().await.unwrap().unwrap();
+        let before = agent.session_info();
+        let generation = sm.generation();
+        let epoch = agent.disambiguation_epoch.load(Ordering::SeqCst);
+        agent.remove_context("destination").unwrap();
+        let error = agent.chat("Yes").await.unwrap_err();
+        assert!(error.to_string().contains("Required context 'destination'"));
+        assert!(manager.matches_pending_checkpoint(&pending).unwrap());
+        assert_eq!(sm.generation(), generation);
+        assert_eq!(agent.disambiguation_epoch.load(Ordering::SeqCst), epoch);
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(observed.call_count(), 4);
+    }
+
     #[tokio::test]
     async fn state_confirmation_blocks_redispatch_until_explicit_agreement() {
         let (agent, observed) = state_disambiguation_agent(
@@ -19193,6 +19666,7 @@ mod tests {
 
         let legacy_stream = agent.chat_stream("stream owner").await.unwrap();
         assert!(agent.root_turn_gate.try_lock().is_err());
+        assert!(agent.start_new_session().await.is_err());
         let blocking = tokio::spawn(async move { blocking_agent.chat("blocked").await.unwrap() });
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), complete_events.recv())
@@ -19668,6 +20142,7 @@ mod tests {
 
         agent.chat("Send it").await.unwrap();
         agent.chat("The report to Ada").await.unwrap();
+        assert!(agent.start_new_session().await.is_err());
         agent.reset().await.unwrap();
         assert!(agent.pending_skill_id.read().is_none());
         assert!(
@@ -20046,7 +20521,7 @@ mod tests {
         assert_eq!(agent.current_state().as_deref(), Some("review"));
     }
 
-    /// Confirms even a same-state restore invalidates manager and skill ownership.
+    /// Invalid input preserves the actual confirmation, while even a same-state success invalidates it.
     #[tokio::test]
     async fn same_state_restore_invalidates_pending_skill_confirmation() {
         let (agent, observed) = state_disambiguation_agent_with_skills(
@@ -20069,6 +20544,16 @@ mod tests {
         let snapshot = agent.save_state().await.unwrap();
         assert_eq!(agent.current_state().as_deref(), Some("active"));
 
+        let manager = agent.disambiguation_manager().unwrap();
+        let pending = manager.pending_checkpoint().await.unwrap();
+        assert!(pending.is_some());
+        let epoch = agent.disambiguation_epoch.load(Ordering::SeqCst);
+        let mut rejected = snapshot.clone();
+        rejected.state_machine.as_mut().unwrap().current_state = "unknown".into();
+        assert!(agent.restore_state(rejected).await.is_err());
+        assert_eq!(manager.pending_checkpoint().await.unwrap(), pending);
+        assert_eq!(agent.disambiguation_epoch.load(Ordering::SeqCst), epoch);
+        assert!(agent.pending_skill_id.read().is_some());
         agent.restore_state(snapshot).await.unwrap();
 
         assert_eq!(agent.current_state().as_deref(), Some("active"));
@@ -20805,23 +21290,32 @@ states:
         assert!(agent.ordinary_input.read().is_none());
     }
 
-    // Rollback must reattach the live counter rather than replacing it with an old numeric copy.
+    // A failed write must preserve the actual inbox and progress made by the old counter during compensation.
     #[tokio::test]
     async fn memory_contract_restore_rollback_keeps_actor_counter() {
-        let agent = runtime_storage_agent();
+        let memory = Arc::new(session_restore::FaultMemory::new(1));
+        let counter = memory.counter.clone();
+        let agent = AgentBuilder::new()
+            .system_prompt("Restore")
+            .llm(Arc::new(mock_with_response("done")))
+            .memory(memory)
+            .build()
+            .unwrap();
         agent.set_actor_id("one").unwrap();
-        let counter = Arc::new(RwLock::new(4));
         let first = Some(chrono::Utc::now());
         *agent.actor_window.write() = ActorWindow {
+            span: uuid::Uuid::new_v4(),
             owner: Some("one".into()),
             first,
             bounded: true,
             count: counter.clone(),
         };
-        let before = agent.capture_session_restore_point().await.unwrap();
-        agent.restore_state(before.snapshot.clone()).await.unwrap();
-        *counter.write() = 2;
-        agent.restore_session_restore_point(&before).await.unwrap();
+        let inbox = agent.pending.read().clone();
+        let mut candidate = agent.save_state().await.unwrap();
+        candidate.memory.messages.push(ChatMessage::user("new"));
+        assert!(agent.restore_state(candidate).await.is_err());
+        assert!(agent.save_state().await.unwrap().memory.messages.is_empty());
+        assert!(Arc::ptr_eq(&agent.pending.read(), &inbox));
         let window = agent.actor_window.read();
         assert_eq!(window.first, first);
         assert_eq!(window.owner.as_deref(), Some("one"));
@@ -20960,6 +21454,7 @@ states:
         ));
     }
 
+    // Only a named load binds storage. A subsequent direct replacement starts an unbound conversation.
     #[tokio::test]
     async fn session_restore_updates_identity_and_clears_stale_actor_binding() {
         let storage = Arc::new(RuntimeStorage::new([
@@ -20982,6 +21477,152 @@ states:
 
         assert_eq!(agent.current_session_id.read().as_deref(), Some("target"));
         assert_eq!(agent.actor_id(), None);
+        agent
+            .restore_state(agent.save_state().await.unwrap())
+            .await
+            .unwrap();
+        assert!(agent.current_session_id.read().is_none());
+        assert!(!agent.session_info().storage_bound);
+    }
+
+    // A late parent failure must leave a prepared child untouched, including live references and counters.
+    #[tokio::test]
+    async fn complete_restore_prepares_the_group_before_any_component_is_published() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::SessionMetadata,
+        ]));
+        let (spawner, registry) = restore_spawner(storage.clone(), 2);
+        let faults = Arc::new(session_restore::FaultMemory::new(1));
+        let parent = AgentBuilder::new()
+            .system_prompt("parent")
+            .llm(Arc::new(mock_with_response("done")))
+            .memory(faults.clone())
+            .build()
+            .unwrap()
+            .with_storage(storage.clone())
+            .with_spawner_handles(spawner.clone(), registry.clone());
+        let spawned = spawner
+            .spawn_with_id("a".into(), restore_spec("a"))
+            .await
+            .unwrap();
+        let child = spawned.agent.clone();
+        registry.register(spawned).await.unwrap();
+        child.save_session("group").await.unwrap();
+        child.set_context("live", serde_json::json!(true)).unwrap();
+        child
+            .memory
+            .add_message(ChatMessage::user("current"))
+            .await
+            .unwrap();
+        save_restore_target(&parent, &storage, "group", vec![restore_entry("a")]).await;
+        let info = child.session_info();
+        let parent_info = parent.session_info();
+        let inbox = child.pending.read().clone();
+        let revision = child.context_manager.revision();
+        let child_store = child.storage().unwrap();
+        let valid = child_store.load("group").await.unwrap().unwrap();
+        let mut invalid = valid.clone();
+        invalid
+            .memory
+            .incomplete_native_exchanges
+            .push(ai_agents_core::IncompleteNativeExchange {
+                exchange_id: Some("unknown".into()),
+                run_id: None,
+                missing_result_ids: vec!["missing".into()],
+                unverified_legacy: false,
+            });
+        child_store.save("group", &invalid).await.unwrap();
+        let failure = parent.restore_session_full("group").await.unwrap_err();
+        assert!(failure.to_string().contains("incomplete"), "{failure}");
+        assert_eq!(*faults.counter.read(), 4);
+        child_store.save("group", &valid).await.unwrap();
+        let failure = parent.restore_session_full("group").await.unwrap_err();
+        assert!(
+            failure.to_string().contains("memory restore failed"),
+            "{failure}"
+        );
+        assert_eq!(*faults.counter.read(), 2);
+        assert_eq!(parent.session_info(), parent_info);
+        assert_eq!(child.session_info(), info);
+        assert_eq!(child.context_manager.revision(), revision);
+        assert!(Arc::ptr_eq(&inbox, &child.pending.read()));
+        assert!(Arc::ptr_eq(&child, &registry.get("a").unwrap()));
+        assert_eq!(
+            child.save_state().await.unwrap().memory.messages[0].content,
+            "current"
+        );
+        assert_eq!(parent.restore_session_full("group").await.unwrap(), 1);
+        assert_ne!(child.session_info().id, info.id);
+        assert_eq!(child.session_info().message_count, 0);
+        assert_ne!(parent.session_info().id, parent_info.id);
+    }
+
+    // A restored child must install the original declared policies without gaining image access or a different budget.
+    #[tokio::test]
+    async fn prepared_edit_preserves_child_policies_across_full_restore() {
+        let storage = Arc::new(RuntimeStorage::new([
+            StorageCapability::Snapshot,
+            StorageCapability::SessionMetadata,
+        ]));
+        let (spawner, registry) = restore_spawner(storage.clone(), 2);
+        let parent = runtime_storage_agent()
+            .with_storage(storage.clone())
+            .with_spawner_handles(spawner.clone(), registry.clone());
+        let yaml = r#"
+name: Review
+system_prompt: Check
+memory:
+  type: compacting
+  max_summary_length: 3200
+  summarizer_llm: default
+  facts: {enabled: false, extraction: {interval_turns: 3}}
+attachments: {images: {max_images: 2}}
+states:
+  initial: work
+  states:
+    work:
+      initial: check
+      states:
+        check: {reasoning: {mode: cot}}
+"#;
+        let source = crate::spec::PreparedAgentSpec::from_yaml_strict(yaml).unwrap();
+        let mut updated = source.spec().clone();
+        updated.name = "Edited".into();
+        let edited = source.with_edited_spec(updated).unwrap();
+        let reservation = spawner
+            .reserve_restore_capacity(1, 0)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let spawned = spawner
+            .spawn_with_reserved_capacity("stable-id".into(), edited.clone(), reservation)
+            .await
+            .unwrap();
+        spawned.agent.save_session("saved").await.unwrap();
+        registry.register(spawned).await.unwrap();
+        parent.save_parent_with_manifest("saved").await.unwrap();
+        registry.remove("stable-id").await.unwrap();
+        assert_eq!(parent.restore_session_full("saved").await.unwrap(), 1);
+        let child = registry.get("stable-id").unwrap();
+        assert_eq!(child.info().name, "Edited");
+        assert_eq!(
+            child.task_iteration_policy(),
+            source.task_iteration_policy()
+        );
+        assert_eq!(child.fact_interval(), 3);
+        assert_eq!(child.image_policy(), source.image_policy());
+        assert_eq!(child.compaction_policy(), source.compaction_policy());
+        assert!(child.image_destination().is_none());
+
+        // A borrower of the shared model registry still needs a separate output host.
+        let err = spawner
+            .spawn_from_yaml(&format!("{yaml}tool_output: {{enabled: true}}\n"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("requires a host grant"), "{err}");
+        assert_eq!(registry.count(), 1);
+        assert_eq!(spawner.spawned_count(), 1);
     }
 
     // A headerless legacy child cannot silently reuse a live source-aware runtime with a looser task-loop policy.
@@ -21109,7 +21750,7 @@ states:
         assert!(parent.image_record("keep").await.unwrap().is_none());
     }
 
-    // A full image session records exact child revisions, not the latest child bearing the same name.
+    // Versioned children require exact revisions and live disclosure choices remain bound to their original epoch.
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn complete_restore_versioned_child_requires_namespace_and_exact_generation() {
@@ -21185,7 +21826,7 @@ states:
             Some((
                 g,
                 Manifest {
-                    originals: vec![original],
+                    originals: vec![original.clone()],
                     ..Default::default()
                 },
             )),
@@ -21203,14 +21844,47 @@ states:
         assert_ne!(previous, parent.session_images()[0]);
         assert!(parent.select_image_async(previous).await.is_err());
         drop(pin);
-        // If even rollback cannot acquire state ownership, no catalog entry remains usable.
-        let before = parent.capture_session_restore_point().await.unwrap();
+        // An active transition rejects restore before any catalog mutation.
+        let live = parent.session_images();
         let reserved = parent.reserve_state_transition().unwrap();
-        let errors =
-            RuntimeAgent::rollback_session_restore_set(Some((&parent, &before)), &[]).await;
-        assert_eq!(errors.len(), 1);
-        assert!(parent.session_images().is_empty());
+        assert!(
+            parent
+                .restore_session_full("without-children")
+                .await
+                .is_err()
+        );
+        assert_eq!(parent.session_images(), live);
         drop(reserved);
+        // A separate runtime loses all image authority if a partial write cannot be compensated.
+        let uncertain = AgentBuilder::from_yaml(
+            "name: unconfirmed\nsystem_prompt: test\nattachments: {images: {retention: persistent, store: {kind: session}}}",
+        )
+        .unwrap()
+        .llm(Arc::new(mock_with_response("done")))
+        .memory(Arc::new(session_restore::FaultMemory::new(2)))
+        .storage(storage.clone())
+        .build()
+        .unwrap();
+        uncertain.enable_image_storage("local", None).unwrap();
+        uncertain.apply_image_record(
+            "before",
+            Some((
+                g,
+                Manifest {
+                    originals: vec![original],
+                    ..Default::default()
+                },
+            )),
+        );
+        let old = uncertain.session_images()[0];
+        let failed = uncertain
+            .restore_state(uncertain.save_state().await.unwrap())
+            .await
+            .unwrap_err();
+        assert!(failed.to_string().contains("rollback"));
+        assert!(uncertain.session_images().is_empty());
+        assert!(uncertain.select_image_async(old).await.is_err());
+        parent.clear_session_images();
         let review = parent.review_image_save("group").await.unwrap();
         parent
             .save_image_parent(
@@ -21416,6 +22090,68 @@ states:
                 .to_string()
                 .contains("retention_days")
         );
+    }
+
+    // Check the next model request and reopen the original row rather than equating an empty UI with isolation.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn new_session_detaches_without_deleting_or_replaying_saved_history() {
+        let db = Arc::new(ai_agents_storage::SqliteStorage::in_memory().await.unwrap());
+        let model = Arc::new(mock_with_response("answer"));
+        let agent = AgentBuilder::from_yaml(
+            "name: Demo\nsystem_prompt: test\nmemory: {session: {tags: [one], ttl_seconds: 90}}\n",
+        )
+        .unwrap()
+        .llm(model.clone())
+        .storage(db)
+        .build()
+        .unwrap();
+        agent.set_actor_id("first").unwrap();
+        agent.chat("previous-secret").await.unwrap();
+        let original = agent.session_info();
+        assert!(!original.storage_bound);
+        agent.save_session("saved").await.unwrap();
+        assert!(agent.session_info().storage_bound);
+        assert_eq!(agent.session_info().id, original.id);
+        agent.set_actor_id("next").unwrap();
+        agent.todo_store().set(vec![ai_agents_tools::TodoItem {
+            id: "one".into(),
+            content: "private todo".into(),
+            active_form: None,
+            status: Default::default(),
+        }]);
+        agent
+            .tools
+            .file_version_store()
+            .record(ai_agents_tools::FileVersionEvidence {
+                path: "old.txt".into(),
+                sha256: "test".into(),
+                size_bytes: 1,
+                modified_unix_ms: None,
+            });
+        agent.start_new_session().await.unwrap();
+        let next = agent.session_info();
+        assert!(!next.storage_bound);
+        assert!(agent.current_session_id.read().is_none());
+        assert_eq!(agent.session_metadata().actors, ["next"]);
+        assert_eq!(agent.session_metadata().tags, ["one"]);
+        assert_eq!(agent.session_metadata().ttl_seconds, Some(90));
+        assert!(agent.tools.file_version_store().snapshot().is_empty());
+        assert!(agent.todo_store().list().is_empty());
+        assert_eq!(model.call_count(), 1);
+        agent.chat("next-question").await.unwrap();
+        let sent = model.last_call().unwrap().messages;
+        assert!(sent.iter().any(|m| m.content.contains("next-question")));
+        assert!(!sent.iter().any(|m| m.content.contains("previous-secret")));
+        agent.set_actor_id("first").unwrap();
+        assert!(agent.load_session("saved").await.unwrap());
+        assert_ne!(agent.session_info().id, next.id);
+        assert!(agent.session_info().storage_bound);
+        assert_eq!(
+            agent.memory.get_messages(None).await.unwrap()[0].content,
+            "previous-secret"
+        );
+        assert_eq!(model.call_count(), 2);
     }
 
     // Test the same full save as the plain CLI, explicit overrides, and host-only cleanup authority.
@@ -21627,9 +22363,6 @@ states:
             source_message_id: None,
             source_language: None,
         };
-        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
-            .await
-            .unwrap();
         let delayed = Arc::new(Delayed {
             entered: Default::default(),
             release: Default::default(),
@@ -21651,21 +22384,25 @@ states:
             Some(config),
         );
         agent.set_actor_id("one").unwrap();
+        agent.pre_turn_session_lifecycle().await.unwrap();
+        // Seed after the pre-turn sweep so the queued extractor must recheck retention itself.
+        db.retain_actor_facts("agent", "one", std::slice::from_ref(&old), 3, 5)
+            .await
+            .unwrap();
         agent
             .actor_facts_cache
             .write()
             .insert("one".into(), vec![old]);
-        agent
-            .memory
-            .add_message(ai_agents_core::ChatMessage::user("question"))
-            .await
-            .unwrap();
+        // Manual extraction requires the committed actor boundary, not just a raw memory write.
+        agent.begin_root_turn();
+        agent.commit_root_user_message("question").await.unwrap();
         agent
             .memory
             .add_message(ai_agents_core::ChatMessage::assistant("reply"))
             .await
             .unwrap();
-        *agent.actor_window.read().count.write() = 2;
+        agent.seal_personal_turn().unwrap();
+        agent.end_root_turn();
         let exercise = async {
             tokio::try_join!(agent.schedule_facts_background(), async {
                 delayed.entered.notified().await;
@@ -23980,6 +24717,7 @@ streaming:
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    // An authorized retry needs a new shared slot, not a second logical policy approval.
     #[tokio::test]
     async fn safely_retryable_tool_receives_a_fresh_deadline_per_attempt() {
         use ai_agents_recovery::{ErrorRecoveryConfig, ToolRecoveryConfig, ToolRetryConfig};
@@ -24011,15 +24749,21 @@ streaming:
             .build()
             .unwrap();
 
-        let record = agent
-            .invoke_tool(ToolExecutionRequest::new(
+        let budget = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_tool_calls: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let record = budget
+            .scope(agent.invoke_tool(ToolExecutionRequest::new(
                 "retry-deadline-call",
                 "retry_deadline",
                 serde_json::json!({}),
                 ToolCallSource::Manual,
-            ))
+            )))
             .await
             .unwrap();
+        assert_eq!(budget.snapshot().tool_calls, 2);
 
         assert!(record.executed);
         assert!(record.success);
@@ -25173,6 +25917,7 @@ spawner:
         }
     }
 
+    // A shared denial preserves the first local rate slot; the next real call consumes it exactly once.
     #[tokio::test]
     async fn persistent_override_preserves_rate_history_within_generation() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -25202,6 +25947,22 @@ spawner:
             .insert("limited_override".to_string(), policy);
         let generation = agent.runtime_control().set_tool_security(security);
 
+        let denied = crate::SharedBudget::new(crate::SharedBudgetLimits {
+            max_tool_calls: Some(0),
+            ..Default::default()
+        })
+        .unwrap();
+        let record = denied
+            .scope(agent.invoke_tool(ToolExecutionRequest::new(
+                "shared-denied",
+                "limited_override",
+                serde_json::json!({"path":"./limited.txt"}),
+                ToolCallSource::Manual,
+            )))
+            .await
+            .unwrap();
+        assert!(!record.executed && record.output.contains("shared budget"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let first = agent
             .invoke_tool(ToolExecutionRequest::new(
                 "limited-first",
@@ -28814,38 +29575,121 @@ process:
         assert_eq!(user_msg.content, "hello world");
     }
 
-    // ═══════════════════════════════════════════════════════════
-    // Integration Test 2.1.7: Memory compression triggers
-    // ═══════════════════════════════════════════════════════════
+    // A bounded transcript alone cannot prove the provider received the merged correction and the protected tail.
     #[tokio::test]
     async fn test_integration_memory_compression() {
-        let yaml = r#"
-name: MemoryAgent
-system_prompt: "You are helpful."
-memory:
-  type: compacting
-  max_messages: 100
-  compress_threshold: 5
-  max_recent_messages: 3
-  summarize_batch_size: 2
-"#;
-        // Provide enough responses for compression to trigger
-        let responses: Vec<&str> = (0..8).map(|_| "Response from assistant.").collect();
-        let mock = mock_with_responses(responses);
-        let builder = AgentBuilder::from_yaml(yaml).unwrap();
-        let agent = builder.llm(Arc::new(mock)).build().unwrap();
-
-        // Send enough messages to trigger compression
-        for i in 0..6 {
-            let _ = agent.chat(&format!("Message {}", i)).await.unwrap();
+        use ai_agents_memory::{CompactingMemory, CompactingMemoryConfig, LLMSummarizer};
+        let main = Arc::new(mock_with_responses(vec!["answer"]));
+        let batches = Arc::new(mock_with_responses(vec![
+            "four seats",
+            "change to 20:00",
+            "window",
+        ]));
+        let merges = Arc::new(mock_with_responses(vec![
+            "four at 20:00",
+            "four at 20:00 by window",
+        ]));
+        let memory = Arc::new(CompactingMemory::new(
+            Arc::new(LLMSummarizer::new(batches.clone()).with_merge_llm(merges.clone())),
+            CompactingMemoryConfig {
+                max_recent_messages: 8,
+                compress_threshold: 8,
+                summarize_batch_size: 4,
+                ..Default::default()
+            },
+        ));
+        let agent = AgentBuilder::new()
+            .system_prompt("book")
+            .llm(main.clone())
+            .memory(memory.clone())
+            .build()
+            .unwrap();
+        for (i, text) in [
+            "four guests",
+            "19:00",
+            "instead 20:00",
+            "confirmed",
+            "near window",
+            "quiet",
+            "recent marker",
+            "last reply",
+            "question now",
+        ]
+        .iter()
+        .enumerate()
+        {
+            agent.chat(text).await.unwrap();
+            let count = (i + 1).saturating_sub(2) / 2;
+            assert_eq!(batches.call_count(), count);
+            assert_eq!(merges.call_count(), count.saturating_sub(1));
         }
+        assert_eq!(memory.summarized_count(), 12);
+        for (call, marker) in
+            batches
+                .call_history()
+                .iter()
+                .zip(["four guests", "instead 20:00", "near window"])
+        {
+            assert!(call.messages[0].content.contains(marker));
+        }
+        let history = merges.call_history();
+        for (call, pair) in history.iter().zip([
+            ["four seats", "change to 20:00"],
+            ["four at 20:00", "window"],
+        ]) {
+            assert!(pair.iter().all(|s| call.messages[0].content.contains(s)));
+        }
+        assert_eq!(main.call_count(), 9);
+        let request = main.last_call().unwrap();
+        for marker in [
+            "four at 20:00 by window",
+            "recent marker",
+            "last reply",
+            "question now",
+        ] {
+            assert_eq!(
+                request
+                    .messages
+                    .iter()
+                    .filter(|m| m.content.contains(marker))
+                    .count(),
+                1
+            );
+        }
+        assert!(!request.messages.iter().any(|m| m.content.contains("19:00")));
+    }
 
-        // Memory should have compressed - verify it didn't crash
-        // and that messages are bounded
-        let messages = agent.memory.get_messages(None).await.unwrap();
-        // With compress_threshold=5 and max_recent_messages=3,
-        // after 6 turns (12 messages), compression should have run
-        assert!(messages.len() <= 12); // At most all messages if no compression, fewer if compressed
+    // Equal excess requires different prefix lengths; an empty removal must not masquerade as budget compliance.
+    #[tokio::test]
+    async fn memory_contract_minimal_eviction() {
+        use ai_agents_memory::{MemoryTokenBudget, OverflowStrategy, estimate_message_tokens};
+        for (width, count) in [(24, 10), (384, 1)] {
+            let agent = AgentBuilder::new()
+                .system_prompt("test")
+                .llm(Arc::new(mock_with_responses(vec!["answer"])))
+                .build()
+                .unwrap()
+                .with_memory_token_budget(MemoryTokenBudget {
+                    total: 5,
+                    overflow_strategy: OverflowStrategy::TruncateOldest,
+                    ..Default::default()
+                });
+            let first = ChatMessage::user("x".repeat(width));
+            assert_eq!(estimate_message_tokens(&first) * count, 100);
+            for _ in 0..count {
+                agent.memory.add_message(first.clone()).await.unwrap();
+            }
+            agent
+                .memory
+                .add_message(ChatMessage::assistant("tail"))
+                .await
+                .unwrap();
+            agent.handle_memory_overflow().await.unwrap();
+            let ctx = agent.memory_context().await.unwrap();
+            assert_eq!(ctx.estimated_tokens(), 5);
+            assert_eq!(ctx.messages[0].content, "tail");
+            assert_eq!(ctx.summarized_count, 0);
+        }
     }
 
     // YAML with multiple LLMs
@@ -32297,6 +33141,200 @@ skills:
         assert_eq!(warm_provider.calls.load(Ordering::SeqCst), 1);
         assert_eq!(warm.get_context()["session_data"]["call"], 1);
         assert_eq!(warm.get_context()["session_data"]["marker"], "original");
+    }
+
+    // Poll the original blocking turn to the provider barrier so a queued replacement cannot run after it.
+    #[tokio::test]
+    async fn new_session_rejects_a_blocking_turn_and_pending_maintenance() {
+        struct Block;
+        #[async_trait]
+        impl ContextProvider for Block {
+            // Keep the root gate until this turn is dropped.
+            async fn get(&self, _: &str, _: &Value) -> Result<Value> {
+                std::future::pending().await
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent
+            .register_context_provider("counter", Arc::new(Block))
+            .unwrap();
+        let before = agent.session_info();
+        {
+            let mut active = Box::pin(agent.chat("held"));
+            assert!(futures::poll!(&mut active).is_pending());
+            assert!(agent.start_new_session().await.is_err());
+        }
+        let (release, wait) = tokio::sync::oneshot::channel();
+        agent
+            .background_maintenance
+            .spawn(None, async move {
+                wait.await.unwrap();
+                Ok(())
+            })
+            .unwrap();
+        assert!(agent.start_new_session().await.is_err());
+        release.send(()).unwrap();
+        agent.flush_background_tasks().await.unwrap();
+        assert_eq!(agent.session_info(), before);
+    }
+
+    // A host edit that wins during a slow callback must not disappear behind a stale replacement.
+    #[tokio::test]
+    async fn new_session_rechecks_host_edits_before_committing() {
+        struct Paused(tokio::sync::Notify);
+        #[async_trait]
+        impl ContextProvider for Paused {
+            // The first poll parks until the test has changed the host input.
+            async fn get(&self, _: &str, _: &Value) -> Result<Value> {
+                self.0.notified().await;
+                Ok(Value::from("staged"))
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent.chat("retained").await.unwrap();
+        let before = agent.session_info();
+        let provider = Arc::new(Paused(Default::default()));
+        agent
+            .register_context_provider("counter", provider.clone())
+            .unwrap();
+        let mut operation = Box::pin(agent.start_new_session());
+        assert!(futures::poll!(&mut operation).is_pending());
+        agent.set_context("host", Value::from("updated")).unwrap();
+        provider.0.notify_one();
+        assert!(operation.await.is_err());
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["host"], "updated");
+        assert_eq!(agent.get_context()["session_data"]["marker"], "first");
+    }
+
+    // Exercise the real context and memory boundaries, including identical actors in consecutive conversations.
+    #[tokio::test]
+    async fn new_session_is_distinct_from_reset_and_refreshes_only_session_sources() {
+        let agent = AgentBuilder::from_yaml(
+            r#"
+name: Lifecycle
+system_prompt: 'Session {{ context.visit.call }}'
+context:
+  stable: {type: callback, name: stable, refresh: once}
+  visit: {type: callback, name: visit, refresh: per_session}
+  turn: {type: callback, name: turn, refresh: per_turn}
+  tenant: {type: runtime, required: true}
+  ephemeral: {type: runtime, default: fresh}
+"#,
+        )
+        .unwrap()
+        .llm(Arc::new(mock_with_response("ok")))
+        .build()
+        .unwrap();
+        for name in ["stable", "visit", "turn"] {
+            agent
+                .register_context_provider(
+                    name,
+                    Arc::new(CountingContextProvider {
+                        marker: name,
+                        calls: Default::default(),
+                    }),
+                )
+                .unwrap();
+        }
+        agent.set_actor_id("same").unwrap();
+        agent.set_context("tenant", Value::from("prior")).unwrap();
+        agent
+            .set_context("ephemeral", Value::from("private"))
+            .unwrap();
+        agent
+            .set_context("extra", Value::from("old result"))
+            .unwrap();
+        agent.chat("old question").await.unwrap();
+        let before = agent.session_info();
+        assert_eq!(before.message_count, 2);
+        assert!(agent.start_new_session().await.is_err());
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["extra"], "old result");
+        agent
+            .start_new_session_with_context(HashMap::from([("tenant".into(), Value::from("next"))]))
+            .await
+            .unwrap();
+        let after = agent.session_info();
+        assert_ne!(after.id, before.id);
+        assert_ne!(after.generation, before.generation);
+        assert_eq!(after.message_count, 0);
+        assert!(!after.storage_bound);
+        assert_eq!(agent.actor_id().as_deref(), Some("same"));
+        let values = agent.get_context();
+        assert_eq!(values["stable"]["call"], 1);
+        assert_eq!(values["visit"]["call"], 2);
+        assert_eq!(values["tenant"], "next");
+        assert_eq!(values["ephemeral"], "fresh");
+        assert!(!values.contains_key("extra") && !values.contains_key("turn"));
+        agent.chat("new question").await.unwrap();
+        assert_eq!(agent.get_context()["turn"]["call"], 3);
+        assert_eq!(agent.get_context()["visit"]["call"], 2);
+        assert_eq!(agent.session_info().message_count, 2);
+        agent.reset().await.unwrap();
+        assert_eq!(agent.session_info().id, after.id);
+        assert_eq!(agent.get_context()["visit"]["call"], 2);
+    }
+
+    // A failed provider or dropped preparation cannot publish staged values, even after the old transcript exists.
+    #[tokio::test]
+    async fn new_session_failure_and_cancellation_leave_the_previous_turn_usable() {
+        struct Interrupt(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl ContextProvider for Interrupt {
+            // The second poll never completes, so the caller can drop it without a timing race.
+            async fn get(&self, _: &str, values: &Value) -> Result<Value> {
+                assert!(values.get("private").is_none());
+                match self.0.fetch_add(1, Ordering::SeqCst) {
+                    0 => Err(AgentError::Other("unavailable".into())),
+                    1 => std::future::pending().await,
+                    _ => Ok(Value::from("ready")),
+                }
+            }
+        }
+        let agent = session_context_agent(
+            Arc::new(CountingContextProvider {
+                marker: "first",
+                calls: Default::default(),
+            }),
+            "per_session",
+        );
+        agent.chat("retained").await.unwrap();
+        agent
+            .set_context("private", Value::from("original"))
+            .unwrap();
+        agent
+            .register_context_provider("counter", Arc::new(Interrupt(Default::default())))
+            .unwrap();
+        let before = agent.session_info();
+        let original = agent.get_context();
+        assert!(agent.start_new_session().await.is_err());
+        {
+            let mut pending = Box::pin(agent.start_new_session());
+            assert!(futures::poll!(&mut pending).is_pending());
+            assert!(agent.start_new_session().await.is_err());
+            assert_eq!(agent.session_info(), before);
+            assert_eq!(agent.get_context(), original);
+        }
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context(), original);
+        agent.chat("still usable").await.unwrap();
+        assert_eq!(agent.session_info().message_count, 4);
+        agent.start_new_session().await.unwrap();
+        assert_eq!(agent.get_context()["session_data"], "ready");
+        assert_eq!(agent.session_info().message_count, 0);
     }
 
     #[tokio::test]

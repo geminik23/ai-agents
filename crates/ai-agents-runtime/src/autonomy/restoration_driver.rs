@@ -1162,6 +1162,20 @@ impl AutonomyRunner {
         .await
         .map_err(|_| TaskRunStorageError::AdmissionExpired)??;
         let mut cleanup = OwnedTurnCleanup::new(owner.clone());
+        // Only the verified staged graph can provide live implementations for a reconstructed evidence decision.
+        if super::rework::restriction(
+            payload
+                .evidence
+                .records
+                .iter()
+                .filter(|r| r.origin == "controller")
+                .map(|r| &r.data),
+            payload.objective_revision,
+        )
+        .is_some_and(|(_, value)| value["work"].get("evidence").is_some())
+        {
+            *owner.evidence_backends.write() = runner.agent.evidence_backends();
+        }
         owners.insert(manifest.root.clone(), owner.clone());
         let participants = Arc::new(Participants::default());
         for (id, runtime) in &graph.runtimes {

@@ -14,6 +14,22 @@ pub struct InMemoryStore {
 }
 
 impl InMemoryStore {
+    // Validate native groups and the complete eviction boundary before touching the live store.
+    fn prepare_messages(&self, snapshot: MemorySnapshot) -> Result<Vec<ChatMessage>> {
+        if !snapshot.incomplete_native_exchanges.is_empty()
+            || super::native::has_legacy_incomplete_summary(snapshot.summary.as_deref())
+        {
+            return Err(ai_agents_core::AgentError::MemoryError(
+                "in-memory store cannot restore retained incomplete native observations"
+                    .to_string(),
+            ));
+        }
+        let mut prospective = snapshot.messages;
+        let evict_count = Self::bounded_eviction_count(&prospective, self.max_messages)?;
+        prospective.drain(..evict_count);
+        Ok(prospective)
+    }
+
     pub fn new(max_messages: usize) -> Self {
         Self {
             messages: Arc::new(RwLock::new(Vec::new())),
@@ -86,17 +102,7 @@ impl ai_agents_core::Memory for InMemoryStore {
     }
 
     async fn restore(&self, snapshot: MemorySnapshot) -> Result<()> {
-        if !snapshot.incomplete_native_exchanges.is_empty()
-            || super::native::has_legacy_incomplete_summary(snapshot.summary.as_deref())
-        {
-            return Err(ai_agents_core::AgentError::MemoryError(
-                "in-memory store cannot restore retained incomplete native observations"
-                    .to_string(),
-            ));
-        }
-        let mut prospective = snapshot.messages;
-        let evict_count = Self::bounded_eviction_count(&prospective, self.max_messages)?;
-        prospective.drain(..evict_count);
+        let prospective = self.prepare_messages(snapshot)?;
         let mut messages = self.messages.write();
         *messages = prospective;
         Ok(())
@@ -125,6 +131,23 @@ impl ai_agents_core::Memory for InMemoryStore {
 
 #[async_trait]
 impl Memory for InMemoryStore {
+    fn prepare_session_restore(
+        &self,
+        snapshot: &MemorySnapshot,
+    ) -> Result<Option<super::SessionRestoreCommit<'_>>> {
+        let messages = self.prepare_messages(snapshot.clone())?;
+        Ok(Some(Box::new(move || *self.messages.write() = messages)))
+    }
+
+    async fn trim_to_budget(&self, budget: u32) -> Result<usize> {
+        super::trim_stored_prefix(&mut self.messages.write(), 0, budget)
+    }
+
+    fn try_clear_for_new_session(&self) -> Result<()> {
+        self.messages.write().clear();
+        Ok(())
+    }
+
     /// This store preserves message metadata and performs no internal provider work.
     fn supports_task_admission(&self) -> bool {
         true

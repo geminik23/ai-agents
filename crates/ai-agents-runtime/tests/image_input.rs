@@ -417,6 +417,14 @@ async fn repeated_draft_original_counts_once_in_catalog_and_twice_on_wire() {
     agent.chat_input(&input).await.unwrap();
     server.await.unwrap();
     assert_eq!(agent.session_images().len(), 1);
+    let previous = agent.session_images()[0];
+    let old_draft = TurnInput::new()
+        .validated_image(agent.select_image(previous).unwrap())
+        .unwrap();
+    agent.start_new_session().await.unwrap();
+    assert!(agent.session_images().is_empty());
+    assert!(agent.select_image(previous).is_err());
+    assert!(agent.check_image_submission(&old_draft).is_err());
 }
 
 #[cfg(feature = "sqlite")]
@@ -1508,6 +1516,37 @@ impl ai_agents_hooks::AgentHooks for SummarizeOnStart {
             .unwrap();
         assert_eq!(summary, "text");
     }
+}
+
+// A corrected decision and tool follow-up still own exactly the original images, never the auxiliary provider.
+#[tokio::test]
+async fn request_compaction_preserves_images_through_correction_and_tool_follow_up() {
+    use ai_agents_core::ChatMessage;
+    use ai_agents_llm::mock::MockLLMProvider;
+    let llm = Arc::new(Routed::default());
+    let counter = Arc::new(AtomicUsize::new(0));
+    let mut aux = MockLLMProvider::new("history");
+    aux.set_response("older context");
+    let agent = AgentBuilder::from_yaml("name: Image\nsystem_prompt: Use tools\ntools: [probe]\nmax_context_tokens: 8192\nmemory: {type: compacting, compress_at_context_percent: 20, summarizer_llm: history}\n").unwrap()
+        .llm(llm.clone()).llm_alias("history", Arc::new(aux.clone()))
+        .tool(Arc::new(Counter(counter.clone())))
+        .allow_image_input("default", ImagePolicy::default()).build().unwrap();
+    let mut saved = agent.save_state().await.unwrap();
+    saved.memory.messages = vec![
+        ChatMessage::user("prior ".repeat(1300)),
+        ChatMessage::assistant("previous answer"),
+    ];
+    agent.restore_state(saved).await.unwrap();
+    assert_eq!(agent.chat_input(&input()).await.unwrap().content, "done");
+    assert_eq!(counter.load(Ordering::SeqCst), 1);
+    assert_eq!(llm.images.load(Ordering::SeqCst), 3);
+    assert_eq!(llm.plain.load(Ordering::SeqCst), 0);
+    for call in aux.call_history() {
+        let text = &call.messages[0].content;
+        assert!(text.contains("previous answer"));
+        assert!(!text.contains("전후") && !text.contains("base64") && !text.contains("probe"));
+    }
+    assert!(aux.call_count() > 0);
 }
 
 #[tokio::test]

@@ -37,6 +37,31 @@ pub struct AgentRegistry {
     task_pins: Arc<Mutex<HashMap<String, usize>>>,
 }
 
+// The topology and capacity have already committed when the first asynchronous hook is polled.
+pub(crate) struct RegistryChange {
+    removed: Vec<Arc<SpawnedAgent>>,
+    added_hooks: Vec<(String, AgentSpec)>,
+    hooks: Option<Arc<dyn RegistryHooks>>,
+}
+
+impl RegistryChange {
+    // A cancelled notification cannot roll back a published topology or resurrect a retired participant.
+    pub(crate) async fn notify(self) {
+        for agent in self.removed {
+            info!(agent_id = %agent.id, "Agent removed during topology restore");
+            if let Some(ref hooks) = self.hooks {
+                hooks.on_agent_removed(&agent.id).await;
+            }
+        }
+        for (id, spec) in self.added_hooks {
+            info!(agent_id = %id, "Agent registered during topology restore");
+            if let Some(ref hooks) = self.hooks {
+                hooks.on_agent_spawned(&id, &spec).await;
+            }
+        }
+    }
+}
+
 /// A live catalogue reservation pins one actual registered instance, including before its first turn is admitted.
 pub(crate) struct PinnedTaskAgent {
     pub(crate) agent: Arc<RuntimeAgent>,
@@ -171,14 +196,60 @@ impl AgentRegistry {
         Ok(())
     }
 
-    /// Validates replacement topology before mutation; retained task pins and owners cannot be removed by session restoration.
+    // The registry-only fixtures exercise the same commit and notification boundaries as a full restore.
+    #[cfg(test)]
     pub(crate) async fn reconcile(
         &self,
         target_ids: &HashSet<String>,
         additions: Vec<SpawnedAgent>,
     ) -> Result<()> {
+        self.commit_restore(
+            &self.reconstruction_entries(),
+            target_ids,
+            additions,
+            || Ok(()),
+        )?
+        .notify()
+        .await;
+        Ok(())
+    }
+
+    // A saved identifier cannot authorize writing a different instance with the same name.
+    fn check_restore_entries(
+        agents: &HashMap<String, Arc<SpawnedAgent>>,
+        expected: &[Arc<SpawnedAgent>],
+    ) -> Result<()> {
+        if expected.len() != agents.len()
+            || expected.iter().any(|entry| {
+                agents
+                    .get(&entry.id)
+                    .is_none_or(|actual| !Arc::ptr_eq(actual, entry))
+            })
+        {
+            return Err(AgentError::Config(
+                "session registry changed during restore".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Reject any known binding change before entering a custom store, then check again at the final swap.
+    pub(crate) fn check_restore_bindings(&self, expected: &[Arc<SpawnedAgent>]) -> Result<()> {
+        Self::check_restore_entries(&self.agents.read(), expected)
+    }
+
+    // Verify the actual entries under the final write lock, including replacement under an unchanged ID.
+    // Publish only after validation, then notify observers outside the registry and session locks.
+    pub(crate) fn commit_restore(
+        &self,
+        expected: &[Arc<SpawnedAgent>],
+        target_ids: &HashSet<String>,
+        additions: Vec<SpawnedAgent>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<RegistryChange> {
         let (removed, added_hooks) = {
             let mut agents = self.agents.write();
+            Self::check_restore_entries(&agents, expected)?;
             let mut addition_ids = HashSet::with_capacity(additions.len());
             for addition in &additions {
                 if !target_ids.contains(&addition.id) {
@@ -241,24 +312,19 @@ impl AgentRegistry {
             for addition in additions {
                 next.insert(addition.id.clone(), Arc::new(addition));
             }
+            publish()?;
             *agents = next;
             (removed, added_hooks)
         };
 
-        for agent in removed {
+        for agent in &removed {
             agent.release_capacity();
-            info!(agent_id = %agent.id, "Agent removed during topology restore");
-            if let Some(ref hooks) = self.hooks {
-                hooks.on_agent_removed(&agent.id).await;
-            }
         }
-        for (id, spec) in added_hooks {
-            info!(agent_id = %id, "Agent registered during topology restore");
-            if let Some(ref hooks) = self.hooks {
-                hooks.on_agent_spawned(&id, &spec).await;
-            }
-        }
-        Ok(())
+        Ok(RegistryChange {
+            removed,
+            added_hooks,
+            hooks: self.hooks.clone(),
+        })
     }
 
     /// Capture the actual implementation under the registry lock; labels alone cannot establish a task catalogue binding.
@@ -387,45 +453,28 @@ impl AgentRegistry {
             .collect()
     }
 
-    /// Serializes hierarchy children from prepared runtime definitions without modifying their retained specs.
+    /// Persist the child's effective restrictions without serializing any of its live grants.
+    /// Hierarchy declarations still require an exact routing projection and successful serialization.
     pub(crate) fn persistence_entries(
         &self,
     ) -> ai_agents_core::Result<Vec<ai_agents_core::SpawnedAgentEntry>> {
         let agents = self.agents.read();
         let mut entries = Vec::with_capacity(agents.len());
         for child in agents.values() {
-            if child.spec.llm.router_roles().is_none()
-                && child.agent.llm_registry().router_roles().is_none()
-            {
-                match crate::spec::PreparedAgentSpec::new(
-                    child.spec.clone(),
-                    child.agent.task_iteration_policy().clone(),
-                )
-                .with_image_policy(child.agent.image_policy())
-                .to_persistence_yaml()
-                {
-                    Ok(spec_yaml) => entries.push(ai_agents_core::SpawnedAgentEntry {
-                        id: child.id.clone(),
-                        name: child.spec.name.clone(),
-                        spec_yaml,
-                    }),
-                    Err(error) => {
-                        warn!(agent_id = %child.id, error = %error, "Failed to serialize agent spec")
-                    }
-                }
-            } else {
-                let spec = child.agent.prepared_persistence_spec(&child.spec)?;
-                let spec_yaml = crate::spec::PreparedAgentSpec::new(
-                    spec,
-                    child.agent.task_iteration_policy().clone(),
-                )
-                .with_image_policy(child.agent.image_policy())
-                .to_persistence_yaml()?;
-                entries.push(ai_agents_core::SpawnedAgentEntry {
+            let hierarchy = child.spec.llm.router_roles().is_some()
+                || child.agent.llm_registry().router_roles().is_some();
+            let spec = child.agent.prepared_persistence_spec(&child.spec)?;
+            let prepared = crate::spec::PreparedAgentSpec::for_persistence(spec, &child.agent)?;
+            match prepared.to_persistence_yaml() {
+                Ok(spec_yaml) => entries.push(ai_agents_core::SpawnedAgentEntry {
                     id: child.id.clone(),
                     name: child.spec.name.clone(),
                     spec_yaml,
-                });
+                }),
+                Err(error) if hierarchy => return Err(error),
+                Err(error) => {
+                    warn!(agent_id = %child.id, error = %error, "Failed to serialize agent spec")
+                }
             }
         }
         Ok(entries)
@@ -1063,6 +1112,30 @@ mod tests {
         assert!(result.is_err());
         assert!(!registry.contains("new"));
         assert_eq!(registry.count(), 1);
+    }
+
+    // Matching labels cannot authorize publication against a replacement registered after preparation.
+    #[tokio::test]
+    async fn restore_rejects_a_reused_id_and_protects_live_turns() {
+        let registry = AgentRegistry::new();
+        registry.register(make_spawned("a")).await.unwrap();
+        let original = registry.reconstruction_entries();
+        let live = registry.get("a").unwrap();
+        let stream = live.chat_stream_events("hold").await.unwrap();
+        assert!(registry.reconcile(&HashSet::new(), vec![]).await.is_err());
+        assert!(registry.remove("a").await.is_none());
+        drop(stream);
+        assert!(registry.remove("a").await.is_some());
+        registry.register(make_spawned("a")).await.unwrap();
+        let replacement = registry.get("a").unwrap();
+        assert!(!Arc::ptr_eq(&live, &replacement));
+        assert!(registry.check_restore_bindings(&original).is_err());
+        let result =
+            registry.commit_restore(&original, &HashSet::from(["a".into()]), vec![], || {
+                panic!("changed binding reached publication")
+            });
+        assert!(result.is_err());
+        assert!(Arc::ptr_eq(&replacement, &registry.get("a").unwrap()));
     }
 
     #[tokio::test]

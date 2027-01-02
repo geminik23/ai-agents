@@ -92,6 +92,47 @@ pub(super) struct Target {
 }
 
 impl Target {
+    // The operator binding fixes the check implementation. Distinct counts and exit/report requirements change coverage.
+    pub(super) fn comparison_scope(&self) -> Value {
+        json!([self.kind, self.id, self.required])
+    }
+    // A command's operands and private operator ID stay with the host. Order follows the resolved objective.
+    pub(super) fn requirement(
+        &self,
+        policy: Option<&local::Policy>,
+    ) -> ai_agents::autonomy::RequirementFact {
+        use ai_agents::autonomy::{RequirementFact, RequirementKind, RequirementStatus};
+        let kind = match self.kind {
+            TargetKind::Exit { .. } => RequirementKind::Process,
+            TargetKind::Check
+                if policy.is_some_and(|p| {
+                    p.checks
+                        .iter()
+                        .any(|c| c.id == self.id && c.checks_artifact())
+                }) =>
+            {
+                RequirementKind::Artifact
+            }
+            TargetKind::Check => RequirementKind::Check,
+        };
+        let status = match self.latest_receipt {
+            None => RequirementStatus::Missing,
+            Some(Receipt::Verified) if self.required.is_some() && !self.satisfied() => {
+                RequirementStatus::Incomplete
+            }
+            Some(Receipt::Verified) => RequirementStatus::Satisfied,
+            Some(Receipt::StaleSource) => RequirementStatus::StaleSource,
+            Some(Receipt::StaleArtifact) => RequirementStatus::StaleArtifact,
+            Some(Receipt::Unavailable) => RequirementStatus::Unavailable,
+            Some(Receipt::Failed) => RequirementStatus::Failed,
+        };
+        RequirementFact {
+            kind,
+            status,
+            required: self.required.map(|n| n as u64),
+            verified: self.verified as u64,
+        }
+    }
     // The restricted repair gate runs before the model has interpreted the requested count.
     pub fn latest(id: &str, status: Receipt) -> Self {
         Self {
@@ -253,29 +294,37 @@ impl Requirements {
         if targets.is_empty() {
             return Ok(());
         }
+
+        let mut config = config.clone();
+        config.criteria=vec!["Extract the integer exit codes explicitly reported by the answer, in target order and chronological order within each target. Return {\"exits\":[...]}; use null for missing or ambiguous claims. Do not infer an unreported code.".into()];
+        let request = ValidationObservationRequest::Interpret {
+            id: "reported_exits".into(),
+            config,
+            objective: "Extract reported process exits".into(),
+            context: json!({"targets":targets,"reply":reply}),
+        };
         if let Some(item) = i.observations.get("reported_exits") {
-            return match &item.result {
-                ObservationResult::Interpretation { json }
-                    if serde_json::from_str::<ExitReport>(json)
-                        .is_ok_and(|report| report.exits == expected) =>
-                {
-                    Ok(())
+            // Null is a missing claim. A missing slot or a different request is not evidence against the answer.
+            let report = match &item.result {
+                ObservationResult::Interpretation { json } if item.request == request => {
+                    serde_json::from_str::<ExitReport>(json).ok()
                 }
-                _ => Err(evidence::decision(
+                _ => None,
+            };
+            return match report {
+                Some(report) if report.exits == expected => Ok(()),
+                Some(report) if report.exits.len() == expected.len() => Err(evidence::decision(
                     GateOutcome::Fail,
                     "The reported exit status does not match the observed process",
                 )),
+                _ => Err(evidence::decision(
+                    GateOutcome::Unknown,
+                    "The reported exit status could not be established",
+                )),
             };
         }
-        let mut config = config.clone();
-        config.criteria=vec!["Extract the integer exit codes explicitly reported by the answer, in target order and chronological order within each target. Return {\"exits\":[...]}; use null for missing or ambiguous claims. Do not infer an unreported code.".into()];
         Err(ValidationDecision::NeedObservations {
-            requests: vec![ValidationObservationRequest::Interpret {
-                id: "reported_exits".into(),
-                config,
-                objective: "Extract reported process exits".into(),
-                context: json!({"targets":targets,"reply":reply}),
-            }],
+            requests: vec![request],
             checkpoint: Value::Null,
         })
     }

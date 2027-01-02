@@ -37,6 +37,8 @@ pub(crate) struct RunExecution {
     pub(crate) approval_deadlines: parking_lot::Mutex<std::collections::BTreeMap<String, Instant>>,
     pub(crate) controller: parking_lot::Mutex<Option<Box<ControllerContinuation>>>,
     pub(crate) capacity_model: parking_lot::Mutex<Option<Box<TaskLoopState>>>,
+    // Only the next coordinating model position can consume this selection. A resumed controller rebuilds it.
+    pub(crate) working_context: parking_lot::Mutex<Option<Box<WorkingSet>>>,
     pub(crate) parked_batches:
         parking_lot::Mutex<std::collections::BTreeMap<String, TaskBatchState>>,
     pub(crate) parked_executor_cursors: parking_lot::Mutex<
@@ -161,6 +163,7 @@ impl RunExecution {
             parked_batches: Default::default(),
             controller: Default::default(),
             capacity_model: Default::default(),
+            working_context: Default::default(),
             parked_executor_cursors: Default::default(),
             delegate_frames: Default::default(),
             stop: parking_lot::RwLock::new(None),
@@ -229,6 +232,15 @@ impl RunExecution {
                 && identity.stage == scope.stage
                 && identity.mutation_generation == self.mutation_generation()
         })
+    }
+
+    // A prepared disclosure belongs to one live coordinating cycle, including its exact target and validation attempts.
+    pub(crate) fn working_context_current(&self, scope: &EvaluationScope) -> bool {
+        !self.owner.is_abandoned()
+            && !self.owner.work.unsettled()
+            && !self.participants.unsettled()
+            && self.mutation_generation() == scope.mutation_generation
+            && self.scope.read().as_ref() == Some(scope)
     }
 
     /// Captures immutable profile policy for interaction bridges without exposing mutable controller authority.
@@ -384,6 +396,32 @@ impl RunExecution {
         self.acknowledged.read().clone()
     }
 
+    // Only the coordinator enforcing this goal's evidence ceiling can use the retained executable.
+    // A new objective or a child must never inherit an earlier host selection.
+    pub(crate) fn evidence_backend(
+        &self,
+        agent: &crate::RuntimeAgent,
+        id: &str,
+    ) -> Option<ai_agents_core::HostToolBinding> {
+        let binding = self.owner.evidence_backends.read().get(id).cloned()?;
+        if super::current_child_operation().is_some()
+            || !Arc::ptr_eq(&agent.captured_task_owner()?, &self.owner)
+        {
+            return None;
+        }
+        let snapshot = self.acknowledged.read();
+        let payload = &snapshot.payload;
+        let (_, work) = super::rework::restriction(
+            payload["evidence"]["records"]
+                .as_array()?
+                .iter()
+                .filter(|r| r["origin"] == "controller")
+                .map(|r| &r["data"]),
+            payload["objective_revision"].as_u64()?,
+        )?;
+        work["work"].get("evidence").map(|_| binding)
+    }
+
     // Read only the last acknowledged controller decision; serialized IDs never add to the caller's grants.
     pub(crate) fn rework_allows(
         &self,
@@ -435,10 +473,11 @@ impl RunExecution {
             .captured_task_owner()
             .is_some_and(|owner| Arc::ptr_eq(&owner, &self.owner))
             && evidence_scope.is_none_or(|scope| {
-                agent
-                    .autonomy_extensions()
-                    .ensure_targets_current(&scope)
-                    .is_ok()
+                agent.evidence_backend_current(&self.owner, tool)
+                    && agent
+                        .autonomy_extensions()
+                        .ensure_targets_current(&scope)
+                        .is_ok()
             })
     }
 
@@ -517,14 +556,24 @@ impl RunExecution {
         self.lifecycle.read().0.conversation_context
     }
 
+    // A paused task may keep its owner while changing goals, so the run ID alone cannot authorize output.
+    pub(crate) fn output_revision(&self) -> Option<u64> {
+        self.scope.read().as_ref().map(|s| s.objective_revision)
+    }
+
     /// Child operation cursors share the coordinator cycle rather than restarting their own allowance.
     pub(crate) fn current_cycle(&self) -> u64 {
         self.scope.read().as_ref().map_or(0, |scope| scope.cycle)
     }
 
     /// Installs the controller's immutable capture identity before dispatching this cycle.
+    /// Seed the inventory fence on reconstructed owners as well as on first entry.
     /// Stage attribution changes only for subsequent spans; already dispatched provider/background spans keep their captured labels.
     pub(crate) fn set_scope(&self, scope: &EvaluationScope) {
+        self.owner.observed_goal.fetch_max(
+            scope.objective_revision,
+            std::sync::atomic::Ordering::Release,
+        );
         ai_agents_observability::context::update_observation_tags(std::collections::HashMap::from(
             [(
                 "custom:task_stage".into(),
@@ -1207,7 +1256,7 @@ impl RunExecution {
         Ok(())
     }
 
-    /// Intersects only actual active, wall and inherited composition limits; None never suppresses accounting or a live restriction.
+    /// Intersect live shared, task and inherited clocks without exporting an active budget as a permanent wall deadline.
     /// Local composition time does not replace the coordinating run's independent aggregate clock.
     pub(crate) fn remaining_duration(&self) -> Option<std::time::Duration> {
         let consumed = match self.consumed_active_millis() {
@@ -1223,6 +1272,7 @@ impl RunExecution {
         });
         [
             active,
+            self.owner.budgets.remaining(),
             self.expiry_projection
                 .map(|expiry| expiry.saturating_duration_since(Instant::now())),
             super::composition::current_composition_deadline()
@@ -1294,7 +1344,13 @@ impl RunExecution {
     }
 
     /// Journal successors update the same acknowledged snapshot used to recognize cancellation-only revisions.
+    /// Withdraw old goal inventory before publishing the new snapshot, including while waiting for Continue.
     pub(crate) fn acknowledge_snapshot(&self, snapshot: &TaskRunSnapshot) {
+        if let Some(goal) = snapshot.payload["objective_revision"].as_u64() {
+            self.owner
+                .observed_goal
+                .fetch_max(goal, std::sync::atomic::Ordering::Release);
+        }
         *self.acknowledged.write() = snapshot.clone();
     }
 
@@ -1521,12 +1577,17 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     fn reject_priced_request(&self) {
         self.stop("priced_capability_missing");
     }
+    // This host ceiling cannot be raised by a task-only limit revision.
+    fn reject_shared_budget(&self) {
+        self.stop("shared_budget");
+    }
     /// Frozen wrappers request billing proof only for hard-priced runs.
     fn requires_priced_llm(&self) -> bool {
         self.limits.max_micro_usd.is_some()
     }
     /// Only a response with an acknowledged ledger write can support a subsequent decoder failure.
     /// A returned transport error still consumes its original allowance without proving receipt.
+    /// The ledger retains receipt and pricing evidence, not a second copy of private reader operands.
     async fn settle_priced_llm(
         &self,
         id: &str,
@@ -1534,6 +1595,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
         settlement: Option<ProviderCostSettlement>,
     ) -> std::result::Result<(), LLMError> {
         let received = result.get("response").is_some_and(Value::is_object);
+        let result = crate::RuntimeAgent::output_settlement(result);
         self.settle_with_cost(id, result, false, settlement)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))?;
@@ -1544,7 +1606,7 @@ impl ai_agents_core::autonomy::InvocationAdmission for RunExecution {
     }
     /// Store failure is an execution failure, never a model success that bypasses the journal.
     async fn settle_llm(&self, id: &str, result: Value) -> std::result::Result<(), LLMError> {
-        self.settle(id, result, false)
+        self.settle(id, crate::RuntimeAgent::output_settlement(result), false)
             .await
             .map_err(|error| LLMError::Other(error.to_string()))
     }
@@ -1611,6 +1673,8 @@ pub(crate) async fn scope_execution<F: std::future::Future>(
         *execution.owner.events.write() = Some(sink.clone());
         sink.execution(&execution);
     }
+    // Resume reinstalls the original live accounts, intersecting any narrower caller scope.
+    let budgets = execution.owner.budgets.clone();
     let todos = execution.task_todos();
     let run_id = execution.run_id.clone();
     let snapshot = execution.acknowledged_snapshot();
@@ -1643,6 +1707,7 @@ pub(crate) async fn scope_execution<F: std::future::Future>(
             ),
         ),
     );
+    let scoped = Box::pin(budgets.scope(scoped));
     if let Some((store, binding)) = todos {
         ai_agents_tools::scope_task_todos(store, binding, scoped).await
     } else {

@@ -16,7 +16,7 @@ lookup = [
 ]
 +++
 
-The 1.3 framework recognizes **14 YAML presets**. Eight use [first-party integrations](#first-party-integrations) for ordinary chat by default. Six use [compatibility backends](#compatibility-backends) from the external `llm` crate. A preset identifies a request path, not a guarantee that a service, model or feature is available.
+The 1.4 framework recognizes **14 YAML presets**. Eight use [first-party integrations](#first-party-integrations) for ordinary chat by default. Six use [compatibility backends](#compatibility-backends) from the external `llm` crate. A preset identifies a request path, not a guarantee that a service, model or feature is available.
 
 [Run Ollama locally](#ollama) · [Check tool selection](#tool-choice-support) · [Choose a streaming fallback](#streaming-and-fallback) · [Compare Rust clients](#provider-support-in-1-2-development)
 
@@ -56,9 +56,9 @@ These existing presets use `llm` 1.3.7, not a dedicated client in `ai_agents_llm
 
 A model served through a gateway uses that gateway’s adapter. For example, a DeepSeek model on Ollama Cloud is not a test of `provider: deepseek`.
 
-## Provider support in 1.3 {#provider-support-in-1-2-development}
+## Provider support in 1.4 {#provider-support-in-1-2-development}
 
-These are different entry points in the 1.3 checkout. For changes since published 1.1.2, see [migration](@/docs/migrating-from-1-1-2.md#model-settings).
+These are different entry points in the 1.4 checkout. For changes since published 1.1.2, see [migration](@/docs/migrating-from-1-1-2.md#model-settings).
 
 - **Framework (YAML, CLI or Rust):** the runtime manages tool approval, execution and task state. The table shows the default request path and exceptions.
 - **Direct Rust SDK:** the caller manages requests, history and any tool execution. Compatible presets can share a client. Google has a framework adapter but no dedicated direct SDK client.
@@ -89,7 +89,7 @@ For tasks, check the protocol-specific limits for [native tool choice](#tool-cho
 
 ## First-party Chat Completions {#first-party-chat-completions-development}
 
-Version 1.3 sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
+Version 1.4 sends ordinary `openai` and `openai-compatible` requests to the Chat Completions endpoint through `ai-agents-llm`. The base URL includes the API prefix. A compatible server can accept unauthenticated requests when its optional key is absent. An explicitly selected key variable for the official OpenAI preset must be available. Select credentials explicitly for an OpenAI preset with a custom origin. The direct client disables redirects.
 
 ```yaml
 llm:
@@ -142,9 +142,18 @@ Text deltas are provisional. Function calls become available only on verified co
 
 ## Reading provider usage {#reading-provider-usage-development}
 
+In 1.4, [shared host budgets](@/docs/rust-api.md#shared-budgets) reserve the maximum before a managed request starts. A provider call can include multiple HTTP attempts. The last attempt's usage alone cannot release the earlier bound. Reporting a partial cost or reaching an advisory threshold does not change the amount available to spend.
+
 The [usage report](@/docs/evaluation.md#observability-results) records the selected alias and provider separately from the request model. `llms.default` does not require a redundant top-level selector for reporting. A shared child uses the inherited binding; a fallback produces its own row. Custom providers without fixed model metadata remain unpriced rather than inheriting an unrelated YAML model.
 
 For Chat and Responses, compare `requested_model`, `reported_model`, `model_mismatch` and `pricing_key`. A server can report a versioned name or omit the ID. The framework does not strip suffixes or substitute a server-reported name for the configured price. Missing or conflicting evidence cannot prove what a gateway billed. Cache reads and reasoning counts, when present, are already included in the totals. A stream needs a terminal usage frame and normal EOF for a final reported count. Earlier cumulative frames, errors and dropped streams cannot prove a complete receipt.
+
+The protocol adapter can supply [individual counters](@/docs/yaml-reference.md#usage-fields) even when the SDK cannot form a complete usage receipt.
+
+- Chat Completions and Responses keep independent input, output and total counts. Cache reads are part of input and reasoning is part of output. A valid tool call can have no text. In 1.4, Chat and OpenRouter require a clean end of transport after the final marker.
+- Messages combines ordinary input, cache reads and cache creation. `fields.uncached_input` preserves the ordinary part. A starting output counter alone cannot confirm the final stream output. Cumulative updates replace earlier samples.
+- Google combines candidate and thought counts for output. `fields.candidate_output` preserves the candidate count. A derived sum remains distinct from a reported total.
+- Ollama exposes terminal prompt and generation counts when present. A local provider's own approximation is marked as estimated. In 1.4, if a decoded native non-streaming record fails message or completion checks, available counts remain provisional only. They do not certify the response or settle its cost.
 
 `http_attempts` counts observed generation sends in instrumented transports, not server acceptance or billing. A configured retry ceiling is not evidence that retries ran. Uninstrumented backends may report no count. Model listing and tool traffic are not generation attempts. Observational estimates do not authorize a request or change the [audited task contract](@/docs/providers.md#declared-priced-task-capabilities-development-only).
 
@@ -361,7 +370,7 @@ llm:
   base_url: "http://192.168.1.100:11434"
 ```
 
-In 1.3, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
+In 1.4, local chat and text streaming use the native `/api/chat` SDK. The preset sends no authorization header, even when `api_key_env` is present. The configured server root can include a path prefix. The SDK submits one request and does not follow redirects. A stream must end with a daemon completion record to produce a final response. Configured framework tools continue to use the prompt tool path. [Direct Rust SDK](@/docs/rust-api.md#direct-local-ollama-sdk-development)
 
 ### Migrating local Ollama options
 
@@ -514,7 +523,7 @@ llm:
 
 ## OpenRouter
 
-Version 1.3 uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
+Version 1.4 uses its own Chat adapter for ordinary OpenRouter requests. Existing YAML keeps its model ID, temperature default of `0.7`, an explicitly requested output ceiling sent as `max_tokens`, and supported `extra_body` extensions. The legacy top-level `reasoning_effort` accepts `low`, `medium`, and `high` and stays off the wire. Use `provider_options.reasoning.effort` to enable reasoning explicitly.
 
 OpenRouter acts as a gateway to many providers through a single API key. Use the full `provider/model` string as the model name:
 
@@ -658,6 +667,10 @@ Overrides inform framework routing and validation. They are not model parameters
 
 **Omitted or `null`** leaves the policy unset. Presets that allow prompt tools can interpret a model’s JSON reply as a tool request. **Ollama Cloud is different:** omission exposes no tools and tool-shaped text stays text. Use `tool_choice: auto` with a tool-capable Cloud model and explicit grants.
 
+**To receive a proposed action as text**, use `tool_choice: none`. An empty tool grant still allows prompt interpretation on compatible adapters. In the [offline JSON comparison](@/docs/yaml-reference.md#json-proposals), an interpreted but denied proposal costs another provider entry. The runtime keeps the primary decision's choice on fallback and can narrow prompt support to match the backup. Set `none` on the primary to disable parsing for this decision. Setting it only on the backup does not replace an active prompt protocol. A native-only fallback cannot receive a request that requires an incompatible prompt protocol. Final processing can still transform text.
+
+An explicit choice, including `none`, buffers the model decision before the runtime emits content or tool events. Omission or `null` can use incremental delivery when the provider and other settings permit it. Check the [ordinary stream lifecycle](@/docs/rust-api.md#ordinary-stream-inputs) and the [fallback contract](#streaming-and-fallback) when comparing the first visible text.
+
 `auto` opts into native selection where supported. `none` explicitly disables tool exposure and tool-call parsing for that decision. The following limits apply to framework generation, not direct SDK calls or choice-only routing.
 
 | Provider | Native `auto` | Native `required` / `specific` | Behavior when native choice is unavailable |
@@ -762,6 +775,8 @@ This setup uses Claude for main responses and ordinary model tool selection, whi
 Use `error_recovery` for main-response failures. The retry policy can retry transient failures such as rate limits. `llm.on_failure` chooses the outcome after an eligible failure; terminal errors do not trigger provider fallback. `llm.on_context_overflow` can truncate or summarize prompt history.
 
 ### Request checks {#request-checks}
+
+[Rust host admission](@/docs/rust-api.md#host-call-limits) follows ordinary framework workers and the actual provider selected for each attempt. A priced request needs a valid bound from that implementation. A route name, a previous attempt's quote or an estimated cost in a usage report cannot supply one. Keep transport retries within the provider's declared bound.
 
 The main response path checks the selected binding with the actual prompt or native definitions, including buffered decisions. A local rejection stops before retry or a static fallback can hide it. After a recoverable failure the backup must accept the active tool protocol and the same required input. Normal admission and cost checks still apply to every dispatch. Opening a stream ends recovery, even if its first event fails.
 

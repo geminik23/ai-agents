@@ -393,6 +393,15 @@ async fn custom_memory_never_substitutes_missing_or_ambiguous_input() {
             .memory(memory)
             .build()
             .unwrap();
+        // A legacy backend may mutate before returning a clear error. Never use it as a transactional reset.
+        agent.set_context("keep", serde_json::json!(true)).unwrap();
+        let before = agent.session_info();
+        assert!(matches!(
+            agent.start_new_session().await,
+            Err(ai_agents_core::AgentError::MemoryError(_))
+        ));
+        assert_eq!(agent.session_info(), before);
+        assert_eq!(agent.get_context()["keep"], true);
         assert!(matches!(
             agent.chat("same").await,
             Err(ai_agents_core::AgentError::MemoryError(_))
@@ -1050,7 +1059,8 @@ mod sqlite {
         assert!(db.load_facts("Room", "two").await.unwrap().is_empty());
         let captured = delayed.other.lock().clone();
         assert_eq!(captured.len(), 2);
-        assert!(captured[1].iter().any(|s| s == "SECOND"));
+        assert!(captured[0].iter().any(|s| s == "SECOND"));
+        assert!(!captured[1].iter().any(|s| s == "SECOND"));
         assert!(captured[1].iter().any(|s| s == "THIRD"));
         assert!(!captured.iter().flatten().any(|s| s == "FIRST"));
         agent.delete_actor_data("one").await.unwrap();
@@ -1058,6 +1068,32 @@ mod sqlite {
         assert!(agent.actor_facts().is_empty());
         assert!(db.load_facts("Room", "one").await.unwrap().is_empty());
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn incremental_facts_distinguish_empty_from_failed_input() {
+        for (reply, retry) in [("[]", false), ("not json", true), ("[{}]", true)] {
+            let db = Arc::new(SqliteStorage::in_memory().await.unwrap());
+            let mut model = MockLLMProvider::new("facts");
+            model.set_response(reply);
+            let model = Arc::new(model);
+            let agent = AgentBuilder::from_yaml("name: Room\nsystem_prompt: shared\nmemory:\n  facts: {enabled: true, extractor_llm: facts}\n").unwrap()
+                .llm(provider()).llm_alias("facts", model.clone()).storage(db.clone())
+                .auto_configure_features().unwrap().build().unwrap();
+            agent.init_storage().await.unwrap();
+            agent.set_actor_id("one").unwrap();
+            agent.chat("FIRST-29").await.unwrap();
+            agent.chat("NEXT-63").await.unwrap();
+            assert_eq!(model.call_count(), 2);
+            let call = model.last_call().unwrap();
+            assert!(call.messages.iter().any(|m| m.content.contains("NEXT-63")));
+            assert_eq!(
+                call.messages.iter().any(|m| m.content.contains("FIRST-29")),
+                retry,
+                "{reply}"
+            );
+            db.close().await;
+        }
     }
 
     #[tokio::test]

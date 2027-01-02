@@ -60,6 +60,14 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "Exit the application",
     },
     SlashCommand {
+        name: "/new",
+        description: "Start a new conversation; discard unsaved history",
+    },
+    SlashCommand {
+        name: "/session info",
+        description: "Show current conversation and storage binding",
+    },
+    SlashCommand {
         name: "/reset",
         description: "Clear memory and reset state",
     },

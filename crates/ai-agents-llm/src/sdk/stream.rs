@@ -167,17 +167,16 @@ impl Assembly {
                 self.reason = Some(reason);
             }
         }
-        if let Some(receipt) = chunk.usage
-            && self.reason.is_some()
-        {
+        if let Some(receipt) = chunk.usage {
+            if self.reason.is_none() {
+                ai_agents_core::usage::provisional(receipt.fields());
+                return Ok(output);
+            }
             if self.terminal_receipt_seen {
                 return Err(Error::Protocol("duplicate final usage receipt"));
             }
             self.terminal_receipt_seen = true;
             self.usage = UsageReceipt::complete(receipt);
-            if self.usage.is_none() {
-                ai_agents_core::usage::invalid_usage();
-            }
         }
         Ok(output)
     }
@@ -200,6 +199,7 @@ where
         while let Some(frame) = frames.next().await {
             let frame = frame?;
             if frame == "[DONE]" {
+                super::transport::require_eof(&mut frames).await?;
                 if model_conflict {
                     assembly.usage = None;
                 }
@@ -287,7 +287,7 @@ mod tests {
 
 #[cfg(test)]
 mod usage_trailer_tests {
-    use super::Choice;
+    use super::{Choice, decode};
     use serde_json::json;
 
     #[test]
@@ -312,6 +312,51 @@ mod usage_trailer_tests {
             .unwrap();
             assert_eq!(choice.repeats_finish_without_output("tool_calls"), accepted);
             assert!(!choice.repeats_finish_without_output("stop"));
+        }
+    }
+
+    // A terminal marker alone cannot certify a receipt when another data frame or transport error follows.
+    #[tokio::test]
+    async fn usage_requires_clean_transport_after_the_marker() {
+        use futures::StreamExt;
+        let data = concat!(
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for tail in [Err(()), Ok("data: unfinished"), Ok("data: {}\n\n")] {
+            let frames = futures::stream::iter(vec![Ok(data), tail]);
+            let mut stream = decode(
+                frames,
+                crate::sdk::ExpectedCalls {
+                    names: vec![],
+                    choice: None,
+                },
+                None,
+            );
+            assert!(matches!(stream.next().await, Some(Err(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bad_receipt_retains_only_valid_siblings_without_accepting_a_bad_response() {
+        use futures::StreamExt;
+        for invalid in ["-1", "4294967296", "\"no\""] {
+            let mut details = ai_agents_core::usage::UsageDetails::default();
+            let source = format!(
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":7,\"completion_tokens\":{invalid}}}}}\n\n"
+            );
+            let mut stream = decode(
+                futures::stream::iter([Ok::<_, ()>(source)]),
+                crate::sdk::ExpectedCalls {
+                    names: vec![],
+                    choice: None,
+                },
+                None,
+            );
+            assert!(matches!(details.capture(stream.next()).await, Some(Err(_))));
+            assert!(details.invalid_usage);
+            assert_eq!(details.provisional.unwrap().input.unwrap().value, 7);
         }
     }
 }

@@ -349,15 +349,19 @@ async fn cancel_if_paused(runner: &AutonomyRunner, result: &TaskRunResult) {
 fn workspace_overrides_do_not_inherit_the_example_transport() {
     for source in [YAML, READ_ONLY_YAML, ROOT_YAML] {
         for (provider, model) in [("ollama", "local"), ("openai", "another-model")] {
-            let (mut spec, _) = PreparedAgentSpec::from_yaml_strict(source)
-                .unwrap()
-                .into_parts();
+            let declaration = PreparedAgentSpec::from_yaml_strict(source).unwrap();
+            let mut spec = declaration.spec().clone();
             select_provider(&mut spec, "openai", "gpt-6.1-terra").unwrap();
             let config = spec.llm.as_config().unwrap();
             assert_eq!(config.extra["protocol"], "responses");
             assert_eq!(config.reasoning_effort.as_deref(), Some("medium"));
             select_provider(&mut spec, provider, model).unwrap();
-            let config = spec.llm.as_config().unwrap();
+            let edited = declaration.with_edited_spec(spec).unwrap();
+            assert_eq!(
+                declaration.task_iteration_policy(),
+                edited.task_iteration_policy()
+            );
+            let config = edited.spec().llm.as_config().unwrap();
             assert_eq!(config.provider, provider);
             assert_eq!(config.model, model);
             assert!(!config.extra.contains_key("protocol"));

@@ -12,13 +12,14 @@ mod tool;
 
 pub use ai_agents_llm::{LLMRole, RouterRolesConfig, RouterSelector};
 pub use llm::{CliHitlMetadata, CliHitlStyle, CliMetadata, CliPromptStyle, LLMConfig, LLMSelector};
-pub use memory::MemoryConfig;
+pub use memory::{CompactionPolicy, MemoryConfig};
 pub use provider::ToolAliasesConfig;
 pub use spawner::{
     AutoSpawnEntry, ManagementToolsConfig, OrchestrationToolsConfig, SpawnerConfig,
     SpawnerToolGrantConfig, TemplateSource,
 };
 pub use storage::{FileStorageConfig, RedisStorageConfig, SqliteStorageConfig, StorageConfig};
+pub(crate) use task_iteration::PreparedPolicies;
 pub use task_iteration::{PreparedAgentSpec, TaskIterationPolicy};
 pub use tool::{StructuredToolEntry, ToolConfig, ToolEntry};
 

@@ -88,6 +88,12 @@ impl AutonomyRunner {
         if let Some(reason) = crate::autonomy::config::persistence_conflict(settings) {
             return Err(AgentError::Config(reason.into()));
         }
+        // Refuse incompatible restart guarantees before admitting work, not after its first pause.
+        if enabled(settings) && !ai_agents_llm::BudgetScope::capture().is_empty() {
+            return Err(AgentError::Config(
+                "shared budgets cannot be restored across processes".into(),
+            ));
+        }
         if settings.persistence.is_some() {
             if enabled(settings)
                 && (self.restore_host.is_none() || !self.store.supports_reconstruction())

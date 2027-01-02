@@ -64,12 +64,61 @@ impl SpanGuard {
         } else {
             source
         };
+        if let Some(details) = self.usage.as_mut() {
+            use ai_agents_core::usage::{UsageCount, UsageFields};
+            if details.adapter_estimate {
+                if !self.manager.config().tokens.estimate_when_missing {
+                    return;
+                }
+                details.fields.input = Some(UsageCount::estimated(tokens.prompt_tokens.into()));
+                details.fields.output =
+                    Some(UsageCount::estimated(tokens.completion_tokens.into()));
+                details.fields.total = Some(UsageCount::estimated(tokens.total_tokens.into()));
+            } else if !details.fields.has_counts() && details.fields.invalid.is_empty() {
+                details.fields = UsageFields::from_usage(tokens);
+            }
+        }
         self.tokens = Some(ObservationTokenUsage {
             input_tokens: tokens.prompt_tokens.into(),
             output_tokens: tokens.completion_tokens.into(),
             total_tokens: tokens.total_tokens.into(),
             source,
         });
+    }
+
+    pub(crate) fn counts_output(&self) -> bool {
+        self.manager.config().tokens.count_output
+    }
+
+    // Fill only genuinely missing text fields. A total-only receipt does not identify either side.
+    pub(crate) fn estimate_text(&mut self, input: u64, output: u64) {
+        use ai_agents_core::usage::UsageCount;
+        let Some(details) = self.usage.as_mut() else {
+            return;
+        };
+        let fields = &mut details.fields;
+        if fields.total.is_some() || !fields.invalid.is_empty() || details.invalid_usage {
+            return;
+        }
+        let empty = !fields.has_counts();
+        if fields.input.is_none() && input > 0 {
+            fields.input = Some(UsageCount::estimated(input));
+        }
+        if fields.output.is_none() && output > 0 {
+            fields.output = Some(UsageCount::estimated(output));
+        }
+        if empty
+            && input > 0
+            && output > 0
+            && let Some(total) = input.checked_add(output)
+        {
+            fields.total = Some(UsageCount::estimated(total));
+            self.tokens = Some(ObservationTokenUsage::new(
+                input,
+                output,
+                crate::TokenUsageSource::Estimated,
+            ));
+        }
     }
 
     /// Attaches token usage collected from provider output or estimation.
@@ -104,7 +153,18 @@ impl SpanGuard {
             return;
         }
         self.recorded = true;
-        if let Some(details) = self.usage.take() {
+        if let Some(mut details) = self.usage.take() {
+            // A provider may fail after supplying a candidate receipt. Keep evidence without pricing it.
+            if self.status != EventStatus::Success {
+                details.partial_usage = true;
+                if details.fields.has_counts() || !details.fields.invalid.is_empty() {
+                    details.provisional = Some(std::mem::take(&mut details.fields));
+                }
+                details.cached_input = None;
+                details.cache_creation_input = None;
+                details.reasoning_output = None;
+                self.tokens = None;
+            }
             crate::usage::attach(&mut self.tags, &details);
         }
         let event = self.manager.build_event_from_span(
