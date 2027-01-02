@@ -8,22 +8,6 @@
 {% set start = get_url(path='@/docs/getting-started.md') %}
 {% set work = get_url(path='@/docs/verified-workflows.md') %}
 <div class="home-page">
-    <div class="container"><div class="hero-project-meta">
-                <p class="hero-product-type"><span>Rust-native</span> agent framework</p>
-                <div class="hero-badges" aria-label="Project links">
-                    <a href="{{ config.extra.crates_io }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/v/ai-agents?style=flat-square&amp;color=c93632" alt="crates.io" title="Published crates.io version" /></a>
-                    <a href="{{ config.extra.docs_rs }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/docsrs/ai-agents?style=flat-square&amp;label=docs.rs" alt="docs.rs" title="Rust API documentation on docs.rs" /></a>
-                    <a href="{{ config.extra.github }}/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/l/ai-agents?style=flat-square" alt="Apache 2.0" title="Apache-2.0 license" /></a>
-                </div>
-            </div>
-            <details class="install-now">
-                <summary>Install the {{ config.extra.version }} CLI · Rust 1.94+</summary>
-                <p>Before publication, <a href="{{ start }}#option-3-from-source">build from source</a>. Run this in the checkout and add target/release to PATH.</p>
-                <pre class="code-block"><code>cargo build --release --locked -p ai-agents-cli</code></pre>
-                <p>Once {{ config.extra.version }} is on crates.io:</p>
-                <pre class="code-block"><code>cargo install ai-agents-cli --version '~{{ config.extra.version }}' --locked</code></pre>
-            </details>
-    </div>
     {% include "partials/home-story.html" %}
     {% include "partials/policy-comparison.html" %}
     <section class="home-section" aria-labelledby="explore-heading">

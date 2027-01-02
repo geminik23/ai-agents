@@ -181,7 +181,7 @@ The role selection explorer at `/explore/roles/` explains mapping-form inheritan
 without making model requests. Its generated YAML uses declared aliases and the
 same local → role → group → router → main order as the Rust resolver.
 
-The Tools panel uses `catalog/calculator-demo.json`. To refresh it, review the public agent and scenario first. The question, tool name and expression come from the reviewed fixture, not private report strings. Verify these labels against `calculator_example()` if the fixture changes. Run the unchanged suite with a fresh output directory, then capture only its public summary:
+The separate simple tools fixture uses `catalog/calculator-demo.json`. It does not supply the cumulative Assistant results. To refresh it, review the public agent and scenario first. The question, tool name and expression come from the reviewed fixture, not private report strings. Verify these labels against `calculator_example()` if the fixture changes. Run the unchanged suite with a fresh output directory, then capture only its public summary:
 
 ```sh
 cargo run -p ai-agents-cli --locked -- eval \
@@ -232,8 +232,7 @@ sh website/build.sh build
 Recording requires the Rust toolchain and locally cached locked dependencies. The
 normal build only checks hashes and does not run a model or agent. Recording
 exports only the declared public exchange, not full evaluation reports or local
-paths. The expansion panels below the homepage demo are independent YAML excerpts;
-the multi-agent panel also needs the linked specialist definition.
+paths. The specialist recipe requires the separate child definitions in its checkout.
 
 ## Brand and typography
 

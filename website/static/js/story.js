@@ -49,7 +49,7 @@
     const wasPinned = walk.classList.contains("pinned");
     const oldTop = walk.getBoundingClientRect().top;
     const oldHeight = walk.offsetHeight;
-    const open = walk.querySelector(".whole[open]");
+    const open = walk.querySelector("details[open]");
     const pin = wide.matches && !open;
     walk.classList.toggle("pinned", pin);
     top = scrollY + walk.getBoundingClientRect().top;
@@ -93,7 +93,7 @@
     } else go(Number(step.dataset.go));
   });
   stage.querySelectorAll("details").forEach(details => details.addEventListener("toggle", layout));
-  walk.querySelector("nav").addEventListener("keydown", event => {
+  walk.querySelector(".walk-controls nav").addEventListener("keydown", event => {
     const i = controls.indexOf(event.target);
     const next = {ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: beats.length - 1, " ": i}[event.key];
     if (next === undefined || i < 0) return;
@@ -105,7 +105,7 @@
   addEventListener("hashchange", bookmark);
   addEventListener("pageshow", layout);
   addEventListener("scroll", schedule, { passive: true });
-  new ResizeObserver(layout).observe(walk.previousElementSibling);
+  new ResizeObserver(layout).observe(document.querySelector(".site-header"));
   new ResizeObserver(() => {
     if (walk.classList.contains("pinned") && stage.offsetHeight > innerHeight) {
       walk.classList.remove("pinned");

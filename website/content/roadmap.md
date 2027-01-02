@@ -8,30 +8,6 @@ description = "What's shipped, what's next, and where the framework is headed."
 
 [1.4 highlights](#in-development) · [1.3 highlights](#highlights-of-v1-3) · [Future directions](#up-next) · [Feature catalog](#feature-catalog) · [Release history](#what-s-shipped)
 
-## Highlights of v1.3
-
-| What you can do | Where to start |
-| --- | --- |
-| Explain model selection without a network call, then compare the model requested with the one reported. | [Selection diagnostics](@/docs/cli.md#explain-llms) · [Request checks](@/docs/providers.md#request-checks) |
-| Separate agent and judge calls, reported tokens, estimated prices and observed HTTP attempts. | [Usage reports](@/docs/evaluation.md#observability-results) |
-| Reuse a free slot for independent tools and still receive ordered results. Mixed batches remain serial. | [Parallel tools](@/docs/yaml-reference.md#parallel-tools) |
-| Check which sessions and image originals survive a restart and when cleanup is allowed. | [Stored data](@/docs/migrating-from-1-2.md#stored-data) · [Image retention](@/docs/cli.md#saved-images) |
-
-## Highlights of v1.2
-
-| What you can do | Where to start |
-| --- | --- |
-| Run a task from YAML, Rust or the CLI. Pause for review, resume with the same limits and check the outcome against evidence. Ordinary chat needs no task profile. | [Task hosting](@/docs/task-autonomy.md) |
-| Review a repository edit and its test results, or place, amend and cancel an order against a demo HTTP API. | [Run the flagship examples](@/docs/verified-workflows.md) |
-| Choose a first-party integration or an existing compatibility backend. Streaming and tool support depend on the request path and model. | [Provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) |
-| Upgrade from 1.1.2. Building the libraries and CLI requires Rust 1.94. | [Migration guide](@/docs/migrating-from-1-1-2.md) |
-
-Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
-
-## 1.2.1 maintenance
-
-This patch addresses Rust API documentation builds, rejects invalid [parallel tool limits](@/docs/yaml-reference.md#parallel-tools) and corrects [streaming fallback](@/docs/providers.md#streaming-and-fallback) for the DeepSeek and Phind compatibility presets. The [OpenAI examples](@/docs/providers.md#openai) select Terra and Luna explicitly; existing agent definitions keep their configured models.
-
 ## Long-running agents and memory continuity in 1.4 {#in-development}
 
 These features are implemented in the [1.4 source checkout](@/docs/getting-started.md#option-3-from-source). Check package availability separately before using a registry dependency.
@@ -61,6 +37,30 @@ The [task dashboard](@/docs/cli.md#task-dashboard) shows foreground progress, au
 [Request compaction](@/docs/yaml-reference.md#request-compaction) lets chat and autonomous tasks summarize eligible history at a configured percentage of the active input allowance. Stored summary length and memory eviction are separate controls.
 
 [Explicit conversation changes](@/docs/cli.md#new-conversation) separate starting a new conversation from resetting or loading one. The 1.4 CLI and [Rust runtime](@/docs/rust-api.md#new-conversation) expose the live conversation identity without using a saved name as proof of ownership.
+
+## Highlights of v1.3
+
+| What you can do | Where to start |
+| --- | --- |
+| Explain model selection without a network call, then compare the model requested with the one reported. | [Selection diagnostics](@/docs/cli.md#explain-llms) · [Request checks](@/docs/providers.md#request-checks) |
+| Separate agent and judge calls, reported tokens, estimated prices and observed HTTP attempts. | [Usage reports](@/docs/evaluation.md#observability-results) |
+| Reuse a free slot for independent tools and still receive ordered results. Mixed batches remain serial. | [Parallel tools](@/docs/yaml-reference.md#parallel-tools) |
+| Check which sessions and image originals survive a restart and when cleanup is allowed. | [Stored data](@/docs/migrating-from-1-2.md#stored-data) · [Image retention](@/docs/cli.md#saved-images) |
+
+## Highlights of v1.2
+
+| What you can do | Where to start |
+| --- | --- |
+| Run a task from YAML, Rust or the CLI. Pause for review, resume with the same limits and check the outcome against evidence. Ordinary chat needs no task profile. | [Task hosting](@/docs/task-autonomy.md) |
+| Review a repository edit and its test results, or place, amend and cancel an order against a demo HTTP API. | [Run the flagship examples](@/docs/verified-workflows.md) |
+| Choose a first-party integration or an existing compatibility backend. Streaming and tool support depend on the request path and model. | [Provider support matrix](@/docs/providers.md#provider-support-in-1-2-development) |
+| Upgrade from 1.1.2. Building the libraries and CLI requires Rust 1.94. | [Migration guide](@/docs/migrating-from-1-1-2.md) |
+
+Configured restart covers prepared safe pauses on Linux and macOS with file-backed SQLite, valid clock evidence and fresh review. It does not restore an arbitrary in-flight call or guarantee exactly-once external effects.
+
+## 1.2.1 maintenance
+
+This patch addresses Rust API documentation builds, rejects invalid [parallel tool limits](@/docs/yaml-reference.md#parallel-tools) and corrects [streaming fallback](@/docs/providers.md#streaming-and-fallback) for the DeepSeek and Phind compatibility presets. The [OpenAI examples](@/docs/providers.md#openai) select Terra and Luna explicitly; existing agent definitions keep their configured models.
 
 ## Up Next
 

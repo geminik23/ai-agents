@@ -483,13 +483,6 @@ pre {
   h2 a:hover, h3 a:hover { color: var(--link-hover); }
   p:last-child { margin-bottom: 0; }
 }
-.blog-featured {
-  padding: clamp(1rem, 4vw, 3rem);
-  background: var(--bg-surface);
-  border-left: 3px solid var(--accent-text);
-  border-radius: 0 10px 10px 0;
-  h2 { font-size: clamp(1.5rem, 4vw, 2.6rem); letter-spacing: -.03em; }
-}
 .blog-practice { margin-top: 1rem; font-weight: 600; }
 
 .blog-meta {
@@ -709,3 +702,4 @@ html.theme-transition *::after {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+@import "publishing";

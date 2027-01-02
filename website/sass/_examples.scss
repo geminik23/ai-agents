@@ -11,7 +11,7 @@
 .examples-catalog-link { display: inline-block; font-weight: 600; }
 .examples-filters {
   display: grid;
-  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr)) auto;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)) auto auto;
   gap: .8rem;
   align-items: end;
   padding: 1.2rem;
@@ -29,19 +29,6 @@
   button { min-height: 44px; white-space: nowrap; }
 }
 .examples-count { margin: 1rem 0; color: var(--text-muted); font-size: .9rem; }
-.examples-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1.2rem; }
-.example-card {
-  min-width: 0; display: flex; flex-direction: column;
-  padding: 1.5rem; border: 1px solid var(--border); border-radius: 12px;
-  background: var(--bg-surface);
-  h3 { font-size: 1.2rem; line-height: 1.4; }
-  h3 a { color: var(--text-heading); }
-  h3 a:hover { color: var(--link-hover); }
-  h3 a span { color: var(--link); }
-  p { font-size: .95rem; }
-  .example-goal { font-size: .75rem; }
-  &:focus-within { border-color: var(--accent-text); }
-}
 .example-features {
   display: flex; flex-wrap: wrap; gap: .4rem .8rem;
   list-style: none; padding: 0; margin: 0 0 1.25rem;
@@ -77,7 +64,7 @@
   .example-card { padding: 1.25rem; }
 }
 
-.workflow-entry {
+.workflow-entry, .example-card {
   display: grid; grid-template-columns: 1fr 1fr 1.1fr; gap: 1.5rem;
   padding: 1.35rem 0; border-top: 1px solid var(--border);
   h3 { font-size: 1.15rem; margin-bottom: .5rem; }
@@ -90,8 +77,8 @@
 [data-example-group] + [data-example-group] { margin-top: 3rem; }
 .examples-empty a { display: inline-block; margin: .75rem; }
 @media (max-width: 767px) {
-  .workflow-entry { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
-  .workflow-entry strong { display: inline; margin-right: .5rem; }
+  .workflow-entry, .example-card { grid-template-columns: minmax(0, 1fr); gap: .65rem; }
+  .workflow-entry strong, .example-card strong { display: inline; margin-right: .5rem; }
   .examples-shell { padding-top: 1.5rem; }
   .examples-header h1 { font-size: 1.75rem; }
   .examples-header { margin-bottom: 1rem; }
@@ -99,4 +86,26 @@
 @media (max-width: 600px) {
   .examples-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: .75rem; }
   .examples-filters button { grid-column: auto; padding-inline: .3rem; font-size: .85rem; white-space: normal; }
+}
+
+
+.examples-header h1 { max-width: 14em; }
+.examples-filters {
+  .goal-choices { grid-row:2; grid-column:1/-1; display:flex; gap:.5rem; flex-wrap:wrap; }
+  .goal-choices button { background:none; color:var(--text); font:inherit; font-size:.9rem; border:1px solid var(--input-border); border-radius:.45rem; padding:.35rem .8rem; cursor:pointer; }
+  .goal-choices [aria-pressed=true] { background:var(--bg-surface-2); border-color:var(--accent-text); color:var(--accent-text); }
+  .keyless { display:flex; align-items:center; gap:.5rem; min-height:44px; }
+  .keyless input { width:1rem; accent-color:var(--action-bg); }
+  @media(max-width:1100px) {
+    .goal-choices { grid-row:auto; }
+    .goal-choices button { grid-column:auto; width:auto; }
+  }
+}
+.example-card-footer { margin:0; padding:0; border:0; font-size:.94rem; }
+.example-card, .workflow-entry {
+  overflow-wrap:anywhere;
+  strong { color:var(--success); }
+  h3 a { color:var(--text-heading); }
+  h3 a:hover { color:var(--link-hover); }
+  .example-features { margin-bottom:0; }
 }

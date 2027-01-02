@@ -13,9 +13,9 @@
   em { font-style: normal; color: var(--accent); text-align: center; }
 }
 .walk-intro {
-  margin: 1.2rem 0; align-items: center;
+  margin: 20px 0 26px; align-items: center;
   > div { grid-column: 3; }
-  p { font-size: 1.18rem; color: var(--text-muted); line-height: 1.45; margin: 0; }
+  p { font-size: 19px; max-width: 27em; color: var(--text-muted); line-height: 1.4; margin: 0; }
   strong { font-weight: 500; color: var(--text-heading); }
 }
 .walk-actions, .walk-links, .walk-controls, .walk-controls nav, .policy-controls {
@@ -91,7 +91,7 @@
 }
 .pinned {
   height: 370vh; padding: 0;
-  .walk-stage { position: sticky; top: calc(var(--header-height) + 1px); padding-block: 1.2rem; }
+  .walk-stage { position: sticky; top: 0; padding-block: 30px 12px; }
   .walk-pair { display: grid; align-items: start; }
   .walk-beats { grid-column: 3; }
   .walk-file { display: block; }
@@ -100,7 +100,7 @@
   .beat { padding: .58rem 0; border: 0; }
   .beat-detail, .beat-summary { padding-left: 2.15rem; }
   .past .beat-summary { display: block; margin: .25rem 0 0; }
-  .beat-detail > p { font-size: 1.1rem; line-height: 1.45; }
+  .beat-detail > p { font-size: 18px; line-height: 1.45; }
   .finish { border-top: 1px solid var(--border); margin-top: .6rem; padding-top: 1rem; }
   .finish h2 { font-size: clamp(1.5rem,2.6vw,2.45rem); }
 }
@@ -159,7 +159,7 @@
 @media (forced-colors:active) { .wires { display:none; } }
 // Let the equation take the header's place as the visitor advances.
 body:has(.walk) .site-header { position: static; }
-body:has(.walk) .walk-stage { top: 0; }
+
 .hero-badges { display: flex; flex-wrap: wrap; gap: .6rem; font-size: .88rem; }
 .hero-badges img { height: 20px; }
 @media (max-height:780px) {
@@ -177,7 +177,41 @@ body:has(.walk) .walk-stage { top: 0; }
 @media (max-width:620px) {
   .walk-controls nav { gap: .15rem .65rem; }
   .walk-controls nav a { font-size: .85rem; padding: .4rem 0; }
-  .walk-intro p { font-size: 1.04rem; }
+  .walk-intro p { font-size: 1.1rem; }
   .walk-links { gap: .4rem 1rem; font-size: .88rem; }
   .walk-controls { margin-bottom: 0; }
+}
+
+.walk-actions .btn { min-height:50px; padding: 0 1.5rem; font-size: 1.05rem; }
+.walk-actions .btn-outline { background: transparent; border-color:var(--input-border); }
+.walk .walk-links a { color:var(--text-muted); font-size:1.06rem; }
+.walk .walk-links a:hover { color:var(--text-heading); }
+.walk-trace {
+  line-height: 1.55; font-size: 1.05rem;
+  b { font-size: 1.12rem; }
+  small { margin-left: .45rem; font-weight: 400; font-size: .82rem; }
+  div { color:var(--text-muted); padding-bottom:1rem; }
+  div:last-child { border-color:transparent; }
+  div:last-child::before { content:"✓"; color:var(--bg); width:1.1rem; height:1.1rem; left:-.6rem; top:.6rem; font:bold .8rem/1.1rem var(--font-sans); text-align:center; }
+}
+.walk-resources { padding: 0 0 2rem; }
+.walk-controls { border-top:1px solid var(--border); padding-top:.35rem; }
+@media(min-width:981px) {
+  .pinned .advanced { padding-top: 1rem; }
+  .advanced .walk-pair { margin-top: 14px; }
+}
+@media(max-height:800px) and (min-width:981px) {
+  .walk-intro { margin:12px 0 14px; }
+  .pinned .advanced { padding-top:.5rem; }
+  .advanced .walk-pair { margin-top:6px; }
+  .walk-controls { padding:0; }
+  .walk-trace div { padding-block:.2rem; }
+}
+@media(max-width:620px) {
+  .walk-actions .btn { font-size:.93rem; padding:0 .9rem; }
+  .walk-intro { margin-block:18px 10px; }
+  .beat h2 { font-size:1.55rem; }
+  .beat .tick { display:none; }
+  .walk { padding-top:2rem; }
+  .walk .walk-links a { font-size:.94rem; }
 }

@@ -6,23 +6,12 @@
             <p><strong>Define behavior in YAML. Run it in the CLI or embed it in Rust.</strong> Start with a conversation. Add tools, memory or specialist agents when you need them.</p>
             <div>
                 <div class="walk-actions"><a class="btn btn-primary" href="{{ start }}#installation">Start a chat</a><a class="btn btn-outline" href="{{ examples }}">Explore examples</a></div>
-                <nav aria-label="Other ways to start" class="walk-links">
-                    <a href="{{ start }}#start-with-a-local-model">Local model</a>
-                    <a href="{{ start }}#start-with-a-mocked-evaluation">No-key check</a>
-                    <a href="{{ start }}#your-first-agent-rust">Embed in Rust</a>
-                </nav>
             </div>
         </div>
-        <div class="walk-controls">
-            <nav aria-label="Assistant steps">
-                {% for step in steps %}<a href="#build-{{ step.key }}" data-go="{{ loop.index0 }}">{{ loop.index }} {{ step.key | capitalize }}</a>{% endfor %}
-                <a href="#growth-heading" data-go="4">5 Summary</a>
-            </nav>
-            <a href="#coding-and-order">Skip walkthrough ↓</a>
-        </div>
+        <a class="skip-link" href="#coding-and-order">Skip walkthrough</a>
         <div class="walk-pair" data-wires>
             <div class="walk-file">
-                <div class="walk-label">Assistant · YAML <span>Same name, prompt and model</span></div>
+                <div class="walk-label">YAML excerpts <span>Name, prompt and model stay the same</span></div>
                 {% for step in steps %}
                 <div data-block="{{ loop.index0 }}">{% include "partials/story-lines.html" %}</div>
                 {% endfor %}
@@ -42,12 +31,12 @@
                             {% include "partials/story-lines.html" %}
                         </div>
                         <div class="walk-trace" data-trace="{{ step.line }}">
-                            <small>Line {{ step.line }} · Fixed model{% if step.key == 'tools' %} · Real calculator{% endif %}</small>
+                            <span class="sr-only">Line {{ step.line }}</span>
                             {% for exchange in step.exchanges %}
                             <div><b>You</b> {{ exchange.input }}</div>
                             {% if step.key == "tools" %}<div><b>calculator</b> 24 * 17</div>{% endif %}
                             {% if step.key == "states" %}<div><b>State</b> greeting → technical_support</div>{% endif %}
-                            <div><b>Assistant</b> {{ exchange.reply }}</div>
+                            <div><b>Assistant <small>Fixed model{% if step.key == "tools" %} · Real calculator{% endif %}</small></b> {{ exchange.reply }}</div>
                             {% endfor %}
                         </div>
                         <div class="walk-links">
@@ -77,5 +66,34 @@ ai-agents-cli run {{ step.file }}</code></pre>
                 </section>
             </div>
         </div>
+        <div class="walk-controls">
+            <nav aria-label="Assistant steps">
+                {% for step in steps %}<a href="#build-{{ step.key }}" data-go="{{ loop.index0 }}">{{ loop.index }} {{ step.key | capitalize }}</a>{% endfor %}
+                <a href="#growth-heading" data-go="4">5 Summary</a>
+            </nav>
+            <a href="#coding-and-order">Skip walkthrough ↓</a>
+        </div>
     </div>
 </section>
+    <div class="container walk-resources">
+            <div class="hero-project-meta">
+                <p class="hero-product-type"><span>Rust-native</span> agent framework</p>
+                <div class="hero-badges" aria-label="Project links">
+                    <a href="{{ config.extra.crates_io }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/v/ai-agents?style=flat-square&amp;color=c93632" alt="crates.io" title="Published crates.io version" /></a>
+                    <a href="{{ config.extra.docs_rs }}" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/docsrs/ai-agents?style=flat-square&amp;label=docs.rs" alt="docs.rs" title="Rust API documentation on docs.rs" /></a>
+                    <a href="{{ config.extra.github }}/blob/main/LICENSE-APACHE" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/crates/l/ai-agents?style=flat-square" alt="Apache 2.0" title="Apache-2.0 license" /></a>
+                </div>
+            </div>
+                <nav aria-label="Other ways to start" class="walk-links">
+                    <a href="{{ start }}#start-with-a-local-model">Local model</a>
+                    <a href="{{ start }}#start-with-a-mocked-evaluation">No-key check</a>
+                    <a href="{{ start }}#your-first-agent-rust">Embed in Rust</a>
+                </nav>
+            <details class="install-now">
+                <summary>Install the {{ config.extra.version }} CLI · Rust 1.94+</summary>
+                <p>Before publication, <a href="{{ start }}#option-3-from-source">build from source</a>. Run this in the checkout and add target/release to PATH.</p>
+                <pre class="code-block"><code>cargo build --release --locked -p ai-agents-cli</code></pre>
+                <p>Once {{ config.extra.version }} is on crates.io:</p>
+                <pre class="code-block"><code>cargo install ai-agents-cli --version '~{{ config.extra.version }}' --locked</code></pre>
+            </details>
+    </div>
